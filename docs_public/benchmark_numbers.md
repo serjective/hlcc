@@ -1,12 +1,13 @@
 # HLCC benchmark numbers
 
-Each table gives the values behind one of the five [README graphs](../README.md#c-compiler-benchmarks).
+The first five tables give the values behind the [README graphs](../README.md#c-compiler-benchmarks).
+The final section compares [clean builds of HLD and mold](#building-hld-and-mold-from-source).
 The bars show median wall time, including process startup and excluding
 warm-ups. Lower is faster. Compilation times are in **seconds** and link
 times are in **milliseconds**.
 
-On December 14, 2026, we ran the benchmarks on an Apple M2 Pro with
-macOS 26.3.1. The HLCC sources correspond to revision `affb6e0`. We ran
+We collected the data for the graphs on December 14, 2026, using an Apple
+M2 Pro with macOS 26.3.1 and HLCC revision `affb6e0`. We ran
 the Linux application links in an ARM64 Ubuntu 25.10 virtual machine
 with four virtual CPUs and 8 GiB of RAM. Compare tools within a row.
 The machines were shared, so small differences may reflect other activity.
@@ -134,3 +135,34 @@ passed validation. We did not run the application.
 | LLD | 127.956 | 383.595 |
 | mold | 124.849 | 330.478 |
 | Wild | 79.424 | 213.976 |
+
+## Building HLD and mold from source
+
+Clean builds of HLD took **79.4% less wall time** than mold 3.0.0 in
+release mode and **72.0% less** in debug mode. We built both linkers for
+ARM64 Mach-O, AArch64 ELF and x86-64 ELF. To select those three targets
+from mold’s 22 defaults, we used
+`--no-default-features --features arm64,x86_64,macho-arm64`.
+
+| Profile | Measure | HLD (s) | mold (s) | mold / HLD |
+| --- | --- | ---: | ---: | ---: |
+| Release | Wall time | 13.74 | 66.72 | 4.86× |
+| Debug | Wall time | 7.23 | 25.85 | 3.58× |
+| Release | CPU time | 15.07 | 179.36 | 11.90× |
+| Debug | CPU time | 11.46 | 100.83 | 8.80× |
+
+Each value is the median of seven clean builds. Wall time measures how long
+the build took. CPU time sums user and system time across all build processes,
+so it can exceed wall time when jobs run in parallel. We calculated the ratios
+from the unrounded medians.
+
+On December 17, 2026, we ran one build at a time in rotating order on a
+12-core Apple M2 Pro with 16 GiB of RAM and macOS 26.3.1. Each build had a
+12-job limit, a fresh output directory and an empty compiled dependency cache.
+Timing included compiling dependencies and linking the executable. We excluded
+toolchain setup, downloads, warm-ups and validation.
+
+We built HLD from HLCC `64b1181` with Yugo `0d6e31a` and LLVM 22.1.1,
+and mold `84882dcf` with Rust and Cargo 1.95.0. Each project used its own
+release and debug settings. HLD kept borrow and overflow checks enabled in
+both profiles.

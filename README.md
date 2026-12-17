@@ -68,6 +68,13 @@ release link at 75 ms. Wild led the debug build at 214 ms.
 
 [![Release and debug link times in milliseconds for the Rust compatibility layer. HLD and Wild finished ahead of LLD and mold in both builds.][hld-prad]][hld-prad]
 
+### Building Humanity’s Last Linker
+
+On an Apple M2 Pro, we timed [clean builds of HLD and mold 3.0.0](docs_public/benchmark_numbers.md#building-hld-and-mold-from-source)
+for the same three targets. Across seven runs per configuration, the median
+release build took **13.74 seconds for HLD** and **66.72 seconds for mold**.
+In debug mode, HLD took 7.23 seconds and mold took 25.85 seconds.
+
 ## KDE Plasma in Skopjemu
 
 We compiled Linux 6.12.60 with HLCC, linked it with HLD and booted it in
