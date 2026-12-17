@@ -1,0 +1,201 @@
+import core
+import hlcc_core
+
+public enum BuiltinKind: u8, core.Equatable {
+    // The library function `target`, with signature number `a`.
+    case library
+    // Positive infinity (`a`: 0 double, 1 float, 2 long double) and NaNs.
+    case infinity; case not_a_number; case signaling_nan
+    case expect; case constant_p; case prefetch
+    // Table lookup (`a` 0) and polynomial multiplication (1) on vectors of bytes.
+    case lanes
+    case unreachable; case trap
+    case offsetof; case object_size; case choose_expr; case types_compatible
+    // Width 65 distinguishes unsigned long long from unsigned long (64). Both occupy 64
+    // bits.
+    case byte_swap; case leading_zeros; case trailing_zeros; case ones; case parity; case first_set
+    case barrier
+    // Arithmetic that reports whether the exact result fits where it is
+    // stored: `a` is 0 to add, 1 to subtract, 2 to multiply.
+    case overflow
+    case checked_integer
+    case allocate
+    case atomic
+    // a selects the frame (0), return address (1) or address extraction (2).
+    case frame_address
+    case sign_bit
+}
+
+enum AtomicForm: u8, core.Equatable {
+    case none
+    case load_n; case store_n; case exchange_n; case compare_exchange_n
+    case load; case store; case exchange; case compare_exchange
+    case update; case c11_update; case sync_update
+    case test_and_set; case clear
+    case thread_fence; case signal_fence; case lock_free
+    case sync_bool_compare_and_swap; case sync_val_compare_and_swap
+    case sync_lock_test_and_set; case sync_lock_release
+}
+
+func atomic_arity(_ form: AtomicForm) -> Int {
+    switch form {
+    case .none: return 0
+    case .thread_fence, .signal_fence, .sync_lock_release: return 1
+    case .load_n, .test_and_set, .clear, .lock_free, .sync_update, .sync_lock_test_and_set: return 2
+    case .store_n, .exchange_n, .load, .store, .update, .c11_update, .sync_bool_compare_and_swap, .sync_val_compare_and_swap: return 3
+    case .exchange: return 4
+    case .compare_exchange_n, .compare_exchange: return 6
+    }
+}
+
+public struct BuiltinEntry {
+    let spelling: StaticString
+    let kind: BuiltinKind
+    let a: u8 = 0
+    let form: AtomicForm = .none
+    let returns_new: Bool = false
+    let update: u32 = hlcc_core.atomic_exchange
+    let target: StaticString = ""
+}
+
+func atomic_builtin(_ spelling: StaticString, _ form: AtomicForm, _ update: u32 = hlcc_core.atomic_exchange, returns_new: Bool = false) -> BuiltinEntry {
+    return BuiltinEntry(spelling: spelling, kind: .atomic, form: form, returns_new: returns_new, update: update)
+}
+
+typealias BuiltinTable = [BuiltinEntry; 134]
+
+// Signature numbers of library functions (see Collect.library_type):
+//  1 double(double)        2 float(float)            3 long double(long double)
+//  4 void*(void*, const void*, size_t)               5 void*(void*, int, size_t)
+//  6 int(const void*, const void*, size_t)           7 size_t(const char*)
+//  8 char*(char*, const char*)                       9 int(const char*, const char*)
+// 10 int(const char*, const char*, size_t)          11 char*(const char*, int)
+// 12 char*(char*, const char*, size_t)              13 int(int)
+// 14 long(long)           15 void(void)             16 double(double, double)
+// 17 void*(size_t)        18 long long(long long)   19 void(void*, size_t)
+// 20 float(float, float) 21 long double(long double, long double)
+func builtin_entries() -> BuiltinTable {
+    return [
+        BuiltinEntry(spelling: "__builtin_fabs", kind: .library, a: 1, target: "fabs"), BuiltinEntry(spelling: "__builtin_fabsf", kind: .library, a: 2, target: "fabsf"),
+        BuiltinEntry(spelling: "__builtin_fabsl", kind: .library, a: 3, target: "fabsl"), BuiltinEntry(spelling: "__builtin_sqrt", kind: .library, a: 1, target: "sqrt"),
+        BuiltinEntry(spelling: "__builtin_sqrtf", kind: .library, a: 2, target: "sqrtf"), BuiltinEntry(spelling: "__builtin_floor", kind: .library, a: 1, target: "floor"),
+        BuiltinEntry(spelling: "__builtin_ceil", kind: .library, a: 1, target: "ceil"), BuiltinEntry(spelling: "__builtin_pow", kind: .library, a: 16, target: "pow"),
+        BuiltinEntry(spelling: "__builtin_fmod", kind: .library, a: 16, target: "fmod"), BuiltinEntry(spelling: "__builtin_memcpy", kind: .library, a: 4, target: "memcpy"),
+        BuiltinEntry(spelling: "__builtin_memmove", kind: .library, a: 4, target: "memmove"), BuiltinEntry(spelling: "__builtin_memset", kind: .library, a: 5, target: "memset"),
+        BuiltinEntry(spelling: "__builtin_memcmp", kind: .library, a: 6, target: "memcmp"), BuiltinEntry(spelling: "__builtin_strlen", kind: .library, a: 7, target: "strlen"),
+        BuiltinEntry(spelling: "__builtin_strcpy", kind: .library, a: 8, target: "strcpy"), BuiltinEntry(spelling: "__builtin_strcat", kind: .library, a: 8, target: "strcat"),
+        BuiltinEntry(spelling: "__builtin_strcmp", kind: .library, a: 9, target: "strcmp"), BuiltinEntry(spelling: "__builtin_strncmp", kind: .library, a: 10, target: "strncmp"),
+        BuiltinEntry(spelling: "__builtin_strchr", kind: .library, a: 11, target: "strchr"), BuiltinEntry(spelling: "__builtin_strrchr", kind: .library, a: 11, target: "strrchr"),
+        BuiltinEntry(spelling: "__builtin_strncpy", kind: .library, a: 12, target: "strncpy"), BuiltinEntry(spelling: "__builtin_abs", kind: .library, a: 13, target: "abs"),
+        BuiltinEntry(spelling: "__builtin_labs", kind: .library, a: 14, target: "labs"), BuiltinEntry(spelling: "__builtin_llabs", kind: .library, a: 18, target: "llabs"),
+        BuiltinEntry(spelling: "__builtin_abort", kind: .library, a: 15, target: "abort"), BuiltinEntry(spelling: "__builtin_malloc", kind: .library, a: 17, target: "malloc"),
+        BuiltinEntry(spelling: "__builtin_inf", kind: .infinity, a: 0), BuiltinEntry(spelling: "__builtin_inff", kind: .infinity, a: 1),
+        BuiltinEntry(spelling: "__builtin_infl", kind: .infinity, a: 2), BuiltinEntry(spelling: "__builtin_huge_val", kind: .infinity, a: 0),
+        BuiltinEntry(spelling: "__builtin_huge_valf", kind: .infinity, a: 1), BuiltinEntry(spelling: "__builtin_huge_vall", kind: .infinity, a: 2),
+        BuiltinEntry(spelling: "__builtin_nan", kind: .not_a_number, a: 0), BuiltinEntry(spelling: "__builtin_nanf", kind: .not_a_number, a: 1),
+        BuiltinEntry(spelling: "__builtin_nanl", kind: .not_a_number, a: 2),
+        BuiltinEntry(spelling: "__builtin_nans", kind: .signaling_nan, a: 0), BuiltinEntry(spelling: "__builtin_nansf", kind: .signaling_nan, a: 1),
+        BuiltinEntry(spelling: "__builtin_nansl", kind: .signaling_nan, a: 2),
+        BuiltinEntry(spelling: "__builtin_expect", kind: .expect), BuiltinEntry(spelling: "__builtin_expect_with_probability", kind: .expect),
+        BuiltinEntry(spelling: "__builtin_constant_p", kind: .constant_p), BuiltinEntry(spelling: "__builtin_prefetch", kind: .prefetch),
+        BuiltinEntry(spelling: "__builtin_unreachable", kind: .unreachable), BuiltinEntry(spelling: "__builtin_trap", kind: .trap, a: 15, target: "abort"),
+        BuiltinEntry(spelling: "__builtin_offsetof", kind: .offsetof), BuiltinEntry(spelling: "__builtin_object_size", kind: .object_size),
+        BuiltinEntry(spelling: "__builtin_dynamic_object_size", kind: .object_size), BuiltinEntry(spelling: "__builtin_choose_expr", kind: .choose_expr),
+        BuiltinEntry(spelling: "__builtin_types_compatible_p", kind: .types_compatible),
+        BuiltinEntry(spelling: "__builtin_bswap16", kind: .byte_swap, a: 16), BuiltinEntry(spelling: "__builtin_bswap32", kind: .byte_swap, a: 32),
+        BuiltinEntry(spelling: "__builtin_bswap64", kind: .byte_swap, a: 65),
+        BuiltinEntry(spelling: "__builtin_clz", kind: .leading_zeros, a: 32), BuiltinEntry(spelling: "__builtin_clzl", kind: .leading_zeros, a: 64),
+        BuiltinEntry(spelling: "__builtin_clzll", kind: .leading_zeros, a: 65),
+        BuiltinEntry(spelling: "__builtin_ctz", kind: .trailing_zeros, a: 32), BuiltinEntry(spelling: "__builtin_ctzl", kind: .trailing_zeros, a: 64),
+        BuiltinEntry(spelling: "__builtin_ctzll", kind: .trailing_zeros, a: 65),
+        BuiltinEntry(spelling: "__builtin_popcount", kind: .ones, a: 32), BuiltinEntry(spelling: "__builtin_popcountl", kind: .ones, a: 64),
+        BuiltinEntry(spelling: "__builtin_popcountll", kind: .ones, a: 65),
+        BuiltinEntry(spelling: "__builtin_parity", kind: .parity, a: 32), BuiltinEntry(spelling: "__builtin_parityl", kind: .parity, a: 64),
+        BuiltinEntry(spelling: "__builtin_parityll", kind: .parity, a: 65),
+        BuiltinEntry(spelling: "__builtin_ffs", kind: .first_set, a: 32), BuiltinEntry(spelling: "__builtin_ffsl", kind: .first_set, a: 64),
+        BuiltinEntry(spelling: "__builtin_ffsll", kind: .first_set, a: 65), BuiltinEntry(spelling: "__sync_synchronize", kind: .barrier),
+        BuiltinEntry(spelling: "__builtin_add_overflow", kind: .overflow, a: 0), BuiltinEntry(spelling: "__builtin_sub_overflow", kind: .overflow, a: 1),
+        BuiltinEntry(spelling: "__builtin_mul_overflow", kind: .overflow, a: 2),
+        BuiltinEntry(spelling: "__hlcc_ckd_add", kind: .checked_integer, a: 0),
+        BuiltinEntry(spelling: "__hlcc_ckd_sub", kind: .checked_integer, a: 1),
+        BuiltinEntry(spelling: "__hlcc_ckd_mul", kind: .checked_integer, a: 2),
+        BuiltinEntry(spelling: "__builtin_alloca", kind: .allocate), BuiltinEntry(spelling: "__builtin_bzero", kind: .library, a: 19, target: "bzero"),
+        BuiltinEntry(spelling: "__builtin_signbit", kind: .sign_bit, a: 16, target: "copysign"),
+        BuiltinEntry(spelling: "__builtin_signbitf", kind: .sign_bit, a: 20, target: "copysignf"),
+        BuiltinEntry(spelling: "__builtin_signbitl", kind: .sign_bit, a: 21, target: "copysignl"),
+        BuiltinEntry(spelling: "__builtin_frame_address", kind: .frame_address, a: 0), BuiltinEntry(spelling: "__builtin_return_address", kind: .frame_address, a: 1),
+        BuiltinEntry(spelling: "__builtin_extract_return_addr", kind: .frame_address, a: 2),
+        BuiltinEntry(spelling: "__builtin_hlcc_table_lookup", kind: .lanes, a: 0), BuiltinEntry(spelling: "__builtin_hlcc_polynomial_multiply", kind: .lanes, a: 1),
+        BuiltinEntry(spelling: "__builtin_hlcc_lanes_to_float", kind: .lanes, a: 2),
+        BuiltinEntry(spelling: "__builtin_fma", kind: .library, a: 22, target: "fma"), BuiltinEntry(spelling: "__builtin_fmaf", kind: .library, a: 23, target: "fmaf"),
+        BuiltinEntry(spelling: "__builtin_hlcc_fused", kind: .lanes, a: 5),
+        BuiltinEntry(spelling: "__builtin_hlcc_lanes_to_integer", kind: .lanes, a: 3), BuiltinEntry(spelling: "__builtin_hlcc_lanes_to_unsigned", kind: .lanes, a: 4),
+        atomic_builtin("__atomic_load_n", .load_n),
+        atomic_builtin("__atomic_store_n", .store_n),
+        atomic_builtin("__atomic_exchange_n", .exchange_n),
+        atomic_builtin("__atomic_compare_exchange_n", .compare_exchange_n),
+        atomic_builtin("__atomic_fetch_add", .update, hlcc_core.atomic_add),
+        atomic_builtin("__atomic_fetch_sub", .update, hlcc_core.atomic_subtract),
+        atomic_builtin("__atomic_fetch_and", .update, hlcc_core.atomic_and),
+        atomic_builtin("__atomic_fetch_or", .update, hlcc_core.atomic_or),
+        atomic_builtin("__atomic_fetch_xor", .update, hlcc_core.atomic_xor),
+        atomic_builtin("__atomic_fetch_nand", .update, hlcc_core.atomic_nand),
+        atomic_builtin("__atomic_add_fetch", .update, hlcc_core.atomic_add, returns_new: true),
+        atomic_builtin("__atomic_sub_fetch", .update, hlcc_core.atomic_subtract, returns_new: true),
+        atomic_builtin("__atomic_and_fetch", .update, hlcc_core.atomic_and, returns_new: true),
+        atomic_builtin("__atomic_or_fetch", .update, hlcc_core.atomic_or, returns_new: true),
+        atomic_builtin("__atomic_xor_fetch", .update, hlcc_core.atomic_xor, returns_new: true),
+        atomic_builtin("__atomic_nand_fetch", .update, hlcc_core.atomic_nand, returns_new: true),
+        atomic_builtin("__atomic_test_and_set", .test_and_set),
+        atomic_builtin("__atomic_clear", .clear),
+        atomic_builtin("__atomic_thread_fence", .thread_fence),
+        atomic_builtin("__atomic_signal_fence", .signal_fence),
+        atomic_builtin("__atomic_always_lock_free", .lock_free),
+        atomic_builtin("__atomic_is_lock_free", .lock_free),
+        atomic_builtin("__atomic_load", .load),
+        atomic_builtin("__atomic_store", .store),
+        atomic_builtin("__atomic_exchange", .exchange),
+        atomic_builtin("__atomic_compare_exchange", .compare_exchange),
+        atomic_builtin("__c11_atomic_fetch_add", .c11_update, hlcc_core.atomic_add),
+        atomic_builtin("__c11_atomic_fetch_sub", .c11_update, hlcc_core.atomic_subtract),
+        atomic_builtin("__sync_fetch_and_add", .sync_update, hlcc_core.atomic_add),
+        atomic_builtin("__sync_fetch_and_sub", .sync_update, hlcc_core.atomic_subtract),
+        atomic_builtin("__sync_fetch_and_and", .sync_update, hlcc_core.atomic_and),
+        atomic_builtin("__sync_fetch_and_or", .sync_update, hlcc_core.atomic_or),
+        atomic_builtin("__sync_fetch_and_xor", .sync_update, hlcc_core.atomic_xor),
+        atomic_builtin("__sync_fetch_and_nand", .sync_update, hlcc_core.atomic_nand),
+        atomic_builtin("__sync_add_and_fetch", .sync_update, hlcc_core.atomic_add, returns_new: true),
+        atomic_builtin("__sync_sub_and_fetch", .sync_update, hlcc_core.atomic_subtract, returns_new: true),
+        atomic_builtin("__sync_and_and_fetch", .sync_update, hlcc_core.atomic_and, returns_new: true),
+        atomic_builtin("__sync_or_and_fetch", .sync_update, hlcc_core.atomic_or, returns_new: true),
+        atomic_builtin("__sync_xor_and_fetch", .sync_update, hlcc_core.atomic_xor, returns_new: true),
+        atomic_builtin("__sync_nand_and_fetch", .sync_update, hlcc_core.atomic_nand, returns_new: true),
+        atomic_builtin("__sync_bool_compare_and_swap", .sync_bool_compare_and_swap),
+        atomic_builtin("__sync_val_compare_and_swap", .sync_val_compare_and_swap),
+        atomic_builtin("__sync_lock_test_and_set", .sync_lock_test_and_set),
+        atomic_builtin("__sync_lock_release", .sync_lock_release)]
+}
+
+public struct Builtins {
+    public var by_symbol: core.Buffer<u8>
+    public var targets: core.Buffer<u32>
+    let entries: BuiltinTable
+    public func entry(_ number: u8) -> BuiltinEntry { return self.entries[Int(number) - 1] }
+    public func kind(_ number: u8) -> BuiltinKind { return self.entry(number).kind }
+    public func a(_ number: u8) -> u8 { return self.entry(number).a }
+}
+public func builtins(_ symbols: inout hlcc_core.Interner) -> Result<Builtins, hlcc_core.Diagnostic> {
+    let entries = builtin_entries()
+    var by_symbol = core.buffer<u8>(capacity: 256)
+    var targets = core.buffer<u32>(capacity: core.read_span(entries).count)
+    var position: u8 = 0
+    for entry in entries {
+        position += 1
+        let symbol = symbols.intern(core.string_bytes(entry.spelling))?
+        while by_symbol.count() <= Int(symbol.index) { by_symbol.append(0) }
+        by_symbol[Int(symbol.index)] = position
+        if core.string_bytes(entry.target).count != 0 { targets.append(symbols.intern(core.string_bytes(entry.target))?.index) }
+        else { targets.append(0) }
+    }
+    return .ok(Builtins(by_symbol: consume by_symbol, targets: consume targets, entries: entries))
+}

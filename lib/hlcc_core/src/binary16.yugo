@@ -1,0 +1,39 @@
+import core
+
+const half_bias_delta: u64 = 1023 - 15
+const fraction_shift: u64 = 52 - 10
+
+public func binary16_bits(_ value: f64) -> u16 {
+    let bits = core.bit_pattern(value)
+    let sign = u16((bits >> 48) & 0x8000)
+    let exponent = (bits >> 52) & 0x7ff
+    let fraction = bits & 0x000f_ffff_ffff_ffff
+    if exponent == 0x7ff && fraction != 0 { return sign | 0x7e00 | u16(fraction >> fraction_shift) }
+    if exponent >= half_bias_delta + 31 { return sign | 0x7c00 }
+    if exponent < half_bias_delta - 10 { return sign }
+
+    // Round the full significand once, including the implicit bit. A carry can
+    // promote a subnormal to normal or the largest normal to infinity.
+    let normal = core.max(exponent, half_bias_delta + 1)
+    let shift = fraction_shift + (normal - exponent)
+    let mantissa = (u64(1) << 52) | fraction
+    let retained = mantissa >> shift
+    let midpoint = u64(1) << (shift - 1)
+    let rounded = (mantissa + (midpoint - 1) + (retained & 1)) >> shift
+    return sign | u16(((normal - half_bias_delta - 1) << 10) + rounded)
+}
+
+public func binary16_value(_ bits: u16) -> f64 {
+    let sign = u64(bits & 0x8000) << 48
+    let exponent = u64((bits >> 10) & 0x1f)
+    let fraction = u64(bits & 0x03ff)
+    if exponent == 0 {
+        let magnitude = f64(fraction) * core.f64_from_bits((u64(1023) - 24) << 52)
+        return core.f64_from_bits(sign | core.bit_pattern(magnitude))
+    }
+    if exponent == 0x1f {
+        if fraction == 0 { return core.f64_from_bits(sign | 0x7ff0_0000_0000_0000) }
+        return core.f64_from_bits(sign | 0x7ff8_0000_0000_0000 | (fraction << fraction_shift))
+    }
+    return core.f64_from_bits(sign | ((exponent + half_bias_delta) << 52) | (fraction << fraction_shift))
+}

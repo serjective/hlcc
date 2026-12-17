@@ -1,0 +1,327 @@
+import core
+import text
+import hlcc_core
+
+let handler_shift: Int = 0
+let handler_divide: Int = 1
+let handler_unreachable: Int = 2
+let handler_invalid_value: Int = 3
+let handler_bounds: Int = 4
+func handler_names() -> [StaticString; 5] {
+    return ["__ubsan_handle_shift_out_of_bounds", "__ubsan_handle_divrem_overflow", "__ubsan_handle_builtin_unreachable",
+        "__ubsan_handle_load_invalid_value", "__ubsan_handle_out_of_bounds"]
+}
+func handler_arity(_ which: Int) -> Int {
+    if which == handler_unreachable { return 1 }
+    if which == handler_invalid_value || which == handler_bounds { return 2 }
+    return 3
+}
+
+extension Lowering {
+    mutating func reserve_handlers(_ next: inout u32, _ by_name: borrowing core.Buffer<u32>, _ unit: borrowing Collect,
+        _ symbols: inout hlcc_core.Interner) {
+        self.handlers.clear()
+        self.handler_symbols.clear()
+        if self.checks == 0 { return }
+        if case .ok(let symbol) = symbols.intern(core.string_bytes(".ubsan")) { self.check_name = symbol.index }
+        for name in handler_names() {
+            guard case .ok(let symbol) = symbols.intern(core.string_bytes(name)) else {
+                self.handlers.append(0)
+                self.handler_symbols.append(0)
+                continue
+            }
+            var found: u32 = 0
+            if Int(symbol.index) < by_name.count() && by_name[Int(symbol.index)] != 0 {
+                let number = by_name[Int(symbol.index)]
+                if unit.ast.decls[Int(number) - 1].kind == .function { found = self.functions[Int(number)] }
+            }
+            if found != 0 {
+                self.handlers.append(found)
+                self.handler_symbols.append(0)
+            } else {
+                next += 1
+                self.handlers.append(next)
+                self.handler_symbols.append(symbol.index)
+            }
+        }
+    }
+
+    mutating func descriptor(_ ty: QualType) -> u32 {
+        let wanted = ty.unqualified()
+        for index in 0..<self.descriptor_types.count() {
+            if self.descriptor_types[index] == wanted.bits { return u32(index) }
+        }
+        self.descriptor_types.append(wanted.bits)
+        return u32(self.descriptor_types.count() - 1)
+    }
+
+    mutating func check_data(_ loc: u32, _ types: ReadSpan<u32>, _ module: inout hlcc_core.Module) -> hlcc_core.GlobalId {
+        let size = 16 + 8 * types.count
+        var zeros = core.buffer<u8>(capacity: size)
+        for _ in 0..<size { zeros.append(0) }
+        let made = module.add_global(hlcc_core.SymbolId(index: self.check_name), size: u64(size), alignment: 8, bytes: zeros.span(),
+            linkage: .local)
+        self.check_globals.append(made.index)
+        self.check_places.append(made.index)
+        self.check_places.append(u32(module.relocations.count()))
+        self.check_places.append(loc)
+        module.relocate(hlcc_core.Relocation(global: made, offset: 0, target: made.index))
+        for index in 0..<types.count {
+            self.descriptor_uses.append(u32(module.relocations.count()))
+            self.descriptor_uses.append(types[index])
+            module.relocate(hlcc_core.Relocation(global: made, offset: u64(16 + 8 * index), target: made.index))
+        }
+        return made
+    }
+
+    mutating func handler_value(_ value: hlcc_core.ValueId, _ ty: QualType, _ unit: borrowing Collect,
+        _ body: inout hlcc_core.MirFunction, second: Bool = false) -> hlcc_core.ValueId {
+        let bits = self.bits(ty, unit)
+        if bits > 64 {
+            var copy = hlcc_core.ValueId(index: self.check_scratch)
+            if second { copy = body.offset(copy, body.constant(self.i64, 16)) }
+            body.store(value, copy, alignment: 16)
+            return copy
+        }
+        var wide = value
+        if bits < 64 { wide = body.extend(self.i64, value, signed: unit.types.is_signed(ty)) }
+        return body.integer_to_pointer(wide)
+    }
+
+    mutating func failing(_ failed: hlcc_core.ValueId, _ which: Int, _ data: hlcc_core.GlobalId, _ values: ReadSpan<hlcc_core.ValueId>,
+        _ module: inout hlcc_core.Module, _ body: inout hlcc_core.MirFunction) {
+        let report = body.block()
+        let after = body.block()
+        self.branch(failed, report, after, &body)
+        self.begin(report, &body)
+        var arguments = core.buffer<hlcc_core.ValueId>(capacity: 3)
+        arguments.append(body.global_address(data))
+        for value in values { arguments.append(value) }
+        _ = body.call(hlcc_core.FunctionId(index: self.handlers[which]), module.types.void(), arguments.span())
+        self.jump(after, &body)
+        self.begin(after, &body)
+    }
+
+    mutating func finish_checks(_ unit: borrowing Collect, _ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner) {
+        if self.checks == 0 { return }
+        var made = core.buffer<u32>(capacity: self.descriptor_types.count())
+        var bytes = core.buffer<u8>(capacity: 64)
+        var name = core.buffer<u8>(capacity: 24)
+        for index in 0..<self.descriptor_types.count() {
+            let ty = QualType(bits: self.descriptor_types[index])
+            bytes.clear()
+            var kind: u16 = 0xffff
+            var info: u16 = 0
+            if unit.types.is_integer(ty) {
+                kind = 0
+                let size = self.layout(ty, unit).size * 8
+                var log: u16 = 0
+                while (u64(1) << u64(log)) < size { log += 1 }
+                info = log << 1
+                if unit.types.is_signed(ty) && unit.types.kind(ty) != .boolean { info = info | 1 }
+            }
+            bytes.append(u8(truncating: kind))
+            bytes.append(u8(truncating: kind >> 8))
+            bytes.append(u8(truncating: info))
+            bytes.append(u8(truncating: info >> 8))
+            bytes.append(39)
+            spell_type(unit.types, ty, symbols, &bytes)
+            bytes.append(39)
+            bytes.append(0)
+            name.clear()
+            for byte in core.string_bytes(".ubsan.type.") { name.append(byte) }
+            append_decimal(&name, index + 1)
+            guard case .ok(let symbol) = symbols.intern(name.span()) else { made.append(0); continue }
+            made.append(module.add_global(symbol, size: u64(bytes.count()), alignment: 2, bytes: bytes.span(), constant: true, linkage: .local).index)
+        }
+        var use = 0
+        while use + 1 < self.descriptor_uses.count() {
+            let at = Int(self.descriptor_uses[use])
+            let old = module.relocations[at]
+            module.relocations[at] = hlcc_core.Relocation(global: old.global, offset: old.offset, target: made[Int(self.descriptor_uses[use + 1])])
+            use += 2
+        }
+        for index in 0..<self.check_globals.count() {
+            name.clear()
+            for byte in core.string_bytes(".ubsan.data.") { name.append(byte) }
+            append_decimal(&name, index + 1)
+            if case .ok(let symbol) = symbols.intern(name.span()) { module.globals[Int(self.check_globals[index]) - 1].name = symbol }
+        }
+        for which in 0..<self.handlers.count() {
+            if self.handler_symbols[which] == 0 { continue }
+            var parameters = core.buffer<hlcc_core.TypeId>(capacity: 3)
+            for _ in 0..<handler_arity(which) { parameters.append(self.pointer) }
+            guard case .ok(let signature) = module.types.function(module.types.void(), parameters.span()) else { continue }
+            let added = module.add(hlcc_core.declaration(hlcc_core.SymbolId(index: self.handler_symbols[which]), signature))
+            if added.index != self.handlers[which] { self.unsupported("the checks' handlers could not be numbered", 0) }
+        }
+    }
+}
+
+func spell_type(_ types: borrowing CTypes, _ ty: QualType, _ symbols: borrowing hlcc_core.Interner, _ output: inout core.Buffer<u8>) {
+    var element = ty
+    var dimensions = core.buffer<u64>(capacity: 2)
+    while types.kind(element) == .array || types.kind(element) == .unsized_array {
+        dimensions.append(types.array_count(element))
+        element = types.element(element)
+    }
+    switch types.kind(element) {
+    case .pointer:
+        spell_type(types, types.pointee(element), symbols, &output)
+        append_literal(&output, " *")
+    case .record, .enumeration:
+        if types.kind(element) == .enumeration { append_literal(&output, "enum") }
+        else if types.is_union(element) { append_literal(&output, "union") }
+        else { append_literal(&output, "struct") }
+        if types.tag(element).index != 0 {
+            output.append(32)
+            for byte in symbols.bytes(types.tag(element)) { output.append(byte) }
+        }
+    default: append_type(types, element.unqualified(), symbols, &output)
+    }
+    if dimensions.count() != 0 { output.append(32) }
+    for count in dimensions.span() {
+        output.append(b'[')
+        append_decimal(&output, Int(count))
+        output.append(b']')
+    }
+}
+
+public func resolve_checks(_ lowering: borrowing Lowering, _ module: inout hlcc_core.Module, _ locations: borrowing Locations,
+    _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner) {
+    if lowering.check_places.count() == 0 { return }
+    var files = core.buffer_repeating<u32>(0, count: sources.count() + 1)
+    var name = core.buffer<u8>(capacity: 24)
+    var bytes = core.buffer<u8>(capacity: 64)
+    var at = 0
+    while at + 2 < lowering.check_places.count() {
+        let global = Int(lowering.check_places[at])
+        let relocation = Int(lowering.check_places[at + 1])
+        let loc = lowering.check_places[at + 2]
+        at += 3
+        let span = locations.span(SourceLocation(position: loc), length: 1)
+        let file = Int(span.file.index)
+        if file == 0 || file > sources.count() { continue }
+        guard case .some(let found) = sources.at(file - 1).pointee.locate(Int(span.begin)) else { continue }
+        if files[file] == 0 {
+            bytes.clear()
+            for byte in text.bytes(sources.at(file - 1).pointee.name.view()) { bytes.append(byte) }
+            bytes.append(0)
+            name.clear()
+            for byte in core.string_bytes(".ubsan.file.") { name.append(byte) }
+            append_decimal(&name, file)
+            guard case .ok(let symbol) = symbols.intern(name.span()) else { continue }
+            files[file] = module.add_global(symbol, size: u64(bytes.count()), alignment: 1, bytes: bytes.span(), constant: true, linkage: .local).index
+        }
+        let old = module.relocations[relocation]
+        module.relocations[relocation] = hlcc_core.Relocation(global: old.global, offset: old.offset, target: files[file])
+        let first = Int(module.globals[global - 1].data_first)
+        let line = u32(found.line)
+        let column = u32(found.byte_column)
+        for index in 0..<4 {
+            module.data[first + 8 + index] = u8(truncating: line >> u32(8 * index))
+            module.data[first + 12 + index] = u8(truncating: column >> u32(8 * index))
+        }
+    }
+}
+extension Lowering {
+    mutating func check_shift(_ kind: ExprKind, _ ty: QualType, _ made: hlcc_core.TypeId, _ left: hlcc_core.ValueId,
+        _ count_type: QualType, _ right: hlcc_core.ValueId, _ amount: hlcc_core.ValueId, _ loc: u32,
+        _ unit: borrowing Collect, _ module: inout hlcc_core.Module, _ body: inout hlcc_core.MirFunction) {
+        let exponent = self.checking & hlcc_core.check_shift_exponent != 0
+        let base = self.checking & hlcc_core.check_shift_base != 0 && kind == .shift_left && unit.types.is_signed(ty) && !self.wrapping
+        if !exponent && !base { return }
+        let storage = self.bits(ty, unit)
+        var bits = unit.types.bit_precision(ty)
+        if bits == 0 { bits = storage }
+        self.ensure_open(&body)
+        let width = body.constant(self.mir(count_type, loc, unit, module), i64(bits))
+        var predicate = hlcc_core.Predicate.greater_equal
+        if !exponent { predicate = .less }
+        var failed = body.compare(predicate, right, width, signed: false)
+        if base {
+            // For a valid shift, the operand must have no bits set from
+            // (bits - 1 - amount) upwards. Mask the intermediate shift
+            // by the storage width to keep invalid counts safe to test.
+            let top = body.constant(made, i64(bits - 1))
+            let distance = body.binary(.subtract, made, top, amount, overflow: .wrapping)
+            let safe = body.binary(.bit_and, made, distance, body.constant(made, i64(storage - 1)))
+            let kept = body.binary(.shift_right, made, left, safe, signed: false)
+            let lost = body.compare(.not_equal, kept, body.constant(made, 0))
+            if exponent { failed = body.binary(.bit_or, self.i1, failed, lost) }
+            else { failed = body.binary(.bit_and, self.i1, failed, lost) }
+        }
+        let types: [u32; 2] = [self.descriptor(ty), self.descriptor(count_type)]
+        let data = self.check_data(loc, types[0..<2], &module)
+        let values: [hlcc_core.ValueId; 2] = [self.handler_value(left, ty, unit, &body), self.handler_value(right, count_type, unit, &body, second: true)]
+        self.failing(failed, handler_shift, data, values[0..<2], &module, &body)
+    }
+
+    mutating func check_divide(_ ty: QualType, _ made: hlcc_core.TypeId, _ left: hlcc_core.ValueId, _ right: hlcc_core.ValueId,
+        _ loc: u32, _ unit: borrowing Collect, _ module: inout hlcc_core.Module, _ body: inout hlcc_core.MirFunction) {
+        self.ensure_open(&body)
+        let failed = body.compare(.equal, right, body.constant(made, 0))
+        let types: [u32; 1] = [self.descriptor(ty)]
+        let data = self.check_data(loc, types[0..<1], &module)
+        let values: [hlcc_core.ValueId; 2] = [self.handler_value(left, ty, unit, &body), self.handler_value(right, ty, unit, &body, second: true)]
+        self.failing(failed, handler_divide, data, values[0..<2], &module, &body)
+    }
+
+    mutating func check_unreachable(_ loc: u32, _ module: inout hlcc_core.Module, _ body: inout hlcc_core.MirFunction) {
+        let none: [u32; 0] = []
+        let data = self.check_data(loc, none[0..<0], &module)
+        self.ensure_open(&body)
+        let arguments: [hlcc_core.ValueId; 1] = [body.global_address(data)]
+        _ = body.call(hlcc_core.FunctionId(index: self.handlers[handler_unreachable]), module.types.void(), arguments[0..<1])
+    }
+
+    mutating func check_bool(_ loaded: hlcc_core.ValueId, _ ty: QualType, _ loc: u32, _ unit: borrowing Collect,
+        _ module: inout hlcc_core.Module, _ body: inout hlcc_core.MirFunction) {
+        self.ensure_open(&body)
+        let made = self.mir(ty, loc, unit, module)
+        let failed = body.compare(.greater, loaded, body.constant(made, 1), signed: false)
+        let types: [u32; 1] = [self.descriptor(ty)]
+        let data = self.check_data(loc, types[0..<1], &module)
+        let values: [hlcc_core.ValueId; 1] = [self.handler_value(loaded, ty, unit, &body)]
+        self.failing(failed, handler_invalid_value, data, values[0..<1], &module, &body)
+    }
+
+    mutating func checked_subscript(_ sum: ExprId, _ address_only: Bool, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> Optional<hlcc_core.ValueId> {
+        let row = unit.ast.exprs[Int(sum.index) - 1]
+        if row.kind != .pointer_add { return .none }
+        let base = unit.ast.exprs[Int(row.a) - 1]
+        if base.kind != .convert || base.conversion != .array_to_pointer { return .none }
+        let array = unit.ast.exprs[Int(base.a) - 1]
+        if unit.types.kind(array.ty) != .array { return .none }
+        let length = unit.types.array_count(array.ty)
+        if array.kind == .member && self.checking & hlcc_core.check_bounds_strict == 0 && self.flexible_member(array, length, unit) { return .none }
+        var index_ty = unit.type_of(ExprId(index: row.b))
+        let index_row = unit.ast.exprs[Int(row.b) - 1]
+        if index_row.kind == .convert && index_row.conversion == .integer { index_ty = unit.type_of(ExprId(index: index_row.a)) }
+        let start = self.value(ExprId(index: row.a), unit, &module, &body)
+        let index = self.value(ExprId(index: row.b), unit, &module, &body)
+        self.ensure_open(&body)
+        var predicate = hlcc_core.Predicate.greater_equal
+        if address_only { predicate = .greater }
+        let failed = body.compare(predicate, index, body.constant(self.i64, i64(truncating: length)), signed: false)
+        let types: [u32; 2] = [self.descriptor(array.ty), self.descriptor(index_ty)]
+        let data = self.check_data(row.loc, types[0..<2], &module)
+        let values: [hlcc_core.ValueId; 1] = [body.integer_to_pointer(index)]
+        self.failing(failed, handler_bounds, data, values[0..<1], &module, &body)
+        let size = self.stride(unit.type_of(ExprId(index: row.a)), row.loc, unit, &body)
+        return .some(body.offset(start, body.binary(.multiply, self.i64, index, size, overflow: .wrapping)))
+    }
+
+    func flexible_member(_ member: ExprRow, _ length: u64, _ unit: borrowing Collect) -> Bool {
+        let record = unit.type_of(ExprId(index: member.a))
+        let count = unit.types.field_count(record)
+        if count == 0 || unit.types.is_union(record) { return false }
+        if unit.types.field(record, count - 1).offset != u64(member.b) { return false }
+        let level = unit.strict_flex_arrays
+        if level == 0 { return true }
+        if level == 1 { return length <= 1 }
+        if level == 2 { return length == 0 }
+        return false
+    }
+}

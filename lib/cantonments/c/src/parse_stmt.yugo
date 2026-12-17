@@ -1,0 +1,1047 @@
+import core
+import hlcc_core
+
+extension Parser {
+    mutating func condition() -> ExprId {
+        let loc = self.token().loc
+        let test = self.collect.value(self.expression())
+        if test.index != 0 && !self.collect.types.is_scalar(self.collect.type_of(test)) {
+            self.fail_at("a condition needs a number or a pointer", loc)
+            return ExprId()
+        }
+        return test
+    }
+    mutating func parenthesized_condition() -> ExprId {
+        _ = self.expect(.l_paren, "expected '(' before a condition")
+        let direct = self.kind() != .l_paren
+        let loc = self.token().loc
+        let test = self.condition()
+        if direct && self.collect.is_plain_assignment(test) {
+            self.warn_at("an assignment is used as a condition; put parentheses around it if that is meant", loc, hlcc_core.warning_parentheses)
+        }
+        _ = self.expect(.r_paren, "expected ')' after a condition")
+        return test
+    }
+
+    mutating func loop_body() -> StmtId {
+        self.loops += 1
+        let body = self.statement()
+        self.end_fallthrough_scope()
+        self.loops -= 1
+        return body
+    }
+    mutating func statement(leading: CAttributes = CAttributes()) -> StmtId {
+        let loc = self.token().loc
+        let attributes = leading.merged(self.read_attributes())
+        if self.at_label() {
+            if attributes.bits & attribute_unused != attributes.bits { self.fail("only maybe_unused applies to a label") }
+            return self.labelled_statement(attributes.bits != 0)
+        }
+        if attributes.bits != 0 { self.fail("this attribute needs a declaration or label") }
+        switch self.kind() {
+        case .l_brace:
+            self.collect.scopes.enter()
+            let block = self.block()
+            _ = self.collect.scopes.leave()
+            return block
+        case .semi:
+            self.advance()
+            return self.collect.ast.stmt(StmtRow(kind: .empty, loc: loc))
+        case .kw_if:
+            self.advance()
+            let test = self.parenthesized_condition()
+            if self.kind() == .semi { self.warn_at("this 'if' has an empty body", self.token().loc, hlcc_core.warning_empty_body) }
+            let then = self.statement()
+            var otherwise = StmtId()
+            if self.accept(.kw_else) {
+                if self.kind() == .semi { self.warn_at("this 'else' has an empty body", self.token().loc, hlcc_core.warning_empty_body) }
+                otherwise = self.statement()
+            }
+            return self.collect.ast.stmt(StmtRow(kind: .branch, loc: loc, a: test.index, b: self.collect.ast.pair(then.index, otherwise.index)))
+        case .kw_while:
+            self.advance()
+            let test = self.parenthesized_condition()
+            let body = self.loop_body()
+            return self.collect.ast.stmt(StmtRow(kind: .while_loop, loc: loc, a: test.index, b: body.index))
+        case .kw_do:
+            self.advance()
+            let body = self.loop_body()
+            _ = self.expect(.kw_while, "expected 'while' after the body of 'do'")
+            let test = self.parenthesized_condition()
+            _ = self.expect(.semi, "expected ';' after 'do ... while'")
+            return self.collect.ast.stmt(StmtRow(kind: .do_loop, loc: loc, a: test.index, b: body.index))
+        case .kw_for: return self.for_statement()
+        case .kw_return: return self.return_statement()
+        case .kw_break, .kw_continue:
+            let is_break = self.kind() == .kw_break
+            self.advance()
+            if is_break && self.loops == 0 && self.switches == 0 { self.fail_at("'break' needs an enclosing loop or switch", loc) }
+            if !is_break && self.loops == 0 { self.fail_at("'continue' needs an enclosing loop", loc) }
+            _ = self.expect(.semi, "expected ';'")
+            if is_break { return self.collect.ast.stmt(StmtRow(kind: .break_loop, loc: loc)) }
+            return self.collect.ast.stmt(StmtRow(kind: .continue_loop, loc: loc))
+        case .kw_switch: return self.switch_statement()
+        case .kw_asm: return self.assembly_statement()
+        case .kw_case, .kw_default: return self.case_statement()
+        case .kw_goto:
+            self.advance()
+            if self.accept(.star) {
+                let target = self.collect.value(self.expression())
+                if target.index != 0 && self.collect.types.kind(self.collect.type_of(target)) != .pointer {
+                    self.fail_at("'goto *' needs a pointer", loc)
+                }
+                if !self.expect(.semi, "expected ';' after 'goto'") { self.recover() }
+                return self.collect.ast.stmt(StmtRow(kind: .goto_computed, loc: loc, a: target.index))
+            }
+            let name = self.token()
+            if name.kind != .identifier {
+                self.fail("expected the name of a label after 'goto'")
+                self.recover()
+                return StmtId()
+            }
+            self.advance()
+            if !self.expect(.semi, "expected ';' after 'goto'") { self.recover() }
+            return self.collect.ast.stmt(StmtRow(kind: .goto_label, loc: loc, a: self.label(name.payload, name.loc, defines: false)))
+        default:
+            let value = self.expression()
+            let yields = self.kind_ahead(1) == .r_brace && self.kind_ahead(2) == .r_paren
+            if self.kind() == .semi && !yields { self.discarded_call(value, loc) }
+            if self.kind() == .semi && !yields && self.collect.computes_only(value) { self.warn_at("the value this statement computes is not used", loc, hlcc_core.warning_unused_value) }
+            if !self.expect(.semi, "expected ';' after an expression") { self.recover() }
+            return self.collect.ast.stmt(StmtRow(kind: .expression, loc: loc, a: value.index))
+        }
+    }
+
+    func at_label() -> Bool { return self.kind() == .identifier && self.kind_ahead(1) == .colon }
+
+    mutating func label(_ name: u32, _ loc: u32, defines: Bool) -> u32 {
+        let undefined: u32 = 0x8000_0000
+        var found = -1
+        var inner = self.label_local.count()
+        while inner > 0 && found < 0 {
+            inner -= 1
+            if self.label_names[Int(self.label_local[inner])] == name { found = Int(self.label_local[inner]) }
+        }
+        for index in 0..<self.label_names.count() {
+            if found >= 0 { if index != found { continue } }
+            else if self.label_names[index] != name || self.label_hidden[index] != 0 { continue }
+            if defines {
+                if self.label_places[index] & undefined == 0 {
+                    self.fail_at("label '{}' is defined twice", loc, subject: hlcc_core.SymbolId(index: name))
+                }
+                self.label_places[index] = loc
+            } else { self.label_used[index] = 1 }
+            return u32(index)
+        }
+        self.label_names.append(name)
+        self.label_hidden.append(0)
+        if defines { self.label_used.append(0) } else { self.label_used.append(1) }
+        if defines { self.label_places.append(loc) } else { self.label_places.append(loc | undefined) }
+        return u32(self.label_names.count() - 1)
+    }
+
+    mutating func after_label() -> StmtId {
+        let loc = self.token().loc
+        if self.kind() == .r_brace {
+            if self.collect.dialect.rank() < 4 { self.fail("a label at the end of a block needs C23") }
+            return self.collect.ast.stmt(StmtRow(kind: .empty, loc: loc))
+        }
+        if !self.at_label() && self.starts_declaration() {
+            if self.kind() != .kw_attribute && self.collect.dialect.rank() < 4 { self.pedantic("a declaration right after a label needs C23", self.token().loc) }
+            return self.collect.ast.stmt(StmtRow(kind: .empty, loc: loc))
+        }
+        return self.statement()
+    }
+    mutating func labelled_statement(_ unused: Bool) -> StmtId {
+        let name = self.token()
+        self.advance()
+        self.advance()
+        let number = self.label(name.payload, name.loc, defines: true)
+        if unused { self.label_used[Int(number)] = 1 }
+        let inner = self.after_label()
+        return self.collect.ast.stmt(StmtRow(kind: .label, loc: name.loc, a: number, b: inner.index))
+    }
+
+    mutating func switch_statement() -> StmtId {
+        let loc = self.token().loc
+        self.advance()
+        _ = self.expect(.l_paren, "expected '(' after 'switch'")
+        var value = self.collect.value(self.expression())
+        if value.index != 0 && !self.collect.types.is_integer(self.collect.type_of(value)) {
+            self.fail_at("the value of a switch must be an integer", loc)
+            value = ExprId()
+        }
+        var written = QualType()
+        if value.index != 0 { written = self.collect.type_of(value).unqualified() }
+        if value.index != 0 { value = self.collect.promoted(value) }
+        _ = self.expect(.r_paren, "expected ')' after the value of a switch")
+        let saved_type = self.switch_type
+        let mark = self.cases.count()
+        self.switch_type = self.collect.types.int()
+        if value.index != 0 { self.switch_type = self.collect.type_of(value) }
+        self.switches += 1
+        let body = self.statement()
+        self.end_fallthrough_scope()
+        self.switches -= 1
+        self.check_cases(mark)
+        if written.is_valid() && self.collect.types.constants_count(written) != 0 { self.check_handled(mark, written, loc) }
+        self.switch_type = saved_type
+        var parts = core.buffer<u32>(capacity: 2 + self.cases.count() - mark)
+        parts.append(body.index)
+        parts.append(u32(self.cases.count() - mark))
+        for index in mark..<self.cases.count() { parts.append(self.cases[index]) }
+        self.cases.truncate(count: mark)
+        return self.collect.ast.stmt(StmtRow(kind: .switch_on, loc: loc, a: value.index, b: self.collect.ast.list(parts.span()) + 1))
+    }
+
+    mutating func case_statement() -> StmtId {
+        let loc = self.token().loc
+        let is_default = self.kind() == .kw_default
+        self.advance()
+        if self.switches == 0 { self.fail_at("'case' and 'default' need an enclosing switch", loc) }
+        var value = WideInteger()
+        var last = WideInteger()
+        if !is_default {
+            let given = self.collect.value(self.conditional_expression())
+            if given.index != 0 && self.switches != 0 {
+                let converted = self.collect.convert(given, self.switch_type, loc, explicit: true)
+                if case .some(let found) = self.collect.wide_value(converted) {
+                    value = found
+                } else { self.fail_at("the value of a case must be an integer constant expression", loc) }
+            }
+            last = value
+            if self.kind() == .ellipsis { self.pedantic("a range of case values is a GNU extension", loc) }
+            if self.accept(.ellipsis) {
+                let high = self.collect.value(self.conditional_expression())
+                if high.index != 0 && self.switches != 0 {
+                    let converted = self.collect.convert(high, self.switch_type, loc, explicit: true)
+                    if case .some(let found) = self.collect.wide_value(converted) { last = found }
+                    else { self.fail_at("the value of a case must be an integer constant expression", loc) }
+                }
+                if last.less(value, self.collect.types.is_signed(self.switch_type)) { self.fail_at("a case range must not be empty", loc) }
+            }
+        }
+        _ = self.expect(.colon, "expected ':' after a case")
+        // Reserve the row now so that cases are numbered in source order.
+        var kind = StmtKind.case_label
+        if is_default { kind = .default_label }
+        let wide = self.collect.types.is_wide(self.switch_type)
+        var at: u32 = 0
+        if !is_default {
+            if wide {
+                at = self.collect.keep_wide(value)
+                _ = self.collect.keep_wide(last)
+            } else {
+                at = self.collect.ast.pair(u32(truncating: value.low), u32(value.low >> 32))
+                _ = self.collect.ast.pair(u32(truncating: last.low), u32(last.low >> 32))
+            }
+        }
+        let made = self.collect.ast.stmt(StmtRow(kind: kind, wide_case: wide, loc: loc, a: at))
+        if self.switches != 0 { self.cases.append(made.index) }
+        let inner = self.after_label()
+        self.collect.ast.stmts[Int(made.index) - 1].b = inner.index
+        return made
+    }
+
+    mutating func check_handled(_ mark: Int, _ enumeration: QualType, _ loc: u32) {
+        for index in mark..<self.cases.count() {
+            if self.collect.ast.stmts[Int(self.cases[index]) - 1].kind == .default_label { return }
+        }
+        let first = self.collect.types.constants_first(enumeration)
+        let signed = self.collect.types.is_signed(self.switch_type)
+        for position in first..<first + self.collect.types.constants_count(enumeration) {
+            if position >= self.collect.enumerators.count() { break }
+            let value = wide_word(self.collect.in_type(self.collect.enumerators[position], self.switch_type), signed)
+            var handled = false
+            for index in mark..<self.cases.count() {
+                let row = self.collect.ast.stmts[Int(self.cases[index]) - 1]
+                let low = self.collect.case_endpoint(row, false, signed)
+                let high = self.collect.case_endpoint(row, true, signed)
+                handled = !value.less(low, signed) && !high.less(value, signed)
+                if handled { break }
+            }
+            if !handled {
+                self.warn_at("enumeration constant '{}' has no case in this switch", loc, hlcc_core.warning_switch,
+                    subject: hlcc_core.SymbolId(index: self.collect.enumerator_names[position]))
+            }
+        }
+    }
+    // A fallthrough declaration can end an inner compound statement, but
+    // cannot leave the enclosing switch or the current loop iteration.
+    mutating func end_fallthrough_scope() {
+        if self.fallthrough_target >= self.at {
+            self.fail("fallthrough cannot leave its switch or loop iteration")
+            self.fallthrough_target = -1
+        }
+    }
+
+    func completes(_ statement: u32) -> Bool {
+        if statement == 0 { return true }
+        let row = self.collect.ast.stmts[Int(statement) - 1]
+        switch row.kind {
+        case .break_loop, .continue_loop, .return_value, .goto_label, .goto_computed: return false
+        case .expression:
+            if row.a == 0 { return true }
+            var called = self.collect.ast.exprs[Int(row.a) - 1]
+            while called.kind == .convert && called.a != 0 { called = self.collect.ast.exprs[Int(called.a) - 1] }
+            if called.kind != .call || called.a == 0 { return true }
+            var callee = self.collect.ast.exprs[Int(called.a) - 1]
+            while callee.kind == .convert && callee.a != 0 { callee = self.collect.ast.exprs[Int(callee.a) - 1] }
+            return !(callee.kind == .declaration && self.collect.ast.decls[Int(callee.a) - 1].marks & decl_mark_noreturn != 0)
+        case .compound:
+            let count = Int(self.collect.ast.pool[Int(row.a)])
+            if count == 0 { return true }
+            return self.completes(self.collect.ast.pool[Int(row.a) + count])
+        case .branch:
+            let otherwise = self.collect.ast.pool[Int(row.b) + 1]
+            if otherwise == 0 { return true }
+            return self.completes(self.collect.ast.pool[Int(row.b)]) || self.completes(otherwise)
+        case .case_label, .default_label, .label: return self.completes(row.b)
+        case .switch_on:
+            let body = self.collect.ast.pool[Int(row.b)]
+            for index in 0..<Int(self.collect.ast.pool[Int(row.b) + 1]) {
+                let label = self.collect.ast.pool[Int(row.b) + 2 + index]
+                if self.collect.ast.stmts[Int(label) - 1].kind == .default_label {
+                    return self.breaks(body) || self.completes(body)
+                }
+            }
+            return true
+        case .while_loop, .do_loop:
+            if case .some(let test) = self.collect.integer_condition(ExprId(index: row.a)) { return test == 0 || self.breaks(row.b) }
+            return true
+        case .for_loop:
+            let test = self.collect.ast.pool[Int(row.a) + 1]
+            if test != 0 {
+                guard case .some(let value) = self.collect.integer_condition(ExprId(index: test)) else { return true }
+                if value == 0 { return true }
+            }
+            return self.breaks(self.collect.ast.pool[Int(row.a) + 3])
+        default: return true
+        }
+    }
+
+    func breaks(_ statement: u32) -> Bool {
+        if statement == 0 { return false }
+        let row = self.collect.ast.stmts[Int(statement) - 1]
+        switch row.kind {
+        case .break_loop: return true
+        case .compound:
+            for index in 0..<Int(self.collect.ast.pool[Int(row.a)]) {
+                if self.breaks(self.collect.ast.pool[Int(row.a) + 1 + index]) { return true }
+            }
+            return false
+        case .branch: return self.breaks(self.collect.ast.pool[Int(row.b)]) || self.breaks(self.collect.ast.pool[Int(row.b) + 1])
+        case .case_label, .default_label, .label: return self.breaks(row.b)
+        default: return false
+        }
+    }
+
+    mutating func check_cases(_ mark: Int) {
+        let signed = self.collect.types.is_signed(self.switch_type)
+        var firsts = core.buffer<WideInteger>(capacity: self.cases.count() - mark)
+        var lasts = core.buffer<WideInteger>(capacity: self.cases.count() - mark)
+        var defaults = 0
+        for index in mark..<self.cases.count() {
+            let row = self.collect.ast.stmts[Int(self.cases[index]) - 1]
+            if row.kind == .default_label {
+                defaults += 1
+                if defaults == 2 { self.fail_at("a switch has more than one default", row.loc) }
+                continue
+            }
+            firsts.append(self.collect.case_endpoint(row, false, signed))
+            lasts.append(self.collect.case_endpoint(row, true, signed))
+        }
+        var gap = firsts.count() / 2
+        while gap > 0 {
+            for start in gap..<firsts.count() {
+                let moved = firsts[start]
+                let last = lasts[start]
+                var at = start
+                while at >= gap && moved.less(firsts[at - gap], signed) {
+                    firsts[at] = firsts[at - gap]
+                    lasts[at] = lasts[at - gap]
+                    at -= gap
+                }
+                firsts[at] = moved
+                lasts[at] = last
+            }
+            gap /= 2
+        }
+        let count = firsts.count()
+        var collide = false
+        for index in 1..<core.max(count, 1) {
+            if !lasts[index - 1].less(firsts[index], signed) { collide = true }
+        }
+        if collide { self.fail_at("two cases of this switch have the same value", self.collect.ast.stmts[Int(self.cases[mark]) - 1].loc) }
+    }
+
+    mutating func for_statement() -> StmtId {
+        let loc = self.token().loc
+        self.advance()
+        _ = self.expect(.l_paren, "expected '(' after 'for'")
+        self.collect.scopes.enter()
+        var first = StmtId()
+        if self.starts_declaration() {
+            if !self.collect.dialect.mixed_declarations() { self.fail("a declaration here needs C99") }
+            var items = core.buffer<u32>(capacity: 2)
+            let leading = self.read_attributes()
+            self.local_declaration(&items, leading: leading)
+            first = self.collect.ast.stmt(StmtRow(kind: .compound, loc: loc, a: self.collect.ast.list(items.span())))
+        } else if !self.accept(.semi) {
+            let value = self.expression()
+            self.discarded_call(value, loc)
+            first = self.collect.ast.stmt(StmtRow(kind: .expression, loc: loc, a: value.index))
+            _ = self.expect(.semi, "expected ';' in 'for'")
+        }
+        var test = ExprId()
+        if self.kind() != .semi { test = self.condition() }
+        _ = self.expect(.semi, "expected ';' in 'for'")
+        var step = ExprId()
+        if self.kind() != .r_paren {
+            let step_loc = self.token().loc
+            step = self.expression()
+            self.discarded_call(step, step_loc)
+        }
+        _ = self.expect(.r_paren, "expected ')' in 'for'")
+        let body = self.loop_body()
+        _ = self.collect.scopes.leave()
+        var parts = core.buffer<u32>(capacity: 4)
+        parts.append(first.index)
+        parts.append(test.index)
+        parts.append(step.index)
+        parts.append(body.index)
+        return self.collect.ast.stmt(StmtRow(kind: .for_loop, loc: loc, a: self.collect.ast.list(parts.span()) + 1))
+    }
+    mutating func return_statement() -> StmtId {
+        let loc = self.token().loc
+        self.advance()
+        var value = ExprId()
+        if self.in_noreturn { self.warn_at("a noreturn function has a return statement", loc, hlcc_core.warning_invalid_noreturn) }
+        let returns_void = self.collect.types.kind(self.result) == .void
+        if self.kind() != .semi {
+            let given = self.collect.value(self.expression())
+            if returns_void && given.index != 0 && self.collect.types.kind(self.collect.type_of(given)) == .void { value = given }
+            else if returns_void { self.fail_at("a function returning void cannot return a value", loc) }
+            else { value = self.collect.convert(given, self.result, loc) }
+        } else if !returns_void {
+            self.fail_at("this function must return a value", loc)
+        }
+        if !self.expect(.semi, "expected ';' after 'return'") { self.recover() }
+        return self.collect.ast.stmt(StmtRow(kind: .return_value, loc: loc, a: value.index))
+    }
+
+    mutating func block() -> StmtId {
+        let loc = self.token().loc
+        self.advance()
+        var items = core.buffer<u32>(capacity: 8)
+        for first in self.block_prefix.span() { items.append(first) }
+        self.block_prefix.clear()
+        var statement_seen = false
+        var announced = false
+        let outer_labels = self.label_local.count()
+        while self.kind() == .kw_local_label {
+            self.advance()
+            while self.kind() == .identifier {
+                self.label_names.append(self.token().payload)
+                self.label_hidden.append(1)
+                self.label_used.append(0)
+                self.label_places.append(self.token().loc | 0x8000_0000)
+                self.label_local.append(u32(self.label_names.count() - 1))
+                self.advance()
+                if !self.accept(.comma) { break }
+            }
+            if !self.expect(.semi, "expected ';' after the names of local labels") { self.recover() }
+        }
+        while self.kind() != .r_brace && self.kind() != .end_of_file {
+            let before = self.at
+            self.unused_seen = false
+            self.cleanup_seen = 0
+            self.extension_declared = false
+            if self.kind() == .kw_attribute && !self.starts_declaration(self.after_gnu_attributes(0)) {
+                self.attributes()
+                if self.accept(.semi) { announced = true; continue }
+            }
+            let leading = self.read_attributes()
+            if leading.bits & attribute_fallthrough != 0 {
+                let terminated = self.accept(.semi)
+                var ahead = 0
+                while self.kind_ahead(ahead) == .r_brace { ahead += 1 }
+                let target = self.kind_ahead(ahead)
+                if !terminated || leading.bits != attribute_fallthrough || self.switches == 0 || (target != .kw_case && target != .kw_default) {
+                    self.fail("fallthrough must precede a case or default label in a switch")
+                } else { self.fallthrough_target = self.at + ahead }
+                continue
+            }
+            if self.fallthrough_target == before {
+                announced = true
+                self.fallthrough_target = -1
+            }
+            if self.static_assertion() {
+                if leading.bits != 0 { self.fail("an attribute cannot be applied to a static assertion") }
+                continue
+            }
+            if !self.at_label() && self.starts_declaration() {
+                if statement_seen && !self.collect.dialect.mixed_declarations() {
+                    self.fail("a declaration after a statement needs C99")
+                } else if statement_seen {
+                    self.warn_at("a declaration follows a statement", self.token().loc, hlcc_core.warning_declaration_after_statement)
+                }
+                self.local_declaration(&items, leading: leading)
+            } else {
+                statement_seen = true
+                let made = self.statement(leading: leading)
+                if made.index != 0 {
+                    var entered = self.collect.ast.stmts[Int(made.index) - 1]
+                    if (entered.kind == .case_label || entered.kind == .default_label) && items.count() != 0 && !announced &&
+                        self.switches != 0 && self.completes(items[items.count() - 1]) {
+                        let loc = entered.loc
+                        while (entered.kind == .case_label || entered.kind == .default_label) && entered.b != 0 { entered = self.collect.ast.stmts[Int(entered.b) - 1] }
+                        if entered.kind != .break_loop { self.warn_at("control falls through to this case from the one before", loc, hlcc_core.warning_implicit_fallthrough) }
+                    }
+                    items.append(made.index)
+                }
+                announced = false
+            }
+            if self.at == before { self.advance() }
+        }
+        _ = self.expect(.r_brace, "expected '}' at the end of a block")
+        self.label_local.truncate(count: outer_labels)
+        return self.collect.ast.stmt(StmtRow(kind: .compound, loc: loc, a: self.collect.ast.list(items.span())))
+    }
+
+    mutating func assembly_statement() -> StmtId {
+        let loc = self.token().loc
+        self.advance()
+        var jumps = false
+        while self.kind() == .kw_volatile || self.kind() == .kw_inline || self.kind() == .kw_goto {
+            if self.kind() == .kw_goto { jumps = true }
+            self.advance()
+        }
+        if !self.expect(.l_paren, "expected '(' after asm") {
+            self.recover()
+            return self.collect.ast.stmt(StmtRow(kind: .empty, loc: loc))
+        }
+        var template = core.buffer<u8>(capacity: 64)
+        var valid = self.kind() == .string
+        while self.kind() == .string {
+            if !decode_string(self.input.literal(self.token()), &template) { valid = false }
+            self.advance()
+        }
+        if !valid { self.fail_at("expected the instructions of asm as a string", loc) }
+        var names = core.buffer<u32>(capacity: 4)
+        var operands = core.buffer<u32>(capacity: 16)
+        var clobbers = core.buffer<u32>(capacity: 4)
+        var labels = core.buffer<u32>(capacity: 2)
+        var operand_count = 0
+        var outputs: u32 = 0
+        var section = 0
+        while self.kind() == .colon || self.kind() == .colon_colon {
+            if self.kind() == .colon_colon { section += 1 }
+            self.advance()
+            section += 1
+            while self.kind() != .colon && self.kind() != .colon_colon && self.kind() != .r_paren && self.kind() != .end_of_file {
+                if section == 3 {
+                    var name = core.buffer<u8>(capacity: 8)
+                    if self.kind() != .string || !decode_string(self.input.literal(self.token()), &name) { self.fail("expected the name of a register in asm"); break }
+                    self.advance()
+                    let start = self.collect.ast.labels.count()
+                    for byte in name.span() { self.collect.ast.labels.append(byte) }
+                    self.collect.ast.labels.append(0)
+                    clobbers.append(u32(start) + 1)
+                } else if section > 3 {
+                    if self.kind() != .identifier { self.fail("expected a label in asm"); break }
+                    jumps = true
+                    let target = self.token()
+                    self.advance()
+                    labels.append(self.label(target.payload, target.loc, defines: false))
+                    names.append(target.payload)
+                } else {
+                    var name: u32 = 0
+                    if self.accept(.l_bracket) {
+                        if self.kind() == .identifier { name = self.token().payload; self.advance() }
+                        _ = self.expect(.r_bracket, "expected ']' after an asm operand's name")
+                    }
+                    var constraint = core.buffer<u8>(capacity: 8)
+                    if self.kind() != .string { self.fail("expected a constraint string in asm"); break }
+                    while self.kind() == .string {
+                        if !decode_string(self.input.literal(self.token()), &constraint) { valid = false }
+                        self.advance()
+                    }
+                    if !self.expect(.l_paren, "expected '(' before an asm operand") { break }
+                    let operand = self.expression()
+                    _ = self.expect(.r_paren, "expected ')' after an asm operand")
+                    if operand.index == 0 { valid = false }
+                    else if !self.assembly_operand(constraint.span(), operand, section == 1, outputs, loc, &operands) { valid = false }
+                    names.append(name)
+                    operand_count += 1
+                    if section == 1 { outputs += 1 }
+                }
+                if !self.accept(.comma) { break }
+            }
+        }
+        if !self.expect(.r_paren, "expected ')' at the end of asm") || !self.expect(.semi, "expected ';' after asm") { self.recover() }
+
+        var moves = false
+        if valid {
+            for operand in 0..<operand_count {
+                if operands[operand * 4] == hlcc_core.assembly_same { moves = true }
+            }
+        }
+        if !valid || (template.count() == 0 && !moves && labels.count() == 0) { return self.collect.ast.stmt(StmtRow(kind: .empty, loc: loc)) }
+        let start = self.collect.ast.labels.count()
+        let text = template.span()
+        var index = 0
+        while index < text.count {
+            let byte = text[index]
+            index += 1
+            self.collect.ast.labels.append(byte)
+            if byte != 37 || index >= text.count { continue }
+            if text[index] == 37 { self.collect.ast.labels.append(37); index += 1; continue }
+            var at = index
+            if at + 1 < text.count && text[at] != 91 && (text[at + 1] == 91 || (text[at + 1] >= 48 && text[at + 1] <= 57)) { at += 1 }
+            if at >= text.count || text[at] != 91 { continue }
+            var close = at + 1
+            while close < text.count && text[close] != 93 { close += 1 }
+            var number = -1
+            for operand in 0..<names.count() {
+                if names[operand] == 0 { continue }
+                var known = 0
+                while known + 2 < self.asm_names.count() {
+                    if self.asm_names[known] == names[operand] { break }
+                    known += 3
+                }
+                if known + 2 >= self.asm_names.count() { continue }
+                let first = Int(self.asm_names[known + 1])
+                let length = Int(self.asm_names[known + 2])
+                let all = self.asm_text.span()
+                if length == close - at - 1 && core.bytes_equal(all[first..<first + length], text[at + 1..<close]) { number = operand }
+            }
+            if number < 0 || close >= text.count {
+                self.fail_at("the instructions of this asm name an operand it does not have", loc)
+                return self.collect.ast.stmt(StmtRow(kind: .empty, loc: loc))
+            }
+            if at > index { self.collect.ast.labels.append(text[index]) }
+            var digits: [u8; 10] = [0; 10]
+            var count = 0
+            var left = number
+            while left > 0 || count == 0 { digits[count] = u8(48 + left % 10); left /= 10; count += 1 }
+            while count > 0 { count -= 1; self.collect.ast.labels.append(digits[count]) }
+            index = close + 1
+        }
+        self.collect.ast.labels.append(0)
+        var parts = core.buffer<u32>(capacity: 3 + operands.count() + clobbers.count())
+        parts.append(u32(start) + 1)
+        parts.append(u32(operand_count))
+        parts.append(u32(clobbers.count()))
+        for word in operands.span() { parts.append(word) }
+        for word in clobbers.span() { parts.append(word) }
+        parts.append(u32(labels.count()))
+        for word in labels.span() { parts.append(word) }
+        return self.collect.ast.stmt(StmtRow(kind: .assembly, loc: loc, a: self.collect.ast.list(parts.span()) + 1))
+    }
+
+    mutating func assembly_operand(_ constraint: ReadSpan<u8>, _ operand: ExprId, _ output: Bool, _ outputs: u32, _ loc: u32,
+        _ operands: inout core.Buffer<u32>) -> Bool {
+        var flags: u32 = 0
+        if output { flags = hlcc_core.assembly_output }
+        var register = false
+        var floating = false
+        var memory = false
+        var constant = false
+        var general = false
+        var allowed = core.buffer<u8>(capacity: 4)
+        var same = -1
+        var index = 0
+        while index < constraint.count {
+            let letter = constraint[index]
+            index += 1
+            switch letter {
+            case 61: if !output { self.fail_at("only an asm output has '=' in its constraint", loc); return false }
+            case 43:
+                if !output { self.fail_at("only an asm output has '+' in its constraint", loc); return false }
+                flags = flags | hlcc_core.assembly_also_input
+            case 38: flags = flags | hlcc_core.assembly_early
+            case 37, 42, 63, 33, 32, 44: continue
+            case 114, 112: register = true
+            case 119, 120, 121: floating = true
+            case 109, 81, 111, 86: memory = true
+            case 85:
+                memory = true
+                index += 2
+            case 105, 110, 115, 69, 70, 83:
+                constant = true
+                general = true
+            case 73, 74, 75, 76, 77, 78, 90:
+                constant = true
+                allowed.append(letter)
+            case 103, 88:
+                register = true
+                memory = true
+                constant = true
+                general = true
+            default:
+                if letter >= 48 && letter <= 57 {
+                    same = Int(letter) - 48
+                    while index < constraint.count && constraint[index] >= 48 && constraint[index] <= 57 { same = same * 10 + Int(constraint[index]) - 48; index += 1 }
+                } else {
+                    self.collect.unsupported("this asm constraint is not supported", loc)
+                    return false
+                }
+            }
+        }
+        if output && constraint.count != 0 && constraint[0] != 61 && constraint[0] != 43 {
+            self.fail_at("an asm output's constraint starts with '=' or '+'", loc)
+            return false
+        }
+        if output && !self.collect.is_lvalue(operand) {
+            self.fail_at("an asm output must be an object", loc)
+            return false
+        }
+        if output { self.collect.mark_written(operand) }
+        let row = self.collect.ast.exprs[Int(operand.index) - 1]
+        var kind = hlcc_core.assembly_register
+        var extra: u32 = 0
+        var named = false
+        if row.kind == .declaration {
+            let declared = self.collect.ast.decls[Int(row.a) - 1]
+            if declared.storage == .register && declared.label != 0 && declared.flags & decl_file_scope == 0 {
+                named = true
+                kind = hlcc_core.assembly_named
+                extra = declared.label
+            }
+        }
+        if constant && !general {
+            constant = false
+            if case .some(let value) = self.collect.constant_value(operand) {
+                for letter in allowed.span() { if immediate_fits(letter, value) { constant = true } }
+            }
+        }
+        if named {
+        } else if same >= 0 {
+            if output || same >= Int(outputs) { self.fail_at("a number in an asm constraint names an output operand, for an input to share its register", loc); return false }
+            kind = hlcc_core.assembly_same
+            extra = u32(same)
+        } else if constant && !output && (!(register || floating || memory) || self.is_constant_operand(operand)) { kind = hlcc_core.assembly_immediate }
+        else if register { kind = hlcc_core.assembly_register }
+        else if floating { kind = hlcc_core.assembly_float_register }
+        else if memory { kind = hlcc_core.assembly_memory }
+        else {
+            self.fail_at("this asm operand's constraint allows no place for it", loc)
+            return false
+        }
+        var expression = operand
+        if kind == hlcc_core.assembly_memory {
+            if !self.collect.is_lvalue(operand) { self.fail_at("an asm operand in memory must be an object", loc); return false }
+        } else {
+            if !output { expression = self.collect.value(operand) }
+            if expression.index == 0 { return false }
+            let vector = self.collect.types.is_vector(self.collect.type_of(expression))
+            if vector && kind != hlcc_core.assembly_float_register {
+                self.fail_at("an asm operand that is a vector goes in a vector register: its constraint is \"w\"", loc)
+                return false
+            }
+            var record_sized = false
+            if self.collect.types.kind(self.collect.type_of(expression)) == .record && !vector && kind != hlcc_core.assembly_immediate {
+                if case .ok(let layout) = self.collect.types.layout(self.collect.type_of(expression)) {
+                    record_sized = layout.size == 1 || layout.size == 2 || layout.size == 4 || layout.size == 8
+                }
+            }
+            if !vector && !record_sized && !self.collect.types.is_scalar(self.collect.type_of(expression)) {
+                self.fail_at("an asm operand in a register or in the instruction must be a number, a pointer, a vector, or a struct or union of 1, 2, 4 or 8 bytes", loc)
+                return false
+            }
+        }
+        operands.append(kind)
+        operands.append(flags)
+        operands.append(expression.index)
+        operands.append(extra)
+        return true
+    }
+    func is_constant_operand(_ operand: ExprId) -> Bool {
+        if case .some(_) = self.collect.constant_value(operand) { return true }
+        return false
+    }
+
+    mutating func local_declaration(_ items: inout core.Buffer<u32>, leading: CAttributes = CAttributes()) {
+        self.section_seen = 0
+        self.extra_seen = 0
+        self.complains_seen = 0
+        let specifiers = self.specifiers(leading: leading)
+        let leading_cleanup = self.cleanup_seen
+        if self.accept(.semi) {
+            if leading.bits != 0 { self.fail_at("this attribute needs a declarator", specifiers.loc) }
+            if specifiers.constant || specifiers.inferred { self.fail_at("expected an initialized object", specifiers.loc) }
+            return
+        }
+        while true {
+            let declared = self.declarator(specifiers.ty, abstract: false)
+            if !declared.valid || declared.name.index == 0 {
+                self.recover()
+                return
+            }
+            self.flush_lengths(&items)
+            self.cleanup_seen = leading_cleanup
+            let label = self.after_declarator()
+            if label != 0 && specifiers.storage != .register { self.unsupported("an asm label on a declaration inside a function is only supported on a register variable") }
+            var given = ExprId()
+            let declared_ty = self.object_type(declared, specifiers, &given)
+            if !declared_ty.is_valid() { self.recover(); return }
+            let named = self.check_alignment(declared_ty, declared.loc, specifiers)
+            let made = self.collect.declare(declared.name, declared.loc, named, specifiers.storage, is_typedef: specifiers.is_typedef,
+                is_thread: specifiers.is_thread)
+            self.note_attributes(made, leading.merged(declared.attributes), declared, specifiers.is_typedef)
+            if made.index != 0 && label != 0 && specifiers.storage == .register { self.collect.ast.decls[Int(made.index) - 1].label = label }
+            if made.index != 0 && (specifiers.storage == .local || specifiers.storage == .external) && !specifiers.is_typedef {
+                if self.section_seen != 0 { self.collect.ast.decls[Int(made.index) - 1].section = self.section_seen }
+                if self.extra_seen & decl_extra_used != 0 {
+                    self.collect.ast.decls[Int(made.index) - 1].extra = self.collect.ast.decls[Int(made.index) - 1].extra | decl_extra_used
+                    self.collect.ast.decls[Int(made.index) - 1].marks = self.collect.ast.decls[Int(made.index) - 1].marks | decl_mark_referenced
+                }
+            } else if made.index != 0 && self.section_seen != 0 { self.fail_at("only a variable that outlives its block can be put in a section", declared.loc) }
+            if made.index != 0 { self.note_complaint(made) }
+            self.section_seen = 0
+            self.extra_seen = 0
+            self.complains_seen = 0
+            if made.index != 0 && self.cleanup_seen != 0 {
+                if specifiers.storage == .local || specifiers.storage == .external || specifiers.is_typedef {
+                    self.fail_at("only a variable that lives in its block can have a cleanup", declared.loc)
+                } else {
+                    let function = self.collect.name(hlcc_core.SymbolId(index: self.cleanup_seen), declared.loc)
+                    let object = self.collect.address_of(self.collect.name(declared.name, declared.loc), declared.loc)
+                    if function.index != 0 && object.index != 0 {
+                        let arguments: [u32; 1] = [object.index]
+                        let call = self.collect.call(function, arguments[0..<1], declared.loc)
+                        self.collect.ast.decls[Int(made.index) - 1].cleanup = call.index
+                        self.collect.ast.decls[Int(made.index) - 1].marks = self.collect.ast.decls[Int(made.index) - 1].marks | decl_mark_referenced
+                    }
+                }
+                self.cleanup_seen = 0
+            }
+            if made.index != 0 && specifiers.alias != 0 && self.collect.ast.decls[Int(made.index) - 1].alias == 0 {
+                self.collect.ast.decls[Int(made.index) - 1].alias = specifiers.alias
+                self.collect.ast.decls[Int(made.index) - 1].alias_ty = specifiers.alias_ty
+            }
+            if made.index != 0 && self.unused_seen { self.collect.ast.decls[Int(made.index) - 1].marks = self.collect.ast.decls[Int(made.index) - 1].marks | decl_mark_unused }
+            if made.index != 0 && self.raised != 0 { self.collect.ast.decls[Int(made.index) - 1].aligned = self.raised }
+            self.raised = 0
+            self.object_initializer(made, declared_ty, specifiers, given, declared.loc)
+            if made.index != 0 && self.collect.ast.decls[Int(made.index) - 1].kind == .variable {
+                items.append(self.collect.ast.stmt(StmtRow(kind: .declaration, loc: declared.loc, a: made.index)).index)
+            }
+            if self.accept(.comma) { continue }
+            if !self.expect(.semi, "expected ';' after a declaration") { self.recover() }
+            return
+        }
+    }
+
+    mutating func recover_initializer() {
+        var depth = 0
+        while self.kind() != .end_of_file {
+            let kind = self.kind()
+            if depth == 0 && (kind == .comma || kind == .semi) { return }
+            if kind == .l_brace || kind == .l_paren || kind == .l_bracket { depth += 1 }
+            if kind == .r_brace || kind == .r_paren || kind == .r_bracket { depth -= 1 }
+            self.advance()
+        }
+    }
+
+    mutating func function_definition(_ specifiers: Specifiers, _ declared: Declarator, _ attributes: CAttributes) {
+        if specifiers.is_typedef { self.fail_at("a typedef cannot define a function", declared.loc) }
+        let ty = declared.ty
+        if !self.collect.types.has_prototype(ty) && !self.collect.dialect.old_style_definitions() {
+            self.fail_at("a function definition needs a parameter list", declared.loc)
+        }
+        if !self.collect.types.has_prototype(ty) { self.warn_at("function '{}' is defined in the old style", declared.loc, hlcc_core.warning_old_style_definition, subject: declared.name) }
+        if specifiers.storage != .local && !specifiers.is_inline && declared.name.index != self.main_name {
+            let earlier = self.collect.scopes.lookup(.ordinary, declared.name)
+            if earlier.index == 0 || !self.collect.types.has_prototype(self.collect.scopes.binding(earlier).ty) {
+                self.warn_at("function '{}' has no prototype before its definition", declared.loc, hlcc_core.warning_missing_prototypes, subject: declared.name)
+            }
+            if earlier.index == 0 {
+                self.warn_at("function '{}' has no declaration before its definition", declared.loc, hlcc_core.warning_missing_declarations, subject: declared.name)
+            }
+        }
+        let made = self.collect.declare(declared.name, declared.loc, ty, specifiers.storage, is_typedef: false, is_thread: specifiers.is_thread)
+        self.note_attributes(made, attributes, declared, false)
+        if made.index != 0 { self.collect.ast.decls[Int(made.index) - 1].defined_at = declared.loc }
+        if made.index != 0 && self.noreturn_seen { self.collect.ast.decls[Int(made.index) - 1].marks = self.collect.ast.decls[Int(made.index) - 1].marks | decl_mark_noreturn }
+        if made.index != 0 && self.format_seen[0] != 0 { self.collect.note_format(made, self.format_seen[0], self.format_seen[1]) }
+        if self.visibility_seen == 0 && self.input.visibilities.count() != 0 && specifiers.storage != .local { self.visibility_seen = self.pragma_visibility() }
+        if made.index != 0 && self.visibility_seen != 0 { self.collect.ast.decls[Int(made.index) - 1].marks = self.collect.ast.decls[Int(made.index) - 1].marks | self.visibility_seen }
+        if made.index != 0 && self.weak_seen { self.collect.ast.decls[Int(made.index) - 1].weak = true }
+        if made.index != 0 { self.note_extras(made) }
+        if made.index != 0 && specifiers.is_inline { self.collect.ast.decls[Int(made.index) - 1].marks = self.collect.ast.decls[Int(made.index) - 1].marks | decl_mark_inline }
+        if made.index != 0 && self.unused_seen { self.collect.ast.decls[Int(made.index) - 1].marks = self.collect.ast.decls[Int(made.index) - 1].marks | decl_mark_unused }
+        if made.index != 0 && self.collect.ast.decls[Int(made.index) - 1].flags & decl_defined != 0 {
+            self.fail_at("function '{}' is defined twice", declared.loc, subject: declared.name)
+        }
+        self.collect.scopes.enter()
+        var parameters = core.buffer<u32>(capacity: Int(declared.parameters))
+        let old_style = !self.collect.types.has_prototype(ty)
+        var narrowed = core.buffer<u32>(capacity: 4)
+        for index in 0..<Int(declared.parameters) {
+            let name = hlcc_core.SymbolId(index: self.parameter_names[Int(declared.parameters_first) + index])
+            let loc = self.parameter_locs[Int(declared.parameters_first) + index]
+            if name.index == 0 {
+                self.fail_at("a parameter of a function definition needs a name", loc)
+                continue
+            }
+            if old_style {
+                var own = self.parameter_types[Int(declared.parameters_first) + index]
+                if !own.is_valid() { own = self.collect.types.int() }
+                var passed = own
+                if self.collect.types.is_integer(own) { passed = self.collect.types.promote(own) }
+                else if self.collect.types.kind(own) == .float { passed = self.collect.types.double() }
+                if passed == own {
+                    parameters.append(self.collect.parameter(name, loc, own).index)
+                    continue
+                }
+                let hidden = self.collect.ast.decl(DeclRow(kind: .parameter, name: hlcc_core.SymbolId(), ty: passed, loc: loc))
+                parameters.append(hidden.index)
+                let source = self.collect.node(.declaration, passed, loc, hidden.index, lvalue: true)
+                let value = self.collect.convert(self.collect.value(source), own, loc, explicit: true)
+                let narrow = self.collect.declare(name, loc, own, .none, is_typedef: false)
+                if narrow.index != 0 && value.index != 0 {
+                    self.collect.ast.decls[Int(narrow.index) - 1].a = value.index
+                    self.collect.ast.decls[Int(narrow.index) - 1].flags = self.collect.ast.decls[Int(narrow.index) - 1].flags | decl_defined
+                    narrowed.append(narrow.index)
+                }
+                continue
+            }
+            let existing = DeclId(index: self.parameter_decls[Int(declared.parameters_first) + index])
+            self.collect.rebind_parameter(existing)
+            parameters.append(existing.index)
+        }
+        let saved_result = self.result
+        let saved_loops = self.loops
+        let saved_switches = self.switches
+        let saved_variadic = self.variadic
+        self.variadic = self.collect.types.is_variadic(ty)
+        self.result = self.collect.types.result(ty)
+        self.loops = 0
+        self.switches = 0
+        self.label_names.clear()
+        self.label_hidden.clear()
+        self.label_local.clear()
+        self.label_places.clear()
+        self.label_used.clear()
+        self.taken_labels.clear()
+        self.block_prefix.clear()
+        for hidden in self.prototype_lengths.span() {
+            self.block_prefix.append(self.collect.ast.stmt(StmtRow(kind: .declaration, loc: declared.loc, a: hidden)).index)
+        }
+        self.prototype_lengths.clear()
+        for narrow in narrowed.span() {
+            self.block_prefix.append(self.collect.ast.stmt(StmtRow(kind: .declaration, loc: declared.loc, a: narrow)).index)
+        }
+        let temporaries = self.collect.temporaries
+        let first_local = self.collect.ast.decls.count()
+        self.in_noreturn = made.index != 0 && self.collect.ast.decls[Int(made.index) - 1].attributes.bits & attribute_noreturn != 0
+        let outer_deprecated = self.collect.in_deprecated
+        if made.index != 0 && self.collect.ast.decls[Int(made.index) - 1].attributes.deprecated != 0 {
+            self.collect.in_deprecated = true
+        }
+        let body = self.block()
+        self.collect.in_deprecated = outer_deprecated
+        if self.in_noreturn && self.completes(body.index) {
+            self.warn_at("control can reach the end of noreturn function '{}'", declared.loc, hlcc_core.warning_invalid_noreturn, subject: declared.name)
+        }
+        self.in_noreturn = false
+        self.result = saved_result
+        self.loops = saved_loops
+        self.switches = saved_switches
+        self.variadic = saved_variadic
+        for index in 0..<self.label_names.count() {
+            if self.label_places[index] & 0x8000_0000 != 0 {
+                self.fail_at("label '{}' is used but not defined", self.label_places[index] & 0x7fff_ffff,
+                    subject: hlcc_core.SymbolId(index: self.label_names[index]))
+            } else if self.label_used[index] == 0 {
+                self.warn_at("label '{}' is never used", self.label_places[index], hlcc_core.warning_unused_label,
+                    subject: hlcc_core.SymbolId(index: self.label_names[index]))
+            }
+        }
+        for parameter in parameters.span() {
+            let row = self.collect.ast.decls[Int(parameter) - 1]
+            if row.name.index != 0 && row.marks & 3 == 0 && self.extra_seen & decl_extra_naked == 0 { self.warn_at("parameter '{}' is never used", row.loc, hlcc_core.warning_unused_parameter, subject: row.name) }
+        }
+        for index in first_local..<self.collect.ast.decls.count() {
+            let row = self.collect.ast.decls[index]
+            if row.kind != .variable || row.name.index == 0 || row.flags & decl_file_scope != 0 || row.storage == .external { continue }
+            if row.marks & 3 == 0 { self.warn_at("variable '{}' is never used", row.loc, hlcc_core.warning_unused_variable, subject: row.name) }
+            if row.marks & (decl_mark_read | decl_mark_written) == decl_mark_read && row.a == 0 && row.storage != .local &&
+                self.collect.types.is_scalar(row.ty) && row.ty.unqualified() != self.collect.va_list_type() {
+                self.warn_at("variable '{}' is used but never given a value", row.loc, hlcc_core.warning_uninitialized, subject: row.name)
+            }
+        }
+        _ = self.collect.scopes.leave()
+        if made.index == 0 { return }
+        if self.collect.temporaries != temporaries {
+            self.collect.ast.decls[Int(made.index) - 1].flags = self.collect.ast.decls[Int(made.index) - 1].flags | decl_needs_temporaries
+        }
+        var kind = decl_not_inline
+        var wanted = StorageClass.none
+        if self.gnu_inline { wanted = .external }
+        if specifiers.is_inline && specifiers.storage == wanted { kind = decl_inline_definition }
+        self.collect.ast.decls[Int(made.index) - 1].flags = self.collect.ast.decls[Int(made.index) - 1].flags | kind
+        let list = self.collect.ast.list(parameters.span())
+        _ = self.collect.ast.list(self.taken_labels.span())
+        self.collect.ast.decls[Int(made.index) - 1].a = body.index
+        self.collect.ast.decls[Int(made.index) - 1].b = list
+        self.collect.ast.decls[Int(made.index) - 1].flags = self.collect.ast.decls[Int(made.index) - 1].flags | decl_defined
+    }
+}
+
+func immediate_fits(_ letter: u8, _ value: u64) -> Bool {
+    let low = value & 0xffff_ffff
+    switch letter {
+    case 73: return value < 0x1000 || (value & 0xfff == 0 && value >> 12 < 0x1000)
+    case 74:
+        let negated = (value ^ 0xffff_ffff_ffff_ffff) &+ 1
+        return negated < 0x1000 || (negated & 0xfff == 0 && negated >> 12 < 0x1000)
+    case 75: return logical_immediate(low, 32)
+    case 76: return logical_immediate(value, 64)
+    case 77: return move_immediate(low, 32) || logical_immediate(low, 32)
+    case 78: return move_immediate(value, 64) || logical_immediate(value, 64)
+    case 90: return value == 0
+    default: return false
+    }
+}
+
+func move_immediate(_ value: u64, _ width: u32) -> Bool {
+    var mask: u64 = 0xffff_ffff_ffff_ffff
+    if width == 32 { mask = 0xffff_ffff }
+    let inverted = (value ^ mask) & mask
+    var shift: u32 = 0
+    while shift < width {
+        let piece: u64 = 0xffff << u64(shift)
+        if value & (mask ^ piece) == 0 || inverted & (mask ^ piece) == 0 { return true }
+        shift += 16
+    }
+    return false
+}
+// A logical immediate repeats a rotated run of ones. The run has exactly two bit transitions
+// around a circular element.
+func logical_immediate(_ value: u64, _ width: u32) -> Bool {
+    var size: u32 = 2
+    while size <= width {
+        var mask: u64 = 0xffff_ffff_ffff_ffff
+        if size < 64 { mask = (1 << u64(size)) - 1 }
+        let element = value & mask
+        var repeated = true
+        var at: u32 = size
+        while at < width {
+            if (value >> u64(at)) & mask != element { repeated = false }
+            at += size
+        }
+        if repeated && element != 0 && element != mask {
+            var changes = 0
+            for bit in 0..<Int(size) {
+                let next = (bit + 1) % Int(size)
+                if (element >> u64(bit)) & 1 != (element >> u64(next)) & 1 { changes += 1 }
+            }
+            if changes == 2 { return true }
+        }
+        size = size * 2
+    }
+    return false
+}

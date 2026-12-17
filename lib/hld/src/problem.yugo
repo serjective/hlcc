@@ -1,0 +1,38 @@
+import core
+
+public enum LinkCode: core.Equatable, core.Format {
+    case malformed_input
+    case unsupported_input
+    case input_limit
+    case duplicate_symbol
+    case undefined_symbol
+    case relocation_range
+    case script_assertion
+}
+public func link_code_name(_ code: LinkCode) -> StaticString {
+    switch code {
+    case .malformed_input: return "H0500"
+    case .unsupported_input: return "H0501"
+    case .input_limit: return "H0502"
+    case .duplicate_symbol: return "H0503"
+    case .undefined_symbol: return "H0504"
+    case .relocation_range: return "H0505"
+    case .script_assertion: return "H0506"
+    }
+}
+
+public struct Problem {
+    public let code: LinkCode
+    public let message: StaticString
+    public let number: i64 = 0
+    public let input: u32 = 0
+    public let symbol: u32 = 0
+}
+public let version_script_input: u32 = 0xffff_fffd
+public let required_name_input: u32 = 0xffff_fffc
+func malformed(_ message: StaticString, _ number: Int = 0) -> Problem {
+    return Problem(code: .malformed_input, message: message, number: i64(number))
+}
+func unsupported(_ message: StaticString, _ number: Int = 0) -> Problem {
+    return Problem(code: .unsupported_input, message: message, number: i64(number))
+}

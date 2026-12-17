@@ -1,0 +1,90 @@
+import core
+import test
+
+@test func ankara_scalar_and_array_layouts() {
+    let target = Target(platform: .linux_arm64)
+    assert(pointer_layout(target) == Layout(size: 8, alignment: 8))
+    assert(test.expect_ok(float_layout(32)) == Layout(size: 4, alignment: 4))
+    assert(test.expect_ok(float_layout(64)) == Layout(size: 8, alignment: 8))
+    assert(test.expect_err(float_layout(80)).code == .unsupported)
+    let word = test.expect_ok(integer_layout(32))
+    assert(test.expect_ok(array_layout(word, 67)) == Layout(size: 268, alignment: 4))
+    assert(test.expect_ok(array_layout(word, 0)) == Layout(size: 0, alignment: 4))
+    assert(test.expect_err(array_layout(word, 4611686018427387904)).code == .unsupported)
+}
+func scalar(_ kind: AbiKind, _ size: u64) -> AbiType { return AbiType(kind: kind, size: size, alignment: u32(size)) }
+func record(_ size: u64, _ alignment: u32 = 8) -> AbiType { return AbiType(kind: .aggregate, size: size, alignment: alignment) }
+func floats(_ members: u32, _ bits: u32) -> AbiType {
+    return AbiType(kind: .aggregate, size: u64(members * bits / 8), alignment: bits / 8, float_members: members, float_bits: bits)
+}
+@test func accra_arguments_are_planned_by_class() {
+    let target = Target(platform: .macos_arm64)
+    var planner = call_planner(target)
+    assert(planner.argument(scalar(.integer, 4)) == ArgumentPlan(passing: .direct))
+    assert(planner.argument(scalar(.float, 4)) == ArgumentPlan(passing: .direct, piece_bits: 32))
+    assert(planner.argument(record(12, 4)) == ArgumentPlan(passing: .integer_pieces, pieces: 2))
+    assert(planner.argument(record(16)) == ArgumentPlan(passing: .integer_pieces, pieces: 2))
+    assert(planner.argument(record(17, 1)) == ArgumentPlan(passing: .indirect))
+    assert(planner.argument(record(0, 1)) == ArgumentPlan(passing: .ignored, pieces: 0))
+    assert(planner.argument(floats(3, 64)) == ArgumentPlan(passing: .float_pieces, pieces: 3))
+    assert(planner.argument(floats(4, 32)) == ArgumentPlan(passing: .float_pieces, pieces: 4, piece_bits: 32))
+    assert(plan_result(target, record(16)).passing == .integer_pieces)
+    assert(plan_result(target, record(32)).passing == .indirect)
+    assert(plan_result(target, floats(2, 64)) == ArgumentPlan(passing: .float_pieces, pieces: 2))
+    assert(plan_result(target, scalar(.integer, 8)) == ArgumentPlan(passing: .direct))
+}
+@test func tema_aggregates_are_never_split_between_registers_and_stack() {
+    var planner = call_planner(Target(platform: .linux_arm64))
+    for _ in 0..<7 { assert(planner.argument(scalar(.integer, 8)) == ArgumentPlan(passing: .direct)) }
+    assert(planner.argument(record(16)) == ArgumentPlan(passing: .integer_pieces, pieces: 2, integer_padding: 1, on_stack: true))
+    assert(planner.argument(scalar(.integer, 8)) == ArgumentPlan(passing: .direct, on_stack: true))
+    assert(planner.argument(record(8)) == ArgumentPlan(passing: .integer_pieces, pieces: 1, on_stack: true))
+    assert(planner.argument(record(24)) == ArgumentPlan(passing: .indirect, on_stack: true))
+    for _ in 0..<6 { assert(planner.argument(scalar(.float, 8)) == ArgumentPlan(passing: .direct)) }
+    assert(planner.argument(floats(3, 64)) == ArgumentPlan(passing: .float_pieces, pieces: 3, float_padding: 2, on_stack: true))
+    assert(planner.argument(scalar(.float, 8)) == ArgumentPlan(passing: .direct, on_stack: true))
+}
+
+@test func elmina_floating_aggregates_on_the_stack() {
+    var linux = call_planner(Target(platform: .linux_arm64))
+    for _ in 0..<8 { _ = linux.argument(scalar(.float, 8)) }
+    assert(linux.argument(floats(2, 16)) == ArgumentPlan(passing: .float_pieces, piece_bits: 32, on_stack: true))
+    assert(linux.argument(floats(3, 16)) == ArgumentPlan(passing: .float_pieces, piece_bits: 64, on_stack: true))
+    assert(linux.argument(floats(4, 16)) == ArgumentPlan(passing: .float_pieces, piece_bits: 64, on_stack: true))
+    let quads = AbiType(kind: .aggregate, size: 32, alignment: 16, float_members: 2, float_bits: 128)
+    assert(linux.argument(quads) == ArgumentPlan(passing: .float_pieces, pieces: 2, piece_bits: 128, on_stack: true))
+    let packed = AbiType(kind: .aggregate, size: 32, alignment: 1, float_members: 2, float_bits: 128, natural_alignment: 1)
+    assert(linux.argument(packed) == ArgumentPlan(passing: .float_pieces, pieces: 4, piece_bits: 64, on_stack: true))
+    let member = AbiType(kind: .aggregate, size: 16, alignment: 16, float_members: 2, float_bits: 64, natural_alignment: 16)
+    assert(linux.argument(member) == ArgumentPlan(passing: .float_pieces, pieces: 1, piece_bits: 128, on_stack: true))
+    let attribute = AbiType(kind: .aggregate, size: 16, alignment: 16, float_members: 2, float_bits: 64, natural_alignment: 8)
+    assert(linux.argument(attribute) == ArgumentPlan(passing: .float_pieces, pieces: 2, on_stack: true))
+    var apple = call_planner(Target(platform: .macos_arm64))
+    for _ in 0..<8 { _ = apple.argument(scalar(.float, 8)) }
+    assert(apple.argument(member) == ArgumentPlan(passing: .float_pieces, pieces: 2, on_stack: true))
+}
+@test func kotor_sixteen_byte_alignment_uses_an_even_register() {
+    var planner = call_planner(Target(platform: .linux_arm64))
+    _ = planner.argument(scalar(.integer, 8))
+    assert(planner.argument(record(16, 16)) == ArgumentPlan(passing: .integer_pieces, piece_bits: 128))
+    assert(planner.argument(record(16, 16)) == ArgumentPlan(passing: .integer_pieces, piece_bits: 128))
+    _ = planner.argument(scalar(.integer, 8))
+    assert(planner.argument(record(16, 16)) == ArgumentPlan(passing: .integer_pieces, piece_bits: 128, on_stack: true))
+    var natural = call_planner(Target(platform: .linux_arm64))
+    _ = natural.argument(scalar(.integer, 8))
+    assert(natural.argument(AbiType(kind: .aggregate, size: 16, alignment: 16, natural_alignment: 8)) == ArgumentPlan(passing: .integer_pieces, pieces: 2))
+    var apple = call_planner(Target(platform: .macos_arm64))
+    _ = apple.argument(scalar(.integer, 8))
+    assert(apple.argument(AbiType(kind: .aggregate, size: 16, alignment: 16, natural_alignment: 8)) == ArgumentPlan(passing: .integer_pieces, piece_bits: 128))
+    assert(apple.argument(scalar(.integer, 8)) == ArgumentPlan(passing: .direct))
+    var other = call_planner(Target(platform: .linux_arm64))
+    _ = other.argument(scalar(.integer, 8))
+    let sixteen = other.argument(scalar(.integer, 16))
+    assert(sixteen.supported && sixteen.passing == .direct && sixteen.piece_bits == 128)
+    assert(other.argument(scalar(.integer, 8)) == ArgumentPlan(passing: .direct))
+    assert(other.integers == 5)
+    var mac = call_planner(Target(platform: .macos_arm64))
+    _ = mac.argument(scalar(.integer, 8))
+    _ = mac.argument(scalar(.integer, 16))
+    assert(mac.integers == 3)
+}

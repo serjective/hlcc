@@ -1,0 +1,317 @@
+import core
+import sync
+
+// For each symbol, the earliest position that needs an entry of one kind, stored
+// as (MAX - position) so that zero means "none" and the largest value wins.
+struct ClaimTable {
+    var cells: core.Buffer<sync.Atomic<u64>>
+    @inline(.always) func offer(_ id: SymId, _ position: u64) {
+        let value = 0xffff_ffff_ffff_ffff - position
+        let cell = Int(id.index)
+        if self.cells[cell].load(ordering: .relaxed) < value { _ = self.cells[cell].fetch_max(value, ordering: .relaxed) }
+    }
+    func claimed(_ index: Int) -> u64 { return self.cells[index].load(ordering: .relaxed) }
+}
+unsafe extension ClaimTable: Send {}
+unsafe extension ClaimTable: Sync {}
+func claim_table(_ count: Int) -> ClaimTable { return ClaimTable(cells: core.buffer_zeroed<sync.Atomic<u64>>(count: count)) }
+
+struct FileScan {
+    var problems: core.Buffer<Problem>
+    var descriptors: core.Buffer<TlsDescriptor>
+    var static_tls: Bool = false
+    var text_relocation: Bool = false
+}
+func file_scan() -> FileScan {
+    return FileScan(problems: core.buffer<Problem>(capacity: 0), descriptors: core.buffer<TlsDescriptor>(capacity: 0))
+}
+
+struct ScanClaims {
+    let got: ClaimTable
+    let plt: ClaimTable
+    let tls: ClaimTable
+}
+
+struct ClaimedSymbol {
+    let position: u64
+    let id: SymId
+}
+
+extension Link {
+    func scan_dynamic_relocation(_ file: Int, _ section: Int, _ number: Int, _ kind: u32, _ addend: u64, _ flags: u64,
+                                 _ position: u64, _ claims: borrowing ScanClaims, _ scan: inout FileScan) -> Bool {
+        let id = self.global_of(file, number)
+        let imported = self.imported(id)
+        if !self.shared && !imported && !reloc_is_word(self.machine, kind) && !reloc_is_narrow_absolute(self.machine, kind) { return false }
+        let need = self.dynamic_need(file, number, kind, flags)
+        if self.shared && reloc_is_descriptor(self.machine, kind) {
+            let key = id.index != 0 && addend == 0
+            var named = SymId()
+            if key { named = id }
+            var known = false
+            for d in 0..<scan.descriptors.count() {
+                let other = scan.descriptors[d]
+                if other.pair == 0 && !other.initial_exec && other.id == named && (key || (other.symbol == u32(number) && other.addend == addend)) { known = true }
+            }
+            if !known { scan.descriptors.append(TlsDescriptor(file: u32(file), symbol: u32(number), addend: addend, id: named)) }
+            return need != 0
+        }
+        if self.shared && (reloc_is_general_dynamic(self.machine, kind) || reloc_is_local_dynamic(self.machine, kind)) {
+            var pair: u8 = 2
+            var named: u32 = 0
+            var target = SymId()
+            if reloc_is_general_dynamic(self.machine, kind) {
+                pair = 1
+                named = u32(number)
+                target = id
+            }
+            var known = false
+            for d in 0..<scan.descriptors.count() {
+                if scan.descriptors[d].pair == pair && scan.descriptors[d].symbol == named { known = true }
+            }
+            if !known { scan.descriptors.append(TlsDescriptor(file: u32(file), symbol: named, addend: 0, id: SymId(), target: target, pair: pair)) }
+            return need != 0
+        }
+        if self.shared && !imported && reloc_is_initial_exec(self.machine, kind) {
+            var known = false
+            for d in 0..<scan.descriptors.count() {
+                let other = scan.descriptors[d]
+                if other.pair == 0 && other.initial_exec && other.symbol == u32(number) && other.addend == addend { known = true }
+            }
+            if !known {
+                scan.descriptors.append(TlsDescriptor(file: u32(file), symbol: u32(number), addend: addend, id: SymId(), initial_exec: true, target: id))
+            }
+            scan.static_tls = true
+            return need != 0
+        }
+        if self.shared && reloc_is_thread_local(self.machine, kind) && !imported && !reloc_is_module_offset(self.machine, kind) {
+            scan.problems.append(Problem(code: .unsupported_input,
+                message: "thread-local access to a shared library's own variable in a way a shared library cannot use (local exec: compile with -fPIC)",
+                number: i64(kind), input: u32(file + 1), symbol: id.index))
+            return need != 0
+        }
+        if !imported && self.preemptible(id) && reloc_is_call(self.machine, kind) {
+            claims.plt.offer(id, position)
+        } else if !imported && self.preemptible(id) && !reloc_uses_got(self.machine, kind) && !reloc_is_word(self.machine, kind) && !reloc_is_none(self.machine, kind) && flags & flag_alloc != 0 {
+            scan.problems.append(Problem(code: .unsupported_input,
+                message: "symbol the dynamic linker may bind elsewhere is used without the offset table (compile with -fPIC, or link with -Bsymbolic)",
+                number: i64(kind), input: u32(file + 1), symbol: id.index))
+        }
+        if imported {
+            if reloc_reaches_library_tls(self.machine, kind) {
+                if self.shared { scan.static_tls = true }
+                claims.tls.offer(id, position)
+            } else if reloc_is_thread_local(self.machine, kind) {
+                scan.problems.append(Problem(code: .unsupported_input, message: "thread-local variable of a shared library", number: i64(kind),
+                    input: u32(file + 1), symbol: id.index))
+            } else if reloc_is_call(self.machine, kind) || self.canonical(id) {
+                claims.plt.offer(id, position)
+            } else if !reloc_uses_got(self.machine, kind) && !reloc_is_word(self.machine, kind) && !reloc_is_none(self.machine, kind) && flags & flag_alloc != 0 {
+                scan.problems.append(Problem(code: .unsupported_input,
+                    message: "address of a shared-library symbol taken without the offset table in a shared library (compile with -fPIC)",
+                    number: i64(kind), input: u32(file + 1), symbol: id.index))
+            }
+        }
+        if need != 0 && flags & flag_write == 0 && self.text_relocations {
+            scan.text_relocation = true
+        } else if need != 0 && flags & flag_write == 0 {
+            scan.problems.append(Problem(code: .unsupported_input, message: "address in a read-only section that the dynamic linker would have to write",
+                number: i64(section), input: u32(file + 1), symbol: id.index))
+        }
+        if self.position_independent() && !self.preemptible(id) && flags & flag_alloc != 0 && !self.is_undefined(file, number) &&
+            !self.is_absolute_symbol(file, number) &&
+            reloc_is_narrow_absolute(self.machine, kind) {
+            scan.problems.append(Problem(code: .unsupported_input, message: "absolute address narrower than 64 bits in a position-independent output",
+                number: i64(kind), input: u32(file + 1)))
+        }
+        return need != 0
+    }
+
+    func scan_file(_ f: Int, _ claims: borrowing ScanClaims, _ counts: Cells, _ packed_counts: Cells, _ scan: inout FileScan) {
+        if !self.files[f].live { return }
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        var position = u64(f) << 40
+        let symbol_count = self.files[f].object.symbol_count
+        for s in 0..<self.files[f].places.count() {
+            if self.files[f].places[s].section == 0 || self.files[f].places[s].folded { continue }
+            let row = self.files[f].object.sections[s]
+            if row.relocations == 0 { continue }
+            let table = self.files[f].object.sections[Int(row.relocations)]
+            // Debug relocations bypass the scan. relocate_section rejects any that would
+            // require a table entry.
+            if row.flags & flag_alloc == 0 { continue }
+            var dynamic_relocations: u64 = 0
+            var packed: u64 = 0
+            var taken = false
+            for r in 0..<Int(table.size) / elf_rela_size {
+                position += 1
+                let at = Int(table.offset) + r * elf_rela_size
+                let info = le64(bytes, at + 8)
+                let kind = u32(truncating: info)
+                let symbol = Int(info >> 32)
+                if taken { taken = false; continue }
+                if reloc_is_none(self.machine, kind) { continue }
+                let width = reloc_width(self.machine, kind)
+                if width == 0 {
+                    scan.problems.append(Problem(code: .unsupported_input, message: "relocation kind", number: i64(kind), input: u32(f + 1)))
+                    continue
+                }
+                let offset = le64(bytes, at)
+                if offset > row.size || u64(width) > row.size - offset {
+                    scan.problems.append(Problem(code: .malformed_input, message: "relocation lies outside its section", number: i64(s), input: u32(f + 1)))
+                    continue
+                }
+                if symbol >= symbol_count {
+                    scan.problems.append(Problem(code: .malformed_input, message: "relocation names a symbol outside the symbol table", number: i64(s), input: u32(f + 1)))
+                    continue
+                }
+                if !self.shared && reloc_has_form(self.machine, kind) {
+                    let id = self.global_of(f, symbol)
+                    let form = reloc_form(self.machine, kind, bytes[Int(row.offset)..<Int(row.offset + row.size)], Int(offset), library: self.dynamic && self.imported(id))
+                    if form == 0xff {
+                        scan.problems.append(Problem(code: .unsupported_input, message: "thread-local access in instructions other than the ABI's for its relocation",
+                            number: i64(kind), input: u32(f + 1), symbol: id.index))
+                        continue
+                    }
+                    if form != 0 {
+                        if reloc_form_uses_entry(self.machine, form) { claims.tls.offer(id, position) }
+                        taken = reloc_form_takes_next(self.machine, form)
+                        continue
+                    }
+                }
+                if self.dynamic && self.scan_dynamic_relocation(f, s, symbol, kind, reloc_entry_addend(self.machine, kind, le64(bytes, at + 16)), row.flags, position, claims, &scan) {
+                    if self.packs_relative(f, s, symbol, kind, offset) { packed += 1 } else { dynamic_relocations += 1 }
+                }
+                if reloc_uses_got(self.machine, kind) && !(self.all_near && self.direct_form(f, symbol, kind, bytes[Int(row.offset)..<Int(row.offset + row.size)], Int(offset)) != 0) {
+                    let id = self.global_of(f, symbol)
+                    if id.index == 0 {
+                        scan.problems.append(Problem(code: .unsupported_input, message: "offset table entry for a local symbol", number: i64(s), input: u32(f + 1)))
+                    } else {
+                        claims.got.offer(id, position)
+                    }
+                }
+            }
+            if self.dynamic { counts.put(self.files[f].sections_at + s, dynamic_relocations) }
+            if packed != 0 { packed_counts.put(self.files[f].sections_at + s, packed) }
+        }
+    }
+
+    mutating func scan_relocations(_ workers: borrowing Pool) {
+        let symbol_count = self.symbols.count() + 1
+        self.got_entry = core.buffer_zeroed<u32>(count: self.symbols.count())
+        var sections = 0
+        for f in 0..<self.files.count() { sections += self.files[f].object.sections.count() }
+        var loaded: u64 = 0
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            for s in 0..<self.files[f].object.sections.count() {
+                let row = self.files[f].object.sections[s]
+                if row.flags & flag_alloc != 0 && loaded < 0x4000_0000 { loaded += row.size &+ row.alignment }
+            }
+        }
+        self.all_near = loaded < 0x4000_0000 && !self.script.has_sections
+        var counts = core.buffer_zeroed<u64>(count: sections + 1)
+        var count_cells = Cells(base: nil, count: sections + 1)
+        unsafe { count_cells = Cells(base: &counts[0], count: sections + 1) }
+        var packed_cells = Cells(base: nil, count: 0)
+        if self.pack_relative && self.position_independent() {
+            self.dyn.relr_count = core.buffer_zeroed<u64>(count: sections + 1)
+            unsafe { packed_cells = Cells(base: &self.dyn.relr_count[0], count: sections + 1) }
+        }
+        var dynamic_count = 1
+        if self.dynamic { dynamic_count = symbol_count }
+        let claims = ScanClaims(got: claim_table(symbol_count), plt: claim_table(dynamic_count), tls: claim_table(dynamic_count))
+        var scans = core.buffer<FileScan>(capacity: self.files.count())
+        for _ in 0..<self.files.count() { scans.append(file_scan()) }
+        let slots = slots_of(&scans)
+        let scan_all = { [link = borrow self, c = borrow claims, to = count_cells, packing = packed_cells, out = slots] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end {
+                var scan = file_scan()
+                link.pointee.scan_file(f, c.pointee, to, packing, &scan)
+                out.put(f, consume scan)
+            }
+            return ()
+        }
+        each(workers, count: self.files.count(), grain: 8, scan_all)
+        if self.dynamic {
+            self.dyn.first_relocation = core.buffer_zeroed<u64>(count: sections + 1)
+            self.dyn.plt_entry = core.buffer_zeroed<u32>(count: symbol_count)
+            self.tls_got_entry = core.buffer_zeroed<u32>(count: symbol_count)
+            self.dyn.descriptor_entry = core.buffer_zeroed<u32>(count: symbol_count)
+            self.dyn.pair_entry = core.buffer_zeroed<u32>(count: symbol_count)
+            self.dyn.descriptor_first = core.buffer_zeroed<u32>(count: self.files.count() + 1)
+        }
+        for f in 0..<self.files.count() {
+            for p in 0..<scans[f].problems.count() { self.problems.append(scans[f].problems[p]) }
+            if !self.dynamic { continue }
+            if scans[f].static_tls { self.dyn.static_tls = true }
+            if scans[f].text_relocation { self.dyn.text_relocations = true }
+            self.dyn.descriptor_first[f] = u32(self.dyn.descriptors.count())
+            for d in 0..<scans[f].descriptors.count() {
+                let descriptor = scans[f].descriptors[d]
+                if descriptor.pair == 2 {
+                    if self.dyn.module_pair != 0 { continue }
+                    self.dyn.descriptors.append(descriptor)
+                    self.dyn.module_pair = u32(self.dyn.descriptors.count())
+                } else if descriptor.pair == 1 && descriptor.target.index != 0 {
+                    if self.dyn.pair_entry[Int(descriptor.target.index)] != 0 { continue }
+                    self.dyn.descriptors.append(descriptor)
+                    self.dyn.pair_entry[Int(descriptor.target.index)] = u32(self.dyn.descriptors.count())
+                } else if descriptor.id.index != 0 {
+                    if self.dyn.descriptor_entry[Int(descriptor.id.index)] != 0 { continue }
+                    self.dyn.descriptors.append(descriptor)
+                    self.dyn.descriptor_entry[Int(descriptor.id.index)] = u32(self.dyn.descriptors.count())
+                } else {
+                    self.dyn.descriptors.append(descriptor)
+                }
+            }
+        }
+        if self.dynamic {
+            self.dyn.descriptor_first[self.files.count()] = u32(self.dyn.descriptors.count())
+            var running: u64 = 0
+            for slot in 0..<sections {
+                self.dyn.first_relocation[slot] = running
+                running += counts[slot]
+            }
+            self.dyn.data_relocations = running
+            self.dyn.relr_total = 0
+            for slot in 0..<self.dyn.relr_count.count() { self.dyn.relr_total += self.dyn.relr_count[slot] }
+        }
+        var got_claims = core.buffer<ClaimedSymbol>(capacity: 64)
+        var plt_claims = core.buffer<ClaimedSymbol>(capacity: 64)
+        var tls_claims = core.buffer<ClaimedSymbol>(capacity: 0)
+        for i in 1..<symbol_count {
+            let got = claims.got.claimed(i)
+            if got != 0 { got_claims.append(ClaimedSymbol(position: 0xffff_ffff_ffff_ffff - got, id: SymId(index: u32(i)))) }
+            if !self.dynamic { continue }
+            let plt = claims.plt.claimed(i)
+            if plt != 0 { plt_claims.append(ClaimedSymbol(position: 0xffff_ffff_ffff_ffff - plt, id: SymId(index: u32(i)))) }
+            let tls = claims.tls.claimed(i)
+            if tls != 0 { tls_claims.append(ClaimedSymbol(position: 0xffff_ffff_ffff_ffff - tls, id: SymId(index: u32(i)))) }
+        }
+        var earlier = { [] (a: borrowing ClaimedSymbol, b: borrowing ClaimedSymbol) -> Bool in return a.position < b.position }
+        core.sort(got_claims.mutable_span(), &earlier)
+        core.sort(plt_claims.mutable_span(), &earlier)
+        core.sort(tls_claims.mutable_span(), &earlier)
+        for i in 0..<got_claims.count() {
+            self.got.append(got_claims[i].id)
+            self.got_entry[Int(got_claims[i].id.index) - 1] = u32(self.got.count())
+        }
+        for i in 0..<plt_claims.count() {
+            self.dyn.plt.append(plt_claims[i].id)
+            self.dyn.plt_entry[Int(plt_claims[i].id.index)] = u32(self.dyn.plt.count())
+        }
+        for i in 0..<tls_claims.count() {
+            self.tls_got.append(tls_claims[i].id)
+            self.tls_got_entry[Int(tls_claims[i].id.index)] = u32(self.tls_got.count())
+        }
+        if self.got.count() + self.tls_got.count() + self.dyn.descriptors.count() != 0 {
+            self.got_section = self.output_for(core.string_bytes(".got"), kind: section_progbits, flags: flag_alloc | flag_write)
+            let out = Int(self.got_section) - 1
+            self.got_start = align_up(self.outputs[out].size, 8)
+            self.outputs[out].size = self.got_start + u64((self.got.count() + self.tls_got.count()) * 8 + self.dyn.descriptors.count() * 16)
+            if self.outputs[out].alignment < 8 { self.outputs[out].alignment = 8 }
+        }
+    }
+}

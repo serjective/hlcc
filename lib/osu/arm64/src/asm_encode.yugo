@@ -1,0 +1,785 @@
+import core
+
+const patch_none: u8 = 0
+const patch_jump26: u8 = 1
+const patch_call26: u8 = 2
+const patch_branch19: u8 = 3
+const patch_branch14: u8 = 4
+const patch_address21: u8 = 5
+const patch_page21: u8 = 6
+const patch_low12: u8 = 7
+const patch_got_page21: u8 = 8
+const patch_got_low12: u8 = 9
+const patch_distance32: u8 = 10
+const patch_absolute32: u8 = 11
+const patch_absolute64: u8 = 12
+const patch_low12_access: u8 = 13
+const patch_condition: u8 = 0xfe
+const patch_condition_opposite: u8 = 0xff
+struct AsmEncoded {
+    var ok: Bool = false
+    var word: u32 = 0
+    var patch: u8 = patch_none
+    var operand: u8 = 0
+    var scale: u8 = 0
+}
+const patch_thread_page21: u8 = 14
+const patch_thread_low12: u8 = 15
+const patch_distance64: u8 = 16
+const patch_number: u8 = 17
+const patch_piece: u8 = 18
+const patch_load19: u8 = 19
+func encoded(_ word: u32) -> AsmEncoded { return AsmEncoded(ok: true, word: word) }
+func patched(_ word: u32, _ patch: u8, _ operand: u8) -> AsmEncoded { return AsmEncoded(ok: true, word: word, patch: patch, operand: operand) }
+func is_word(_ mnemonic: ReadSpan<u8>, _ name: StaticString) -> Bool { return core.bytes_equal(mnemonic, core.string_bytes(name)) }
+func general(_ operand: AsmOperand) -> Bool { return operand.kind == operand_register }
+func plain(_ operand: AsmOperand) -> Bool { return operand.kind == operand_register && operand.shift == shift_none }
+func immediate(_ operand: AsmOperand) -> Bool { return operand.kind == operand_immediate }
+func wide_bit(_ operand: AsmOperand) -> u32 {
+    if operand.wide { return 0x8000_0000 }
+    return 0
+}
+
+func logical_immediate(_ given: u64, _ wide: Bool) -> Optional<u32> {
+    var value = given
+    if !wide {
+        value = value & 0xffff_ffff
+        value = value | (value << 32)
+    }
+    if value == 0 || value == 0xffff_ffff_ffff_ffff { return .none }
+    var size: u64 = 64
+    while size > 2 {
+        let half = size / 2
+        let mask = (u64(1) << half) - 1
+        if (value & mask) != ((value >> half) & mask) { break }
+        size = half
+    }
+    var mask: u64 = 0xffff_ffff_ffff_ffff
+    if size < 64 { mask = (u64(1) << size) - 1 }
+    let element = value & mask
+    let ones = u64(core.count_ones(element))
+    var run: u64 = 0xffff_ffff_ffff_ffff
+    if ones < 64 { run = (u64(1) << ones) - 1 }
+    var turn: u64 = 0
+    while turn < size {
+        var turned = element
+        if turn != 0 { turned = ((element >> turn) | (element << (size - turn))) & mask }
+        if turned == run {
+            let rotate = (size - turn) % size
+            let length = ((~(size - 1) << 1) | (ones - 1)) & 0x3f
+            var whole: u32 = 0
+            if size == 64 { whole = 0x1000 }
+            return .some(whole | (u32(rotate) << 6) | u32(length))
+        }
+        turn += 1
+    }
+    return .none
+}
+func condition_named(_ name: ReadSpan<u8>) -> Optional<u32> {
+    let names: [StaticString; 18] = ["eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv", "hs", "lo"]
+    for index in 0..<18 {
+        if core.bytes_equal(name, core.string_bytes(names[index])) {
+            if index == 16 { return .some(2) }
+            if index == 17 { return .some(3) }
+            return .some(u32(index))
+        }
+    }
+    return .none
+}
+
+func asm_arithmetic(_ m: ReadSpan<u8>, _ o: [AsmOperand; 5], _ count: Int) -> AsmEncoded {
+    var subtract = false
+    var flags = false
+    var ops = o
+    var n = count
+    if is_word(m, "add") { subtract = false } else if is_word(m, "adds") { flags = true }
+    else if is_word(m, "sub") { subtract = true } else if is_word(m, "subs") { subtract = true; flags = true }
+    else if is_word(m, "cmp") || is_word(m, "cmn") {
+        subtract = is_word(m, "cmp")
+        flags = true
+        if count != 2 || !general(o[0]) { return AsmEncoded() }
+        ops[2] = o[1]
+        ops[1] = o[0]
+        ops[0] = AsmOperand(kind: operand_register, register: 31, wide: o[0].wide)
+        n = 3
+    } else if is_word(m, "neg") || is_word(m, "negs") {
+        subtract = true
+        flags = is_word(m, "negs")
+        if count != 2 || !general(o[0]) { return AsmEncoded() }
+        ops[2] = o[1]
+        ops[1] = AsmOperand(kind: operand_register, register: 31, wide: o[0].wide)
+        n = 3
+    } else { return AsmEncoded() }
+    if n != 3 || !general(ops[0]) || !general(ops[1]) || ops[1].shift != shift_none { return AsmEncoded() }
+    var word = wide_bit(ops[0])
+    if flags { word = word | 0x2000_0000 }
+    let rd = ops[0].register
+    let rn = ops[1].register
+    if ops[2].kind == operand_name && ops[2].ask == ask_low12 {
+        if subtract { return AsmEncoded() }
+        return patched(word | 0x1100_0000 | (rn << 5) | rd, patch_low12, 2)
+    }
+    if immediate(ops[2]) {
+        var value = ops[2].value
+        if value < 0 { value = 0 - value; subtract = !subtract }
+        if subtract { word = word | 0x4000_0000 }
+        var shifted: u32 = 0
+        if ops[2].shift == shift_lsl && ops[2].amount == 12 { shifted = 0x0040_0000 }
+        else if ops[2].shift != shift_none && !(ops[2].shift == shift_lsl && ops[2].amount == 0) { return AsmEncoded() }
+        else if value > 0xfff && (value & 0xfff) == 0 { value = value >> 12; shifted = 0x0040_0000 }
+        if value < 0 || value > 0xfff { return AsmEncoded() }
+        return encoded(word | 0x1100_0000 | shifted | (u32(value) << 10) | (rn << 5) | rd)
+    }
+    if !general(ops[2]) { return AsmEncoded() }
+    if subtract { word = word | 0x4000_0000 }
+    let rm = ops[2].register
+    let stack = ops[0].stack || ops[1].stack
+    if ops[2].shift >= shift_uxtb || (stack && (ops[2].shift == shift_none || ops[2].shift == shift_lsl)) {
+        var option = u32(ops[2].shift) &- u32(shift_uxtb)
+        if ops[2].shift < shift_uxtb { if ops[0].wide { option = 3 } else { option = 2 } }
+        if ops[2].amount > 4 { return AsmEncoded() }
+        return encoded(word | 0x0b20_0000 | (rm << 16) | (option << 13) | (ops[2].amount << 10) | (rn << 5) | rd)
+    }
+    var kind: u32 = 0
+    if ops[2].shift != shift_none { kind = u32(ops[2].shift) - 1 }
+    if ops[2].amount > 63 { return AsmEncoded() }
+    return encoded(word | 0x0b00_0000 | (kind << 22) | (rm << 16) | (ops[2].amount << 10) | (rn << 5) | rd)
+}
+
+func asm_logical(_ m: ReadSpan<u8>, _ o: [AsmOperand; 5], _ count: Int) -> AsmEncoded {
+    if is_word(m, "movz") || is_word(m, "movn") || is_word(m, "movk") {
+        if count != 2 || !plain(o[0]) || !immediate(o[1]) || o[1].value < 0 || o[1].value > 0xffff { return AsmEncoded() }
+        var piece: u32 = 0
+        if o[1].shift == shift_lsl { piece = o[1].amount / 16 } else if o[1].shift != shift_none { return AsmEncoded() }
+        if piece > 3 || (o[1].amount & 0x0f) != 0 { return AsmEncoded() }
+        var form: u32 = 0x5280_0000
+        if is_word(m, "movn") { form = 0x1280_0000 } else if is_word(m, "movk") { form = 0x7280_0000 }
+        if o[1].complement { if !is_word(m, "movz") { return AsmEncoded() }; form = 0x1280_0000 }
+        return encoded(wide_bit(o[0]) | form | (piece << 21) | (u32(o[1].value) << 5) | o[0].register)
+    }
+    if is_word(m, "mov") {
+        if count != 2 || !plain(o[0]) { return AsmEncoded() }
+        let rd = o[0].register
+        if general(o[1]) {
+            if o[1].shift != shift_none { return AsmEncoded() }
+            if o[0].stack || o[1].stack { return encoded(wide_bit(o[0]) | 0x1100_0000 | (o[1].register << 5) | rd) }
+            return encoded(wide_bit(o[0]) | 0x2a00_03e0 | (o[1].register << 16) | rd)
+        }
+        if !immediate(o[1]) { return AsmEncoded() }
+        var value = u64(truncating: o[1].value)
+        if !o[0].wide { value = value & 0xffff_ffff }
+        var pieces: u64 = 4
+        if !o[0].wide { pieces = 2 }
+        for piece in 0..<Int(pieces) {
+            if (value & ~(u64(0xffff) << u64(piece * 16))) == 0 {
+                return encoded(wide_bit(o[0]) | 0x5280_0000 | (u32(piece) << 21) | (u32(truncating: value >> u64(piece * 16)) << 5) | rd)
+            }
+        }
+        var inverted = ~value
+        if !o[0].wide { inverted = inverted & 0xffff_ffff }
+        for piece in 0..<Int(pieces) {
+            if (inverted & ~(u64(0xffff) << u64(piece * 16))) == 0 {
+                return encoded(wide_bit(o[0]) | 0x1280_0000 | (u32(piece) << 21) | (u32(truncating: inverted >> u64(piece * 16)) << 5) | rd)
+            }
+        }
+        if case .some(let fields) = logical_immediate(value, o[0].wide) { return encoded(wide_bit(o[0]) | 0x3200_03e0 | (fields << 10) | rd) }
+        return AsmEncoded()
+    }
+    var operation: u32 = 4
+    var inverted = false
+    var ops = o
+    var n = count
+    if is_word(m, "and") { operation = 0 } else if is_word(m, "orr") { operation = 1 } else if is_word(m, "eor") { operation = 2 }
+    else if is_word(m, "ands") { operation = 3 } else if is_word(m, "bic") { operation = 0; inverted = true }
+    else if is_word(m, "orn") { operation = 1; inverted = true } else if is_word(m, "eon") { operation = 2; inverted = true }
+    else if is_word(m, "bics") { operation = 3; inverted = true }
+    else if is_word(m, "tst") {
+        operation = 3
+        if count != 2 || !general(o[0]) { return AsmEncoded() }
+        ops[2] = o[1]
+        ops[1] = o[0]
+        ops[0] = AsmOperand(kind: operand_register, register: 31, wide: o[0].wide)
+        n = 3
+    } else if is_word(m, "mvn") {
+        operation = 1
+        inverted = true
+        if count != 2 || !general(o[0]) { return AsmEncoded() }
+        ops[2] = o[1]
+        ops[1] = AsmOperand(kind: operand_register, register: 31, wide: o[0].wide)
+        n = 3
+    } else { return AsmEncoded() }
+    if n != 3 || !general(ops[0]) || !general(ops[1]) { return AsmEncoded() }
+    let word = wide_bit(ops[0]) | (operation << 29) | (ops[1].register << 5) | ops[0].register
+    if immediate(ops[2]) {
+        var number = u64(truncating: ops[2].value)
+        if inverted { number = ~number }
+        if !ops[0].wide { number = number & 0xffff_ffff }
+        guard case .some(let fields) = logical_immediate(number, ops[0].wide) else { return AsmEncoded() }
+        return encoded(word | 0x1200_0000 | (fields << 10))
+    }
+    if !general(ops[2]) || ops[2].shift >= shift_uxtb || ops[2].amount > 63 { return AsmEncoded() }
+    var kind: u32 = 0
+    if ops[2].shift != shift_none { kind = u32(ops[2].shift) - 1 }
+    var negated: u32 = 0
+    if inverted { negated = 0x0020_0000 }
+    return encoded(word | 0x0a00_0000 | negated | (kind << 22) | (ops[2].register << 16) | (ops[2].amount << 10))
+}
+
+func asm_fields(_ m: ReadSpan<u8>, _ o: [AsmOperand; 5], _ count: Int) -> AsmEncoded {
+    if count < 2 || !plain(o[0]) || !plain(o[1]) { return AsmEncoded() }
+    let wide = o[0].wide
+    var bits: u32 = 32
+    if wide { bits = 64 }
+    var form: u32 = 0x1300_0000
+    if wide { form = 0x9340_0000 }
+    let registers = (o[1].register << 5) | o[0].register
+    let names: [StaticString; 4] = ["lsl", "lsr", "asr", "ror"]
+    for index in 0..<4 {
+        if !is_word(m, names[index]) { continue }
+        if count != 3 { return AsmEncoded() }
+        if plain(o[2]) { return encoded(wide_bit(o[0]) | 0x1ac0_2000 | (u32(index) << 10) | (o[2].register << 16) | registers) }
+        if !immediate(o[2]) || o[2].value < 0 || u32(o[2].value) >= bits { return AsmEncoded() }
+        let by = u32(o[2].value)
+        if index == 0 { return encoded(form | 0x4000_0000 | (((bits - by) % bits) << 16) | ((bits - 1 - by) << 10) | registers) }
+        if index == 1 { return encoded(form | 0x4000_0000 | (by << 16) | ((bits - 1) << 10) | registers) }
+        if index == 2 { return encoded(form | (by << 16) | ((bits - 1) << 10) | registers) }
+        var extract: u32 = 0x1380_0000
+        if wide { extract = 0x93c0_0000 }
+        return encoded(extract | (o[1].register << 16) | (by << 10) | registers)
+    }
+    let by_register: [StaticString; 4] = ["lslv", "lsrv", "asrv", "rorv"]
+    for index in 0..<4 {
+        if !is_word(m, by_register[index]) { continue }
+        if count != 3 || !plain(o[2]) { return AsmEncoded() }
+        return encoded(wide_bit(o[0]) | 0x1ac0_2000 | (u32(index) << 10) | (o[2].register << 16) | registers)
+    }
+    if is_word(m, "uxtw") {
+        if count != 2 { return AsmEncoded() }
+        return encoded(0xd340_7c00 | registers)
+    }
+    let extensions: [StaticString; 5] = ["sxtb", "sxth", "sxtw", "uxtb", "uxth"]
+    let lengths: [u32; 5] = [7, 15, 31, 7, 15]
+    for index in 0..<5 {
+        if !is_word(m, extensions[index]) { continue }
+        if count != 2 { return AsmEncoded() }
+        if index >= 3 { return encoded(0x5300_0000 | (lengths[index] << 10) | registers) }
+        return encoded(form | (lengths[index] << 10) | registers)
+    }
+    if count != 4 || !immediate(o[2]) || !immediate(o[3]) || o[2].value < 0 || o[3].value < 0 { return AsmEncoded() }
+    let first = u32(truncating: u64(truncating: o[2].value))
+    let second = u32(truncating: u64(truncating: o[3].value))
+    if first >= bits || second > bits { return AsmEncoded() }
+    var kind: u32 = 3
+    var rotate = first
+    var last = second
+    let raw: [StaticString; 3] = ["sbfm", "bfm", "ubfm"]
+    let extract: [StaticString; 3] = ["sbfx", "bfxil", "ubfx"]
+    let insert: [StaticString; 3] = ["sbfiz", "bfi", "ubfiz"]
+    for index in 0..<3 {
+        if is_word(m, raw[index]) { kind = u32(index) }
+        if is_word(m, extract[index]) {
+            if second == 0 || first + second > bits { return AsmEncoded() }
+            kind = u32(index)
+            last = first + second - 1
+        }
+        if is_word(m, insert[index]) {
+            if second == 0 || first + second > bits { return AsmEncoded() }
+            kind = u32(index)
+            rotate = (bits - first) % bits
+            last = second - 1
+        }
+    }
+    if kind == 3 || last >= bits { return AsmEncoded() }
+    return encoded(form | (kind << 29) | (rotate << 16) | (last << 10) | registers)
+}
+
+func asm_compute(_ m: ReadSpan<u8>, _ o: [AsmOperand; 5], _ count: Int) -> AsmEncoded {
+    if count < 2 || !plain(o[0]) { return AsmEncoded() }
+    let sf = wide_bit(o[0])
+    let rd = o[0].register
+    let single: [StaticString; 6] = ["rbit", "rev16", "rev32", "rev", "clz", "cls"]
+    for index in 0..<6 {
+        if !is_word(m, single[index]) { continue }
+        if count != 2 || !plain(o[1]) { return AsmEncoded() }
+        var operation = u32(index)
+        if index == 3 { if o[0].wide { operation = 3 } else { operation = 2 } }
+        if index >= 4 { operation = u32(index) }
+        if index == 2 && !o[0].wide { return AsmEncoded() }
+        return encoded(sf | 0x5ac0_0000 | (operation << 10) | (o[1].register << 5) | rd)
+    }
+    if is_word(m, "cset") || is_word(m, "csetm") {
+        if count != 2 || o[1].kind != operand_name { return AsmEncoded() }
+        var word: u32 = 0x1a9f_07e0
+        if is_word(m, "csetm") { word = 0x5a9f_03e0 }
+        return AsmEncoded(ok: true, word: sf | word | rd, patch: patch_condition_opposite, operand: 1)
+    }
+    if is_word(m, "ccmp") || is_word(m, "ccmn") {
+        if count != 4 || !immediate(o[2]) || o[3].kind != operand_name || o[2].value < 0 || o[2].value > 15 { return AsmEncoded() }
+        var word = sf | 0x3a40_0000 | (rd << 5) | u32(o[2].value)
+        if is_word(m, "ccmp") { word = word | 0x4000_0000 }
+        if plain(o[1]) { word = word | (o[1].register << 16) }
+        else if immediate(o[1]) && o[1].value >= 0 && o[1].value < 32 { word = word | 0x0800 | (u32(o[1].value) << 16) }
+        else { return AsmEncoded() }
+        return AsmEncoded(ok: true, word: word, patch: patch_condition, operand: 3)
+    }
+    if !plain(o[1]) { return AsmEncoded() }
+    let rn = o[1].register
+    if is_word(m, "cinc") || is_word(m, "cinv") || is_word(m, "cneg") {
+        if count != 3 || o[2].kind != operand_name { return AsmEncoded() }
+        var word: u32 = 0x1a80_0400
+        if is_word(m, "cinv") { word = 0x5a80_0000 } else if is_word(m, "cneg") { word = 0x5a80_0400 }
+        return AsmEncoded(ok: true, word: sf | word | (rn << 16) | (rn << 5) | rd, patch: patch_condition_opposite, operand: 2)
+    }
+    if count < 3 || !plain(o[2]) { return AsmEncoded() }
+    let rm = o[2].register
+    let three = (rm << 16) | (rn << 5) | rd
+    if is_word(m, "mul") { return encoded(sf | 0x1b00_7c00 | three) }
+    if is_word(m, "mneg") { return encoded(sf | 0x1b00_fc00 | three) }
+    if is_word(m, "udiv") { return encoded(sf | 0x1ac0_0800 | three) }
+    if is_word(m, "sdiv") { return encoded(sf | 0x1ac0_0c00 | three) }
+    if is_word(m, "smulh") { return encoded(0x9b40_7c00 | three) }
+    if is_word(m, "umulh") { return encoded(0x9bc0_7c00 | three) }
+    if is_word(m, "smull") { return encoded(0x9b20_7c00 | three) }
+    if is_word(m, "umull") { return encoded(0x9ba0_7c00 | three) }
+    let selecting: [StaticString; 4] = ["csel", "csinc", "csinv", "csneg"]
+    let selected: [u32; 4] = [0x1a80_0000, 0x1a80_0400, 0x5a80_0000, 0x5a80_0400]
+    for index in 0..<4 {
+        if !is_word(m, selecting[index]) { continue }
+        if count != 4 || o[3].kind != operand_name { return AsmEncoded() }
+        return AsmEncoded(ok: true, word: sf | selected[index] | three, patch: patch_condition, operand: 3)
+    }
+    if count != 4 || !plain(o[3]) { return AsmEncoded() }
+    let four = three | (o[3].register << 10)
+    if is_word(m, "madd") { return encoded(sf | 0x1b00_0000 | four) }
+    if is_word(m, "msub") { return encoded(sf | 0x1b00_8000 | four) }
+    if is_word(m, "smaddl") { return encoded(0x9b20_0000 | four) }
+    if is_word(m, "umaddl") { return encoded(0x9ba0_0000 | four) }
+    return AsmEncoded()
+}
+
+func asm_memory(_ m: ReadSpan<u8>, _ o: [AsmOperand; 5], _ count: Int) -> AsmEncoded {
+    if count != 2 || o[1].kind != operand_memory { return AsmEncoded() }
+    var size: u32 = 4
+    var store = false
+    var signed = false
+    var unscaled = false
+    var unprivileged = false
+    let float = o[0].kind == operand_float
+    if !float && !plain(o[0]) { return AsmEncoded() }
+    if is_word(m, "ldr") || is_word(m, "str") || is_word(m, "ldur") || is_word(m, "stur") {
+        store = m[0] == b's'
+        unscaled = m[2] == b'u'
+        if float { size = u32(o[0].size) } else if o[0].wide { size = 3 } else { size = 2 }
+    } else if is_word(m, "ldrb") || is_word(m, "strb") { store = m[0] == b's'; size = 0 }
+    else if is_word(m, "ldrh") || is_word(m, "strh") { store = m[0] == b's'; size = 1 }
+    else if is_word(m, "ldrsb") { size = 0; signed = true } else if is_word(m, "ldrsh") { size = 1; signed = true }
+    else if is_word(m, "ldrsw") { size = 2; signed = true }
+    else if is_word(m, "ldurb") || is_word(m, "sturb") { store = m[0] == b's'; size = 0; unscaled = true }
+    else if is_word(m, "ldurh") || is_word(m, "sturh") { store = m[0] == b's'; size = 1; unscaled = true }
+    else if is_word(m, "ldursb") { size = 0; signed = true; unscaled = true } else if is_word(m, "ldursh") { size = 1; signed = true; unscaled = true }
+    else if is_word(m, "ldursw") { size = 2; signed = true; unscaled = true }
+    else if is_word(m, "ldtr") || is_word(m, "sttr") { store = m[0] == b's'; unscaled = true; unprivileged = true; if o[0].wide { size = 3 } else { size = 2 } }
+    else if is_word(m, "ldtrb") || is_word(m, "sttrb") { store = m[0] == b's'; size = 0; unscaled = true; unprivileged = true }
+    else if is_word(m, "ldtrh") || is_word(m, "sttrh") { store = m[0] == b's'; size = 1; unscaled = true; unprivileged = true }
+    else if is_word(m, "ldtrsb") { size = 0; signed = true; unscaled = true; unprivileged = true }
+    else if is_word(m, "ldtrsh") { size = 1; signed = true; unscaled = true; unprivileged = true }
+    else if is_word(m, "ldtrsw") { size = 2; signed = true; unscaled = true; unprivileged = true }
+    else { return AsmEncoded() }
+    if float && (signed || unprivileged || m.count > 4 || (m.count == 4 && m[2] != b'u')) { return AsmEncoded() }
+    if !float && (signed || size < 2) && !(is_word(m, "ldr") || is_word(m, "str") || is_word(m, "ldur") || is_word(m, "stur")) {
+        if (!signed && o[0].wide) || (signed && size == 2 && !o[0].wide) { return AsmEncoded() }
+    }
+    var form = memory_form(size, store, float, signed && o[0].wide)
+    if signed && !o[0].wide && size < 2 { form = ((size & 0x3) << 30) | 0x00c0_0000 }
+    let registers = (o[1].register << 5) | o[0].register
+    var scale = size
+    if size == 4 { scale = 4 }
+    if o[1].mode == memory_after_register { return AsmEncoded() }
+    if o[1].index != 32 {
+        var option: u32 = 3
+        if o[1].shift >= shift_uxtb { option = u32(o[1].shift) - u32(shift_uxtb) } else if !o[1].index_wide { option = 2 }
+        var scaled: u32 = 0
+        if o[1].has_amount && o[1].amount != 0 { if o[1].amount != scale { return AsmEncoded() }; scaled = 0x1000 }
+        return encoded(0x3820_0800 | form | (o[1].index << 16) | (option << 13) | scaled | registers)
+    }
+    if o[1].name_count != 0 {
+        if o[1].ask == ask_got_low12 { return patched(0x3900_0000 | form | registers, patch_got_low12, 1) }
+        if o[1].ask == ask_thread_low12 { return patched(0x3900_0000 | form | registers, patch_thread_low12, 1) }
+        if o[1].ask != ask_low12 { return AsmEncoded() }
+        return AsmEncoded(ok: true, word: 0x3900_0000 | form | registers, patch: patch_low12_access, operand: 1, scale: u8(scale))
+    }
+    let offset = o[1].value
+    if o[1].mode != memory_offset {
+        if offset < -256 || offset > 255 { return AsmEncoded() }
+        var moving: u32 = 0x0c00
+        if o[1].mode == memory_after { moving = 0x0400 }
+        return encoded(0x3800_0000 | form | ((u32(truncating: u64(truncating: offset)) & 0x1ff) << 12) | moving | registers)
+    }
+    if unprivileged {
+        if offset < -256 || offset > 255 || o[1].mode != memory_offset { return AsmEncoded() }
+        return encoded(0x3800_0800 | form | ((u32(truncating: u64(truncating: offset)) & 0x1ff) << 12) | registers)
+    }
+    if !unscaled && offset >= 0 && fits_scaled(u64(offset), scale) { return encoded(0x3900_0000 | form | ((u32(offset) >> scale) << 10) | registers) }
+    if offset < -256 || offset > 255 { return AsmEncoded() }
+    return encoded(0x3800_0000 | form | ((u32(truncating: u64(truncating: offset)) & 0x1ff) << 12) | registers)
+}
+
+func asm_memory_other(_ m: ReadSpan<u8>, _ o: [AsmOperand; 5], _ count: Int) -> AsmEncoded {
+    if is_word(m, "ldp") || is_word(m, "stp") || is_word(m, "ldpsw") {
+        if count != 3 || o[2].kind != operand_memory || o[2].index != 32 || o[2].name_count != 0 { return AsmEncoded() }
+        var unit: i64 = 4
+        var word: u32 = 0x2900_0000
+        if o[0].kind == operand_float && o[1].kind == operand_float {
+            if o[0].size != o[1].size || o[0].size < 2 || is_word(m, "ldpsw") { return AsmEncoded() }
+            unit = i64(1) << i64(o[0].size)
+            word = 0x2d00_0000 | (u32(o[0].size - 2) << 30)
+        } else {
+            if !plain(o[0]) || !plain(o[1]) || o[0].wide != o[1].wide { return AsmEncoded() }
+            if o[0].wide { unit = 8; word = 0xa900_0000 }
+            if is_word(m, "ldpsw") { if !o[0].wide { return AsmEncoded() }; unit = 4; word = 0x6900_0000 }
+        }
+        if m[0] == b'l' { word = word | 0x0040_0000 }
+        if o[2].mode == memory_before { word = word | 0x0080_0000 }
+        if o[2].mode == memory_after { word = (word & ~u32(0x0100_0000)) | 0x0080_0000 }
+        let units = o[2].value / unit
+        if o[2].value % unit != 0 || units < -64 || units > 63 { return AsmEncoded() }
+        return encoded(word | ((u32(truncating: u64(truncating: units)) & 0x7f) << 15) | (o[1].register << 10) | (o[2].register << 5) | o[0].register)
+    }
+    if is_word(m, "ldnp") || is_word(m, "stnp") {
+        if count != 3 || !plain(o[0]) || !plain(o[1]) || o[0].wide != o[1].wide || o[2].kind != operand_memory || o[2].index != 32 || o[2].mode != memory_offset || o[2].name_count != 0 { return AsmEncoded() }
+        var unit: i64 = 4
+        var word: u32 = 0x2800_0000
+        if o[0].wide { unit = 8; word = 0xa800_0000 }
+        if m[0] == b'l' { word = word | 0x0040_0000 }
+        let units = o[2].value / unit
+        if o[2].value % unit != 0 || units < -64 || units > 63 { return AsmEncoded() }
+        return encoded(word | ((u32(truncating: u64(truncating: units)) & 0x7f) << 15) | (o[1].register << 10) | (o[2].register << 5) | o[0].register)
+    }
+    if is_word(m, "prfm") || is_word(m, "prfum") {
+        if count != 2 || o[1].kind != operand_memory || o[1].mode != memory_offset || o[1].name_count != 0 || o[1].index != 32 { return AsmEncoded() }
+        if !immediate(o[0]) || o[0].value < 0 || o[0].value > 31 { return AsmEncoded() }
+        let registers = (o[1].register << 5) | u32(o[0].value)
+        if m.count == 4 && o[1].value >= 0 && fits_scaled(u64(o[1].value), 3) { return encoded(0xf980_0000 | ((u32(o[1].value) >> 3) << 10) | registers) }
+        if o[1].value < -256 || o[1].value > 255 { return AsmEncoded() }
+        return encoded(0xf880_0000 | ((u32(truncating: u64(truncating: o[1].value)) & 0x1ff) << 12) | registers)
+    }
+    if let atomic = asm_atomic(m, o, count) { return atomic }
+    var name = m
+    var size: u32 = 4
+    if m.count > 0 && (m[m.count - 1] == b'b' || m[m.count - 1] == b'h') {
+        if m[m.count - 1] == b'b' { size = 0 } else { size = 1 }
+        name = m[0..<m.count - 1]
+    }
+    let loads: [StaticString; 3] = ["ldxr", "ldaxr", "ldar"]
+    let load_words: [u32; 3] = [0x085f_7c00, 0x085f_fc00, 0x08df_fc00]
+    for index in 0..<3 {
+        if !is_word(name, loads[index]) { continue }
+        if count != 2 || !plain(o[0]) || o[1].kind != operand_memory || o[1].index != 32 || o[1].value != 0 { return AsmEncoded() }
+        if size == 4 { if o[0].wide { size = 3 } else { size = 2 } }
+        return encoded(load_words[index] | (size << 30) | (o[1].register << 5) | o[0].register)
+    }
+    if is_word(name, "stlr") {
+        if count != 2 || !plain(o[0]) || o[1].kind != operand_memory || o[1].value != 0 { return AsmEncoded() }
+        if size == 4 { if o[0].wide { size = 3 } else { size = 2 } }
+        return encoded(0x089f_fc00 | (size << 30) | (o[1].register << 5) | o[0].register)
+    }
+    if is_word(m, "ldxp") || is_word(m, "ldaxp") {
+        if count != 3 || !plain(o[0]) || !plain(o[1]) || o[0].wide != o[1].wide || o[2].kind != operand_memory || o[2].index != 32 || o[2].value != 0 { return AsmEncoded() }
+        var word: u32 = 0x887f_0000
+        if is_word(m, "ldaxp") { word = 0x887f_8000 }
+        if o[0].wide { word = word | 0x4000_0000 }
+        return encoded(word | (o[1].register << 10) | (o[2].register << 5) | o[0].register)
+    }
+    if is_word(m, "stxp") || is_word(m, "stlxp") {
+        if count != 4 || !plain(o[0]) || !plain(o[1]) || !plain(o[2]) || o[1].wide != o[2].wide || o[3].kind != operand_memory || o[3].index != 32 || o[3].value != 0 { return AsmEncoded() }
+        var word: u32 = 0x8820_0000
+        if is_word(m, "stlxp") { word = 0x8820_8000 }
+        if o[1].wide { word = word | 0x4000_0000 }
+        return encoded(word | (o[0].register << 16) | (o[2].register << 10) | (o[3].register << 5) | o[1].register)
+    }
+    if is_word(name, "stxr") || is_word(name, "stlxr") {
+        if count != 3 || !plain(o[0]) || !plain(o[1]) || o[2].kind != operand_memory || o[2].value != 0 { return AsmEncoded() }
+        if size == 4 { if o[1].wide { size = 3 } else { size = 2 } }
+        var word: u32 = 0x0800_7c00
+        if is_word(name, "stlxr") { word = 0x0800_fc00 }
+        return encoded(word | (size << 30) | (o[0].register << 16) | (o[2].register << 5) | o[1].register)
+    }
+    return AsmEncoded()
+}
+
+func asm_atomic(_ m: ReadSpan<u8>, _ o: [AsmOperand; 5], _ count: Int) -> Optional<AsmEncoded> {
+    let stores: [StaticString; 8] = ["stadd", "stclr", "steor", "stset", "stsmax", "stsmin", "stumax", "stumin"]
+    for index in 0..<8 {
+        let name = core.string_bytes(stores[index])
+        if m.count < name.count || !core.bytes_equal(m[0..<name.count], name) { continue }
+        var rest = m[name.count..<m.count]
+        var release: u32 = 0
+        if rest.count > 0 && rest[0] == b'l' { release = 1; rest = rest[1..<rest.count] }
+        var size: u32 = 4
+        if rest.count == 1 && rest[0] == b'b' { size = 0 } else if rest.count == 1 && rest[0] == b'h' { size = 1 } else if rest.count != 0 { continue }
+        if count != 2 || !plain(o[0]) || o[1].kind != operand_memory || o[1].index != 32 || o[1].value != 0 || o[1].mode != memory_offset { return .some(AsmEncoded()) }
+        if size == 4 { if o[0].wide { size = 3 } else { size = 2 } } else if o[0].wide { return .some(AsmEncoded()) }
+        return .some(encoded(0x3820_0000 | (size << 30) | (release << 22) | (u32(index) << 12) | (o[0].register << 16) | (o[1].register << 5) | 0x1f))
+    }
+    let names: [StaticString; 10] = ["ldadd", "ldclr", "ldeor", "ldset", "ldsmax", "ldsmin", "ldumax", "ldumin", "swp", "cas"]
+    for index in 0..<10 {
+        let name = core.string_bytes(names[index])
+        if m.count < name.count || !core.bytes_equal(m[0..<name.count], name) { continue }
+        var rest = m[name.count..<m.count]
+        var acquire: u32 = 0
+        var release: u32 = 0
+        if rest.count > 0 && rest[0] == b'a' { acquire = 1; rest = rest[1..<rest.count] }
+        if rest.count > 0 && rest[0] == b'l' { release = 1; rest = rest[1..<rest.count] }
+        var size: u32 = 4
+        if rest.count == 1 && rest[0] == b'b' { size = 0 } else if rest.count == 1 && rest[0] == b'h' { size = 1 } else if rest.count != 0 { continue }
+        if count != 3 || !plain(o[0]) || !plain(o[1]) || o[2].kind != operand_memory || o[2].index != 32 || o[2].value != 0 || o[2].mode != memory_offset { return .some(AsmEncoded()) }
+        if size == 4 { if o[0].wide { size = 3 } else { size = 2 } } else if o[0].wide { return .some(AsmEncoded()) }
+        if o[0].wide != o[1].wide { return .some(AsmEncoded()) }
+        let registers = (o[0].register << 16) | (o[2].register << 5) | o[1].register
+        if index == 9 { return .some(encoded(0x08a0_7c00 | (size << 30) | (acquire << 22) | (release << 15) | registers)) }
+        var operation: u32 = u32(index) << 12
+        if index == 8 { operation = 0x8000 }
+        return .some(encoded(0x3820_0000 | (size << 30) | (acquire << 23) | (release << 22) | operation | registers))
+    }
+    return .none
+}
+
+func asm_branch(_ m: ReadSpan<u8>, _ o: [AsmOperand; 5], _ count: Int) -> AsmEncoded {
+    if is_word(m, "ret") {
+        if count == 0 { return encoded(0xd65f_03c0) }
+        if count == 1 && plain(o[0]) { return encoded(0xd65f_0000 | (o[0].register << 5)) }
+        return AsmEncoded()
+    }
+    if count == 1 && plain(o[0]) {
+        if is_word(m, "br") { return encoded(0xd61f_0000 | (o[0].register << 5)) }
+        if is_word(m, "blr") { return encoded(0xd63f_0000 | (o[0].register << 5)) }
+    }
+    if count == 1 && o[0].kind == operand_name {
+        if is_word(m, "b") { return patched(0x1400_0000, patch_jump26, 0) }
+        if is_word(m, "bl") { return patched(0x9400_0000, patch_call26, 0) }
+        if m.count >= 3 && m[0] == b'b' {
+            var from = 1
+            if m[1] == b'.' { from = 2 }
+            if case .some(let condition) = condition_named(m[from..<m.count]) { return patched(0x5400_0000 | condition, patch_branch19, 0) }
+        }
+    }
+    if count == 2 && plain(o[0]) && o[1].kind == operand_name {
+        if is_word(m, "cbz") { return patched(wide_bit(o[0]) | 0x3400_0000 | o[0].register, patch_branch19, 1) }
+        if is_word(m, "cbnz") { return patched(wide_bit(o[0]) | 0x3500_0000 | o[0].register, patch_branch19, 1) }
+        if is_word(m, "adr") { return patched(0x1000_0000 | o[0].register, patch_address21, 1) }
+        if is_word(m, "adrp") {
+            if o[1].ask == ask_got { return patched(0x9000_0000 | o[0].register, patch_got_page21, 1) }
+            if o[1].ask == ask_thread { return patched(0x9000_0000 | o[0].register, patch_thread_page21, 1) }
+            return patched(0x9000_0000 | o[0].register, patch_page21, 1)
+        }
+    }
+    if count == 3 && plain(o[0]) && immediate(o[1]) && o[2].kind == operand_name && (is_word(m, "tbz") || is_word(m, "tbnz")) {
+        if o[1].value < 0 || o[1].value > 63 { return AsmEncoded() }
+        let bit = u32(o[1].value)
+        var word: u32 = 0x3600_0000
+        if is_word(m, "tbnz") { word = 0x3700_0000 }
+        return patched(word | ((bit & 0x20) << 26) | ((bit & 0x1f) << 19) | o[0].register, patch_branch14, 2)
+    }
+    return AsmEncoded()
+}
+const system_low_space: u32 = 0x8000_0000
+func system_register(_ name: ReadSpan<u8>) -> Optional<u32> {
+    let names: [StaticString; 16] = ["nzcv", "fpcr", "fpsr", "tpidr_el0", "tpidrro_el0", "tpidr_el1", "cntfrq_el0", "cntpct_el0", "cntvct_el0",
+        "midr_el1", "currentel", "daif", "sp_el0", "ctr_el0", "dczid_el0", "tpidr_el2"]
+    let fields: [u32; 16] = [0x5a10, 0x5a20, 0x5a21, 0x5e82, 0x5e83, 0x4684, 0x5f00, 0x5f01, 0x5f02, 0x4000, 0x4212, 0x5a11, 0x4208, 0x5801, 0x5807,
+        0x6682]
+    for index in 0..<16 { if core.bytes_equal(name, core.string_bytes(names[index])) { return .some(fields[index]) } }
+    if name.count < 9 || name[0] != b's' { return .none }
+    var parts: [u32; 5] = [0; 5]
+    var part = 0
+    var digits = 0
+    for index in 1..<name.count {
+        let byte = name[index]
+        if byte == b'_' { if digits == 0 { return .none }; part += 1; digits = 0; if part > 4 { return .none }; continue }
+        if byte == b'c' && digits == 0 && (part == 2 || part == 3) { continue }
+        if byte < 48 || byte > 57 { return .none }
+        parts[part] = parts[part] * 10 + u32(byte - 48)
+        digits += 1
+    }
+    if part != 4 || digits == 0 || parts[0] > 3 || parts[1] > 7 || parts[2] > 15 || parts[3] > 15 || parts[4] > 7 { return .none }
+    var mark: u32 = 0
+    if parts[0] < 2 { mark = system_low_space }
+    return .some(mark | ((parts[0] & 1) << 14) | (parts[1] << 11) | (parts[2] << 7) | (parts[3] << 3) | parts[4])
+}
+
+func asm_system(_ m: ReadSpan<u8>, _ o: [AsmOperand; 5], _ count: Int, _ text: borrowing core.Buffer<u8>) -> AsmEncoded {
+    let alone: [StaticString; 12] = ["nop", "yield", "wfe", "wfi", "sev", "sevl", "isb", "clrex", "eret", "paciasp", "autiasp", "drps"]
+    let alone_words: [u32; 12] = [0xd503_201f, 0xd503_203f, 0xd503_205f, 0xd503_207f, 0xd503_209f, 0xd503_20bf, 0xd503_3fdf, 0xd503_3f5f, 0xd69f_03e0,
+        0xd503_233f, 0xd503_23bf, 0xd6bf_03e0]
+    for index in 0..<12 { if is_word(m, alone[index]) && count == 0 { return encoded(alone_words[index]) } }
+    if is_word(m, "bti") {
+        if count == 0 { return encoded(0xd503_241f) }
+        if count != 1 || o[0].kind != operand_name { return AsmEncoded() }
+        let all = text.span()
+        let kind = all[Int(o[0].name_first)..<Int(o[0].name_first) + Int(o[0].name_count)]
+        if is_word(kind, "c") { return encoded(0xd503_245f) }
+        if is_word(kind, "j") { return encoded(0xd503_249f) }
+        if is_word(kind, "jc") { return encoded(0xd503_24df) }
+        return AsmEncoded()
+    }
+    if is_word(m, "dsb") || is_word(m, "dmb") {
+        var option: u32 = 15
+        if count == 1 && o[0].kind == operand_name {
+            let all = text.span()
+            let kind = all[Int(o[0].name_first)..<Int(o[0].name_first) + Int(o[0].name_count)]
+            let options: [StaticString; 12] = ["oshld", "oshst", "osh", "nshld", "nshst", "nsh", "ishld", "ishst", "ish", "ld", "st", "sy"]
+            let codes: [u32; 12] = [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15]
+            option = 16
+            for index in 0..<12 { if is_word(kind, options[index]) { option = codes[index] } }
+            if option == 16 { return AsmEncoded() }
+        } else if count == 1 && immediate(o[0]) && o[0].value >= 0 && o[0].value < 16 { option = u32(o[0].value) }
+        else if count != 0 { return AsmEncoded() }
+        if is_word(m, "dsb") { return encoded(0xd503_309f | (option << 8)) }
+        return encoded(0xd503_30bf | (option << 8))
+    }
+    if count == 1 && immediate(o[0]) && o[0].value >= 0 && o[0].value <= 0xffff {
+        let number = u32(o[0].value) << 5
+        if is_word(m, "svc") { return encoded(0xd400_0001 | number) }
+        if is_word(m, "hvc") { return encoded(0xd400_0002 | number) }
+        if is_word(m, "smc") { return encoded(0xd400_0003 | number) }
+        if is_word(m, "brk") { return encoded(0xd420_0000 | number) }
+        if is_word(m, "udf") { return encoded(u32(o[0].value)) }
+        if is_word(m, "hint") && o[0].value < 128 { return encoded(0xd503_201f | number) }
+    }
+    if count == 2 && (is_word(m, "mrs") || is_word(m, "msr")) {
+        var register = o[0]
+        var named = o[1]
+        var word: u32 = 0xd530_0000
+        if is_word(m, "msr") { register = o[1]; named = o[0]; word = 0xd510_0000 }
+        if !plain(register) || !register.wide || named.kind != operand_name { return AsmEncoded() }
+        var lowered = core.buffer<u8>(capacity: Int(named.name_count))
+        for index in 0..<Int(named.name_count) { lowered.append(lower(text[Int(named.name_first) + index])) }
+        var known = system_register_named(lowered.span())
+        if case .none = known { known = system_register(lowered.span()) }
+        guard case .some(let fields) = known else { return AsmEncoded() }
+        if (fields & system_low_space) != 0 { word = word & ~u32(0x0010_0000) }
+        return encoded(word | ((fields & 0x7fff) << 5) | register.register)
+    }
+    return AsmEncoded()
+}
+
+func scalar_float_kind(_ size: u8) -> u32 {
+    if size == 1 { return 0x00c0_0000 }
+    return float_kind(size == 3)
+}
+
+func asm_float(_ m: ReadSpan<u8>, _ o: [AsmOperand; 5], _ count: Int) -> AsmEncoded {
+    if count < 2 { return AsmEncoded() }
+    let first_float = o[0].kind == operand_float
+    let second_float = o[1].kind == operand_float
+    if !first_float && !second_float { return AsmEncoded() }
+    if is_word(m, "fmov") {
+        if count != 2 { return AsmEncoded() }
+        if first_float && immediate(o[1]) && o[1].float_number && o[0].size >= 1 && o[0].size <= 3 {
+            return encoded(0x1e20_1000 | scalar_float_kind(o[0].size) | (u32(o[1].value) << 13) | o[0].register)
+        }
+        if first_float && o[0].size == 1 {
+            if second_float && o[1].size == 1 { return encoded(0x1ee0_4000 | (o[1].register << 5) | o[0].register) }
+            if plain(o[1]) && !o[1].wide { return encoded(0x1ee7_0000 | (o[1].register << 5) | o[0].register) }
+        }
+        if second_float && o[1].size == 1 && plain(o[0]) && !o[0].wide { return encoded(0x1ee6_0000 | (o[1].register << 5) | o[0].register) }
+        if first_float && second_float && o[0].size == o[1].size && o[0].size >= 2 && o[0].size <= 3 { return encoded(enc_fmov(o[0].size == 3, o[0].register, o[1].register)) }
+        if first_float && plain(o[1]) && o[1].wide == (o[0].size == 3) && o[0].size >= 2 && o[0].size <= 3 { return encoded(enc_fmov_from_general(o[0].size == 3, o[0].register, o[1].register)) }
+        if second_float && plain(o[0]) && o[0].wide == (o[1].size == 3) && o[1].size >= 2 && o[1].size <= 3 { return encoded(enc_fmov_to_general(o[1].size == 3, o[0].register, o[1].register)) }
+        return AsmEncoded()
+    }
+    if (is_word(m, "scvtf") || is_word(m, "ucvtf")) && count == 2 && first_float && second_float {
+        if o[0].size != o[1].size || o[0].size < 2 || o[0].size > 3 { return AsmEncoded() }
+        var word: u32 = 0x5e21_d800
+        if m[0] == b'u' { word = 0x7e21_d800 }
+        if o[0].size == 3 { word = word | 0x0040_0000 }
+        return encoded(word | (o[1].register << 5) | o[0].register)
+    }
+    if (is_word(m, "fcvtzs") || is_word(m, "fcvtzu")) && count == 2 && first_float && second_float {
+        if o[0].size != o[1].size || o[0].size < 2 || o[0].size > 3 { return AsmEncoded() }
+        var word: u32 = 0x5ea1_b800
+        if m[5] == b'u' { word = 0x7ea1_b800 }
+        if o[0].size == 3 { word = word | 0x0040_0000 }
+        return encoded(word | (o[1].register << 5) | o[0].register)
+    }
+    if is_word(m, "fcsel") {
+        if count != 4 || !first_float || !second_float || o[2].kind != operand_float || o[3].kind != operand_name { return AsmEncoded() }
+        if o[0].size != o[1].size || o[0].size != o[2].size || o[0].size < 1 || o[0].size > 3 { return AsmEncoded() }
+        let word = 0x1e20_0c00 | scalar_float_kind(o[0].size)
+        return patched(word | (o[2].register << 16) | (o[1].register << 5) | o[0].register, patch_condition, 3)
+    }
+    if is_word(m, "fccmp") || is_word(m, "fccmpe") {
+        if count != 4 || !first_float || !second_float || !immediate(o[2]) || o[3].kind != operand_name { return AsmEncoded() }
+        if o[0].size != o[1].size || o[0].size < 1 || o[0].size > 3 || o[2].value < 0 || o[2].value > 15 { return AsmEncoded() }
+        var word = 0x1e20_0400 | scalar_float_kind(o[0].size)
+        if m.count == 6 { word = word | 0x10 }
+        return patched(word | (o[1].register << 16) | (o[0].register << 5) | u32(o[2].value), patch_condition, 3)
+    }
+    if is_word(m, "scvtf") || is_word(m, "ucvtf") {
+        if count != 2 || !first_float || !plain(o[1]) || o[0].size < 1 || o[0].size > 3 { return AsmEncoded() }
+        return encoded(enc_integer_to_float(false, o[1].wide, is_word(m, "scvtf"), o[0].register, o[1].register) | scalar_float_kind(o[0].size))
+    }
+    if is_word(m, "fcvtzs") || is_word(m, "fcvtzu") {
+        if count != 2 || !second_float || !plain(o[0]) || o[1].size < 1 || o[1].size > 3 { return AsmEncoded() }
+        return encoded(enc_float_to_integer(false, o[0].wide, is_word(m, "fcvtzs"), o[0].register, o[1].register) | scalar_float_kind(o[1].size))
+    }
+    let roundings: [StaticString; 8] = ["fcvtns", "fcvtnu", "fcvtas", "fcvtau", "fcvtms", "fcvtmu", "fcvtps", "fcvtpu"]
+    let rounding_words: [u32; 8] = [0x1e20_0000, 0x1e21_0000, 0x1e24_0000, 0x1e25_0000, 0x1e30_0000, 0x1e31_0000, 0x1e28_0000, 0x1e29_0000]
+    for index in 0..<8 {
+        if !is_word(m, roundings[index]) { continue }
+        if count != 2 || !second_float || !plain(o[0]) || o[1].size < 2 || o[1].size > 3 { return AsmEncoded() }
+        var word = rounding_words[index]
+        if o[0].wide { word = word | 0x8000_0000 }
+        if o[1].size == 3 { word = word | 0x0040_0000 }
+        return encoded(word | (o[1].register << 5) | o[0].register)
+    }
+    if !first_float || o[0].size < 1 || o[0].size > 3 { return AsmEncoded() }
+    let kind = scalar_float_kind(o[0].size)
+    if is_word(m, "fcmp") || is_word(m, "fcmpe") {
+        var word: u32 = 0x1e20_2000
+        if is_word(m, "fcmpe") { word = 0x1e20_2010 }
+        word = word | kind
+        if count == 2 && second_float && o[1].size == o[0].size { return encoded(word | (o[1].register << 16) | (o[0].register << 5)) }
+        if count == 2 && immediate(o[1]) && o[1].value == 0 { return encoded(word | 0x8 | (o[0].register << 5)) }
+        return AsmEncoded()
+    }
+    if !second_float { return AsmEncoded() }
+    if is_word(m, "fcvt") {
+        if count != 2 || o[1].size < 1 || o[1].size > 3 || o[1].size == o[0].size { return AsmEncoded() }
+        if o[0].size == 1 || o[1].size == 1 {
+            return encoded(enc_half_convert(o[0].size == 1, o[0].size == 3 || o[1].size == 3, o[0].register, o[1].register))
+        }
+        return encoded(enc_fcvt(o[0].size == 3, o[0].register, o[1].register))
+    }
+    if o[1].size != o[0].size { return AsmEncoded() }
+    let two = (o[1].register << 5) | o[0].register
+    if count == 2 {
+        if is_word(m, "fneg") { return encoded(0x1e21_4000 | kind | two) }
+        if is_word(m, "fabs") { return encoded(0x1e20_c000 | kind | two) }
+        if is_word(m, "fsqrt") { return encoded(0x1e21_c000 | kind | two) }
+        let rounds: [StaticString; 7] = ["frintn", "frintp", "frintm", "frintz", "frinta", "frintx", "frinti"]
+        let round_codes: [u32; 7] = [0, 1, 2, 3, 4, 6, 7]
+        for index in 0..<7 { if is_word(m, rounds[index]) { return encoded(0x1e24_4000 | (round_codes[index] << 15) | kind | two) } }
+        return AsmEncoded()
+    }
+    if count == 4 && o[2].kind == operand_float && o[3].kind == operand_float && o[2].size == o[0].size && o[3].size == o[0].size {
+        let four = (o[2].register << 16) | (o[3].register << 10) | two
+        if is_word(m, "fmadd") { return encoded(0x1f00_0000 | kind | four) }
+        if is_word(m, "fmsub") { return encoded(0x1f00_8000 | kind | four) }
+        if is_word(m, "fnmadd") { return encoded(0x1f20_0000 | kind | four) }
+        if is_word(m, "fnmsub") { return encoded(0x1f20_8000 | kind | four) }
+        return AsmEncoded()
+    }
+    if count != 3 || o[2].kind != operand_float || o[2].size != o[0].size { return AsmEncoded() }
+    let three = (o[2].register << 16) | two
+    if is_word(m, "fnmul") { return encoded(0x1e20_8800 | kind | three) }
+    if is_word(m, "fmax") { return encoded(0x1e20_4800 | kind | three) }
+    if is_word(m, "fmin") { return encoded(0x1e20_5800 | kind | three) }
+    if is_word(m, "fmaxnm") { return encoded(0x1e20_6800 | kind | three) }
+    if is_word(m, "fminnm") { return encoded(0x1e20_7800 | kind | three) }
+    if is_word(m, "fadd") { return encoded(0x1e20_2800 | kind | three) }
+    if is_word(m, "fsub") { return encoded(0x1e20_3800 | kind | three) }
+    if is_word(m, "fmul") { return encoded(0x1e20_0800 | kind | three) }
+    if is_word(m, "fdiv") { return encoded(0x1e20_1800 | kind | three) }
+    return AsmEncoded()
+}

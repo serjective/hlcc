@@ -1,0 +1,67 @@
+import core
+
+public struct ScriptInput {
+    public let at: u32
+    public let length: u32
+    public let library: Bool
+    public let as_needed: Bool
+}
+
+public func read_library_script(_ bytes: ReadSpan<u8>) -> Result<core.Buffer<ScriptInput>, Problem> {
+    var inputs = core.buffer<ScriptInput>(capacity: 4)
+    var at = 0
+    var state = 0
+    while at < bytes.count {
+        let byte = bytes[at]
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 44 || byte == 59 { at += 1; continue }
+        if byte == 47 && at + 1 < bytes.count && bytes[at + 1] == 42 {
+            at += 2
+            while at + 1 < bytes.count && !(bytes[at] == 42 && bytes[at + 1] == 47) { at += 1 }
+            if at + 1 >= bytes.count { return .err(malformed("comment in a linker script is not closed", at)) }
+            at += 2
+            continue
+        }
+        if byte == 40 { return .err(malformed("unexpected '(' in a linker script", at)) }
+        if byte == 41 {
+            if state == 0 { return .err(malformed("unexpected ')' in a linker script", at)) }
+            if state == 2 { state = 1 } else { state = 0 }
+            at += 1
+            continue
+        }
+        if byte < 32 || byte > 126 { return .err(malformed("file is neither an object, an archive nor a linker script", at)) }
+        if byte == 34 {
+            var close = at + 1
+            while close < bytes.count && bytes[close] != 34 && bytes[close] != 10 { close += 1 }
+            if close >= bytes.count || bytes[close] != 34 { return .err(malformed("quoted name in a linker script is not closed", at)) }
+            if state == 0 { return .err(unsupported("linker script command", at)) }
+            if state != 3 { inputs.append(ScriptInput(at: u32(at + 1), length: u32(close - at - 1), library: false, as_needed: state == 2)) }
+            at = close + 1
+            continue
+        }
+        var end = at
+        while end < bytes.count && bytes[end] > 32 && bytes[end] < 127 && bytes[end] != 40 && bytes[end] != 41 && bytes[end] != 44 && bytes[end] != 59 { end += 1 }
+        let word = bytes[at..<end]
+        if state == 0 || (state == 1 && core.bytes_equal(word, core.string_bytes("AS_NEEDED"))) {
+            var next = 0
+            if core.bytes_equal(word, core.string_bytes("GROUP")) || core.bytes_equal(word, core.string_bytes("INPUT")) { next = 1 }
+            else if core.bytes_equal(word, core.string_bytes("AS_NEEDED")) && state == 1 { next = 2 }
+            else if core.bytes_equal(word, core.string_bytes("OUTPUT_FORMAT")) { next = 3 }
+            else { return .err(unsupported("linker script command", at)) }
+            var open = end
+            while open < bytes.count && (bytes[open] == 32 || bytes[open] == 9 || bytes[open] == 10 || bytes[open] == 13) { open += 1 }
+            if open >= bytes.count || bytes[open] != 40 { return .err(malformed("linker script command without '('", at)) }
+            state = next
+            at = open + 1
+            continue
+        }
+        if state != 3 {
+            let library = word.count > 2 && word[0] == 45 && word[1] == 108
+            var from = at
+            if library { from = at + 2 }
+            inputs.append(ScriptInput(at: u32(from), length: u32(end - from), library: library, as_needed: state == 2))
+        }
+        at = end
+    }
+    if state != 0 { return .err(malformed("linker script command is not closed", at)) }
+    return .ok(consume inputs)
+}

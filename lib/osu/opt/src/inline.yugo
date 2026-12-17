@@ -1,0 +1,484 @@
+import core
+import hlcc_core
+
+const small_callee: Int = 30
+const single_callee: Int = 2000
+const few_calls: u32 = 3
+const few_callee: Int = 120
+const grown_caller: Int = 50_000
+
+struct Callees {
+    var ready: core.Buffer<Bool>
+    var size: core.Buffer<u32>
+    var calls: core.Buffer<u32>
+    var named: core.Buffer<Bool>
+    var twice: core.Buffer<Bool>
+    var early: core.Buffer<Bool>
+    var only_always: Bool = false
+}
+
+func inlinable(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ callees: borrowing Callees) -> Bool {
+    if f.is_declaration() || f.bare || f.weak || f.inlining == .never || f.complains != 0 || module.types.is_variadic(f.signature) { return false }
+    for index in 0..<f.instructions.count() {
+        let made = f.instructions[index]
+        switch made.opcode {
+        case .stack_allocate, .stack_save, .stack_restore, .variable_arguments, .argument_record:
+            return false
+        // Frame and return address builtins refer to the caller's frame only when inlining
+        // is mandatory.
+        case .frame_address, .return_address:
+            if f.inlining != .always { return false }
+        case .assembly_branch:
+            let at = Int(made.b)
+            if f.pool[at] == 1 { return false }
+            for label in 0..<Int(f.pool[at + 1]) { if f.pool[at + 2 + label] == 1 { return false } }
+        case .call: if Int(made.a) <= callees.twice.count() && callees.twice[Int(made.a) - 1] { return false }
+        case .jump: if made.a == 1 { return false }
+        case .branch:
+            if case .some(let then) = f.edge(Int(made.b)) {
+                if then.target == 1 { return false }
+                if case .some(let otherwise) = f.edge(then.first + then.count) { if otherwise.target == 1 { return false } }
+            }
+        case .multiway, .dispatch:
+            if case .some(let arms) = f.arm_count(Int(made.b)) {
+                if f.pool[Int(made.b)] == 1 { return false }
+                for arm in 0..<arms { if f.pool[Int(made.b) + 2 + arm * 3 + 2] == 1 { return false } }
+            }
+        default: continue
+        }
+    }
+    return true
+}
+const inline_rounds: Int = 4
+func size_of(_ f: borrowing hlcc_core.MirFunction) -> u32 {
+    var size: u32 = 0
+    for made in f.instructions.span() { if made.opcode != .constant && made.opcode != .parameter { size += 1 } }
+    return size
+}
+
+func callees_of(_ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Callees {
+    let count = module.functions.count()
+    var callees = Callees(ready: core.buffer_repeating<Bool>(false, count: count), size: core.buffer_repeating<u32>(0, count: count),
+        calls: core.buffer_repeating<u32>(0, count: count), named: core.buffer_repeating<Bool>(false, count: count),
+        twice: core.buffer_repeating<Bool>(false, count: count), early: core.buffer<Bool>(capacity: 0))
+    // A returns_twice call can resume in the original caller's frame. Keep that frame
+    // intact.
+    let names: [StaticString; 6] = ["setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "vfork", "getcontext"]
+    for name in names {
+        let wanted = symbols.find(core.string_bytes(name))
+        if wanted.index == 0 { continue }
+        for index in 0..<count { if module.functions[index].name == wanted { callees.twice[index] = true } }
+    }
+    for index in 0..<count {
+        for made in module.functions[index].instructions.span() {
+            let target = Int(made.a) - 1
+            if target < 0 || target >= count { continue }
+            if made.opcode == .call { callees.calls[target] += 1 }
+            if made.opcode == .function_address { callees.named[target] = true }
+        }
+    }
+    for relocation in module.relocations.span() {
+        let target = Int(relocation.target) - 1
+        if relocation.to_function && target >= 0 && target < count { callees.named[target] = true }
+    }
+    for alias in module.aliases.span() {
+        let target = Int(alias.function.index) - 1
+        if target >= 0 && target < count { callees.named[target] = true }
+    }
+    for initializer in module.initializers.span() {
+        let target = Int(initializer.function.index) - 1
+        if target >= 0 && target < count { callees.named[target] = true }
+    }
+    var spelled = core.hash_set<u64>(capacity: 64)
+    words_of(module.assembly.span(), &spelled)
+    for index in 0..<count { words_of_statements(module.functions[index], &spelled) }
+    for index in 0..<count {
+        if spelled.contains(word_number(symbols.bytes(module.functions[index].name))) { callees.named[index] = true }
+        var number: u64 = (0xcbf2_9ce4_8422_2325 ^ 95) &* 0x0000_0100_0000_01b3
+        for byte in symbols.bytes(module.functions[index].name) { number = (number ^ u64(byte)) &* 0x0000_0100_0000_01b3 }
+        if spelled.contains(number) { callees.named[index] = true }
+    }
+    var early = core.buffer_repeating<Bool>(false, count: count)
+    for index in 0..<count { if module.functions[index].inlining == .always { early[index] = inlinable(module.functions[index], module, callees) } }
+    callees.early = consume early
+    return consume callees
+}
+
+func calling_order(_ module: borrowing hlcc_core.Module) -> core.Buffer<u32> {
+    let count = module.functions.count()
+    var order = core.buffer<u32>(capacity: count)
+    var seen = core.buffer_repeating<Bool>(false, count: count)
+    var stack = core.buffer<u32>(capacity: 64)
+    var next = core.buffer<u32>(capacity: 64)
+    for start in 0..<count {
+        if seen[start] { continue }
+        seen[start] = true
+        stack.append(u32(start))
+        next.append(0)
+        while stack.count() != 0 {
+            let top = stack.count() - 1
+            let index = Int(stack[top])
+            var at = Int(next[top])
+            var found = -1
+            while at < module.functions[index].instructions.count() && found < 0 {
+                let made = module.functions[index].instructions[at]
+                at += 1
+                if made.opcode != .call { continue }
+                let target = Int(made.a) - 1
+                if target >= 0 && target < count && !seen[target] { found = target }
+            }
+            next[top] = u32(at)
+            if found < 0 {
+                order.append(u32(index))
+                _ = stack.pop()
+                _ = next.pop()
+                continue
+            }
+            seen[found] = true
+            stack.append(u32(found))
+            next.append(0)
+        }
+    }
+    return consume order
+}
+
+func standing_order(_ f: borrowing hlcc_core.MirFunction) -> core.Buffer<u32> {
+    let none: u32 = 0xffff_ffff
+    var starts = core.buffer_repeating<u32>(none, count: f.instructions.count() + 1)
+    for block in 0..<f.blocks.count() { if f.blocks[block].count != 0 { starts[Int(f.blocks[block].first)] = u32(block) } }
+    var order = core.buffer<u32>(capacity: f.blocks.count())
+    for at in 0..<starts.count() { if starts[at] != none { order.append(starts[at]) } }
+    return consume order
+}
+
+func wanted(_ made: hlcc_core.Instruction, _ caller: Int, _ module: borrowing hlcc_core.Module, _ callees: borrowing Callees) -> Bool {
+    if made.opcode != .call { return false }
+    let target = Int(made.a) - 1
+    if target < 0 || target >= module.functions.count() || target == caller { return false }
+    if !callees.ready[target] { return module.functions[target].inlining == .always && target < callees.early.count() && callees.early[target] }
+    if module.functions[target].inlining == .always { return true }
+    if callees.only_always { return false }
+    // Inlining into an instrumented caller would add checks to code that explicitly opted
+    // out.
+    if (module.functions[target].unsanitized & ~module.functions[caller].unsanitized) != 0 { return false }
+    if Int(callees.size[target]) <= small_callee { return true }
+    if module.functions[target].linkage == .local && callees.calls[target] <= few_calls && !callees.named[target] && Int(callees.size[target]) <= few_callee { return true }
+    return module.functions[target].linkage == .local && callees.calls[target] == 1 && !callees.named[target] && Int(callees.size[target]) <= single_callee
+}
+
+func carry(_ out: inout hlcc_core.MirFunction, _ source: borrowing hlcc_core.MirFunction, _ index: Int, _ values: borrowing core.Buffer<u32>,
+    _ blocks: borrowing core.Buffer<u32>, _ base: Int, _ place: hlcc_core.Place, text: u32 = 0) {
+    let made = source.instructions[index]
+    var a = made.a
+    var b = made.b
+    switch made.opcode {
+    case .parameter, .constant, .global_address, .function_address, .stack_save, .frame_address, .return_address,
+         .variable_arguments, .barrier, .unreachable:
+        a = made.a
+    case .register_read: a = made.a + text
+    case .slot: a = made.a + u32(base)
+    case .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .compare,
+         .float_add, .float_subtract, .float_multiply, .float_divide, .float_compare, .offset, .table_lookup, .polynomial_multiply, .join:
+        a = values[Int(made.a)]
+        b = values[Int(made.b)]
+    case .extend, .truncate, .pointer_to_integer, .integer_to_pointer, .float_negate, .float_convert, .integer_to_float,
+         .float_to_integer, .float_saturate, .splat, .reinterpret, .is_constant, .stack_restore, .argument_record, .load, .stack_allocate, .piece, .byte_swap, .leading_zeros, .trailing_zeros, .extract, .reduce_add, .part:
+        a = values[Int(made.a)]
+    case .store, .atomic_update:
+        a = values[Int(made.a)]
+        b = made.b + u32(base)
+        out.pool[Int(b)] = values[Int(source.pool[Int(made.b)])]
+    case .copy, .fill, .atomic_replace, .select, .float_fused:
+        a = values[Int(made.a)]
+        b = made.b + u32(base)
+        out.pool[Int(b)] = values[Int(source.pool[Int(made.b)])]
+        out.pool[Int(b) + 1] = values[Int(source.pool[Int(made.b) + 1])]
+    case .call, .jump:
+        if made.opcode == .jump { a = blocks[Int(made.a)] }
+        b = made.b + u32(base)
+        if case .some(let list) = source.list(Int(made.b)) { for position in 0..<list.count { out.pool[base + list.first + position] = values[Int(source.pool[list.first + position])] } }
+    case .call_indirect:
+        a = values[Int(made.a)]
+        b = made.b + u32(base)
+        if case .some(let list) = source.list(Int(made.b) + 1) { for position in 0..<list.count { out.pool[base + list.first + position] = values[Int(source.pool[list.first + position])] } }
+    case .ret:
+        if made.a != 0 { a = values[Int(made.a)] }
+        if made.b != 0 {
+            b = made.b + u32(base)
+            if case .some(let rest) = source.list(Int(made.b) - 1) { for position in 0..<rest.count { out.pool[base + rest.first + position] = values[Int(source.pool[rest.first + position])] } }
+        }
+    case .branch:
+        a = values[Int(made.a)]
+        b = made.b + u32(base)
+        if case .some(let then) = source.edge(Int(made.b)) {
+            out.pool[base + Int(made.b)] = blocks[Int(then.target)]
+            for position in 0..<then.count { out.pool[base + then.first + position] = values[Int(source.pool[then.first + position])] }
+            if case .some(let otherwise) = source.edge(then.first + then.count) {
+                out.pool[base + then.first + then.count] = blocks[Int(otherwise.target)]
+                for position in 0..<otherwise.count { out.pool[base + otherwise.first + position] = values[Int(source.pool[otherwise.first + position])] }
+            }
+        }
+    case .multiway, .dispatch:
+        a = values[Int(made.a)]
+        b = made.b + u32(base)
+        if case .some(let arms) = source.arm_count(Int(made.b)) {
+            out.pool[base + Int(made.b)] = blocks[Int(source.pool[Int(made.b)])]
+            for arm in 0..<arms {
+                let at = Int(made.b) + 2 + arm * 3 + 2
+                out.pool[base + at] = blocks[Int(source.pool[at])]
+            }
+        }
+    case .assembly, .assembly_branch:
+        let at = Int(made.a)
+        a = made.a + u32(base)
+        out.pool[base + at] = source.pool[at] + text
+        out.pool[base + at + 2] = source.pool[at + 2] + text
+        for position in 0..<Int(source.pool[at + 4]) {
+            let entry = at + 5 + position * 6
+            out.pool[base + entry + 2] = values[Int(source.pool[entry + 2])]
+            // An operand tied to another keeps that operand's number where a name's place would be.
+            if source.pool[entry] != hlcc_core.assembly_same && source.pool[entry + 5] != 0 { out.pool[base + entry + 4] = source.pool[entry + 4] + text }
+        }
+        if made.opcode == .assembly_branch { b = made.b + u32(base) }
+        if made.opcode == .assembly_branch {
+            let ways_at = Int(made.b)
+            out.pool[base + ways_at] = blocks[Int(source.pool[ways_at])]
+            for label in 0..<Int(source.pool[ways_at + 1]) { out.pool[base + ways_at + 2 + label] = blocks[Int(source.pool[ways_at + 2 + label])] }
+        }
+    }
+    out.instructions.append(hlcc_core.Instruction(opcode: made.opcode, overflow: made.overflow, predicate: made.predicate, signed: made.signed, volatile: made.volatile,
+        atomic: made.atomic, ty: made.ty, a: a, b: b, span: made.span))
+    if out.traced { out.places.append(place) }
+}
+
+func inline_calls(_ module: borrowing hlcc_core.Module, _ caller: Int, _ callees: borrowing Callees) -> Optional<hlcc_core.MirFunction> {
+    let f = module.functions.at(caller)
+    let count = f.pointee.instructions.count()
+    var sites = 0
+    var growth = 0
+    var chosen = core.buffer_repeating<Bool>(false, count: count)
+    for index in 0..<count {
+        if !wanted(f.pointee.instructions[index], caller, module, callees) { continue }
+        if count + growth > grown_caller && module.functions[Int(f.pointee.instructions[index].a) - 1].inlining != .always { continue }
+        chosen[index] = true
+        sites += 1
+        growth += module.functions[Int(f.pointee.instructions[index].a) - 1].instructions.count()
+    }
+    if sites == 0 { return .none }
+    var out = hlcc_core.shell_of(f.pointee)
+    for word in f.pointee.pool.span() { out.pool.append(word) }
+    let own = f.pointee.blocks.count()
+    var types = core.buffer<hlcc_core.TypeId>(capacity: 8)
+    for block in 0..<own {
+        types.clear()
+        let old = f.pointee.blocks[block]
+        for index in Int(old.first)..<Int(old.first) + f.pointee.parameter_count(old) { types.append(f.pointee.instructions[index].ty) }
+        _ = out.block_taking(types.span())
+    }
+    var site_block = core.buffer_repeating<u32>(0, count: count)
+    for index in 0..<count {
+        if !chosen[index] { continue }
+        let made = f.pointee.instructions[index]
+        let callee = module.functions.at(Int(made.a) - 1)
+        types.clear()
+        if module.types.is_value(made.ty) { for _ in 0..<module.types.result_pieces(callee.pointee.signature) { types.append(made.ty) } }
+        site_block[index] = out.block_taking(types.span()).index
+        for block in 1..<callee.pointee.blocks.count() {
+            types.clear()
+            let old = callee.pointee.blocks[block]
+            for at in Int(old.first)..<Int(old.first) + callee.pointee.parameter_count(old) { types.append(callee.pointee.instructions[at].ty) }
+            _ = out.block_taking(types.span())
+        }
+    }
+    var site_base = core.buffer_repeating<u32>(0, count: count)
+    var slot_names = core.buffer<u32>(capacity: 16)
+    var slots_written = false
+    for index in 0..<count {
+        if !chosen[index] { continue }
+        site_base[index] = u32(out.pool.count())
+        for word in module.functions[Int(f.pointee.instructions[index].a) - 1].pool.span() { out.pool.append(word) }
+    }
+    var site_slots = core.buffer_repeating<u32>(0, count: count)
+    var names = core.buffer_repeating<u32>(0, count: count + 1)
+    var same_blocks = core.buffer<u32>(capacity: own + 1)
+    for block in 0..<own + 1 { same_blocks.append(u32(block)) }
+    var inner_names = core.buffer<u32>(capacity: 64)
+    var inner_blocks = core.buffer<u32>(capacity: 16)
+    let own_order = standing_order(f.pointee)
+    for turn in 0..<own_order.count() {
+        let block = Int(own_order[turn])
+        let old = f.pointee.blocks[block]
+        var slot = block
+        var began = out.instructions.count()
+        for index in Int(old.first)..<Int(old.first) + Int(old.count) {
+            var place = f.pointee.origin
+            if index < f.pointee.places.count() { place = f.pointee.places[index] }
+            if block == 0 && !slots_written && f.pointee.instructions[index].opcode != .parameter {
+                slots_written = true
+                for site in 0..<count {
+                    if !chosen[site] { continue }
+                    let callee = module.functions.at(Int(f.pointee.instructions[site].a) - 1)
+                    site_slots[site] = u32(slot_names.count())
+                    for at in 0..<callee.pointee.instructions.count() {
+                        let inside = callee.pointee.instructions[at]
+                        if inside.opcode != .slot { continue }
+                        out.instructions.append(hlcc_core.Instruction(opcode: .slot, ty: inside.ty, a: inside.a + site_base[site], span: inside.span))
+                        if out.traced { out.places.append(f.pointee.origin) }
+                        slot_names.append(u32(out.instructions.count()))
+                    }
+                }
+            }
+            if !chosen[index] {
+                let here = f.pointee.instructions[index]
+                if here.opcode == .piece && here.a != 0 && Int(here.a) <= count && chosen[Int(here.a) - 1] {
+                    names[index + 1] = names[Int(here.a)] + here.b
+                    continue
+                }
+                carry(&out, f.pointee, index, names, same_blocks, 0, place)
+                names[index + 1] = u32(out.instructions.count())
+                continue
+            }
+            let made = f.pointee.instructions[index]
+            let callee = module.functions.at(Int(made.a) - 1)
+            let after = site_block[index]
+            let base = Int(site_base[index])
+            let text_base = u32(out.text.count())
+            if callee.pointee.text.count() != 0 { for byte in callee.pointee.text.span() { out.text.append(byte) } }
+            var next_slot = Int(site_slots[index])
+            inner_names.clear()
+            for _ in 0..<callee.pointee.instructions.count() + 1 { inner_names.append(0) }
+            inner_blocks.clear()
+            inner_blocks.append(0)
+            inner_blocks.append(0)
+            for other in 1..<callee.pointee.blocks.count() { inner_blocks.append(after + u32(other)) }
+            if case .some(let list) = f.pointee.list(Int(made.b)) {
+                let first_parameter = Int(callee.pointee.blocks[0].first)
+                for position in 0..<list.count { inner_names[first_parameter + position + 1] = names[Int(f.pointee.pool[list.first + position])] }
+            }
+            let entry_parameters = callee.pointee.parameter_count(callee.pointee.blocks[0])
+            let inner_order = standing_order(callee.pointee)
+            for inner_turn in 0..<inner_order.count() {
+                let inner_block = Int(inner_order[inner_turn])
+                let inner = callee.pointee.blocks[inner_block]
+                var first = Int(inner.first)
+                if inner_block == 0 { first += entry_parameters }
+                else {
+                    out.blocks[slot].first = u32(began)
+                    out.blocks[slot].count = u32(out.instructions.count() - began)
+                    out.blocks[slot].begun = true
+                    slot = Int(inner_blocks[inner_block + 1]) - 1
+                    began = out.instructions.count()
+                }
+                for at in first..<Int(inner.first) + Int(inner.count) {
+                    let inside = callee.pointee.instructions[at]
+                    if inside.opcode == .slot {
+                        inner_names[at + 1] = slot_names[next_slot]
+                        next_slot += 1
+                        continue
+                    }
+                    if inside.opcode == .ret {
+                        let list_at = u32(out.pool.count())
+                        if module.types.is_value(made.ty) {
+                            let pieces = module.types.result_pieces(callee.pointee.signature)
+                            out.pool.append(pieces)
+                            out.pool.append(inner_names[Int(inside.a)])
+                            if inside.b != 0 {
+                                if case .some(let rest) = callee.pointee.list(Int(inside.b) - 1) {
+                                    for position in 0..<rest.count { out.pool.append(inner_names[Int(callee.pointee.pool[rest.first + position])]) }
+                                }
+                            }
+                        } else { out.pool.append(0) }
+                        out.instructions.append(hlcc_core.Instruction(opcode: .jump, a: after, b: list_at, span: made.span))
+                        if out.traced { out.places.append(place) }
+                    } else { carry(&out, callee.pointee, at, inner_names, inner_blocks, base, place, text: text_base) }
+                    inner_names[at + 1] = u32(out.instructions.count())
+                }
+            }
+            out.blocks[slot].first = u32(began)
+            out.blocks[slot].count = u32(out.instructions.count() - began)
+            out.blocks[slot].begun = true
+            slot = Int(after) - 1
+            began = out.instructions.count()
+            if module.types.is_value(made.ty) {
+                for piece in 0..<module.types.result_pieces(callee.pointee.signature) {
+                    out.instructions.append(hlcc_core.Instruction(opcode: .parameter, ty: made.ty))
+                    if out.traced { out.places.append(place) }
+                    if piece == 0 { names[index + 1] = u32(out.instructions.count()) }
+                }
+            }
+        }
+        out.blocks[slot].first = u32(began)
+        out.blocks[slot].count = u32(out.instructions.count() - began)
+        out.blocks[slot].begun = true
+    }
+    for index in 0..<out.variables.count() {
+        let variable = out.variables[index]
+        var storage = variable.storage.index
+        if storage != 0 && Int(storage) <= count { storage = names[Int(storage)] }
+        out.variables[index] = hlcc_core.DebugVariable(name: variable.name, ty: variable.ty, place: variable.place,
+            storage: hlcc_core.ValueId(index: storage), argument: variable.argument, scope: variable.scope)
+    }
+    return .some(consume out)
+}
+
+func spread_constants(_ module: inout hlcc_core.Module, _ callees: borrowing Callees) -> Int {
+    let count = module.functions.count()
+    var first = core.buffer<u32>(capacity: count + 1)
+    var total: u32 = 0
+    for index in 0..<count {
+        first.append(total)
+        let f = module.functions.at(index)
+        if f.pointee.is_declaration() || f.pointee.linkage != .local || callees.named[index] || f.pointee.kept || f.pointee.weak || callees.calls[index] == 0 ||
+            module.types.is_variadic(f.pointee.signature) { continue }
+        total += u32(f.pointee.parameter_count(f.pointee.blocks[0]))
+    }
+    first.append(total)
+    if total == 0 { return 0 }
+    var state = core.buffer_repeating<u8>(0, count: Int(total))
+    var bits = core.buffer_repeating<u64>(0, count: Int(total))
+    for index in 0..<count {
+        let f = module.functions.at(index)
+        for made in f.pointee.instructions.span() {
+            if made.opcode != .call { continue }
+            let target = Int(made.a) - 1
+            if target < 0 || target >= count || first[target + 1] == first[target] { continue }
+            guard case .some(let list) = f.pointee.list(Int(made.b)) else { continue }
+            let wanted = Int(first[target + 1] - first[target])
+            for place in 0..<wanted {
+                let slot = Int(first[target]) + place
+                var handed: u64 = 0
+                var constant = false
+                if place < list.count {
+                    let value = Int(f.pointee.pool[list.first + place])
+                    if value >= 1 && value <= f.pointee.instructions.count() && f.pointee.instructions[value - 1].opcode == .constant {
+                        constant = true
+                        handed = u64(truncating: f.pointee.instructions[value - 1].immediate())
+                    }
+                }
+                if !constant { state[slot] = 2 }
+                else if state[slot] == 0 { state[slot] = 1; bits[slot] = handed }
+                else if state[slot] == 1 && bits[slot] != handed { state[slot] = 2 }
+            }
+        }
+    }
+    var changed = 0
+    for index in 0..<count {
+        if first[index + 1] == first[index] { continue }
+        var any = false
+        for slot in Int(first[index])..<Int(first[index + 1]) { if state[slot] == 1 { any = true } }
+        if !any { continue }
+        var edit = edit_for(module.functions[index])
+        let entry = Int(module.functions[index].blocks[0].first)
+        for place in 0..<Int(first[index + 1] - first[index]) {
+            let slot = Int(first[index]) + place
+            if state[slot] != 1 { continue }
+            let ty = module.functions[index].instructions[entry + place].ty
+            edit.replace[entry + place + 1] = edit.constant(ty, bits[slot])
+            edit.changed = true
+        }
+        let made = apply(module.functions[index], edit)
+        module.functions[index] = consume made
+        changed += 1
+    }
+    return changed
+}

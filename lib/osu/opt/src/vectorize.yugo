@@ -1,0 +1,928 @@
+import core
+import hlcc_core
+
+const vector_body: Int = 96
+const vector_carried: Int = 4
+const vector_checks: Int = 4
+const vector_doubled: Int = 8
+const vector_loops: Int = 32
+
+public struct VectorTypes {
+    public var bits: u32 = 0
+    public var lanes: core.Buffer<u32>
+    public var counts: core.Buffer<u32>
+    public var vectors: core.Buffer<u32>
+    public var totals: core.Buffer<u32>
+}
+
+public func vector_types(_ module: inout hlcc_core.Module, bits: u32) -> VectorTypes {
+    var types = VectorTypes(bits: bits, lanes: core.buffer<u32>(capacity: 32), counts: core.buffer<u32>(capacity: 32), vectors: core.buffer<u32>(capacity: 32), totals: core.buffer<u32>(capacity: 32))
+    if bits == 0 { return consume types }
+    let widths: [u32; 6] = [8, 16, 32, 64, 32, 64]
+    for index in 0..<6 {
+        var lane = hlcc_core.TypeId()
+        if index < 4 { if case .ok(let ty) = module.types.integer(widths[index]) { lane = ty } }
+        else if case .ok(let ty) = module.types.float(widths[index]) { lane = ty }
+        if lane.index == 0 { continue }
+        var count: u32 = 2
+        while count <= 64 {
+            if count * widths[index] >= 64 && count * widths[index] <= 512 {
+                if case .ok(let vector) = module.types.vector(lane, count) {
+                    types.lanes.append(lane.index)
+                    types.counts.append(count)
+                    types.vectors.append(vector.index)
+                    types.totals.append(count * widths[index])
+                }
+            }
+            count = count * 2
+        }
+    }
+    return consume types
+}
+extension VectorTypes {
+    func of(_ lane: hlcc_core.TypeId) -> hlcc_core.TypeId {
+        for index in 0..<self.lanes.count() {
+            if self.lanes[index] == lane.index && self.totals[index] == self.bits { return hlcc_core.TypeId(index: self.vectors[index]) }
+        }
+        return hlcc_core.TypeId()
+    }
+
+    public func with(_ lane: hlcc_core.TypeId, _ count: u32) -> hlcc_core.TypeId {
+        for index in 0..<self.lanes.count() {
+            if self.lanes[index] == lane.index && self.counts[index] == count { return hlcc_core.TypeId(index: self.vectors[index]) }
+        }
+        return hlcc_core.TypeId()
+    }
+}
+const role_none: u8 = 0
+const role_constant: u8 = 1
+const role_index: u8 = 2
+const role_address: u8 = 3
+const role_lanes: u8 = 4
+const role_store: u8 = 5
+const role_step: u8 = 6
+const role_sum: u8 = 7
+const role_leaves: u8 = 8
+const role_mask: u8 = 9
+const role_pick: u8 = 10
+const carried_none: u8 = 0
+const carried_counter: u8 = 1
+const carried_sum: u8 = 2
+const carried_pick: u8 = 3
+// How the number of rounds comes from the tested counter's first value s and the bound n.
+const rounds_up: u8 = 1         // n - s          (s < n or s != n, going up by one)
+const rounds_up_more: u8 = 2    // n - s + 1      (s <= n)
+const rounds_down: u8 = 3       // s - n          (s > n or s != n, going down by one)
+const rounds_down_more: u8 = 4  // s - n + 1      (s >= n)
+const rounds_far: u8 = 5        // (n - s) / step, rounded up: an address going up by `step` bytes
+
+struct VectorPlan {
+    var entering: Int = 0
+    var header: Int = 0
+    var body: Int = 0
+    var test: Int = 0
+    var tested: Int = 0
+    var bound: u32 = 0
+    var rounds: u8 = 0
+    var predicate: hlcc_core.Predicate = .less
+    var carried: core.Buffer<u8>
+    var delta: core.Buffer<i64>
+    var steps: core.Buffer<u32>
+    var width: u32 = 0
+    var widest: u32 = 0
+    var lanes: u32 = 0
+    var doubled: Bool = false
+    var roles: core.Buffer<u8>
+    var stride: core.Buffer<i64>
+    var spread: core.Buffer<u32>
+    var constants: core.Buffer<u32>
+    var streams: core.Buffer<u32>
+    var written: core.Buffer<Bool>
+    var objects: core.Buffer<u32>
+}
+
+func by_lanes(_ made: hlcc_core.Instruction) -> Bool {
+    switch made.opcode {
+    case .add, .subtract, .multiply, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right,
+         .float_add, .float_subtract, .float_multiply, .float_divide, .float_negate:
+        return made.overflow != .checked
+    default: return false
+    }
+}
+
+func plain_constant(_ f: borrowing hlcc_core.MirFunction, _ value: u32) -> Optional<i64> {
+    if value == 0 || Int(value) > f.instructions.count() || f.instructions[Int(value) - 1].opcode != .constant { return .none }
+    return .some(f.instructions[Int(value) - 1].immediate())
+}
+enum OperandKind: u8, core.Equatable {
+    case invalid
+    case counter
+    case index
+    case address
+    case lanes
+    case invariant
+    case sum
+    case min_max
+    case mask
+}
+
+func lane_operand(_ kind: OperandKind) -> Bool {
+    return kind == .lanes || kind == .invariant
+}
+
+func read_as(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ plan: borrowing VectorPlan, _ home: borrowing core.Buffer<u32>,
+    _ value: u32) -> OperandKind {
+    if value == 0 || Int(value) > f.instructions.count() { return .invalid }
+    let from = Int(home[Int(value)])
+    if from != plan.header && from != plan.body { return .invariant }
+    let first = Int(f.blocks[plan.header].first)
+    if from == plan.header && Int(value) > first && Int(value) <= first + plan.carried.count() {
+        let position = Int(value) - 1 - first
+        if plan.carried[position] == carried_sum { return .sum }
+        if plan.carried[position] == carried_pick { return .min_max }
+        if plan.carried[position] != carried_counter { return .invalid }
+        if f.instructions[Int(value) - 1].ty == module.types.pointer() { return .address }
+        return .counter
+    }
+    let role = plan.roles[Int(value) - 1]
+    if role == role_constant { return .invariant }
+    if role == role_index { return .index }
+    if role == role_address { return .address }
+    if role == role_lanes { return .lanes }
+    if role == role_mask { return .mask }
+    return .invalid
+}
+
+func stride_of(_ f: borrowing hlcc_core.MirFunction, _ plan: borrowing VectorPlan, _ home: borrowing core.Buffer<u32>, _ value: u32) -> i64 {
+    let first = Int(f.blocks[plan.header].first)
+    if Int(home[Int(value)]) == plan.header && Int(value) > first && Int(value) <= first + plan.carried.count() { return plan.delta[Int(value) - 1 - first] }
+    return plan.stride[Int(value) - 1]
+}
+
+func vector_plan(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ loops: borrowing Loops, _ place: Int,
+    _ home: borrowing core.Buffer<u32>, _ types: borrowing VectorTypes) -> Optional<VectorPlan> {
+    let count = f.instructions.count()
+    let loop = loops.loops[place]
+    if loop.count != 2 || loop.entering == no_block { return .none }
+    var plan = VectorPlan(carried: core.buffer<u8>(capacity: 4), delta: core.buffer<i64>(capacity: 4), steps: core.buffer<u32>(capacity: 4),
+        roles: core.buffer_repeating<u8>(role_none, count: count), stride: core.buffer_repeating<i64>(0, count: count),
+        spread: core.buffer<u32>(capacity: 4), constants: core.buffer<u32>(capacity: 4), streams: core.buffer<u32>(capacity: 4),
+        written: core.buffer<Bool>(capacity: 4), objects: core.buffer<u32>(capacity: 4))
+    plan.entering = Int(loop.entering)
+    plan.header = Int(loop.header)
+    plan.body = Int(loops.members[Int(loop.first) + 1])
+    let entering = f.blocks[plan.entering]
+    let header = f.blocks[plan.header]
+    let body = f.blocks[plan.body]
+    if Int(body.count) + Int(header.count) > vector_body { return .none }
+    let enters = f.instructions[last_of(entering)]
+    let goes_round = f.instructions[last_of(body)]
+    if enters.opcode != .jump || Int(enters.a) != plan.header + 1 || goes_round.opcode != .jump || Int(goes_round.a) != plan.header + 1 { return .none }
+    if f.parameter_count(body) != 0 || loops.leading_first[plan.body + 1] - loops.leading_first[plan.body] != 1 { return .none }
+    let carried = f.parameter_count(header)
+    if carried == 0 || carried > vector_carried { return .none }
+    let first_parameter = Int(header.first)
+    let pointer = module.types.pointer()
+    guard case .some(let round) = f.list(Int(goes_round.b)) else { return .none }
+    guard case .some(let first_time) = f.list(Int(enters.b)) else { return .none }
+    if round.count != carried || first_time.count != carried { return .none }
+    for position in 0..<carried {
+        plan.carried.append(carried_sum)
+        plan.delta.append(0)
+        plan.steps.append(0)
+        let parameter = u32(first_parameter + position) + 1
+        let next = f.pool[round.first + position]
+        if next == 0 || Int(next) > count { return .none }
+        let from = Int(home[Int(next)])
+        if from != plan.header && from != plan.body { return .none }
+        let made = f.instructions[Int(next) - 1]
+        if made.opcode == .select { plan.carried[position] = carried_pick; continue }
+        guard case .some(let by) = plain_constant(f, made.b) else { continue }
+        if made.a != parameter || made.overflow == .checked || by == 0 || by > 4096 || by < -4096 { continue }
+        let ty = f.instructions[Int(parameter) - 1].ty
+        let bits = module.types.bits(ty, module.target)
+        if made.opcode == .offset && ty == pointer { plan.delta[position] = by }
+        else if (made.opcode == .add || made.opcode == .subtract) && module.types.is_integer(ty) && (bits == 32 || bits == 64) && made.ty == ty {
+            if made.opcode == .add { plan.delta[position] = by } else { plan.delta[position] = 0 - by }
+        } else { continue }
+        plan.carried[position] = carried_counter
+        plan.steps[position] = next
+        plan.roles[Int(next) - 1] = role_step
+    }
+    let leaves = f.instructions[last_of(header)]
+    if leaves.opcode != .branch || leaves.a == 0 || Int(leaves.a) > count { return .none }
+    plan.test = Int(leaves.a) - 1
+    if home[plan.test + 1] != u32(plan.header) { return .none }
+    for index in Int(header.first) + carried..<last_of(header) {
+        let made = f.instructions[index]
+        if made.opcode == .constant || made.opcode == .global_address || made.opcode == .function_address { plan.roles[index] = role_constant; continue }
+        if index != plan.test && plan.roles[index] != role_step { return .none }
+    }
+    let test = f.instructions[plan.test]
+    if test.opcode != .compare { return .none }
+    guard case .some(let taken) = f.edge(Int(leaves.b)) else { return .none }
+    guard case .some(let other) = f.edge(taken.first + taken.count) else { return .none }
+    if Int(taken.target) != plan.body + 1 || taken.count != 0 || Int(other.target) == plan.body + 1 || Int(other.target) == plan.header + 1 { return .none }
+    var tested = test.a
+    plan.bound = test.b
+    plan.predicate = test.predicate
+    let left_counter = Int(test.a) > first_parameter && Int(test.a) <= first_parameter + carried
+    if !left_counter {
+        tested = test.b
+        plan.bound = test.a
+        switch test.predicate {
+        case .less: plan.predicate = .greater
+        case .less_equal: plan.predicate = .greater_equal
+        case .greater: plan.predicate = .less
+        case .greater_equal: plan.predicate = .less_equal
+        default: plan.predicate = test.predicate
+        }
+    }
+    if !(Int(tested) > first_parameter && Int(tested) <= first_parameter + carried) { return .none }
+    plan.tested = Int(tested) - 1 - first_parameter
+    if plan.carried[plan.tested] != carried_counter || read_as(f, module, plan, home, plan.bound) != .invariant { return .none }
+    let by = plan.delta[plan.tested]
+    let tested_type = f.instructions[Int(tested) - 1].ty
+    if tested_type == pointer {
+        if by <= 0 || (by & (by - 1)) != 0 || test.signed { return .none }
+        if plan.predicate != .less && plan.predicate != .not_equal { return .none }
+        plan.rounds = rounds_far
+    } else if by == 1 {
+        if plan.predicate == .less || plan.predicate == .not_equal { plan.rounds = rounds_up } else if plan.predicate == .less_equal { plan.rounds = rounds_up_more } else { return .none }
+    } else if by == -1 {
+        if plan.predicate == .greater || plan.predicate == .not_equal { plan.rounds = rounds_down } else if plan.predicate == .greater_equal { plan.rounds = rounds_down_more } else { return .none }
+    } else { return .none }
+    var read = core.buffer<u32>(capacity: 8)
+    for index in Int(body.first)..<last_of(body) {
+        let made = f.instructions[index]
+        if made.volatile || made.atomic != .none { return .none }
+        if plan.roles[index] == role_step { continue }
+        if made.opcode == .constant || made.opcode == .global_address || made.opcode == .function_address { plan.roles[index] = role_constant; continue }
+        let left = read_as(f, module, plan, home, made.a)
+        var right: OperandKind = .invalid
+        if made.opcode != .load && made.opcode != .store && made.opcode != .extend && made.opcode != .truncate && made.opcode != .float_negate && made.opcode != .select && made.opcode != .float_fused &&
+            made.opcode != .integer_to_float && made.opcode != .float_to_integer && made.opcode != .float_saturate {
+            right = read_as(f, module, plan, home, made.b)
+        }
+        let bits = module.types.bits(made.ty, module.target)
+        let constant_right = plain_constant(f, made.b)
+        switch made.opcode {
+        case .extend, .truncate:
+            if left == .lanes && module.types.is_integer(made.ty) {
+                plan.roles[index] = role_lanes
+            } else {
+                if made.opcode != .extend || left != .counter || bits != 64 { return .none }
+                plan.roles[index] = role_index
+                plan.stride[index] = stride_of(f, plan, home, made.a)
+            }
+        case .compare, .float_compare:
+            let fits_left = lane_operand(left) || left == .min_max
+            let fits_right = lane_operand(right) || right == .min_max
+            if !fits_left || !fits_right || !(left == .lanes || right == .lanes) { return .none }
+            // Reordering a floating-point reduction can change which of two equal values
+            // survives, including the sign of zero.
+            if made.opcode == .float_compare && (left == .min_max || right == .min_max) { return .none }
+            if made.opcode == .compare && !module.types.is_integer(f.instructions[Int(made.a) - 1].ty) { return .none }
+            plan.roles[index] = role_mask
+        case .float_fused:
+            guard case .some(let others) = f.pair(Int(made.b)) else { return .none }
+            let second = read_as(f, module, plan, home, others.first)
+            let third = read_as(f, module, plan, home, others.second)
+            if !lane_operand(left) || !lane_operand(second) || !lane_operand(third) { return .none }
+            if !(left == .lanes || second == .lanes || third == .lanes) { return .none }
+            plan.roles[index] = role_lanes
+        case .select:
+            guard case .some(let arms) = f.pair(Int(made.b)) else { return .none }
+            let one = read_as(f, module, plan, home, arms.first)
+            let two = read_as(f, module, plan, home, arms.second)
+            if left != .mask || !(module.types.is_integer(made.ty) || module.types.is_float(made.ty)) { return .none }
+            let compared = f.instructions[Int(made.a) - 1]
+            if module.types.bits(f.instructions[Int(compared.a) - 1].ty, module.target) != bits { return .none }
+            if one == .min_max || two == .min_max {
+                var parameter = arms.first
+                var other = arms.second
+                if two == .min_max { parameter = arms.second; other = arms.first }
+                if read_as(f, module, plan, home, other) != .lanes { return .none }
+                if !((compared.a == parameter && compared.b == other) || (compared.a == other && compared.b == parameter)) { return .none }
+                if f.pool[round.first + Int(parameter) - 1 - first_parameter] != u32(index) + 1 { return .none }
+                plan.roles[index] = role_pick
+            } else {
+                if !lane_operand(one) || !lane_operand(two) { return .none }
+                plan.roles[index] = role_lanes
+            }
+        case .offset:
+            if left == .invariant && (right == .counter || right == .index) {
+                if right == .counter && module.types.bits(f.instructions[Int(made.b) - 1].ty, module.target) != 64 { return .none }
+                plan.stride[index] = stride_of(f, plan, home, made.b)
+            } else if left == .address && right == .invariant && plain_constant(f, made.b) != .none {
+                plan.stride[index] = stride_of(f, plan, home, made.a)
+            } else { return .none }
+            plan.roles[index] = role_address
+        case .load:
+            if left != .address || i64(bits) != stride_of(f, plan, home, made.a) * 8 { return .none }
+            plan.roles[index] = role_lanes
+        case .store:
+            guard case .some(let what) = f.pair(Int(made.b)) else { return .none }
+            let stored = read_as(f, module, plan, home, what.first)
+            if left != .address || !lane_operand(stored) { return .none }
+            let ty = f.instructions[Int(what.first) - 1].ty
+            if ty == pointer || i64(module.types.bits(ty, module.target)) != stride_of(f, plan, home, made.a) * 8 { return .none }
+            plan.roles[index] = role_store
+        default:
+            var scaled = false
+            if case .some(let by_constant) = constant_right {
+                if (made.opcode == .multiply || made.opcode == .shift_left) && (left == .counter || left == .index) && bits == 64 {
+                    var factor = by_constant
+                    if made.opcode == .shift_left { if by_constant < 0 || by_constant > 6 { return .none }; factor = i64(1) << by_constant }
+                    let before = stride_of(f, plan, home, made.a)
+                    if factor <= 0 || factor > 64 || before * factor > 4096 || before * factor < -4096 { return .none }
+                    plan.roles[index] = role_index
+                    plan.stride[index] = before * factor
+                    scaled = true
+                }
+            }
+            if scaled {
+            } else if (made.opcode == .float_to_integer || made.opcode == .float_saturate) && left == .lanes && (bits == 32 || bits == 64) &&
+                bits == module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target) {
+                plan.roles[index] = role_lanes
+            } else if made.opcode == .integer_to_float && left == .lanes && bits == module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target) {
+                plan.roles[index] = role_lanes
+            } else if made.opcode == .add && (left == .sum || right == .sum) && (left == .lanes || right == .lanes) &&
+                module.types.is_integer(made.ty) && made.overflow != .checked {
+                var parameter = made.a
+                if right == .sum { parameter = made.b }
+                if f.pool[round.first + Int(parameter) - 1 - first_parameter] != u32(index) + 1 { return .none }
+                plan.roles[index] = role_sum
+            } else if by_lanes(made) && lane_operand(left) && (made.opcode == .float_negate || lane_operand(right)) &&
+                (left == .lanes || right == .lanes) {
+                if made.opcode == .multiply && bits == 64 { return .none }
+                plan.roles[index] = role_lanes
+            } else { return .none }
+        }
+        if made.opcode == .load || made.opcode == .store {
+            var known = -1
+            for at in 0..<plan.streams.count() { if plan.streams[at] == made.a { known = at } }
+            if known < 0 {
+                known = plan.streams.count()
+                plan.streams.append(made.a)
+                plan.written.append(false)
+                var object: u32 = 0
+                var at = made.a
+                for _ in 0..<4 {
+                    if Int(home[Int(at)]) != plan.header && Int(home[Int(at)]) != plan.body { object = at; break }
+                    let from = f.instructions[Int(at) - 1]
+                    if from.opcode == .global_address { object = at; break }
+                    if from.opcode != .offset { break }
+                    at = from.a
+                }
+                plan.objects.append(object)
+            }
+            if made.opcode == .store { plan.written[known] = true }
+        }
+        if plan.roles[index] == role_lanes || plan.roles[index] == role_sum || plan.roles[index] == role_store || plan.roles[index] == role_mask || plan.roles[index] == role_pick {
+            var ty = made.ty
+            if made.opcode == .compare || made.opcode == .float_compare { ty = f.instructions[Int(made.a) - 1].ty }
+            if made.opcode == .store { if case .some(let what) = f.pair(Int(made.b)) { ty = f.instructions[Int(what.first) - 1].ty } }
+            let wide = module.types.bits(ty, module.target)
+            if types.of(ty).index == 0 { return .none }
+            if plan.width == 0 || wide < plan.width { plan.width = wide }
+            if wide > plan.widest { plan.widest = wide }
+            operands(f, index, &read)
+            for position in 0..<read.count() {
+                let value = read[position]
+                if (made.opcode == .store || made.opcode == .load) && position == 0 { continue }
+                if read_as(f, module, plan, home, value) != .invariant { continue }
+                let from = f.instructions[Int(value) - 1]
+                if types.of(from.ty).index == 0 || module.types.bits(from.ty, module.target) != wide { return .none }
+                if from.opcode == .constant {
+                    var listed = false
+                    for at in 0..<plan.constants.count() { if plan.constants[at] == value { listed = true } }
+                    if !listed { plan.constants.append(value) }
+                    continue
+                }
+                if Int(home[Int(value)]) == plan.header || Int(home[Int(value)]) == plan.body { return .none }
+                var known = false
+                for at in 0..<plan.spread.count() { if plan.spread[at] == value { known = true } }
+                if !known { plan.spread.append(value) }
+            }
+        }
+    }
+    plan.roles[last_of(body)] = role_leaves
+    if plan.width == 0 { return .none }
+    plan.lanes = core.min(types.bits / plan.width, 512 / plan.widest)
+    if plan.lanes < 2 || plan.lanes * plan.width < 64 { return .none }
+    for position in 0..<carried {
+        if plan.carried[position] == carried_counter { continue }
+        let next = Int(f.pool[round.first + position])
+        if plan.carried[position] == carried_pick { if plan.roles[next - 1] != role_pick { return .none }; continue }
+        if plan.roles[next - 1] != role_sum { return .none }
+    }
+    for index in 0..<count {
+        let reader_home = Int(home[index + 1])
+        let in_loop = reader_home == plan.header || reader_home == plan.body
+        let reader = plan.roles[index]
+        let made = f.instructions[index]
+        operands(f, index, &read)
+        for position in 0..<read.count() {
+            let value = Int(read[position])
+            if value == 0 || value > count { continue }
+            let from = Int(home[value])
+            if from != plan.header && from != plan.body { continue }
+            let is_parameter = from == plan.header && value > first_parameter && value <= first_parameter + carried
+            if !in_loop { if is_parameter || plan.roles[value - 1] == role_constant { continue }; return .none }
+            if index == last_of(header) { if is_parameter || value == plan.test + 1 || plan.roles[value - 1] == role_constant { continue }; return .none }
+            let as_address = (made.opcode == .load || made.opcode == .store) && position == 0
+            if is_parameter {
+                let kind = plan.carried[value - 1 - first_parameter]
+                if kind == carried_sum { if reader != role_sum { return .none }; continue }
+                if kind == carried_pick { if reader != role_mask && reader != role_pick { return .none }; continue }
+                if reader == role_step || reader == role_index || reader == role_address || as_address { continue }
+                if index == plan.test && value - 1 - first_parameter == plan.tested { continue }
+                return .none
+            }
+            let role = plan.roles[value - 1]
+            if role == role_constant { continue }
+            if value == plan.test + 1 { return .none }
+            if role == role_step || role == role_sum || role == role_pick { if reader != role_leaves { return .none }; continue }
+            if role == role_mask { if !(made.opcode == .select && position == 0) { return .none }; continue }
+            if role == role_index { if reader != role_index && reader != role_address { return .none }; continue }
+            if role == role_address { if !(as_address || (reader == role_address && position == 0)) { return .none }; continue }
+            if role == role_lanes {
+                if reader != role_lanes && reader != role_sum && reader != role_mask && reader != role_pick && !(reader == role_store && position == 1) { return .none }
+                continue
+            }
+            return .none
+        }
+    }
+    if plan.streams.count() > vector_checks + 1 { return .none }
+    var in_lanes = 0
+    for index in Int(body.first)..<last_of(body) { if plan.roles[index] == role_lanes || plan.roles[index] == role_store || plan.roles[index] == role_sum || plan.roles[index] == role_pick { in_lanes += 1 } }
+    plan.doubled = in_lanes <= vector_doubled
+    return .some(consume plan)
+}
+
+func put_number(_ out: inout hlcc_core.MirFunction, _ ty: hlcc_core.TypeId, _ number: u64, _ place: hlcc_core.Place) -> u32 {
+    return put_made(&out, hlcc_core.Instruction(opcode: .constant, ty: ty, a: u32(truncating: number), b: u32(truncating: number >> 32)), place)
+}
+
+struct VectorSite {
+    var counters: core.Buffer<u32>
+    var here: core.Buffer<u32>
+}
+
+func put_scalar(_ out: inout hlcc_core.MirFunction, _ f: borrowing hlcc_core.MirFunction, _ plan: borrowing VectorPlan, _ home: borrowing core.Buffer<u32>,
+    _ names: borrowing core.Buffer<u32>, _ site: inout VectorSite, _ value: u32, _ place: hlcc_core.Place) -> u32 {
+    if value == 0 || Int(value) > f.instructions.count() { return 0 }
+    let from = Int(home[Int(value)])
+    if from != plan.header && from != plan.body { return names[Int(value)] }
+    let first = Int(f.blocks[plan.header].first)
+    if from == plan.header && Int(value) > first && Int(value) <= first + plan.carried.count() { return site.counters[Int(value) - 1 - first] }
+    if site.here[Int(value)] != 0 { return site.here[Int(value)] }
+    let made = f.instructions[Int(value) - 1]
+    var a = made.a
+    var b = made.b
+    if made.opcode == .extend { a = put_scalar(&out, f, plan, home, names, &site, made.a, place) }
+    else if made.opcode == .multiply || made.opcode == .shift_left || made.opcode == .offset || made.opcode == .add || made.opcode == .subtract {
+        a = put_scalar(&out, f, plan, home, names, &site, made.a, place)
+        b = put_scalar(&out, f, plan, home, names, &site, made.b, place)
+    }
+    let name = put_made(&out, hlcc_core.Instruction(opcode: made.opcode, overflow: made.overflow, predicate: made.predicate, signed: made.signed,
+        ty: made.ty, a: a, b: b, span: made.span), place)
+    site.here[Int(value)] = name
+    return name
+}
+
+func put_vector_loop(_ out: inout hlcc_core.MirFunction, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ plan: borrowing VectorPlan,
+    _ home: borrowing core.Buffer<u32>, _ names: borrowing core.Buffer<u32>, _ types: borrowing VectorTypes, _ spread_names: borrowing core.Buffer<u32>,
+    _ constant_names: borrowing core.Buffer<u32>, limit: u32, header_block: u32, body_block: u32, exit_block: u32, exit_takes: Bool,
+    unroll: Int) -> Result<core.Buffer<u32>, hlcc_core.Diagnostic> {
+    let count = f.instructions.count()
+    let truth = module.types.integer(1)?
+    let wide = module.types.integer(64)?
+    let header = f.blocks[plan.header]
+    let body = f.blocks[plan.body]
+    let carried = f.parameter_count(header)
+    let first_parameter = Int(header.first)
+    let lost = hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's vectorizer lost a value of a loop, in function '{}'", subject: f.name)
+    let none = hlcc_core.Place()
+    var began = out.instructions.count()
+    let rounds_done = put_made(&out, hlcc_core.Instruction(opcode: .parameter, ty: wide), none)
+    var taken = core.buffer_repeating<u32>(0, count: carried)
+    for position in 0..<carried {
+        let ty = f.instructions[first_parameter + position].ty
+        if plan.carried[position] == carried_counter { taken[position] = put_made(&out, hlcc_core.Instruction(opcode: .parameter, ty: ty), none) }
+        else { taken[position] = put_made(&out, hlcc_core.Instruction(opcode: .parameter, ty: types.with(ty, plan.lanes)), none) }
+    }
+    var second = core.buffer_repeating<u32>(0, count: carried)
+    if unroll == 2 {
+        for position in 0..<carried {
+            if plan.carried[position] == carried_counter { continue }
+            second[position] = put_made(&out, hlcc_core.Instruction(opcode: .parameter, ty: types.with(f.instructions[first_parameter + position].ty, plan.lanes)), none)
+        }
+    }
+    let goes = put_made(&out, hlcc_core.Instruction(opcode: .compare, predicate: .less, signed: true, ty: truth, a: rounds_done, b: limit), none)
+    let ways = u32(out.pool.count())
+    out.pool.append(body_block)
+    out.pool.append(0)
+    out.pool.append(exit_block)
+    if exit_takes {
+        out.pool.append(u32(carried) + 1)
+        out.pool.append(rounds_done)
+        for position in 0..<carried { out.pool.append(taken[position]) }
+    } else { out.pool.append(0) }
+    _ = put_made(&out, hlcc_core.Instruction(opcode: .branch, a: goes, b: ways), none)
+    out.blocks[Int(header_block) - 1].first = u32(began)
+    out.blocks[Int(header_block) - 1].count = u32(out.instructions.count() - began)
+    out.blocks[Int(header_block) - 1].begun = true
+    began = out.instructions.count()
+    var site = VectorSite(counters: core.buffer_repeating<u32>(0, count: carried), here: core.buffer_repeating<u32>(0, count: count + 1))
+    for position in 0..<carried { if plan.carried[position] == carried_counter { site.counters[position] = taken[position] } }
+    var lanes_here = core.buffer_repeating<u32>(0, count: count + 1)
+    var sums = core.buffer_repeating<u32>(0, count: carried)
+    var current = core.buffer_repeating<u32>(0, count: carried)
+    var first_left = core.buffer_repeating<u32>(0, count: carried)
+    var second_left = core.buffer_repeating<u32>(0, count: carried)
+    for copy in 0..<unroll {
+        for value in 0..<count + 1 { lanes_here[value] = 0 }
+        for position in 0..<carried { if copy == 0 { current[position] = taken[position] } else { current[position] = second[position] } }
+        for index in Int(body.first)..<last_of(body) {
+            let made = f.instructions[index]
+            var place = hlcc_core.Place()
+            if f.traced && index < f.places.count() { place = f.places[index] }
+            let role = plan.roles[index]
+            if role != role_lanes && role != role_sum && role != role_store && role != role_mask && role != role_pick { continue }
+            var sides: [u32; 3] = [0, 0, 0]
+            var lane_type = made.ty
+            var stored: u32 = 0
+            var alignment: u32 = 1
+            if made.opcode == .store {
+                guard case .some(let what) = f.pair(Int(made.b)) else { return .err(lost) }
+                stored = what.first
+                alignment = what.second
+                lane_type = f.instructions[Int(stored) - 1].ty
+            }
+            if made.opcode == .compare { lane_type = f.instructions[Int(made.a) - 1].ty }
+        if made.opcode == .float_compare { lane_type = module.types.integer(module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target))? }
+            var arms: [u32; 3] = [made.a, made.b, 0]
+            if made.opcode == .select { if case .some(let chosen) = f.pair(Int(made.b)) { arms = [chosen.first, chosen.second, 0] } }
+            if made.opcode == .float_fused { if case .some(let others) = f.pair(Int(made.b)) { arms = [made.a, others.first, others.second] } }
+            let vector = types.with(lane_type, plan.lanes)
+            for side in 0..<3 {
+                var value = arms[side]
+                if made.opcode == .store { if side == 0 { value = stored } else { value = 0 } }
+                if made.opcode == .load || (made.opcode == .float_negate && side == 1) { value = 0 }
+                if value == 0 || Int(value) > count { continue }
+                let from = f.instructions[Int(value) - 1]
+                if Int(value) > first_parameter && Int(value) <= first_parameter + carried { sides[side] = current[Int(value) - 1 - first_parameter]; continue }
+                if lanes_here[Int(value)] != 0 { sides[side] = lanes_here[Int(value)]; continue }
+                if from.opcode == .constant { for at in 0..<plan.constants.count() { if plan.constants[at] == value { sides[side] = constant_names[at] } } }
+                else { for at in 0..<plan.spread.count() { if plan.spread[at] == value { sides[side] = spread_names[at] } } }
+                if sides[side] == 0 { return .err(lost) }
+            }
+            if made.opcode == .load {
+                var address = put_scalar(&out, f, plan, home, names, &site, made.a, place)
+                if copy != 0 { address = put_address(&out, address, u64(copy) * u64(plan.lanes) * u64(truncating: stride_of(f, plan, home, made.a)), wide, module.types.pointer(), place, made.span) }
+                lanes_here[index + 1] = put_made(&out, hlcc_core.Instruction(opcode: .load, ty: vector, a: address, b: made.b, span: made.span), place)
+            } else if made.opcode == .store {
+                var address = put_scalar(&out, f, plan, home, names, &site, made.a, place)
+                if copy != 0 { address = put_address(&out, address, u64(copy) * u64(plan.lanes) * u64(truncating: stride_of(f, plan, home, made.a)), wide, module.types.pointer(), place, made.span) }
+                let shape_at = u32(out.pool.count())
+                out.pool.append(sides[0])
+                out.pool.append(alignment)
+                _ = put_made(&out, hlcc_core.Instruction(opcode: .store, a: address, b: shape_at, span: made.span), place)
+            } else if made.opcode == .float_fused {
+                let pair = u32(out.pool.count())
+                out.pool.append(sides[1])
+                out.pool.append(sides[2])
+                lanes_here[index + 1] = put_made(&out, hlcc_core.Instruction(opcode: .float_fused, ty: vector, a: sides[0], b: pair, span: made.span), place)
+            } else if made.opcode == .select {
+                let pair = u32(out.pool.count())
+                out.pool.append(sides[0])
+                out.pool.append(sides[1])
+                let chosen = put_made(&out, hlcc_core.Instruction(opcode: .select, ty: vector, a: lanes_here[Int(made.a)], b: pair, span: made.span), place)
+                if role == role_pick {
+                    var parameter = arms[0]
+                    if !(Int(parameter) > first_parameter && Int(parameter) <= first_parameter + carried) { parameter = arms[1] }
+                    sums[Int(parameter) - 1 - first_parameter] = chosen
+                } else { lanes_here[index + 1] = chosen }
+            } else if role == role_sum {
+                // Lane sums may wrap even when the final scalar sum fits.
+                var parameter = made.a
+                if !(Int(parameter) > first_parameter && Int(parameter) <= first_parameter + carried) { parameter = made.b }
+                sums[Int(parameter) - 1 - first_parameter] = put_made(&out, hlcc_core.Instruction(opcode: .add, overflow: .wrapping, ty: vector, a: sides[0], b: sides[1], span: made.span), place)
+            } else {
+                var opcode = made.opcode
+                if opcode == .float_to_integer { opcode = .float_saturate }
+                lanes_here[index + 1] = put_made(&out, hlcc_core.Instruction(opcode: opcode, overflow: made.overflow, predicate: made.predicate, signed: made.signed,
+                    ty: vector, a: sides[0], b: sides[1], span: made.span), place)
+            }
+        }
+        for position in 0..<carried {
+            if plan.carried[position] != carried_counter { if copy == 0 { first_left[position] = sums[position] } else { second_left[position] = sums[position] } }
+        }
+        if copy != unroll - 1 { continue }
+        for position in 0..<carried {
+            if plan.carried[position] != carried_counter { continue }
+            let made = f.instructions[Int(plan.steps[position]) - 1]
+            let by_type = f.instructions[Int(made.b) - 1].ty
+            let by = u64(truncating: f.instructions[Int(made.b) - 1].immediate()) &* u64(plan.lanes) &* u64(unroll)
+            let far = put_number(&out, by_type, by, none)
+            var overflow = hlcc_core.Overflow.wrapping
+            if made.opcode == .offset { overflow = made.overflow }
+            site.counters[position] = put_made(&out, hlcc_core.Instruction(opcode: made.opcode, overflow: overflow, signed: made.signed, ty: made.ty, a: site.counters[position], b: far), none)
+        }
+    }
+    let step = put_number(&out, wide, u64(plan.lanes) * u64(unroll), none)
+    let next_round = put_made(&out, hlcc_core.Instruction(opcode: .add, overflow: .wrapping, ty: wide, a: rounds_done, b: step), none)
+    let list = u32(out.pool.count())
+    out.pool.append(u32(carried) + 1)
+    out.pool.append(next_round)
+    for position in 0..<carried { if plan.carried[position] == carried_counter { out.pool.append(site.counters[position]) } else { out.pool.append(first_left[position]) } }
+    var handed = u32(carried) + 1
+    if unroll == 2 { for position in 0..<carried { if plan.carried[position] != carried_counter { out.pool.append(second_left[position]); handed += 1 } } }
+    out.pool[Int(list)] = handed
+    _ = put_made(&out, hlcc_core.Instruction(opcode: .jump, a: header_block, b: list), none)
+    out.blocks[Int(body_block) - 1].first = u32(began)
+    out.blocks[Int(body_block) - 1].count = u32(out.instructions.count() - began)
+    out.blocks[Int(body_block) - 1].begun = true
+    var all = core.buffer<u32>(capacity: carried * 2 + 1)
+    all.append(rounds_done)
+    for position in 0..<carried { all.append(taken[position]) }
+    for position in 0..<carried { all.append(second[position]) }
+    return .ok(consume all)
+}
+
+func vectorized(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ types: borrowing VectorTypes,
+    _ done: inout core.Buffer<Bool>) -> Result<Optional<hlcc_core.MirFunction>, hlcc_core.Diagnostic> {
+    let count = f.instructions.count()
+    let blocks = f.blocks.count()
+    if types.bits == 0 || count == 0 || blocks < 3 { return .ok(.none) }
+    let shape = shape_of(f)
+    let before = before_of(f, shape)
+    let loops = loops_of(f, shape, before)
+    if loops.loops.count() == 0 { return .ok(.none) }
+    var home = core.buffer_repeating<u32>(0, count: count + 1)
+    for block in 0..<blocks {
+        for index in Int(f.blocks[block].first)..<Int(f.blocks[block].first) + Int(f.blocks[block].count) { home[index + 1] = u32(block) }
+    }
+    var found: Optional<VectorPlan> = .none
+    for place in 0..<loops.loops.count() {
+        let header = Int(loops.loops[place].header)
+        while done.count() <= header { done.append(false) }
+        if done[header] { continue }
+        done[header] = true
+        if case .some(let plan) = vector_plan(f, module, loops, place, home, types) { found = .some(consume plan); break }
+    }
+    guard case .some(let plan) = consume found else { return .ok(.none) }
+    let memory = memory_of(f, module)
+    let truth = module.types.integer(1)?
+    let wide = module.types.integer(64)?
+    let pointer = module.types.pointer()
+    let header = f.blocks[plan.header]
+    let body = f.blocks[plan.body]
+    let carried = f.parameter_count(header)
+    let first_parameter = Int(header.first)
+    let lost = hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's vectorizer lost a value of a loop, in function '{}'", subject: f.name)
+    var out = hlcc_core.shell_of(f)
+    for word in f.pool.span() { out.pool.append(word) }
+    var kinds = core.buffer<hlcc_core.TypeId>(capacity: 8)
+    var names_of_blocks = core.buffer<u32>(capacity: blocks + 4)
+    names_of_blocks.append(0)
+    for block in 0..<blocks {
+        kinds.clear()
+        let old = f.blocks[block]
+        for at in Int(old.first)..<Int(old.first) + f.parameter_count(old) { kinds.append(f.instructions[at].ty) }
+        names_of_blocks.append(out.block_taking(kinds.span()).index)
+    }
+    kinds.clear()
+    kinds.append(wide)
+    for position in 0..<carried {
+        let ty = f.instructions[first_parameter + position].ty
+        if plan.carried[position] == carried_counter { kinds.append(ty) } else { kinds.append(types.with(ty, plan.lanes)) }
+    }
+    let vector_header = out.block_taking(kinds.span()).index
+    var double_header: u32 = 0
+    var double_exit: u32 = 0
+    if plan.doubled {
+        var doubled_kinds = core.buffer<hlcc_core.TypeId>(capacity: 8)
+        for kind in kinds.span() { doubled_kinds.append(kind) }
+        for position in 0..<carried { if plan.carried[position] != carried_counter { doubled_kinds.append(types.with(f.instructions[first_parameter + position].ty, plan.lanes)) } }
+        double_header = out.block_taking(doubled_kinds.span()).index
+        doubled_kinds.clear()
+        double_exit = out.block_taking(doubled_kinds.span()).index
+    }
+    kinds.clear()
+    let vector_body = out.block_taking(kinds.span()).index
+    let vector_exit = out.block_taking(kinds.span()).index
+    var double_body: u32 = 0
+    if plan.doubled { double_body = out.block_taking(kinds.span()).index }
+    var names = core.buffer_repeating<u32>(0, count: count + 1)
+    var spread_names = core.buffer_repeating<u32>(0, count: plan.spread.count())
+    var constant_names = core.buffer_repeating<u32>(0, count: plan.constants.count())
+    var last_start: u32 = 0
+    var last_double: u32 = 0
+    var written = core.buffer_repeating<Bool>(false, count: blocks)
+    var sequence = core.buffer<u32>(capacity: blocks)
+    for at in 0..<shape.order.count() { sequence.append(shape.order[at]); written[Int(shape.order[at])] = true }
+    let standing = standing_order(f)
+    for at in 0..<standing.count() { if !written[Int(standing[at])] { sequence.append(standing[at]) } }
+    let none = hlcc_core.Place()
+    let reach = u64(plan.lanes) * u64(plan.widest / 8)
+    for turn in 0..<sequence.count() {
+        let block = Int(sequence[turn])
+        let old = f.blocks[block]
+        let began = out.instructions.count()
+        let end = Int(old.first) + Int(old.count)
+        for at in Int(old.first)..<end {
+            var place = hlcc_core.Place()
+            if f.traced && at < f.places.count() { place = f.places[at] }
+            if block != plan.entering || at != end - 1 {
+                carry(&out, f, at, names, names_of_blocks, 0, place)
+                names[at + 1] = u32(out.instructions.count())
+                continue
+            }
+            guard case .some(let first_time) = f.list(Int(f.instructions[at].b)) else { return .err(lost) }
+            var site = VectorSite(counters: core.buffer_repeating<u32>(0, count: carried), here: core.buffer_repeating<u32>(0, count: count + 1))
+            for position in 0..<carried { site.counters[position] = names[Int(f.pool[first_time.first + position])] }
+            for index in 0..<plan.spread.count() {
+                let value = plan.spread[index]
+                spread_names[index] = put_made(&out, hlcc_core.Instruction(opcode: .splat, ty: types.with(f.instructions[Int(value) - 1].ty, plan.lanes), a: names[Int(value)]), place)
+            }
+            for index in 0..<plan.constants.count() {
+                let from = f.instructions[Int(plan.constants[index]) - 1]
+                constant_names[index] = put_made(&out, hlcc_core.Instruction(opcode: .constant, ty: types.with(from.ty, plan.lanes), a: from.a, b: from.b), place)
+            }
+            let start = site.counters[plan.tested]
+            let bound = put_scalar(&out, f, plan, home, names, &site, plan.bound, place)
+            let test = f.instructions[plan.test]
+            var holds = put_made(&out, hlcc_core.Instruction(opcode: .compare, predicate: plan.predicate, signed: test.signed, ty: truth, a: start, b: bound), place)
+            let tested_type = f.instructions[first_parameter + plan.tested].ty
+            var many: u32 = 0
+            if plan.rounds == rounds_far {
+                let one = put_made(&out, hlcc_core.Instruction(opcode: .pointer_to_integer, ty: wide, a: bound), place)
+                let two = put_made(&out, hlcc_core.Instruction(opcode: .pointer_to_integer, ty: wide, a: start), place)
+                let between = put_made(&out, hlcc_core.Instruction(opcode: .subtract, overflow: .wrapping, ty: wide, a: one, b: two), place)
+                let by = u64(truncating: plan.delta[plan.tested])
+                var shift: u64 = 0
+                while (u64(1) << shift) < by { shift += 1 }
+                let more = put_number(&out, wide, by - 1, place)
+                let up = put_made(&out, hlcc_core.Instruction(opcode: .add, overflow: .wrapping, ty: wide, a: between, b: more), place)
+                let places = put_number(&out, wide, shift, place)
+                many = put_made(&out, hlcc_core.Instruction(opcode: .shift_right, overflow: .wrapping, signed: false, ty: wide, a: up, b: places), place)
+            } else {
+                var high = bound
+                var low = start
+                if plan.rounds == rounds_down || plan.rounds == rounds_down_more { high = start; low = bound }
+                many = put_made(&out, hlcc_core.Instruction(opcode: .subtract, overflow: .wrapping, ty: tested_type, a: high, b: low), place)
+                if module.types.bits(tested_type, module.target) < 64 { many = put_made(&out, hlcc_core.Instruction(opcode: .extend, signed: false, ty: wide, a: many), place) }
+                if plan.rounds == rounds_up_more || plan.rounds == rounds_down_more {
+                    let one = put_number(&out, wide, 1, place)
+                    many = put_made(&out, hlcc_core.Instruction(opcode: .add, overflow: .wrapping, ty: wide, a: many, b: one), place)
+                }
+            }
+            let lanes = put_number(&out, wide, u64(plan.lanes), place)
+            let enough = put_made(&out, hlcc_core.Instruction(opcode: .compare, predicate: .greater_equal, signed: true, ty: truth, a: many, b: lanes), place)
+            holds = put_made(&out, hlcc_core.Instruction(opcode: .bit_and, overflow: .wrapping, ty: truth, a: holds, b: enough), place)
+            let short = put_number(&out, wide, u64(plan.lanes) - 1, place)
+            last_start = put_made(&out, hlcc_core.Instruction(opcode: .subtract, overflow: .wrapping, ty: wide, a: many, b: short), place)
+            if plan.doubled {
+                let shorter = put_number(&out, wide, u64(plan.lanes) * 2 - 1, place)
+                last_double = put_made(&out, hlcc_core.Instruction(opcode: .subtract, overflow: .wrapping, ty: wide, a: many, b: shorter), place)
+            }
+            // What is written through must be a vector apart from everything reached through another address.
+            var checks = 0
+            for one in 0..<plan.streams.count() {
+                if !plan.written[one] { continue }
+                for two in 0..<plan.streams.count() {
+                    if one == two || (plan.written[two] && two < one) { continue }
+                    if plan.objects[one] != 0 && plan.objects[two] != 0 && plan.objects[one] != plan.objects[two] && memory.apart(plan.objects[one], 0, plan.objects[two], 0) { continue }
+                    checks += 1
+                    let first = put_scalar(&out, f, plan, home, names, &site, plan.streams[one], place)
+                    let second = put_scalar(&out, f, plan, home, names, &site, plan.streams[two], place)
+                    let left = put_made(&out, hlcc_core.Instruction(opcode: .pointer_to_integer, ty: wide, a: first), place)
+                    let right = put_made(&out, hlcc_core.Instruction(opcode: .pointer_to_integer, ty: wide, a: second), place)
+                    let between = put_made(&out, hlcc_core.Instruction(opcode: .subtract, overflow: .wrapping, ty: wide, a: left, b: right), place)
+                    // Unsigned wrapping maps both signs of a distance smaller than reach
+                    // into [0, 2 * reach - 2] after adding reach - 1.
+                    let slack = put_number(&out, wide, reach - 1, place)
+                    let moved = put_made(&out, hlcc_core.Instruction(opcode: .add, overflow: .wrapping, ty: wide, a: between, b: slack), place)
+                    let least = put_number(&out, wide, 2 * reach - 1, place)
+                    let apart = put_made(&out, hlcc_core.Instruction(opcode: .compare, predicate: .greater_equal, signed: false, ty: truth, a: moved, b: least), place)
+                    holds = put_made(&out, hlcc_core.Instruction(opcode: .bit_and, overflow: .wrapping, ty: truth, a: holds, b: apart), place)
+                }
+            }
+            if checks > vector_checks { return .ok(.none) }
+            var zeros = core.buffer_repeating<u32>(0, count: carried)
+            for position in 0..<carried {
+                if plan.carried[position] == carried_counter { continue }
+                let ty = types.with(f.instructions[first_parameter + position].ty, plan.lanes)
+                if plan.carried[position] == carried_pick { zeros[position] = put_made(&out, hlcc_core.Instruction(opcode: .splat, ty: ty, a: site.counters[position]), place) }
+                else { zeros[position] = put_made(&out, hlcc_core.Instruction(opcode: .constant, ty: ty), place) }
+            }
+            let nothing = put_number(&out, wide, 0, place)
+            let both = u32(out.pool.count())
+            if plan.doubled { out.pool.append(double_header) } else { out.pool.append(vector_header) }
+            let to_vectors = out.pool.count()
+            out.pool.append(u32(carried) + 1)
+            out.pool.append(nothing)
+            for position in 0..<carried {
+                if plan.carried[position] == carried_counter { out.pool.append(site.counters[position]) } else { out.pool.append(zeros[position]) }
+            }
+            if plan.doubled {
+                for position in 0..<carried { if plan.carried[position] != carried_counter { out.pool.append(zeros[position]); out.pool[to_vectors] += 1 } }
+            }
+            out.pool.append(names_of_blocks[plan.header + 1])
+            out.pool.append(u32(carried))
+            for position in 0..<carried { out.pool.append(site.counters[position]) }
+            _ = put_made(&out, hlcc_core.Instruction(opcode: .branch, a: holds, b: both, span: f.instructions[at].span), place)
+            names[at + 1] = u32(out.instructions.count())
+        }
+        out.blocks[block].first = u32(began)
+        out.blocks[block].count = u32(out.instructions.count() - began)
+        out.blocks[block].begun = true
+    }
+    guard case .some(let first_time) = f.list(Int(f.instructions[last_of(f.blocks[plan.entering])].b)) else { return .err(lost) }
+    guard case .some(let round) = f.list(Int(f.instructions[last_of(body)].b)) else { return .err(lost) }
+    if plan.doubled {
+        let doubled = put_vector_loop(&out, f, module, plan, home, names, types, spread_names, constant_names, limit: last_double, header_block: double_header,
+            body_block: double_body, exit_block: double_exit, exit_takes: false, unroll: 2)?
+        let joined_at = out.instructions.count()
+        let to_plain = u32(out.pool.count())
+        var joined = core.buffer<u32>(capacity: carried)
+        for position in 0..<carried {
+            let one = doubled[1 + position]
+            let two = doubled[1 + carried + position]
+            if plan.carried[position] == carried_counter { joined.append(one); continue }
+            let ty = types.with(f.instructions[first_parameter + position].ty, plan.lanes)
+            if plan.carried[position] == carried_sum { joined.append(put_made(&out, hlcc_core.Instruction(opcode: .add, overflow: .wrapping, ty: ty, a: one, b: two), none)); continue }
+            let parameter = u32(first_parameter + position) + 1
+            let choice = f.instructions[Int(f.pool[round.first + position]) - 1]
+            let compared = f.instructions[Int(choice.a) - 1]
+            guard case .some(let arms) = f.pair(Int(choice.b)) else { return .err(lost) }
+            var left = two
+            var right = two
+            if compared.a == parameter { left = one } else { right = one }
+            let masks = put_made(&out, hlcc_core.Instruction(opcode: .compare, predicate: compared.predicate, signed: compared.signed, ty: ty, a: left, b: right), none)
+            let pair = u32(out.pool.count())
+            if arms.first == parameter { out.pool.append(one); out.pool.append(two) } else { out.pool.append(two); out.pool.append(one) }
+            joined.append(put_made(&out, hlcc_core.Instruction(opcode: .select, ty: ty, a: masks, b: pair), none))
+        }
+        let list_at = u32(out.pool.count())
+        out.pool.append(u32(carried) + 1)
+        out.pool.append(doubled[0])
+        for position in 0..<carried { out.pool.append(joined[position]) }
+        _ = put_made(&out, hlcc_core.Instruction(opcode: .jump, a: vector_header, b: list_at), none)
+        out.blocks[Int(double_exit) - 1].first = u32(joined_at)
+        out.blocks[Int(double_exit) - 1].count = u32(out.instructions.count() - joined_at)
+        out.blocks[Int(double_exit) - 1].begun = true
+        _ = to_plain
+    }
+    let plain = put_vector_loop(&out, f, module, plan, home, names, types, spread_names, constant_names, limit: last_start, header_block: vector_header,
+        body_block: vector_body, exit_block: vector_exit, exit_takes: false, unroll: 1)?
+    var taken = core.buffer<u32>(capacity: carried)
+    for position in 0..<carried { taken.append(plain[1 + position]) }
+    var began = out.instructions.count()
+    began = out.instructions.count()
+    var handed = core.buffer_repeating<u32>(0, count: carried)
+    for position in 0..<carried {
+        if plan.carried[position] == carried_counter { handed[position] = taken[position]; continue }
+        let ty = f.instructions[first_parameter + position].ty
+        if plan.carried[position] == carried_pick {
+            let parameter = u32(first_parameter + position) + 1
+            let choice = f.instructions[Int(f.pool[round.first + position]) - 1]
+            let compared = f.instructions[Int(choice.a) - 1]
+            guard case .some(let arms) = f.pair(Int(choice.b)) else { return .err(lost) }
+            var so_far = put_made(&out, hlcc_core.Instruction(opcode: .extract, ty: ty, a: taken[position], b: 0), none)
+            for lane in 1..<Int(plan.lanes) {
+                let next = put_made(&out, hlcc_core.Instruction(opcode: .extract, ty: ty, a: taken[position], b: u32(lane)), none)
+                var left = next
+                var right = next
+                if compared.a == parameter { left = so_far } else { right = so_far }
+                let holds = put_made(&out, hlcc_core.Instruction(opcode: .compare, predicate: compared.predicate, signed: compared.signed, ty: truth, a: left, b: right), none)
+                let pair = u32(out.pool.count())
+                if arms.first == parameter { out.pool.append(so_far); out.pool.append(next) } else { out.pool.append(next); out.pool.append(so_far) }
+                so_far = put_made(&out, hlcc_core.Instruction(opcode: .select, ty: ty, a: holds, b: pair), none)
+            }
+            handed[position] = so_far
+            continue
+        }
+        let lanes_added = put_made(&out, hlcc_core.Instruction(opcode: .reduce_add, ty: ty, a: taken[position]), none)
+        handed[position] = put_made(&out, hlcc_core.Instruction(opcode: .add, overflow: .wrapping, ty: ty, a: names[Int(f.pool[first_time.first + position])], b: lanes_added), none)
+    }
+    let list = u32(out.pool.count())
+    out.pool.append(u32(carried))
+    for position in 0..<carried { out.pool.append(handed[position]) }
+    _ = put_made(&out, hlcc_core.Instruction(opcode: .jump, a: names_of_blocks[plan.header + 1], b: list), none)
+    out.blocks[Int(vector_exit) - 1].first = u32(began)
+    out.blocks[Int(vector_exit) - 1].count = u32(out.instructions.count() - began)
+    out.blocks[Int(vector_exit) - 1].begun = true
+    _ = pointer
+    for position in 0..<out.variables.count() {
+        let variable = out.variables[position]
+        var storage = variable.storage.index
+        if storage != 0 && Int(storage) <= count { storage = names[Int(storage)] }
+        out.variables[position] = hlcc_core.DebugVariable(name: variable.name, ty: variable.ty, place: variable.place,
+            storage: hlcc_core.ValueId(index: storage), argument: variable.argument, scope: variable.scope)
+    }
+    return .ok(.some(consume out))
+}

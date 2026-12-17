@@ -1,0 +1,585 @@
+import core
+import hlcc_core
+
+extension Lowering {
+    mutating func statement(_ id: StmtId, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) {
+        if id.index == 0 { return }
+        let outer = self.scope
+        if body.traced && self.scope_of[Int(id.index)] != 0 { self.scope = self.scope_of[Int(id.index)] }
+        self.statement_in_scope(id, unit, &module, &body)
+        self.scope = outer
+    }
+    mutating func statement_in_scope(_ id: StmtId, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) {
+        let row = unit.ast.stmts[Int(id.index) - 1]
+        if body.traced && row.loc != 0 && row.kind != .compound { body.here = hlcc_core.Place(line: row.loc, scope: self.scope) }
+        switch row.kind {
+        case .empty: return
+        case .expression: self.discard(ExprId(index: row.a), unit, &module, &body)
+        case .compound:
+            var variable = false
+            for index in 0..<Int(unit.ast.pool[Int(row.a)]) {
+                let inner = unit.ast.stmts[Int(unit.ast.pool[Int(row.a) + 1 + index]) - 1]
+                if inner.kind == .declaration && unit.types.is_variably_sized(unit.ast.decls[Int(inner.a) - 1].ty) { variable = true }
+            }
+            var saved = hlcc_core.ValueId()
+            if variable {
+                self.ensure_open(&body)
+                saved = body.stack_save()
+                self.saves.append(saved.index)
+            }
+            let pending = self.cleanups.count()
+            for index in 0..<Int(unit.ast.pool[Int(row.a)]) {
+                self.statement(StmtId(index: unit.ast.pool[Int(row.a) + 1 + index]), unit, &module, &body)
+            }
+            if self.open { self.run_cleanups(pending, unit, &module, &body) }
+            self.cleanups.truncate(count: pending)
+            if variable {
+                _ = self.saves.pop()
+                if self.open { body.stack_restore(saved) }
+            }
+        case .declaration:
+            self.initialize(row.a, unit, &module, &body)
+            if unit.ast.decls[Int(row.a) - 1].cleanup != 0 { self.cleanups.append(unit.ast.decls[Int(row.a) - 1].cleanup) }
+        case .branch:
+            let then = body.block()
+            let otherwise = body.block()
+            let done = body.block()
+            let test = self.truth(ExprId(index: row.a), unit, &module, &body)
+            self.branch(test, then, otherwise, &body)
+            self.begin(then, &body)
+            self.statement(StmtId(index: unit.ast.pool[Int(row.b)]), unit, &module, &body)
+            self.jump(done, &body)
+            self.begin(otherwise, &body)
+            self.statement(StmtId(index: unit.ast.pool[Int(row.b) + 1]), unit, &module, &body)
+            self.jump(done, &body)
+            self.begin(done, &body)
+        case .while_loop, .do_loop: self.loop(row, unit, &module, &body)
+        case .for_loop: self.for_loop(row, unit, &module, &body)
+        case .return_value:
+            if row.a == 0 {
+                self.ensure_open(&body)
+                self.run_cleanups(0, unit, &module, &body)
+                self.ensure_open(&body)
+                body.ret()
+            } else if self.result_aggregate {
+                if self.cleanups.count() != 0 { self.unsupported("returning a struct or union past a cleanup is not supported yet", row.loc) }
+                self.return_aggregate(ExprId(index: row.a), unit, &module, &body)
+            } else if unit.types.kind(unit.type_of(ExprId(index: row.a))) == .void {
+                _ = self.value(ExprId(index: row.a), unit, &module, &body)
+                self.ensure_open(&body)
+                self.run_cleanups(0, unit, &module, &body)
+                self.ensure_open(&body)
+                body.ret()
+            } else {
+                let value = self.value(ExprId(index: row.a), unit, &module, &body)
+                self.ensure_open(&body)
+                self.run_cleanups(0, unit, &module, &body)
+                self.ensure_open(&body)
+                body.ret(value)
+            }
+            self.open = false
+        case .break_loop, .continue_loop:
+            if self.loops.count() == 0 { return }
+            let targets = self.loops[self.loops.count() - 1]
+            self.ensure_open(&body)
+            if row.kind == .continue_loop { self.run_cleanups(targets.next_cleanups, unit, &module, &body) }
+            else { self.run_cleanups(targets.cleanups, unit, &module, &body) }
+            var depth = targets.saves
+            if row.kind == .continue_loop { depth = targets.next_saves }
+            if self.saves.count() > depth {
+                self.ensure_open(&body)
+                body.stack_restore(hlcc_core.ValueId(index: self.saves[depth]))
+            }
+            if row.kind == .break_loop { self.jump(targets.exit, &body) } else { self.jump(targets.next, &body) }
+        case .switch_on: self.switch_on(row, unit, &module, &body)
+        case .case_label, .default_label:
+            if self.case_blocks[Int(id.index)] != 0 {
+                self.fall_into(hlcc_core.BlockId(index: self.case_blocks[Int(id.index)] - 1), &body)
+            }
+            self.statement(StmtId(index: row.b), unit, &module, &body)
+        case .label:
+            let place = self.label_block(row.a, &body)
+            self.settle_gotos(row.a, place, row.loc, unit, &module, &body)
+            self.fall_into(place, &body)
+            self.statement(StmtId(index: row.b), unit, &module, &body)
+        case .goto_label:
+            let target = self.label_block(row.a, &body)
+            if Int(row.a) < self.label_depths.count() && self.label_depths[Int(row.a)] != 0 {
+                let depth = Int(self.label_depths[Int(row.a)]) - 1
+                if depth > self.cleanups.count() || (depth != 0 && self.cleanups[depth - 1] != self.label_tops[Int(row.a)]) {
+                    self.unsupported("goto into the block of a variable with a cleanup is not supported", row.loc)
+                }
+                self.ensure_open(&body)
+                self.run_cleanups(core.min(depth, self.cleanups.count()), unit, &module, &body)
+                self.jump(target, &body)
+            } else if self.cleanups.count() == 0 {
+                // Nothing to run on the way; the label must not turn out to
+                // lie in the block of a variable with a cleanup.
+                self.goto_fixups.append(row.a)
+                self.goto_fixups.append(0xffff_ffff)
+                self.goto_fixups.append(0)
+                self.goto_fixups.append(0)
+                self.jump(target, &body)
+            } else {
+                let own = body.block()
+                self.goto_fixups.append(row.a)
+                self.goto_fixups.append(own.index)
+                self.goto_fixups.append(u32(self.goto_pending.count()))
+                self.goto_fixups.append(u32(self.cleanups.count()))
+                for pending in self.cleanups.span() { self.goto_pending.append(pending) }
+                self.jump(own, &body)
+            }
+        case .assembly: self.assembly_statement(row, unit, &module, &body)
+        case .goto_computed:
+            // Share one dispatch block across computed gotos to keep the number of edges
+            // linear in the number of gotos and labels.
+            let pointer = self.value(ExprId(index: row.a), unit, &module, &body)
+            self.ensure_open(&body)
+            var chosen = core.buffer<hlcc_core.ValueId>(capacity: 1)
+            chosen.append(body.pointer_to_integer(pointer))
+            if self.dispatch == 0 {
+                var types = core.buffer<hlcc_core.TypeId>(capacity: 1)
+                types.append(self.i64)
+                let dispatch = body.block_taking(types[0..<1])
+                self.dispatch = dispatch.index
+                body.jump_with(dispatch, chosen[0..<1])
+                let count = Int(unit.ast.pool[self.taken_labels])
+                var arms = core.buffer<hlcc_core.Arm>(capacity: count)
+                for index in 0..<count {
+                    let number = unit.ast.pool[self.taken_labels + 1 + index]
+                    arms.append(hlcc_core.Arm(value: i64(number) + 1, target: self.label_block(number, &body)))
+                }
+                let nowhere = body.block()
+                body.begin(dispatch)
+                body.dispatch(body.parameter(dispatch, 0), nowhere, arms.span())
+                body.begin(nowhere)
+                body.unreachable()
+            } else {
+                body.jump_with(hlcc_core.BlockId(index: self.dispatch), chosen[0..<1])
+            }
+            self.open = false
+        }
+    }
+
+    mutating func discard(_ expression: ExprId, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) {
+        if expression.index == 0 { return }
+        let row = unit.ast.exprs[Int(expression.index) - 1]
+        if row.flags & expr_lvalue != 0 && row.ty.is_volatile() && unit.types.is_scalar(row.ty) {
+            let place = self.address(expression, unit, &module, &body)
+            self.ensure_open(&body)
+            _ = self.read_object(expression, place, unit, module, &body)
+            return
+        }
+        if row.flags & expr_lvalue != 0 && row.ty.is_volatile() && unit.types.kind(row.ty) == .record && row.kind != .bit_field {
+            let place = self.address(expression, unit, &module, &body)
+            self.ensure_open(&body)
+            let shape = self.layout(row.ty, unit)
+            var at: u64 = 0
+            var piece: u64 = 8
+            while piece > 0 {
+                while at + piece <= shape.size {
+                    if case .ok(let integer) = module.types.integer(u32(piece * 8)) {
+                        let part = body.offset(place, body.constant(self.i64, i64(at)))
+                        _ = body.load(integer, part, alignment: u32(core.min(piece, u64(shape.alignment))), volatile: true)
+                    }
+                    at += piece
+                }
+                piece = piece / 2
+            }
+            return
+        }
+        if row.kind == .comma {
+            self.discard(ExprId(index: row.a), unit, &module, &body)
+            self.discard(ExprId(index: row.b), unit, &module, &body)
+            return
+        }
+        _ = self.value(expression, unit, &module, &body)
+    }
+
+    mutating func initialize(_ number: u32, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) {
+        let declared = unit.ast.decls[Int(number) - 1]
+        if unit.types.is_variably_sized(declared.ty) {
+            let size = self.size_value(declared.ty, declared.loc, unit, &body)
+            let alignment = core.max(unit.types.element_alignment(declared.ty), declared.aligned)
+            self.slots[Int(number)] = body.stack_allocate(size, alignment: alignment).index
+            let initialized = declared.flags & decl_defined != 0
+            if initialized || self.filling != 0 {
+                // An explicit C23 empty initializer always wins over a
+                // requested pattern for otherwise uninitialized variables.
+                var byte: i64 = 0
+                if !initialized && self.filling == 2 { byte = 0xFE }
+                body.fill(hlcc_core.ValueId(index: self.slots[Int(number)]), body.constant(self.i8, byte), size, alignment: alignment)
+            }
+            return
+        }
+        if self.filled(declared, unit) && self.slots[Int(number)] != 0 {
+            var source = self.zeros
+            if self.filling == 2 { source = self.pattern }
+            let size = self.layout(declared.ty, unit).size
+            if size != 0 && source != 0 {
+                self.ensure_open(&body)
+                body.copy(hlcc_core.ValueId(index: self.slots[Int(number)]), body.global_address(hlcc_core.GlobalId(index: source)),
+                    body.constant(self.i64, i64(size)), alignment: 1)
+            }
+            return
+        }
+        if declared.flags & decl_defined == 0 || self.slots[Int(number)] == 0 { return }
+        if declared.flags & decl_aggregate != 0 {
+            self.aggregate(declared, hlcc_core.ValueId(index: self.slots[Int(number)]), unit, &module, &body)
+            return
+        }
+        let value = self.value(ExprId(index: declared.a), unit, &module, &body)
+        self.ensure_open(&body)
+        body.store(value, hlcc_core.ValueId(index: self.slots[Int(number)]), alignment: self.layout(declared.ty, unit).alignment,
+            volatile: declared.ty.is_volatile())
+    }
+
+    mutating func statement_value(_ row: ExprRow, _ place: Bool, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let block = unit.ast.stmts[Int(row.a) - 1]
+        var count = Int(unit.ast.pool[Int(block.a)])
+        let pending = self.cleanups.count()
+        var variable = false
+        for index in 0..<count {
+            let inner = unit.ast.stmts[Int(unit.ast.pool[Int(block.a) + 1 + index]) - 1]
+            if inner.kind == .declaration && unit.types.is_variably_sized(unit.ast.decls[Int(inner.a) - 1].ty) { variable = true }
+        }
+        var saved = hlcc_core.ValueId()
+        if variable {
+            self.ensure_open(&body)
+            saved = body.stack_save()
+            self.saves.append(saved.index)
+        }
+        if row.b != 0 { count -= 1 }
+        for index in 0..<count { self.statement(StmtId(index: unit.ast.pool[Int(block.a) + 1 + index]), unit, &module, &body) }
+        var result = hlcc_core.ValueId()
+        if row.b != 0 {
+            var last = unit.ast.stmts[Int(unit.ast.pool[Int(block.a) + 1 + count]) - 1]
+            while last.kind == .label {
+                let labelled = self.label_block(last.a, &body)
+                self.settle_gotos(last.a, labelled, last.loc, unit, &module, &body)
+                self.fall_into(labelled, &body)
+                last = unit.ast.stmts[Int(last.b) - 1]
+            }
+            if place {
+                if self.cleanups.count() > pending {
+                    self.unsupported("a statement expression whose value is a struct or union and that declares a variable with a cleanup is not supported yet", row.loc)
+                }
+                result = self.address(ExprId(index: row.b), unit, &module, &body)
+            } else { result = self.value(ExprId(index: row.b), unit, &module, &body) }
+        }
+        if self.open { self.run_cleanups(pending, unit, &module, &body) }
+        self.cleanups.truncate(count: pending)
+        if variable {
+            _ = self.saves.pop()
+            if self.open && !place { body.stack_restore(saved) }
+        }
+        return result
+    }
+
+    mutating func aggregate(_ declared: DeclRow, _ slot: hlcc_core.ValueId, _ unit: borrowing Collect,
+        _ module: inout hlcc_core.Module, _ body: inout hlcc_core.MirFunction) {
+        self.ensure_open(&body)
+        let size = self.layout(declared.ty, unit).size
+        if size != 0 && self.zeros != 0 {
+            body.copy(slot, body.global_address(hlcc_core.GlobalId(index: self.zeros)), body.constant(self.i64, i64(size)), alignment: 1)
+        }
+        for index in 0..<(Int(unit.ast.pool[Int(declared.a)]) / 3) {
+            let at = Int(declared.a) + 1 + index * 3
+            let value = ExprId(index: unit.ast.pool[at + 1])
+            let ty = unit.type_of(value)
+            if unit.types.is_scalar(ty) {
+                let computed = self.value(value, unit, &module, &body)
+                self.ensure_open(&body)
+                var place = slot
+                if unit.ast.pool[at] != 0 { place = body.offset(slot, body.constant(self.i64, i64(unit.ast.pool[at]))) }
+                let size = unit.ast.pool[at + 2]
+                if size & entry_bit_field != 0 {
+                    _ = self.store_bits(place, ty, declared.loc, (size >> 8) & 0xff, size & 0xff, size & entry_exact_bits != 0, computed,
+                        unit, module, &body)
+                } else { body.store(computed, place, alignment: self.access(ty, unit)) }
+            } else {
+                let source = self.address(value, unit, &module, &body)
+                self.ensure_open(&body)
+                var place = slot
+                if unit.ast.pool[at] != 0 { place = body.offset(slot, body.constant(self.i64, i64(unit.ast.pool[at]))) }
+                body.copy(place, source, body.constant(self.i64, i64(unit.ast.pool[at + 2])), alignment: 1)
+            }
+        }
+    }
+
+    mutating func fall_into(_ block: hlcc_core.BlockId, _ body: inout hlcc_core.MirFunction) {
+        if self.open { body.jump(block) }
+        self.begin(block, &body)
+    }
+
+    mutating func label_block(_ number: u32, _ body: inout hlcc_core.MirFunction) -> hlcc_core.BlockId {
+        while self.labels.count() <= Int(number) { self.labels.append(0) }
+        if self.labels[Int(number)] == 0 { self.labels[Int(number)] = body.block().index + 1 }
+        return hlcc_core.BlockId(index: self.labels[Int(number)] - 1)
+    }
+
+    mutating func switch_on(_ row: StmtRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) {
+        let at = Int(row.b)
+        let count = Int(unit.ast.pool[at + 1])
+        let exit = body.block()
+        var otherwise = exit
+        var arms = core.buffer<hlcc_core.Arm>(capacity: count)
+        var ranges = core.buffer<u64>(capacity: 0)
+        for index in 0..<count {
+            let label = unit.ast.pool[at + 2 + index]
+            let case_row = unit.ast.stmts[Int(label) - 1]
+            let block = body.block()
+            self.case_blocks[Int(label)] = block.index + 1
+            if case_row.kind == .default_label { otherwise = block }
+            else if !case_row.wide_case {
+                var bits = u64(unit.ast.pool[Int(case_row.a)]) | (u64(unit.ast.pool[Int(case_row.a) + 1]) << 32)
+                let last = u64(unit.ast.pool[Int(case_row.a) + 2]) | (u64(unit.ast.pool[Int(case_row.a) + 3]) << 32)
+                var left = last &- bits
+                if left > 255 {
+                    ranges.append(bits)
+                    ranges.append(left)
+                    ranges.append(u64(block.index))
+                    continue
+                }
+                while true {
+                    arms.append(hlcc_core.Arm(value: i64(truncating: bits), target: block))
+                    if left == 0 { break }
+                    bits = bits &+ 1
+                    left -= 1
+                }
+            }
+        }
+        let value = self.value(ExprId(index: row.a), unit, &module, &body)
+        self.ensure_open(&body)
+        let chosen_type = self.mir(unit.type_of(ExprId(index: row.a)), row.loc, unit, module)
+        var range = 0
+        while range < ranges.count() {
+            let distance = body.binary(.subtract, chosen_type, value, body.constant(chosen_type, i64(truncating: ranges[range])), overflow: .wrapping)
+            let inside = body.compare(.less_equal, distance, body.constant(chosen_type, i64(truncating: ranges[range + 1])), signed: false)
+            let onward = body.block()
+            self.branch(inside, hlcc_core.BlockId(index: u32(ranges[range + 2])), onward, &body)
+            self.begin(onward, &body)
+            range += 3
+        }
+        if unit.types.is_wide(unit.type_of(ExprId(index: row.a))) {
+            for index in 0..<count {
+                let label = unit.ast.pool[at + 2 + index]
+                let item = unit.ast.stmts[Int(label) - 1]
+                if item.kind == .default_label { continue }
+                let first = unit.wide_bits(item.a)
+                let last = unit.wide_bits(item.a + 4)
+                let low = self.wide_constant(first, chosen_type, &body)
+                var matches = hlcc_core.ValueId()
+                if first == last { matches = body.compare(.equal, value, low, signed: false) }
+                else {
+                    let extent = self.wide_constant(last.plus(first.negated()), chosen_type, &body)
+                    let distance = body.binary(.subtract, chosen_type, value, low, overflow: .wrapping)
+                    matches = body.compare(.less_equal, distance, extent, signed: false)
+                }
+                let onward = body.block()
+                self.branch(matches, hlcc_core.BlockId(index: self.case_blocks[Int(label)] - 1), onward, &body)
+                self.begin(onward, &body)
+            }
+            body.jump(otherwise)
+        } else { body.multiway(value, otherwise, arms.span()) }
+        self.open = false
+        var next = exit
+        var next_saves = self.saves.count()
+        var next_cleanups = self.cleanups.count()
+        if self.loops.count() != 0 {
+            next = self.loops[self.loops.count() - 1].next
+            next_saves = self.loops[self.loops.count() - 1].next_saves
+            next_cleanups = self.loops[self.loops.count() - 1].next_cleanups
+        }
+        self.loops.append(LoopTargets(exit: exit, next: next, saves: self.saves.count(), next_saves: next_saves, cleanups: self.cleanups.count(),
+            next_cleanups: next_cleanups))
+        self.statement(StmtId(index: unit.ast.pool[at]), unit, &module, &body)
+        _ = self.loops.pop()
+        self.fall_into(exit, &body)
+    }
+
+    mutating func loop(_ row: StmtRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) {
+        let test = body.block()
+        let inside = body.block()
+        let exit = body.block()
+        if row.kind == .while_loop { self.jump(test, &body) } else { self.jump(inside, &body) }
+        self.loops.append(LoopTargets(exit: exit, next: test, saves: self.saves.count(), next_saves: self.saves.count(), cleanups: self.cleanups.count(),
+            next_cleanups: self.cleanups.count()))
+        self.begin(inside, &body)
+        self.statement(StmtId(index: row.b), unit, &module, &body)
+        self.jump(test, &body)
+        _ = self.loops.pop()
+        self.begin(test, &body)
+        let holds = self.truth(ExprId(index: row.a), unit, &module, &body)
+        self.branch(holds, inside, exit, &body)
+        self.begin(exit, &body)
+    }
+
+    mutating func for_loop(_ row: StmtRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) {
+        let at = Int(row.a)
+        let test = body.block()
+        let inside = body.block()
+        let step = body.block()
+        let exit = body.block()
+        let pending = self.cleanups.count()
+        var saved = hlcc_core.ValueId()
+        var declared = false
+        if unit.ast.pool[at] != 0 && unit.ast.stmts[Int(unit.ast.pool[at]) - 1].kind == .compound {
+            let first = unit.ast.stmts[Int(unit.ast.pool[at]) - 1]
+            declared = true
+            var variable = false
+            for index in 0..<Int(unit.ast.pool[Int(first.a)]) {
+                let inner = unit.ast.stmts[Int(unit.ast.pool[Int(first.a) + 1 + index]) - 1]
+                if inner.kind == .declaration && unit.types.is_variably_sized(unit.ast.decls[Int(inner.a) - 1].ty) { variable = true }
+            }
+            if variable {
+                self.ensure_open(&body)
+                saved = body.stack_save()
+                self.saves.append(saved.index)
+            }
+            for index in 0..<Int(unit.ast.pool[Int(first.a)]) {
+                self.statement(StmtId(index: unit.ast.pool[Int(first.a) + 1 + index]), unit, &module, &body)
+            }
+        } else { self.statement(StmtId(index: unit.ast.pool[at]), unit, &module, &body) }
+        self.jump(test, &body)
+        self.loops.append(LoopTargets(exit: exit, next: step, saves: self.saves.count(), next_saves: self.saves.count(), cleanups: self.cleanups.count(),
+            next_cleanups: self.cleanups.count()))
+        self.begin(inside, &body)
+        self.statement(StmtId(index: unit.ast.pool[at + 3]), unit, &module, &body)
+        self.jump(step, &body)
+        _ = self.loops.pop()
+        self.begin(step, &body)
+        if unit.ast.pool[at + 2] != 0 { self.discard(ExprId(index: unit.ast.pool[at + 2]), unit, &module, &body) }
+        self.jump(test, &body)
+        self.begin(test, &body)
+        if unit.ast.pool[at + 1] != 0 {
+            let holds = self.truth(ExprId(index: unit.ast.pool[at + 1]), unit, &module, &body)
+            self.branch(holds, inside, exit, &body)
+        } else { self.jump(inside, &body) }
+        self.begin(exit, &body)
+        if declared {
+            self.run_cleanups(pending, unit, &module, &body)
+            self.cleanups.truncate(count: pending)
+            if saved.index != 0 {
+                _ = self.saves.pop()
+                body.stack_restore(saved)
+            }
+        }
+    }
+}
+extension Lowering {
+    mutating func settle_gotos(_ number: u32, _ place: hlcc_core.BlockId, _ loc: u32, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) {
+        while self.label_depths.count() <= Int(number) { self.label_depths.append(0); self.label_tops.append(0) }
+        let depth = self.cleanups.count()
+        self.label_depths[Int(number)] = u32(depth) + 1
+        if depth != 0 { self.label_tops[Int(number)] = self.cleanups[depth - 1] }
+        var at = 0
+        while at < self.goto_fixups.count() {
+            if self.goto_fixups[at] != number { at += 4; continue }
+            self.goto_fixups[at] = 0xffff_ffff
+            let first = Int(self.goto_fixups[at + 2])
+            let count = Int(self.goto_fixups[at + 3])
+            if depth > count || (depth != 0 && self.goto_pending[first + depth - 1] != self.cleanups[depth - 1]) {
+                self.unsupported("goto into the block of a variable with a cleanup is not supported", loc)
+            }
+            if self.goto_fixups[at + 1] == 0xffff_ffff { at += 4; continue }
+            if self.open { body.jump(place); self.open = false }
+            self.begin(hlcc_core.BlockId(index: self.goto_fixups[at + 1]), &body)
+            self.open = true
+            var index = count
+            while index > depth {
+                index -= 1
+                self.ensure_open(&body)
+                _ = self.value(ExprId(index: self.goto_pending[first + index]), unit, &module, &body)
+            }
+            self.jump(place, &body)
+            at += 4
+        }
+    }
+
+    mutating func run_cleanups(_ mark: Int, _ unit: borrowing Collect, _ module: inout hlcc_core.Module, _ body: inout hlcc_core.MirFunction) {
+        var index = self.cleanups.count()
+        while index > mark {
+            index -= 1
+            _ = self.value(ExprId(index: self.cleanups[index]), unit, &module, &body)
+        }
+    }
+
+    func label_text(_ label: u32, _ unit: borrowing Collect) -> ReadSpan<u8> from unit {
+        let all = unit.ast.labels.span()
+        let start = Int(label) - 1
+        var end = start
+        while end < all.count && all[end] != 0 { end += 1 }
+        return all[start..<end]
+    }
+
+    mutating func assembly_statement(_ row: StmtRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) {
+        let at = Int(row.a)
+        let count = Int(unit.ast.pool[at + 1])
+        var operands = core.buffer<hlcc_core.AssemblyOperand>(capacity: count)
+        for index in 0..<count {
+            let operand = at + 3 + index * 4
+            let kind = unit.ast.pool[operand]
+            let flags = unit.ast.pool[operand + 1]
+            let expression = ExprId(index: unit.ast.pool[operand + 2])
+            let ty = unit.type_of(expression)
+            var made = self.i8
+            let vector = unit.types.is_vector(ty)
+            let record = !vector && unit.types.kind(ty) == .record && kind != hlcc_core.assembly_memory
+            if vector { made = self.vector_type(ty, row.loc, unit, &module) }
+            else if record {
+                if case .ok(let sized) = module.types.integer(u32(self.layout(ty, unit).size * 8)) { made = sized }
+            } else if unit.types.is_scalar(ty) { made = self.mir(ty, row.loc, unit, module) }
+            var value = hlcc_core.ValueId()
+            if flags & hlcc_core.assembly_output != 0 || kind == hlcc_core.assembly_memory { value = self.address(expression, unit, &module, &body) }
+            else if vector { value = self.vector_value(expression, unit, &module, &body) }
+            else if record {
+                let place = self.address(expression, unit, &module, &body)
+                self.ensure_open(&body)
+                value = body.load(made, place, alignment: 1)
+            } else { value = self.value(expression, unit, &module, &body) }
+            var first: u32 = 0
+            var length: u32 = 0
+            if kind == hlcc_core.assembly_named {
+                var register_name = core.buffer<u8>(capacity: 8)
+                for byte in self.label_text(unit.ast.pool[operand + 3], unit) { register_name.append(byte) }
+                var numbered = register_name.count() >= 2 && register_name[0] == 114
+                for index in 1..<register_name.count() { if register_name[index] < 48 || register_name[index] > 57 { numbered = false } }
+                if numbered { register_name[0] = 120 }
+                let kept = body.keep_text(register_name.span())
+                first = u32(truncating: kept)
+                length = u32(truncating: kept >> 32)
+            } else if kind == hlcc_core.assembly_same { first = unit.ast.pool[operand + 3] }
+            operands.append(hlcc_core.AssemblyOperand(kind: kind, flags: flags, value: value, ty: made, name_first: first, name_count: length))
+        }
+        self.ensure_open(&body)
+        let template = body.keep_text(self.label_text(unit.ast.pool[at], unit))
+        var names = core.buffer<u8>(capacity: 16)
+        for index in 0..<Int(unit.ast.pool[at + 2]) {
+            for byte in self.label_text(unit.ast.pool[at + 3 + count * 4 + index], unit) { names.append(byte) }
+            names.append(0)
+        }
+        let clobbers = body.keep_text(names.span())
+        let jumps = at + 3 + count * 4 + Int(unit.ast.pool[at + 2])
+        if unit.ast.pool[jumps] == 0 {
+            body.assembly(template, clobbers, operands.span())
+            return
+        }
+        var targets = core.buffer<hlcc_core.BlockId>(capacity: Int(unit.ast.pool[jumps]))
+        for index in 0..<Int(unit.ast.pool[jumps]) { targets.append(self.label_block(unit.ast.pool[jumps + 1 + index], &body)) }
+        let next = body.block()
+        body.assembly_branch(template, clobbers, operands.span(), next: next, labels: targets.span())
+        self.open = false
+        self.begin(next, &body)
+    }
+}

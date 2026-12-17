@@ -1,0 +1,144 @@
+import core
+import hlcc_core
+
+// Sinking shortens the result's lifetime but may extend its inputs. Allow at most one extra
+// live input to replace the result.
+func sinks(_ made: hlcc_core.Instruction) -> Bool {
+    switch made.opcode {
+    case .add, .subtract, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .offset, .extend, .truncate: return true
+    default: return false
+    }
+}
+
+func free_to_read(_ made: hlcc_core.Instruction) -> Bool {
+    return made.opcode == .constant || made.opcode == .global_address || made.opcode == .function_address || made.opcode == .slot
+}
+
+func sunk(_ f: borrowing hlcc_core.MirFunction) -> Optional<hlcc_core.MirFunction> {
+    let count = f.instructions.count()
+    if count == 0 { return .none }
+    var home = core.buffer_repeating<u32>(0, count: count + 1)
+    for block in 0..<f.blocks.count() {
+        for index in Int(f.blocks[block].first)..<Int(f.blocks[block].first) + Int(f.blocks[block].count) { home[index + 1] = u32(block) }
+    }
+    var elsewhere = core.buffer_repeating<Bool>(false, count: count + 1)
+    var first_read = core.buffer_repeating<u32>(0, count: count + 1)
+    var last_read = core.buffer_repeating<u32>(0, count: count + 1)
+    var read = core.buffer<u32>(capacity: 8)
+    for index in 0..<count {
+        operands(f, index, &read)
+        for position in 0..<read.count() {
+            let value = Int(read[position])
+            if value == 0 || value > count { continue }
+            if home[value] != home[index + 1] { elsewhere[value] = true; continue }
+            if first_read[value] == 0 { first_read[value] = u32(index) + 1 }
+            last_read[value] = u32(index) + 1
+        }
+    }
+    var target = core.buffer<u32>(capacity: count)
+    for index in 0..<count { target.append(u32(index)) }
+    var any = false
+    var tests = core.buffer_repeating<Bool>(false, count: count)
+    for block in f.blocks.span() {
+        if block.count < 3 { continue }
+        let end = Int(block.first) + Int(block.count) - 1
+        // From the end up, so that what a sunk value reads is judged with that value where it now stands.
+        var index = end
+        while index > Int(block.first) {
+            index -= 1
+            let made = f.instructions[index]
+            if made.opcode == .compare || made.opcode == .float_compare {
+                if elsewhere[index + 1] || first_read[index + 1] == 0 || first_read[index + 1] != last_read[index + 1] { continue }
+                let reader = Int(first_read[index + 1]) - 1
+                let by = f.instructions[reader]
+                if reader > index + 1 && (by.opcode == .select || by.opcode == .branch) && Int(by.a) == index + 1 {
+                    target[index] = u32(reader)
+                    tests[index] = true
+                    any = true
+                }
+                continue
+            }
+            if !sinks(made) { continue }
+            var goes = end
+            if first_read[index + 1] != 0 { goes = Int(first_read[index + 1]) - 1 }
+            if (f.instructions[goes].opcode == .branch || f.instructions[goes].opcode == .select) && goes > Int(block.first) && Int(f.instructions[goes].a) == goes &&
+                (f.instructions[goes - 1].opcode == .compare || f.instructions[goes - 1].opcode == .float_compare) { goes -= 1 }
+            if goes <= index + 1 { continue }
+            var longer = 0
+            var useful = false
+            operands(f, index, &read)
+            for position in 0..<read.count() {
+                let value = Int(read[position])
+                if value == 0 || value > count || free_to_read(f.instructions[value - 1]) { continue }
+                var alive = false
+                if home[value] == home[index + 1] { alive = elsewhere[value] || (last_read[value] != 0 && Int(last_read[value]) - 1 >= goes) }
+                if !alive { longer += 1 }
+                if home[value] == home[index + 1] && last_read[value] != 0 && Int(last_read[value]) - 1 > index { useful = true }
+            }
+            if longer > 1 || !useful { continue }
+            target[index] = u32(goes)
+            any = true
+        }
+    }
+    if !any { return .none }
+    var out = hlcc_core.shell_of(f)
+    for word in f.pool.span() { out.pool.append(word) }
+    var types = core.buffer<hlcc_core.TypeId>(capacity: 8)
+    var blocks = core.buffer<u32>(capacity: f.blocks.count() + 1)
+    blocks.append(0)
+    for block in 0..<f.blocks.count() {
+        types.clear()
+        let old = f.blocks[block]
+        for at in Int(old.first)..<Int(old.first) + f.parameter_count(old) { types.append(f.instructions[at].ty) }
+        blocks.append(out.block_taking(types.span()).index)
+    }
+    var names = core.buffer_repeating<u32>(0, count: count + 1)
+    var waiting = core.buffer_repeating<u32>(0, count: count)
+    var following = core.buffer_repeating<u32>(0, count: count)
+    let order = standing_order(f)
+    for turn in 0..<order.count() {
+        let block = Int(order[turn])
+        let old = f.blocks[block]
+        let began = out.instructions.count()
+        let first = Int(old.first)
+        let end = first + Int(old.count)
+        var index = end
+        while index > first {
+            index -= 1
+            let goes = Int(target[index])
+            if goes == index { continue }
+            following[index] = waiting[goes]
+            waiting[goes] = u32(index) + 1
+        }
+        for at in first..<end {
+            for turn in 0..<2 {
+                var moved = waiting[at]
+                while moved != 0 {
+                    let from = Int(moved) - 1
+                    moved = following[from]
+                    if tests[from] != (turn == 1) { continue }
+                    var place = hlcc_core.Place()
+                    if f.traced && from < f.places.count() { place = f.places[from] }
+                    carry(&out, f, from, names, blocks, 0, place)
+                    names[from + 1] = u32(out.instructions.count())
+                }
+            }
+            if Int(target[at]) != at { continue }
+            var place = hlcc_core.Place()
+            if f.traced && at < f.places.count() { place = f.places[at] }
+            carry(&out, f, at, names, blocks, 0, place)
+            names[at + 1] = u32(out.instructions.count())
+        }
+        out.blocks[block].first = u32(began)
+        out.blocks[block].count = u32(out.instructions.count() - began)
+        out.blocks[block].begun = true
+    }
+    for position in 0..<out.variables.count() {
+        let variable = out.variables[position]
+        var storage = variable.storage.index
+        if storage != 0 && Int(storage) <= count { storage = names[Int(storage)] }
+        out.variables[position] = hlcc_core.DebugVariable(name: variable.name, ty: variable.ty, place: variable.place,
+            storage: hlcc_core.ValueId(index: storage), argument: variable.argument, scope: variable.scope)
+    }
+    return .some(consume out)
+}

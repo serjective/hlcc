@@ -1,0 +1,680 @@
+import core
+import hlcc_core
+import text
+
+extension Preprocessor {
+    mutating func define(_ at: Int, _ site: Token, _ symbols: inout hlcc_core.Interner,
+        _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ diagnostics: inout hlcc_core.Diagnostics) {
+        if self.line.count() <= at || self.line[at].kind != .identifier {
+            diagnostics.report(self.problem("#define needs a macro name", site))
+            return
+        }
+        let name = self.line[at]
+        let spelled = symbols.bytes(hlcc_core.SymbolId(index: name.payload))
+        if core.bytes_equal(spelled, core.string_bytes("defined")) {
+            diagnostics.report(self.problem("'defined' cannot be a macro name", name))
+            return
+        }
+        var index = at + 1
+        let parameters_first = self.parameter_symbols.count()
+        var function_like = false
+        var variadic = false
+        var named: u32 = 0
+        if index < self.line.count() && self.line[index].kind == .l_paren && self.line[index].flags & flag_leading_space == 0 {
+            function_like = true
+            guard case .some(let after) = self.define_parameters(index + 1, &variadic, &named, &diagnostics) else {
+                self.parameter_symbols.truncate(count: parameters_first)
+                return
+            }
+            index = after
+        }
+        let count = self.parameter_symbols.count() - parameters_first
+        let body_first = self.bodies.count()
+        var variable = symbols.find(core.string_bytes("__VA_ARGS__")).index
+        if named != 0 { variable = named }
+        var optional: u32 = 0
+        if self.dialect.plain_keywords() || self.dialect.gnu { optional = symbols.find(core.string_bytes("__VA_OPT__")).index }
+        if !self.define_body(index, function_like, variadic, parameters_first, count, variable, optional, &diagnostics) {
+            self.bodies.truncate(count: body_first)
+            self.parameter_symbols.truncate(count: parameters_first)
+            return
+        }
+        let macro = Macro(name: name.payload, function_like: function_like, variadic: variadic, parameters: u32(count),
+            parameters_first: u32(parameters_first), body_first: u32(body_first),
+            body_count: u32(self.bodies.count() - body_first), loc: name.loc)
+        let existing = self.macro_of(name.payload)
+        if existing != 0 && !self.is_system_file(self.span_of(name).file) && !self.same_definition(self.macros[Int(existing) - 1], macro, sources, symbols) {
+            diagnostics.report(hlcc_core.Diagnostic(code: .invalid_token, message: "macro '{}' is redefined with a different replacement",
+                span: self.span_of(name), severity: .warning, subject: hlcc_core.SymbolId(index: name.payload),
+                warning: hlcc_core.warning_macro_redefined))
+        }
+        self.macros.append(macro)
+        self.bind(name.payload, u32(self.macros.count()))
+    }
+
+    mutating func define_parameters(_ start: Int, _ variadic: inout Bool, _ named: inout u32, _ diagnostics: inout hlcc_core.Diagnostics) -> Optional<Int> {
+        var index = start
+        let first = self.parameter_symbols.count()
+        if index < self.line.count() && self.line[index].kind == .r_paren { return .some(index + 1) }
+        while index < self.line.count() {
+            let token = self.line[index]
+            if token.kind == .ellipsis { variadic = true }
+            else if token.kind == .identifier && index + 1 < self.line.count() && self.line[index + 1].kind == .ellipsis {
+                variadic = true
+                named = token.payload
+                index += 1
+            } else if token.kind == .identifier {
+                for position in first..<self.parameter_symbols.count() {
+                    if self.parameter_symbols[position] == token.payload {
+                        diagnostics.report(self.problem("macro parameter '{}' is named twice", token, subject: hlcc_core.SymbolId(index: token.payload)))
+                        return .none
+                    }
+                }
+                self.parameter_symbols.append(token.payload)
+            } else { break }
+            index += 1
+            if index < self.line.count() && self.line[index].kind == .r_paren { return .some(index + 1) }
+            if variadic || index >= self.line.count() || self.line[index].kind != .comma { break }
+            index += 1
+        }
+        diagnostics.report(self.problem("malformed macro parameter list", self.line[core.min(index, self.line.count() - 1)]))
+        return .none
+    }
+
+    mutating func define_body(_ start: Int, _ function_like: Bool, _ variadic: Bool, _ parameters_first: Int, _ count: Int,
+        _ variable: u32, _ optional: u32, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        var index = start
+        var depth = 0
+        var inside = 0
+        while index < self.line.count() {
+            var token = self.line[index]
+            if index == start { token.flags = token.flags & ~flag_leading_space }
+            token.flags = token.flags & ~flag_start_of_line
+            let quoted = token.kind == .hash && function_like
+            var next = index
+            if quoted { next += 1 }
+            if optional != 0 && next < self.line.count() && self.line[next].kind == .identifier && self.line[next].payload == optional {
+                if !variadic || depth != 0 || next + 1 >= self.line.count() || self.line[next + 1].kind != .l_paren {
+                    diagnostics.report(self.problem("__VA_OPT__ needs parentheses in a variadic macro and cannot be nested", token))
+                    return false
+                }
+                token.kind = .va_opt
+                if quoted { token.kind = .va_string }
+                token.payload = 0
+                self.bodies.append(token)
+                depth = 1
+                index = next + 2
+                inside = index
+                continue
+            }
+            if depth > 0 {
+                if token.kind == .l_paren { depth += 1 }
+                if token.kind == .r_paren {
+                    depth -= 1
+                    if depth == 0 { token.kind = .va_end }
+                }
+            }
+            if token.kind == .hash_hash {
+                if index == start || index + 1 == self.line.count() ||
+                    (depth == 1 && (index == inside || self.line[index + 1].kind == .r_paren)) {
+                    diagnostics.report(self.problem("'##' cannot be at either end of a replacement list", token))
+                    return false
+                }
+                token.kind = .paste_operator
+            } else if token.kind == .hash && function_like {
+                let position = self.parameter_position(index + 1, variadic, parameters_first, count, variable)
+                if position < 0 && self.dialect.assembler {
+                    self.bodies.append(token)
+                    index += 1
+                    continue
+                }
+                if position < 0 {
+                    diagnostics.report(self.problem("'#' is not followed by a macro parameter", token))
+                    return false
+                }
+                token.kind = .stringify_parameter
+                token.payload = u32(position)
+                index += 1
+            } else if token.kind == .identifier {
+                let position = self.parameter_position(index, variadic, parameters_first, count, variable)
+                if position >= 0 {
+                    token.kind = .macro_parameter
+                    token.payload = u32(position)
+                } else if token.payload == variable && variable != 0 {
+                    diagnostics.report(self.problem("__VA_ARGS__ can only appear in a variadic macro", token))
+                    return false
+                }
+            }
+            self.bodies.append(token)
+            index += 1
+        }
+        if depth != 0 {
+            diagnostics.report(self.problem("unterminated __VA_OPT__", self.line[inside - 2]))
+            return false
+        }
+        return true
+    }
+
+    func parameter_position(_ at: Int, _ variadic: Bool, _ parameters_first: Int, _ count: Int, _ variable: u32) -> Int {
+        if at >= self.line.count() || self.line[at].kind != .identifier { return -1 }
+        let symbol = self.line[at].payload
+        for position in 0..<count {
+            if self.parameter_symbols[parameters_first + position] == symbol { return position }
+        }
+        if variadic && symbol == variable && variable != 0 { return count }
+        return -1
+    }
+
+    func same_definition(_ a: Macro, _ b: Macro, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: borrowing hlcc_core.Interner) -> Bool {
+        if a.function_like != b.function_like || a.variadic != b.variadic || a.parameters != b.parameters ||
+            a.body_count != b.body_count || a.builtin != b.builtin { return false }
+        for position in 0..<Int(a.parameters) {
+            if self.parameter_symbols[Int(a.parameters_first) + position] != self.parameter_symbols[Int(b.parameters_first) + position] { return false }
+        }
+        var left = core.buffer<u8>(capacity: 32)
+        var right = core.buffer<u8>(capacity: 32)
+        for position in 0..<Int(a.body_count) {
+            let x = self.bodies[Int(a.body_first) + position]
+            let y = self.bodies[Int(b.body_first) + position]
+            if x.kind != y.kind || (x.flags & flag_leading_space) != (y.flags & flag_leading_space) { return false }
+            if x.kind == .va_opt || x.kind == .va_string || x.kind == .va_end { continue }
+            if x.kind == .identifier || x.kind == .macro_parameter || x.kind == .stringify_parameter {
+                if x.payload != y.payload { return false }
+                continue
+            }
+            left.clear()
+            right.clear()
+            self.append_text(x, sources, symbols, &left)
+            self.append_text(y, sources, symbols, &right)
+            if !core.bytes_equal(left.span(), right.span()) { return false }
+        }
+        return true
+    }
+
+    public mutating func define_text(_ text: ReadSpan<u8>, _ symbols: inout hlcc_core.Interner,
+        _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ diagnostics: inout hlcc_core.Diagnostics) {
+        let offset = self.scratch.count()
+        for byte in text { self.scratch.append(byte) }
+        self.scratch.append(10)
+        guard case .ok(let base) = self.locations.enter_scratch(offset: offset, length: text.count) else { return }
+        var copy = core.buffer<u8>(capacity: text.count)
+        for byte in text { copy.append(byte) }
+        var scanner = lexer(hlcc_core.FileId(), base: base, self.dialect, copy.span())
+        self.line.clear()
+        while true {
+            let token = scanner.next(copy.span(), &symbols, &diagnostics)
+            if token.kind == .end_of_file { break }
+            self.line.append(token)
+        }
+        self.define(0, Token(kind: .unknown, flags: 0, loc: base, payload: u32(text.count)), &symbols, sources, &diagnostics)
+    }
+    public mutating func define_builtins(_ symbols: inout hlcc_core.Interner,
+        _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ diagnostics: inout hlcc_core.Diagnostics) {
+        _ = symbols.intern(core.string_bytes("__VA_ARGS__"))
+        self.define_text(core.string_bytes("__STDC__ 1"), &symbols, sources, &diagnostics)
+        self.define_text(core.string_bytes("__STDC_HOSTED__ 1"), &symbols, sources, &diagnostics)
+        var version = core.buffer<u8>(capacity: 32)
+        for byte in core.string_bytes("__STDC_VERSION__ ") { version.append(byte) }
+        append_decimal(&version, Int(self.dialect.version_macro()))
+        version.append(b'L')
+        if self.dialect.version_macro() != 0 { self.define_text(version.span(), &symbols, sources, &diagnostics) }
+        if case .ok(let symbol) = symbols.intern(core.string_bytes("__DATE__")) { self.clock_names[0] = symbol.index }
+        if case .ok(let symbol) = symbols.intern(core.string_bytes("__TIME__")) { self.clock_names[1] = symbol.index }
+        if self.dialect.plain_keywords() {
+            self.define_text(core.string_bytes("__BITINT_MAXWIDTH__ 128"), &symbols, sources, &diagnostics)
+            self.define_text(core.string_bytes("__STDC_EMBED_NOT_FOUND__ 0"), &symbols, sources, &diagnostics)
+            self.define_text(core.string_bytes("__STDC_EMBED_FOUND__ 1"), &symbols, sources, &diagnostics)
+            self.define_text(core.string_bytes("__STDC_EMBED_EMPTY__ 2"), &symbols, sources, &diagnostics)
+        }
+        let names: [StaticString; 6] = ["__FILE__", "__LINE__", "__COUNTER__", "__has_include", "_Pragma", "__has_embed"]
+        let kinds: [Builtin; 6] = [.file, .line, .counter, .has_include, .pragma_operator, .has_include]
+        for position in 0..<6 {
+            if position == 5 && !self.dialect.plain_keywords() { continue }
+            if kinds[position] == .pragma_operator && self.dialect.reach() == 0 { continue }
+            if case .ok(let symbol) = symbols.intern(core.string_bytes(names[position])) {
+                self.macros.append(Macro(name: symbol.index, builtin: kinds[position]))
+                self.bind(symbol.index, u32(self.macros.count()))
+            }
+        }
+    }
+
+    public mutating func define_target(_ target: hlcc_core.Target, _ symbols: inout hlcc_core.Interner,
+        _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ diagnostics: inout hlcc_core.Diagnostics) {
+        let common: [StaticString; 24] = ["__hlcc__ 1", "__aarch64__ 1", "__LP64__ 1", "_LP64 1", "__CHAR_BIT__ 8", "__SIZEOF_SHORT__ 2",
+            "__SIZEOF_INT__ 4", "__SIZEOF_LONG__ 8", "__SIZEOF_LONG_LONG__ 8", "__SIZEOF_POINTER__ 8", "__SIZEOF_SIZE_T__ 8",
+            "__SIZEOF_FLOAT__ 4", "__SIZEOF_DOUBLE__ 8", "__ORDER_LITTLE_ENDIAN__ 1234", "__ORDER_BIG_ENDIAN__ 4321",
+            "__BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__", "__SIZE_TYPE__ unsigned long", "__PTRDIFF_TYPE__ long", "__SCHAR_MAX__ 127",
+            "__SHRT_MAX__ 32767", "__INT_MAX__ 2147483647", "__LONG_MAX__ 9223372036854775807L",
+            "__LONG_LONG_MAX__ 9223372036854775807LL", "__LITTLE_ENDIAN__ 1"]
+        for definition in common { self.define_text(core.string_bytes(definition), &symbols, sources, &diagnostics) }
+        let floating: [StaticString; 24] = ["__FLT_RADIX__ 2", "__FLT_EVAL_METHOD__ 0", "__FLT_MANT_DIG__ 24", "__FLT_DIG__ 6",
+            "__FLT_DECIMAL_DIG__ 9", "__FLT_EPSILON__ 1.19209290e-7F", "__FLT_MIN__ 1.17549435e-38F", "__FLT_MAX__ 3.40282347e+38F",
+            "__FLT_DENORM_MIN__ 1.40129846e-45F", "__FLT_MIN_EXP__ (-125)", "__FLT_MAX_EXP__ 128", "__FLT_MIN_10_EXP__ (-37)",
+            "__FLT_MAX_10_EXP__ 38", "__DBL_MANT_DIG__ 53", "__DBL_DIG__ 15", "__DBL_DECIMAL_DIG__ 17",
+            "__DBL_EPSILON__ 2.2204460492503131e-16", "__DBL_MIN__ 2.2250738585072014e-308", "__DBL_MAX__ 1.7976931348623157e+308",
+            "__DBL_DENORM_MIN__ 4.9406564584124654e-324", "__DBL_MIN_EXP__ (-1021)", "__DBL_MAX_EXP__ 1024", "__DBL_MIN_10_EXP__ (-307)",
+            "__DBL_MAX_10_EXP__ 308"]
+        for definition in floating { self.define_text(core.string_bytes(definition), &symbols, sources, &diagnostics) }
+        let gnu: [StaticString; 21] = ["__GNUC__ 4", "__GNUC_MINOR__ 2", "__GNUC_PATCHLEVEL__ 1", "__GNUC_STDC_INLINE__ 1", "__NO_INLINE__ 1",
+            "__VERSION__ \"hlcc 0.1.0\"", "__INT8_TYPE__ signed char", "__INT16_TYPE__ short", "__INT32_TYPE__ int",
+            "__UINT8_TYPE__ unsigned char", "__UINT16_TYPE__ unsigned short", "__UINT32_TYPE__ unsigned int",
+            "__INTPTR_TYPE__ long int", "__UINTPTR_TYPE__ long unsigned int",
+            "__INTMAX_TYPE__ long int", "__UINTMAX_TYPE__ long unsigned int",
+            "__CHAR16_TYPE__ unsigned short", "__CHAR32_TYPE__ unsigned int", "__INTMAX_MAX__ 9223372036854775807L",
+            "__INTPTR_MAX__ 9223372036854775807L", "__UINTPTR_MAX__ 18446744073709551615UL"]
+        for definition in gnu { self.define_text(core.string_bytes(definition), &symbols, sources, &diagnostics) }
+        self.define_text(core.string_bytes("__SIZEOF_INT128__ 16"), &symbols, sources, &diagnostics)
+        let atomic: [StaticString; 16] = ["__ATOMIC_RELAXED 0", "__ATOMIC_CONSUME 1", "__ATOMIC_ACQUIRE 2", "__ATOMIC_RELEASE 3", "__ATOMIC_ACQ_REL 4",
+            "__ATOMIC_SEQ_CST 5", "__GCC_ATOMIC_BOOL_LOCK_FREE 2", "__GCC_ATOMIC_CHAR_LOCK_FREE 2", "__GCC_ATOMIC_CHAR16_T_LOCK_FREE 2",
+            "__GCC_ATOMIC_CHAR32_T_LOCK_FREE 2", "__GCC_ATOMIC_WCHAR_T_LOCK_FREE 2", "__GCC_ATOMIC_SHORT_LOCK_FREE 2", "__GCC_ATOMIC_INT_LOCK_FREE 2",
+            "__GCC_ATOMIC_LONG_LOCK_FREE 2", "__GCC_ATOMIC_LLONG_LOCK_FREE 2", "__GCC_ATOMIC_POINTER_LOCK_FREE 2"]
+        for definition in atomic { self.define_text(core.string_bytes(definition), &symbols, sources, &diagnostics) }
+        if target.platform == .macos_arm64 {
+            let apple: [StaticString; 11] = ["__APPLE__ 1", "__MACH__ 1", "__arm64__ 1", "__SIZEOF_LONG_DOUBLE__ 8", "__APPLE_CC__ 6000",
+                "__USER_LABEL_PREFIX__ _", "__INT64_TYPE__ long long int", "__UINT64_TYPE__ long long unsigned int", "__WCHAR_TYPE__ int",
+                "__WINT_TYPE__ int", "__WINT_MAX__ 2147483647"]
+            for definition in apple { self.define_text(core.string_bytes(definition), &symbols, sources, &diagnostics) }
+            let long_double: [StaticString; 12] = ["__LDBL_MANT_DIG__ 53", "__LDBL_DIG__ 15", "__LDBL_DECIMAL_DIG__ 17", "__DECIMAL_DIG__ 17",
+                "__LDBL_EPSILON__ 2.2204460492503131e-16L", "__LDBL_MIN__ 2.2250738585072014e-308L", "__LDBL_MAX__ 1.7976931348623157e+308L",
+                "__LDBL_DENORM_MIN__ 4.9406564584124654e-324L", "__LDBL_MIN_EXP__ (-1021)", "__LDBL_MAX_EXP__ 1024",
+                "__LDBL_MIN_10_EXP__ (-307)", "__LDBL_MAX_10_EXP__ 308"]
+            for definition in long_double { self.define_text(core.string_bytes(definition), &symbols, sources, &diagnostics) }
+        } else {
+            let linux: [StaticString; 30] = ["__linux__ 1", "__linux 1", "__gnu_linux__ 1", "__unix__ 1", "__unix 1", "__ELF__ 1", "__CHAR_UNSIGNED__ 1",
+                "__SIZEOF_LONG_DOUBLE__ 16", "__USER_LABEL_PREFIX__ ", "__INT64_TYPE__ long int", "__UINT64_TYPE__ long unsigned int",
+                "__WCHAR_TYPE__ unsigned int", "__WINT_TYPE__ unsigned int", "__WINT_MAX__ 4294967295U", "__AARCH64EL__ 1", "__ARM_64BIT_STATE 1",
+                "__ARM_ARCH 8", "__SIZEOF_WCHAR_T__ 4", "__LDBL_MANT_DIG__ 113", "__LDBL_DIG__ 33", "__LDBL_DECIMAL_DIG__ 36", "__DECIMAL_DIG__ 36",
+                "__LDBL_EPSILON__ 1.92592994438723585305597794258492732e-34L", "__LDBL_MIN__ 3.36210314311209350626267781732175260e-4932L",
+                "__LDBL_MAX__ 1.18973149535723176508575932662800702e+4932L", "__LDBL_DENORM_MIN__ 6.47517511943802511092443895822764655e-4966L",
+                "__LDBL_MIN_EXP__ (-16381)", "__LDBL_MAX_EXP__ 16384", "__LDBL_MIN_10_EXP__ (-4931)", "__LDBL_MAX_10_EXP__ 4932"]
+            for definition in linux { self.define_text(core.string_bytes(definition), &symbols, sources, &diagnostics) }
+        }
+    }
+
+    public mutating func mark_system(_ file: hlcc_core.FileId) {
+        while self.system_files.count() <= Int(file.index) { self.system_files.append(0) }
+        self.system_files[Int(file.index)] = 1
+    }
+    public func is_system_file(_ file: hlcc_core.FileId) -> Bool {
+        return Int(file.index) < self.system_files.count() && self.system_files[Int(file.index)] != 0
+    }
+    func in_system_file() -> Bool {
+        if self.files.count() == 0 { return false }
+        let file = Int(self.files[self.files.count() - 1].file.index)
+        return file < self.system_files.count() && self.system_files[file] != 0
+    }
+
+    public mutating func map_file_prefix(_ old: ReadSpan<u8>, _ new: ReadSpan<u8>) {
+        self.prefix_spans.append(u32(self.prefix_text.count()))
+        self.prefix_spans.append(u32(old.count))
+        for byte in old { self.prefix_text.append(byte) }
+        self.prefix_spans.append(u32(self.prefix_text.count()))
+        self.prefix_spans.append(u32(new.count))
+        for byte in new { self.prefix_text.append(byte) }
+    }
+
+    func put_file_name(_ name: ReadSpan<u8>, _ text: inout core.Buffer<u8>) {
+        var start = 0
+        var map = self.prefix_spans.count() / 4
+        while map > 0 {
+            map -= 1
+            let old_start = Int(self.prefix_spans[map * 4])
+            let old_length = Int(self.prefix_spans[map * 4 + 1])
+            if old_length > name.count { continue }
+            var same = true
+            for index in 0..<old_length {
+                if name[index] != self.prefix_text[old_start + index] { same = false; break }
+            }
+            if !same { continue }
+            let new_start = Int(self.prefix_spans[map * 4 + 2])
+            for index in 0..<Int(self.prefix_spans[map * 4 + 3]) {
+                let byte = self.prefix_text[new_start + index]
+                if byte == 34 || byte == 92 { text.append(92) }
+                text.append(byte)
+            }
+            start = old_length
+            break
+        }
+        for index in start..<name.count {
+            let byte = name[index]
+            if byte == 34 || byte == 92 { text.append(92) }
+            text.append(byte)
+        }
+    }
+
+    mutating func builtin_value(_ builtin: Builtin, _ name: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>) -> Token {
+        var text = core.buffer<u8>(capacity: 32)
+        var kind = TokenKind.number
+        let shown = self.locations.presumed(SourceLocation(position: name.loc))
+        var file = hlcc_core.FileId()
+        var offset = 0
+        if case .some(let place) = self.locations.resolve(shown) {
+            if !place.scratch { file = place.file; offset = Int(place.offset) }
+        }
+        if builtin == .has_include {
+            text.append(48)
+        } else if builtin == .counter {
+            append_decimal(&text, Int(self.counter))
+            self.counter += 1
+        } else if builtin == .line {
+            var line = 0
+            if file.index != 0 && Int(file.index) <= sources.count() {
+                if case .some(let location) = sources.at(Int(file.index) - 1).pointee.locate(offset) { line = location.line }
+            }
+            if self.files.count() != 0 && self.files[self.files.count() - 1].file == file {
+                line = Int(i64(line) + self.files[self.files.count() - 1].line_shift)
+            }
+            append_decimal(&text, line)
+        } else {
+            kind = .string
+            text.append(34)
+            var renamed = 0
+            var renamed_first = 0
+            if self.files.count() != 0 && self.files[self.files.count() - 1].file == file {
+                renamed = Int(self.files[self.files.count() - 1].line_name_count)
+                renamed_first = Int(self.files[self.files.count() - 1].line_name_first)
+            }
+            if renamed != 0 {
+                let names = self.line_names.span()
+                self.put_file_name(names[renamed_first..<renamed_first + renamed], &text)
+            } else if file.index != 0 && Int(file.index) <= sources.count() {
+                self.put_file_name(text_bytes(sources.at(Int(file.index) - 1).pointee.name), &text)
+            }
+            text.append(34)
+        }
+        return self.scratch_token(kind, text.span(), name.flags & (flag_leading_space | flag_start_of_line))
+    }
+
+    mutating func expand(_ number: u32, _ name: Token, _ floor: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) {
+        let macro = self.macros[Int(number) - 1]
+        if (macro.name == self.clock_names[0] || macro.name == self.clock_names[1]) && macro.name != 0 && !self.in_system_file() {
+            diagnostics.report(hlcc_core.Diagnostic(code: .invalid_token, message: "'{}' makes the build differ each time it is made", span: self.span_of(name),
+                severity: .warning, subject: hlcc_core.SymbolId(index: macro.name), warning: hlcc_core.warning_date_time))
+        }
+        let tokens_mark = self.arguments.count()
+        let starts_mark = self.argument_starts.count()
+        if macro.function_like && !self.collect_arguments(macro, name, floor, sources, &symbols, &diagnostics) {
+            self.arguments.truncate(count: tokens_mark)
+            self.argument_starts.truncate(count: starts_mark)
+            return
+        }
+        let pieces_mark = self.pieces.count()
+        self.substitute(macro, starts_mark, floor, sources, &symbols, &diagnostics)
+        self.arguments.truncate(count: tokens_mark)
+        self.argument_starts.truncate(count: starts_mark)
+        self.paste_all(pieces_mark, sources, &symbols, &diagnostics)
+        self.pieces.truncate(count: pieces_mark)
+        if self.pasted.count() == 0 {
+            self.carried = self.carried | (name.flags & (flag_leading_space | flag_start_of_line))
+            return
+        }
+        self.pasted[0].flags = (self.pasted[0].flags & ~(flag_leading_space | flag_start_of_line)) |
+            (name.flags & (flag_leading_space | flag_start_of_line))
+        self.spelled.clear()
+        for token in self.pasted.span() { self.spelled.append(token.loc) }
+        let first = self.stream.count()
+        if case .ok(let base) = self.locations.enter_expansion(site: SourceLocation(position: name.loc), spelling: self.spelled.span()) {
+            var position: u32 = 0
+            for token in self.pasted.span() {
+                var placed = token
+                placed.loc = base + position
+                self.stream.append(placed)
+                position += 1
+            }
+        } else {
+            diagnostics.report(hlcc_core.Diagnostic(code: .source_limit, message: "source location space exhausted", span: self.span_of(name)))
+            for token in self.pasted.span() { self.stream.append(token) }
+        }
+        self.macros[Int(number) - 1].disabled = true
+        self.contexts.append(Context(kind: .tokens, first: u32(first), end: u32(self.stream.count()), cursor: u32(first), macro: number))
+    }
+
+    mutating func collect_arguments(_ macro: Macro, _ name: Token, _ floor: Int,
+        _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        _ = self.pull(floor, sources, &symbols, &diagnostics)
+        let mark = self.argument_starts.count()
+        self.argument_starts.append(u32(self.arguments.count()))
+        var depth = 1
+        while true {
+            let pulled = self.pull(floor, sources, &symbols, &diagnostics)
+            if !pulled.valid || (pulled.from_file && pulled.token.kind == .end_of_file) {
+                diagnostics.report(self.problem("unterminated invocation of macro '{}'", name, subject: hlcc_core.SymbolId(index: name.payload)))
+                return false
+            }
+            var token = pulled.token
+            if pulled.from_file && token.kind == .hash && token.flags & flag_start_of_line != 0 {
+                if self.directive(token, sources, &symbols, &diagnostics) {
+                    diagnostics.report(self.problem("#include, and a condition that asks whether a file exists, are not supported inside the arguments of a macro", token))
+                    return false
+                }
+                continue
+            }
+            if token.kind == .l_paren { depth += 1 }
+            if token.kind == .r_paren {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            let argument = self.argument_starts.count() - mark - 1
+            if token.kind == .comma && depth == 1 && !(macro.variadic && argument >= Int(macro.parameters)) {
+                self.argument_starts.append(u32(self.arguments.count()))
+                continue
+            }
+            if token.flags & flag_start_of_line != 0 { token.flags = (token.flags & ~flag_start_of_line) | flag_leading_space }
+            self.arguments.append(token)
+        }
+        self.argument_starts.append(u32(self.arguments.count()))
+        var given = self.argument_starts.count() - mark - 1
+        if given == 1 && macro.parameters == 0 && Int(self.argument_starts[mark + 1]) == Int(self.argument_starts[mark]) && !macro.variadic {
+            given = 0
+        }
+        var wanted = Int(macro.parameters)
+        if macro.variadic {
+            if given == wanted {
+                self.argument_starts.append(u32(self.arguments.count()))
+                given += 1
+            }
+            wanted += 1
+        }
+        if given != wanted {
+            diagnostics.report(self.problem("wrong number of arguments to macro '{}'", name, subject: hlcc_core.SymbolId(index: name.payload)))
+            return false
+        }
+        return true
+    }
+
+    mutating func substitute(_ macro: Macro, _ mark: Int, _ floor: Int,
+        _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) {
+        // Even testing __VA_OPT__ for emptiness must reuse the argument expansion.
+        // Re-expanding it could advance __COUNTER__ twice.
+        var expanded = core.buffer<i32>(capacity: 8)
+        var optional = -1
+        var begin = 0
+        var empty = false
+        for position in 0..<Int(macro.body_count) {
+            let token = self.bodies[Int(macro.body_first) + position]
+            if token.kind == .va_opt || token.kind == .va_string {
+                optional = position
+                begin = self.pieces.count()
+                let parameter = Int(macro.parameters)
+                self.cache_argument(parameter, mark, &expanded, sources, &symbols, &diagnostics)
+                empty = expanded[parameter * 2] == expanded[parameter * 2 + 1]
+                continue
+            }
+            if token.kind == .va_end {
+                let opening = self.bodies[Int(macro.body_first) + optional]
+                if opening.kind == .va_string {
+                    self.paste_all(begin, sources, &symbols, &diagnostics)
+                    self.pieces.truncate(count: begin)
+                    let at = self.argument_starts.count()
+                    let saved = self.arguments.count()
+                    self.argument_starts.append(u32(saved))
+                    for item in self.pasted.span() { self.arguments.append(item) }
+                    self.argument_starts.append(u32(self.arguments.count()))
+                    let made = self.stringify(at, opening.flags, sources, symbols)
+                    self.argument_starts.truncate(count: at)
+                    self.arguments.truncate(count: saved)
+                    self.pieces.append(made)
+                } else if self.pieces.count() == begin {
+                    self.pieces.append(Token(kind: .placemarker, flags: 0, loc: opening.loc, payload: 0))
+                } else {
+                    self.pieces[begin].flags = (self.pieces[begin].flags & ~flag_leading_space) | (opening.flags & flag_leading_space)
+                }
+                optional = -1
+                continue
+            }
+            if optional >= 0 && empty { continue }
+            if token.kind == .stringify_parameter {
+                let made = self.stringify(mark + Int(token.payload), token.flags, sources, symbols)
+                self.pieces.append(made)
+                continue
+            }
+            if token.kind != .macro_parameter { self.pieces.append(token); continue }
+            let first = Int(self.argument_starts[mark + Int(token.payload)])
+            let end = Int(self.argument_starts[mark + Int(token.payload) + 1])
+            let before = position > 0 && self.bodies[Int(macro.body_first) + position - 1].kind == .paste_operator
+            let after = position + 1 < Int(macro.body_count) && self.bodies[Int(macro.body_first) + position + 1].kind == .paste_operator
+            // GNU comma elision drops the comma when the variadic argument is omitted.
+            // Otherwise ## leaves the tokens separate.
+            if before && macro.variadic && Int(token.payload) == Int(macro.parameters) && position >= 2 &&
+                self.bodies[Int(macro.body_first) + position - 2].kind == .comma && self.pieces.count() >= 2 {
+                _ = self.pieces.pop()
+                if first == end { _ = self.pieces.pop() }
+                for index in first..<end { self.pieces.append(self.arguments[index]) }
+                continue
+            }
+            let inserted = self.pieces.count()
+            if before || after {
+                if first == end { self.pieces.append(Token(kind: .placemarker, flags: 0, loc: token.loc, payload: 0)) }
+                for index in first..<end { self.pieces.append(self.arguments[index]) }
+            } else {
+                let slot = Int(token.payload) * 2
+                self.cache_argument(Int(token.payload), mark, &expanded, sources, &symbols, &diagnostics)
+                for index in Int(expanded[slot])..<Int(expanded[slot + 1]) { self.pieces.append(self.arguments[index]) }
+            }
+            if self.pieces.count() > inserted {
+                self.pieces[inserted].flags = (self.pieces[inserted].flags & ~flag_leading_space) | (token.flags & flag_leading_space)
+            }
+        }
+    }
+    mutating func cache_argument(_ parameter: Int, _ mark: Int, _ expanded: inout core.Buffer<i32>,
+        _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) {
+        let slot = parameter * 2
+        while expanded.count() < slot + 2 { expanded.append(-1) }
+        if expanded[slot] >= 0 { return }
+        expanded[slot] = i32(self.arguments.count())
+        self.expand_argument(Int(self.argument_starts[mark + parameter]), Int(self.argument_starts[mark + parameter + 1]),
+            sources, &symbols, &diagnostics, cache: true)
+        expanded[slot + 1] = i32(self.arguments.count())
+    }
+
+    mutating func expand_argument(_ first: Int, _ end: Int,
+        _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics, cache: Bool = false) {
+        if self.collecting >= 200 {
+            diagnostics.report(hlcc_core.Diagnostic(code: .unsupported, message: "macro arguments are nested too deeply"))
+            return
+        }
+        let floor = self.contexts.count()
+        let start = self.stream.count()
+        for index in first..<end { self.stream.append(self.arguments[index]) }
+        self.contexts.append(Context(kind: .tokens, first: u32(start), end: u32(self.stream.count()), cursor: u32(start)))
+        let mark = self.collected.count()
+        self.collecting += 1
+        while true {
+            let pulled = self.pull(floor, sources, &symbols, &diagnostics)
+            if !pulled.valid { break }
+            self.process(pulled.token, floor, sources, &symbols, &diagnostics)
+        }
+        self.collecting -= 1
+        for index in mark..<self.collected.count() {
+            if cache { self.arguments.append(self.collected[index]) }
+            else { self.pieces.append(self.collected[index]) }
+        }
+        self.collected.truncate(count: mark)
+    }
+
+    mutating func stringify(_ argument: Int, _ flags: u8, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: borrowing hlcc_core.Interner) -> Token {
+        var text = core.buffer<u8>(capacity: 64)
+        var piece = core.buffer<u8>(capacity: 32)
+        text.append(34)
+        let first = Int(self.argument_starts[argument])
+        for index in first..<Int(self.argument_starts[argument + 1]) {
+            let token = self.arguments[index]
+            if index != first && token.flags & flag_leading_space != 0 { text.append(32) }
+            piece.clear()
+            self.append_text(token, sources, symbols, &piece)
+            let quoted = token.kind == .string || token.kind == .character
+            for byte in piece.span() {
+                if quoted && (byte == 34 || byte == 92) { text.append(92) }
+                text.append(byte)
+            }
+        }
+        text.append(34)
+        return self.scratch_token(.string, text.span(), flags & flag_leading_space)
+    }
+
+    mutating func paste_all(_ from: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) {
+        self.pasted.clear()
+        var index = from
+        var special = false
+        while index < self.pieces.count() {
+            let token = self.pieces[index]
+            if token.kind == .placemarker { special = true }
+            if token.kind == .paste_operator && self.pasted.count() != 0 && index + 1 < self.pieces.count() {
+                special = true
+                let left = self.pasted[self.pasted.count() - 1]
+                let right = self.pieces[index + 1]
+                index += 2
+                if right.kind == .placemarker { continue }
+                _ = self.pasted.pop()
+                if left.kind == .placemarker { self.pasted.append(right); continue }
+                self.paste(left, right, sources, &symbols, &diagnostics)
+                continue
+            }
+            self.pasted.append(token)
+            index += 1
+        }
+        if !special { return }
+        var kept = 0
+        for position in 0..<self.pasted.count() {
+            if self.pasted[position].kind == .placemarker { continue }
+            self.pasted[kept] = self.pasted[position]
+            kept += 1
+        }
+        self.pasted.truncate(count: kept)
+    }
+
+    mutating func paste(_ left: Token, _ right: Token,
+        _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) {
+        var text = core.buffer<u8>(capacity: 32)
+        self.append_text(left, sources, symbols, &text)
+        self.append_text(right, sources, symbols, &text)
+        let placed = self.scratch_token(.unknown, text.span(), left.flags & flag_leading_space)
+        var scanner = lexer(hlcc_core.FileId(), base: placed.loc, self.dialect, text.span())
+        var ignored = hlcc_core.diagnostics(limit: 0)
+        var joined = scanner.next(text.span(), &symbols, &ignored)
+        let rest = scanner.next(text.span(), &symbols, &ignored)
+        if joined.kind == .end_of_file || rest.kind != .end_of_file || ignored.has_errors() {
+            if !self.dialect.assembler { diagnostics.report(self.problem("pasting these tokens does not give a valid token", left)) }
+            self.pasted.append(left)
+            var beside = right
+            if self.dialect.assembler { beside.flags = beside.flags & ~(flag_leading_space | flag_start_of_line) }
+            self.pasted.append(beside)
+            return
+        }
+        joined.flags = (joined.flags & ~(flag_leading_space | flag_start_of_line)) | (left.flags & flag_leading_space)
+        self.pasted.append(joined)
+    }
+}
+
+func text_bytes(_ name: borrowing text.String) -> ReadSpan<u8> from name {
+    return text.bytes(name.view())
+}

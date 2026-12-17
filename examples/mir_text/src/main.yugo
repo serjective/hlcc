@@ -1,0 +1,56 @@
+import core
+import hlcc_core
+import io
+import osu
+import system
+import text
+
+func main() -> Int {
+    let allocator = core.system_allocator()
+    var err = io.stderr()
+    guard case .ok(let arguments) = system.Environment.arguments(allocator: allocator) else { return 2 }
+    if arguments.count() != 4 && arguments.count() != 5 { return 2 }
+    guard case .ok(let target_text) = text.validate(arguments[1].span()) else { return 2 }
+    guard case .ok(let input) = text.validate(arguments[2].span()) else { return 2 }
+    guard case .ok(let output) = text.validate(arguments[3].span()) else { return 2 }
+    var compiled = false
+    if arguments.count() == 5 {
+        guard case .ok(let word) = text.validate(arguments[4].span()) else { return 2 }
+        if !text.equal(word, text.literal("object")) { return 2 }
+        compiled = true
+    }
+    guard case .ok(let target) = hlcc_core.parse_target(target_text) else { return 2 }
+    guard case .ok(let bytes) = io.read_file(input, max_bytes: 1073741824, allocator: allocator) else { return 1 }
+    var context = hlcc_core.compilation(target)
+    var written = core.buffer<u8>(capacity: bytes.count())
+    switch hlcc_core.parse_module(bytes.span(), target, &context.symbols) {
+    case .err(let problem): context.diagnostics.report(problem)
+    case .ok(let module):
+        switch hlcc_core.verify(module, context.symbols) {
+        case .err(let problem): context.diagnostics.report(problem)
+        case .ok(_):
+            if !compiled { hlcc_core.print_module(module, context.symbols, &written) }
+            else {
+                var legal = consume module
+                switch osu.legalize(&legal) {
+                case .err(let problem): context.diagnostics.report(problem)
+                case .ok(_):
+                    switch osu.OsuBackend().emit(legal, context.symbols, hlcc_core.EmitOptions(kind: .object)) {
+                    case .err(let problem): context.diagnostics.report(problem)
+                    case .ok(let artifact): for byte in artifact.bytes.span() { written.append(byte) }
+                    }
+                }
+            }
+        }
+    }
+    if context.diagnostics.has_errors() {
+        var messages = core.buffer<u8>(capacity: 256)
+        hlcc_core.render(context.diagnostics, context.sources, context.symbols, &messages)
+        _ = io.write_all(&err, messages.span())
+        return 1
+    }
+    switch io.write_file(output, written.span(), mode: .truncate, allocator: allocator) {
+    case .ok(_): return 0
+    case .err(_): return 1
+    }
+}

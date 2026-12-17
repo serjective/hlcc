@@ -1,0 +1,162 @@
+import core
+import hlcc_core
+
+extension Lowering {
+    mutating func flag(_ bit: hlcc_core.ValueId, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        return body.extend(self.i64, bit, signed: false)
+    }
+
+    mutating func checked(_ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let operation = unit.ast.pool[Int(row.a)]
+        let first = ExprId(index: unit.ast.pool[Int(row.a) + 1])
+        let second = ExprId(index: unit.ast.pool[Int(row.a) + 2])
+        let pointer = ExprId(index: unit.ast.pool[Int(row.a) + 3])
+        let left_type = unit.type_of(first)
+        let right_type = unit.type_of(second)
+        let stored = unit.types.pointee(unit.type_of(pointer))
+        let left_signed = unit.types.is_signed(left_type) && unit.types.kind(left_type) != .boolean
+        let right_signed = unit.types.is_signed(right_type) && unit.types.kind(right_type) != .boolean
+        let stored_signed = unit.types.is_signed(stored)
+        let left_bits = self.bits(left_type, unit)
+        let right_bits = self.bits(right_type, unit)
+        let stored_bits = self.bits(stored, unit)
+        let largest = core.max(stored_bits, core.max(left_bits, right_bits))
+        var opcode = hlcc_core.Opcode.add
+        if operation == 1 { opcode = .subtract }
+        if operation == 2 { opcode = .multiply }
+        var a = self.value(first, unit, &module, &body)
+        var b = self.value(second, unit, &module, &body)
+        let place = self.value(pointer, unit, &module, &body)
+        self.ensure_open(&body)
+        if largest > 64 || (largest == 64 && (left_signed != right_signed || left_signed != stored_signed ||
+                stored_bits != 64 || unit.types.bit_precision(stored) != 0)) {
+            let wide = self.mir(unit.types.unsigned_int128(), row.loc, unit, module)
+            if left_bits < 128 { a = body.extend(wide, a, signed: left_signed) }
+            if right_bits < 128 { b = body.extend(wide, b, signed: right_signed) }
+            let low = body.binary(opcode, wide, a, b, overflow: .wrapping)
+            var narrow = low
+            if stored_bits < 128 {
+                narrow = body.truncate(self.mir(stored, row.loc, unit, module), low)
+            }
+            let kept = self.precise_value(narrow, stored, row.loc, unit, module, &body)
+            var restored = kept
+            if stored_bits < 128 { restored = body.extend(wide, kept, signed: stored_signed) }
+            self.store_scalar(kept, place, stored, row.loc, unit, &body)
+            // A single 128-bit word suffices when every type is at most
+            // 64 bits. Otherwise compare the high word of the mathematical
+            // result with the sign or zero extension of the stored value.
+            if largest <= 64 {
+                let changed = body.compare(.not_equal, restored, low, signed: false)
+                return body.extend(self.i32, changed, signed: false)
+            }
+            let high = self.checked_high(opcode, wide, a, left_signed, b, right_signed, low, &body)
+            let expected = self.checked_sign(wide, restored, stored_signed, &body)
+            var changed = body.compare(.not_equal, high, expected, signed: false)
+            if restored != low {
+                let different = body.compare(.not_equal, restored, low, signed: false)
+                changed = body.binary(.bit_or, self.i1, changed, different)
+            }
+            return body.extend(self.i32, changed, signed: false)
+        }
+        if left_bits != 64 { a = body.extend(self.i64, a, signed: left_signed) }
+        if right_bits != 64 { b = body.extend(self.i64, b, signed: right_signed) }
+        let whole = body.binary(opcode, self.i64, a, b, overflow: .wrapping)
+        if largest < 64 {
+            let narrow = self.precise_value(body.truncate(self.mir(stored, row.loc, unit, module), whole), stored, row.loc, unit, module, &body)
+            self.store_scalar(narrow, place, stored, row.loc, unit, &body)
+            let changed = body.compare(.not_equal, body.extend(self.i64, narrow, signed: stored_signed), whole, signed: false)
+            return body.extend(self.i32, changed, signed: false)
+        }
+        self.store_scalar(whole, place, stored, row.loc, unit, &body)
+        return self.checked_64_flag(opcode, a, b, whole, stored_signed, &body)
+    }
+
+    mutating func checked_64_flag(_ opcode: hlcc_core.Opcode, _ a: hlcc_core.ValueId,
+        _ b: hlcc_core.ValueId, _ whole: hlcc_core.ValueId, _ signed: Bool,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let zero = body.constant(self.i64, 0)
+        var lost = zero
+        if !signed {
+            if opcode == .add { lost = self.flag(body.compare(.less, whole, a, signed: false), &body) }
+            else if opcode == .subtract { lost = self.flag(body.compare(.less, a, b, signed: false), &body) }
+            else {
+                let nonzero = self.flag(body.compare(.not_equal, a, zero, signed: false), &body)
+                let divisor = body.binary(.bit_or, self.i64, a, body.binary(.bit_xor, self.i64, nonzero, body.constant(self.i64, 1)))
+                let back = body.binary(.divide, self.i64, whole, divisor, signed: false)
+                lost = body.binary(.bit_and, self.i64, nonzero, self.flag(body.compare(.not_equal, back, b, signed: false), &body))
+            }
+        } else if opcode == .add {
+            let mixed = body.binary(.bit_and, self.i64, body.binary(.bit_xor, self.i64, a, whole), body.binary(.bit_xor, self.i64, b, whole))
+            lost = self.flag(body.compare(.less, mixed, zero, signed: true), &body)
+        } else if opcode == .subtract {
+            let mixed = body.binary(.bit_and, self.i64, body.binary(.bit_xor, self.i64, a, b), body.binary(.bit_xor, self.i64, a, whole))
+            lost = self.flag(body.compare(.less, mixed, zero, signed: true), &body)
+        } else {
+            // Handle -1 separately because dividing the minimum signed value by -1 would
+            // itself overflow.
+            let minus = body.constant(self.i64, -1)
+            let is_zero = self.flag(body.compare(.equal, a, zero, signed: false), &body)
+            let is_minus = self.flag(body.compare(.equal, a, minus, signed: false), &body)
+            let special = body.binary(.bit_or, self.i64, is_zero, is_minus)
+            let ordinary = body.binary(.bit_xor, self.i64, special, body.constant(self.i64, 1))
+            let divisor = body.binary(.add, self.i64, body.binary(.multiply, self.i64, a, ordinary, overflow: .wrapping), special, overflow: .wrapping)
+            let back = body.binary(.divide, self.i64, body.binary(.multiply, self.i64, whole, ordinary, overflow: .wrapping), divisor, signed: true)
+            let differs = body.binary(.bit_and, self.i64, ordinary, self.flag(body.compare(.not_equal, back, b, signed: false), &body))
+            let smallest = self.flag(body.compare(.equal, b, body.constant(self.i64, -0x8000_0000_0000_0000), signed: false), &body)
+            lost = body.binary(.bit_or, self.i64, differs, body.binary(.bit_and, self.i64, is_minus, smallest))
+        }
+        return body.truncate(self.i32, lost)
+    }
+}
+
+extension Lowering {
+    func checked_sign(_ wide: hlcc_core.TypeId, _ value: hlcc_core.ValueId, _ signed: Bool,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        if !signed { return body.constant(wide, 0) }
+        return body.binary(.shift_right, wide, value, body.constant(wide, 127), signed: true)
+    }
+    func checked_high(_ opcode: hlcc_core.Opcode, _ wide: hlcc_core.TypeId, _ a: hlcc_core.ValueId, _ left_signed: Bool,
+        _ b: hlcc_core.ValueId, _ right_signed: Bool, _ low: hlcc_core.ValueId,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let left = self.checked_sign(wide, a, left_signed, &body)
+        let right = self.checked_sign(wide, b, right_signed, &body)
+        if opcode == .multiply {
+            var high = self.product_high(wide, a, b, &body)
+            if left_signed {
+                high = body.binary(.subtract, wide, high, body.binary(.bit_and, wide, left, b), overflow: .wrapping)
+            }
+            if right_signed {
+                high = body.binary(.subtract, wide, high, body.binary(.bit_and, wide, right, a), overflow: .wrapping)
+            }
+            return high
+        }
+        let high = body.binary(opcode, wide, left, right, overflow: .wrapping)
+        if opcode == .add {
+            let carry = body.compare(.less, low, a, signed: false)
+            return body.binary(.add, wide, high, body.extend(wide, carry, signed: false), overflow: .wrapping)
+        }
+        let borrowed = body.compare(.less, a, b, signed: false)
+        return body.binary(.subtract, wide, high, body.extend(wide, borrowed, signed: false), overflow: .wrapping)
+    }
+    // Multiply in base 2^64. Accumulate one cross product at a time so
+    // that each intermediate fits, including its incoming carry.
+    func product_high(_ wide: hlcc_core.TypeId, _ a: hlcc_core.ValueId, _ b: hlcc_core.ValueId,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let shift = body.constant(wide, 64)
+        let mask = body.extend(wide, body.constant(self.i64, -1), signed: false)
+        let a0 = body.binary(.bit_and, wide, a, mask)
+        let b0 = body.binary(.bit_and, wide, b, mask)
+        let a1 = body.binary(.shift_right, wide, a, shift, signed: false)
+        let b1 = body.binary(.shift_right, wide, b, shift, signed: false)
+        let bottom = body.binary(.multiply, wide, a0, b0, overflow: .wrapping)
+        let carry = body.binary(.shift_right, wide, bottom, shift, signed: false)
+        let first = body.binary(.add, wide, body.binary(.multiply, wide, a1, b0, overflow: .wrapping), carry, overflow: .wrapping)
+        let next = body.binary(.bit_and, wide, first, mask)
+        let second = body.binary(.add, wide, body.binary(.multiply, wide, a0, b1, overflow: .wrapping), next, overflow: .wrapping)
+        let high = body.binary(.multiply, wide, a1, b1, overflow: .wrapping)
+        let carries = body.binary(.add, wide, body.binary(.shift_right, wide, first, shift, signed: false),
+            body.binary(.shift_right, wide, second, shift, signed: false), overflow: .wrapping)
+        return body.binary(.add, wide, high, carries, overflow: .wrapping)
+    }
+}

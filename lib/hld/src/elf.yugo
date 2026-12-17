@@ -1,0 +1,286 @@
+import bits
+import core
+import raw
+
+public let elf_header_size: Int = 64
+public let elf_section_size: Int = 64
+public const elf_symbol_size: Int = 24
+public const elf_rela_size: Int = 24
+
+public let elf_type_relocatable: u16 = 1
+public const elf_machine_x86_64: u16 = 62
+public const elf_machine_aarch64: u16 = 183
+
+public let section_null: u32 = 0
+public let section_progbits: u32 = 1
+public let section_symtab: u32 = 2
+public let section_strtab: u32 = 3
+public let section_rela: u32 = 4
+public let section_nobits: u32 = 8
+public let section_rel: u32 = 9
+public let section_symtab_shndx: u32 = 18
+
+public let section_note: u32 = 7
+public let section_init_array: u32 = 14
+public let section_fini_array: u32 = 15
+public let section_preinit_array: u32 = 16
+public let section_group: u32 = 17
+public let section_dynamic: u32 = 6
+public let section_dynsym: u32 = 11
+public let section_gnu_hash: u32 = 0x6fff_fff6
+public let section_hash: u32 = 5
+public let section_gnu_verdef: u32 = 0x6fff_fffd
+public let section_gnu_verneed: u32 = 0x6fff_fffe
+public let section_gnu_versym: u32 = 0x6fff_ffff
+public let section_llvm_addrsig: u32 = 0x6fff_4c03
+public let section_gnu_sframe: u32 = 0x6fff_fff4
+public let section_aarch64_attributes: u32 = 0x7000_0003
+public let section_x86_64_unwind: u32 = 0x7000_0001
+
+public let flag_write: u64 = 0x01
+public let flag_alloc: u64 = 0x02
+public let flag_exec: u64 = 0x04
+public let flag_merge: u64 = 0x10
+public let flag_group: u64 = 0x200
+public let flag_strings: u64 = 0x20
+public let flag_exclude: u64 = 0x8000_0000
+public let flag_retain: u64 = 0x0020_0000
+public let flag_tls: u64 = 0x400
+public let flag_x86_64_large: u64 = 0x1000_0000
+public let flag_compressed: u64 = 0x800
+
+public let elf_type_executable: u16 = 2
+public let elf_type_shared: u16 = 3
+public let elf_program_size: Int = 56
+public let segment_load: u32 = 1
+public let segment_note: u32 = 4
+public let segment_dynamic: u32 = 2
+public let segment_interp: u32 = 3
+public let segment_phdr: u32 = 6
+public let segment_gnu_eh_frame: u32 = 0x6474_e550
+public let segment_tls: u32 = 7
+public let segment_gnu_relro: u32 = 0x6474_e552
+public let segment_gnu_stack: u32 = 0x6474_e551
+
+public const section_index_undefined: u32 = 0
+public let section_index_reserved: u32 = 0xffff_ff00
+public let section_index_absolute: u32 = 0xffff_fff1
+public const section_index_common: u32 = 0xffff_fff2
+public const section_number_reserved: u32 = 0xff00
+public const section_number_extended: u32 = 0xffff
+
+spec func little16(_ bytes: Seq<u8>, _ at: MathInt) -> MathInt {
+    if at < 0 || at + 2 > bytes.count { return 0 }
+    return MathInt(bytes[at]) + MathInt(bytes[at + 1]) * 0x100
+}
+spec func little32(_ bytes: Seq<u8>, _ at: MathInt) -> MathInt {
+    if at < 0 || at + 4 > bytes.count { return 0 }
+    return MathInt(bytes[at]) +
+        MathInt(bytes[at + 1]) * 0x100 +
+        MathInt(bytes[at + 2]) * 0x1_0000 +
+        MathInt(bytes[at + 3]) * 0x100_0000
+}
+spec func little64(_ bytes: Seq<u8>, _ at: MathInt) -> MathInt {
+    if at < 0 || at + 8 > bytes.count { return 0 }
+    return MathInt(bytes[at]) +
+        MathInt(bytes[at + 1]) * 0x100 +
+        MathInt(bytes[at + 2]) * 0x1_0000 +
+        MathInt(bytes[at + 3]) * 0x100_0000 +
+        MathInt(bytes[at + 4]) * 0x1_0000_0000 +
+        MathInt(bytes[at + 5]) * 0x100_0000_0000 +
+        MathInt(bytes[at + 6]) * 0x1_0000_0000_0000 +
+        MathInt(bytes[at + 7]) * 0x100_0000_0000_0000
+}
+
+@verify
+@inline(.always) func le16(_ bytes: ReadSpan<u8>, _ at: Int) -> u16
+    requires 0 <= at && at <= bytes.count - 2
+    ensures MathInt(result) == little16(snapshot(bytes), MathInt(at))
+{ return raw.read_value<bits.Le16>(bytes, at: at).get() }
+@verify
+@inline(.always) func le32(_ bytes: ReadSpan<u8>, _ at: Int) -> u32
+    requires 0 <= at && at <= bytes.count - 4
+    ensures MathInt(result) == little32(snapshot(bytes), MathInt(at))
+{ return raw.read_value<bits.Le32>(bytes, at: at).get() }
+@verify
+@inline(.always) func le64(_ bytes: ReadSpan<u8>, _ at: Int) -> u64
+    requires 0 <= at && at <= bytes.count - 8
+    ensures MathInt(result) == little64(snapshot(bytes), MathInt(at))
+{ return raw.read_value<bits.Le64>(bytes, at: at).get() }
+
+spec func first_equal_lane(_ word: u64, _ value: u8) -> Int {
+    if word & 0xff == u64(value) { return 0 }
+    if (word >> 8) & 0xff == u64(value) { return 1 }
+    if (word >> 16) & 0xff == u64(value) { return 2 }
+    if (word >> 24) & 0xff == u64(value) { return 3 }
+    if (word >> 32) & 0xff == u64(value) { return 4 }
+    if (word >> 40) & 0xff == u64(value) { return 5 }
+    if (word >> 48) & 0xff == u64(value) { return 6 }
+    if (word >> 56) & 0xff == u64(value) { return 7 }
+    return 8
+}
+
+// A borrow into the next lane can mark another byte. Only the lowest
+// marked lane matters.
+@verify
+@inline(.always) func zero_lane(_ word: u64) -> Int
+    ensures 0 <= result && result <= 8
+    ensures result == first_equal_lane(word, 0)
+{
+    let zeros = (word &- 0x0101_0101_0101_0101) & ~word & 0x8080_8080_8080_8080
+    if zeros != 0 { return core.trailing_zeros(zeros) / 8 }
+    return 8
+}
+
+proof func extract_lanes(_ word: u64)
+    ensures MathInt(word & 0xff) == MathInt(word) % 0x100
+    ensures MathInt((word >> 8) & 0xff) == (MathInt(word) / 0x100) % 0x100
+    ensures MathInt((word >> 16) & 0xff) == (MathInt(word) / 0x1_0000) % 0x100
+    ensures MathInt((word >> 24) & 0xff) == (MathInt(word) / 0x100_0000) % 0x100
+    ensures MathInt((word >> 32) & 0xff) == (MathInt(word) / 0x1_0000_0000) % 0x100
+    ensures MathInt((word >> 40) & 0xff) == (MathInt(word) / 0x100_0000_0000) % 0x100
+    ensures MathInt((word >> 48) & 0xff) == (MathInt(word) / 0x1_0000_0000_0000) % 0x100
+    ensures MathInt((word >> 56) & 0xff) == (MathInt(word) / 0x100_0000_0000_0000) % 0x100
+{}
+
+proof func unpack_word(_ value: MathInt, _ a: u8, _ b: u8, _ c: u8, _ d: u8,
+                       _ e: u8, _ f: u8, _ g: u8, _ h: u8)
+    requires value == MathInt(a) + MathInt(b) * 0x100 + MathInt(c) * 0x1_0000 +
+        MathInt(d) * 0x100_0000 + MathInt(e) * 0x1_0000_0000 + MathInt(f) * 0x100_0000_0000 +
+        MathInt(g) * 0x1_0000_0000_0000 + MathInt(h) * 0x100_0000_0000_0000
+    ensures value % 0x100 == MathInt(a)
+    ensures (value / 0x100) % 0x100 == MathInt(b)
+    ensures (value / 0x1_0000) % 0x100 == MathInt(c)
+    ensures (value / 0x100_0000) % 0x100 == MathInt(d)
+    ensures (value / 0x1_0000_0000) % 0x100 == MathInt(e)
+    ensures (value / 0x100_0000_0000) % 0x100 == MathInt(f)
+    ensures (value / 0x1_0000_0000_0000) % 0x100 == MathInt(g)
+    ensures (value / 0x100_0000_0000_0000) % 0x100 == MathInt(h)
+{
+    let hi7 = MathInt(h)
+    let hi6 = MathInt(g) + hi7 * 0x100
+    let hi5 = MathInt(f) + hi6 * 0x100
+    let hi4 = MathInt(e) + hi5 * 0x100
+    let hi3 = MathInt(d) + hi4 * 0x100
+    let hi2 = MathInt(c) + hi3 * 0x100
+    let hi1 = MathInt(b) + hi2 * 0x100
+    assert(value / 0x100 == hi1)
+    assert(value / 0x1_0000 == hi2)
+    assert(value / 0x100_0000 == hi3)
+    assert(value / 0x1_0000_0000 == hi4)
+    assert(value / 0x100_0000_0000 == hi5)
+    assert(value / 0x1_0000_0000_0000 == hi6)
+    assert(value / 0x100_0000_0000_0000 == hi7)
+}
+
+@verify
+@inline(.always) func equal_lane(_ word: u64, _ value: u8) -> Int
+    ensures 0 <= result && result <= 8
+    ensures result == first_equal_lane(word, value)
+{
+    let pattern = u64(value) &* 0x0101_0101_0101_0101
+    let mixed = word ^ pattern
+    proof {
+        assert((mixed & 0xff == 0) == (word & 0xff == u64(value)))
+        assert(((mixed >> 8) & 0xff == 0) == ((word >> 8) & 0xff == u64(value)))
+        assert(((mixed >> 16) & 0xff == 0) == ((word >> 16) & 0xff == u64(value)))
+        assert(((mixed >> 24) & 0xff == 0) == ((word >> 24) & 0xff == u64(value)))
+        assert(((mixed >> 32) & 0xff == 0) == ((word >> 32) & 0xff == u64(value)))
+        assert(((mixed >> 40) & 0xff == 0) == ((word >> 40) & 0xff == u64(value)))
+        assert(((mixed >> 48) & 0xff == 0) == ((word >> 48) & 0xff == u64(value)))
+        assert(((mixed >> 56) & 0xff == 0) == ((word >> 56) & 0xff == u64(value)))
+    }
+    return zero_lane(mixed)
+}
+
+@verify
+@inline(.always) func word_equal_lane(_ bytes: ReadSpan<u8>, _ at: Int, _ value: u8) -> Int
+    requires 0 <= at && at <= bytes.count - 8
+    ensures 0 <= result && result <= 8
+    ensures result < 8 ==> bytes[at + result] == value
+    ensures forall (i: MathInt) { MathInt(at) <= i && i < MathInt(at) + MathInt(result) ==>
+        bytes[i] != value }
+{
+    let word = le64(bytes, at)
+    proof {
+        extract_lanes(word)
+        unpack_word(MathInt(word), bytes[at], bytes[at + 1],
+            bytes[at + 2], bytes[at + 3], bytes[at + 4],
+            bytes[at + 5], bytes[at + 6], bytes[at + 7])
+    }
+    return equal_lane(word, value)
+}
+
+@verify
+@inline(.always) func find_byte_at(_ bytes: ReadSpan<u8>, _ begin: Int, _ limit: Int,
+                                    _ value: u8) -> Int
+    requires 0 <= begin && begin <= limit && limit <= bytes.count
+    ensures begin <= result && result <= limit
+    ensures result < limit ==> bytes[result] == value
+    ensures forall (i: MathInt) { MathInt(begin) <= i && i < MathInt(result) ==> bytes[i] != value }
+{
+    var at = begin
+    while at <= limit - 8
+        invariant begin <= at && at <= limit
+        invariant forall (i: MathInt) { MathInt(begin) <= i && i < MathInt(at) ==> bytes[i] != value }
+        decreases MathInt(limit) - MathInt(at)
+    {
+        let lane = word_equal_lane(bytes, at, value)
+        if lane < 8 { return at + lane }
+        at += 8
+    }
+    while at < limit
+        invariant begin <= at && at <= limit
+        invariant forall (i: MathInt) { MathInt(begin) <= i && i < MathInt(at) ==> bytes[i] != value }
+        decreases MathInt(limit) - MathInt(at)
+    {
+        if bytes[at] == value { return at }
+        at += 1
+    }
+    return at
+}
+
+@verify
+@inline(.always) func zero_byte_at(_ bytes: ReadSpan<u8>, _ begin: Int, _ limit: Int) -> Int
+    requires 0 <= begin && begin <= limit && limit <= bytes.count
+    ensures begin <= result && result <= limit
+    ensures result < limit ==> bytes[result] == 0
+    ensures forall (i: MathInt) { MathInt(begin) <= i && i < MathInt(result) ==> bytes[i] != 0 }
+{
+    return find_byte_at(bytes, begin, limit, 0)
+}
+
+@verify
+@inline(.always) func byte_position(_ bytes: ReadSpan<u8>, _ value: u8) -> Int
+    ensures -1 <= result && result < bytes.count
+    ensures result >= 0 ==> bytes[result] == value
+    ensures forall (i: MathInt) { 0 <= i && i < MathInt(bytes.count) &&
+        (result < 0 || i < MathInt(result)) ==> bytes[i] != value }
+{
+    let at = find_byte_at(bytes, 0, bytes.count, value)
+    if at == bytes.count { return -1 }
+    return at
+}
+
+func count_strings(_ bytes: ReadSpan<u8>) -> u64 {
+    var found: u64 = 0
+    var at = 0
+    while at + 8 <= bytes.count {
+        let word = le64(bytes, at)
+        let low = (word & 0x7f7f_7f7f_7f7f_7f7f) &+ 0x7f7f_7f7f_7f7f_7f7f
+        let zeros = ~(low | word | 0x7f7f_7f7f_7f7f_7f7f)
+        found += u64(core.count_ones(zeros))
+        at += 8
+    }
+    while at < bytes.count {
+        if bytes[at] == 0 { found += 1 }
+        at += 1
+    }
+    if bytes.count != 0 && bytes[bytes.count - 1] != 0 { found += 1 }
+    return found
+}
+
+@inline(.always) func inside(_ offset: u64, _ size: u64, _ total: Int) -> Bool {
+    let all = u64(total)
+    return offset <= all && size <= all - offset
+}

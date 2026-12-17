@@ -1,0 +1,343 @@
+import core
+
+public let x86_64_none: u32 = 0
+public const x86_64_64: u32 = 1
+public let x86_64_pc32: u32 = 2
+public let x86_64_plt32: u32 = 4
+public let x86_64_copy: u32 = 5
+public let x86_64_glob_dat: u32 = 6
+public let x86_64_jump_slot: u32 = 7
+public let x86_64_relative: u32 = 8
+public let x86_64_gotpcrel: u32 = 9
+public const x86_64_32: u32 = 10
+public let x86_64_32s: u32 = 11
+public let x86_64_16: u32 = 12
+public let x86_64_pc16: u32 = 13
+public let x86_64_8: u32 = 14
+public let x86_64_pc8: u32 = 15
+public let x86_64_dtpmod64: u32 = 16
+public let x86_64_dtpoff64: u32 = 17
+public let x86_64_tpoff64: u32 = 18
+public let x86_64_tlsgd: u32 = 19
+public let x86_64_tlsld: u32 = 20
+public let x86_64_dtpoff32: u32 = 21
+public let x86_64_gottpoff: u32 = 22
+public let x86_64_tpoff32: u32 = 23
+public let x86_64_pc64: u32 = 24
+public let x86_64_gotoff64: u32 = 25
+public let x86_64_gotpc32: u32 = 26
+public let x86_64_got64: u32 = 27
+public let x86_64_gotpcrel64: u32 = 28
+public let x86_64_gotpc64: u32 = 29
+public let x86_64_gotplt64: u32 = 30
+public let x86_64_pltoff64: u32 = 31
+public let x86_64_size32: u32 = 32
+public let x86_64_size64: u32 = 33
+public let x86_64_gotpc32_tlsdesc: u32 = 34
+public const x86_64_tlsdesc_call: u32 = 35
+public let x86_64_tlsdesc: u32 = 36
+public let x86_64_irelative: u32 = 37
+public let x86_64_gotpcrelx: u32 = 41
+public let x86_64_rex_gotpcrelx: u32 = 42
+
+let x86_feature_1_and: u32 = 0xc000_0002
+let x86_or_low: u32 = 0xc000_8000
+let x86_isa_1_needed: u32 = 0xc000_8002
+let x86_or_high: u32 = 0xc000_ffff
+let x86_or_and_low: u32 = 0xc001_0000
+let x86_or_and_high: u32 = 0xc001_7fff
+
+public func x86_64_width(_ kind: u32) -> Int {
+    if kind == x86_64_64 || kind == x86_64_pc64 || kind == x86_64_gotoff64 || kind == x86_64_gotpc64 || kind == x86_64_tpoff64 ||
+        kind == x86_64_dtpoff64 || (kind >= x86_64_got64 && kind <= x86_64_pltoff64) || kind == x86_64_size64 { return 8 }
+    if kind == x86_64_pc32 || kind == x86_64_plt32 || kind == x86_64_gotpcrel || kind == x86_64_32 || kind == x86_64_32s ||
+        kind == x86_64_tlsgd || kind == x86_64_tlsld || kind == x86_64_dtpoff32 || kind == x86_64_gottpoff || kind == x86_64_tpoff32 ||
+        kind == x86_64_gotpc32 || kind == x86_64_gotpc32_tlsdesc || kind == x86_64_gotpcrelx || kind == x86_64_rex_gotpcrelx ||
+        kind == x86_64_size32 { return 4 }
+    if kind == x86_64_16 || kind == x86_64_pc16 || kind == x86_64_tlsdesc_call { return 2 }
+    if kind == x86_64_8 || kind == x86_64_pc8 { return 1 }
+    return 0
+}
+
+public func x86_64_uses_got(_ kind: u32) -> Bool {
+    return kind == x86_64_gotpcrel || kind == x86_64_gotpcrelx || kind == x86_64_rex_gotpcrelx || kind == x86_64_got64 ||
+        kind == x86_64_gotpcrel64 || kind == x86_64_gotplt64
+}
+
+func x86_64_is_thread_local(_ kind: u32) -> Bool {
+    return (kind >= x86_64_dtpmod64 && kind <= x86_64_tpoff32) || (kind >= x86_64_gotpc32_tlsdesc && kind <= x86_64_tlsdesc)
+}
+
+func x86_64_is_descriptor(_ kind: u32) -> Bool { return kind == x86_64_gotpc32_tlsdesc || kind == x86_64_tlsdesc_call }
+
+func x86_64_addend_is_bias(_ kind: u32) -> Bool {
+    return x86_64_uses_got(kind) || kind == x86_64_gottpoff || kind == x86_64_tlsgd || kind == x86_64_tlsld || kind == x86_64_gotpc32_tlsdesc ||
+        kind == x86_64_tlsdesc_call
+}
+
+spec func fits_s32(_ value: u64) -> Bool {
+    return value <= 0x7fff_ffff || value >= 0xffff_ffff_8000_0000
+}
+@verify
+@inline(.always) func x86_fit32(_ value: u64, fit: inout Fit) -> u64
+    modifies fit
+    ensures result == u64(u32(truncating: value))
+    ensures fits_s32(value) ==> fit == old(fit)
+    ensures !fits_s32(value) ==> fit == .out_of_range
+{
+    if !signed_fits(i64(truncating: value), 32) { fit = .out_of_range }
+    return value & 0xffff_ffff
+}
+
+public func x86_64_patch(_ kind: u32, old: u64, _ input: RelocationInput, fit: inout Fit) -> u64 {
+    fit = .fits
+    let relative = input.target &- input.place
+    if kind == x86_64_64 { return input.target }
+    if kind == x86_64_pc32 || kind == x86_64_plt32 { return x86_fit32(relative, fit: &fit) }
+    if kind == x86_64_pc64 { return relative }
+    if kind == x86_64_32 {
+        if input.target >> 32 != 0 { fit = .out_of_range }
+        return input.target & 0xffff_ffff
+    }
+    if kind == x86_64_32s { return x86_fit32(input.target, fit: &fit) }
+    if kind == x86_64_16 {
+        if !signed_fits(i64(truncating: input.target), 16) && input.target >> 16 != 0 { fit = .out_of_range }
+        return input.target & 0xffff
+    }
+    if kind == x86_64_8 {
+        if !signed_fits(i64(truncating: input.target), 8) && input.target >> 8 != 0 { fit = .out_of_range }
+        return input.target & 0xff
+    }
+    if kind == x86_64_pc16 {
+        if !signed_fits(i64(truncating: relative), 16) { fit = .out_of_range }
+        return relative & 0xffff
+    }
+    if kind == x86_64_pc8 {
+        if !signed_fits(i64(truncating: relative), 8) { fit = .out_of_range }
+        return relative & 0xff
+    }
+    if kind == x86_64_got64 || kind == x86_64_gotplt64 { return input.got &- input.table }
+    if kind == x86_64_gotpcrel64 { return input.got &- input.place }
+    if kind == x86_64_pltoff64 { return input.target &- input.table }
+    if x86_64_uses_got(kind) { return x86_fit32(input.got &- input.place, fit: &fit) }
+    if kind == x86_64_gotpc32 { return x86_fit32(input.table &+ input.addend &- input.place, fit: &fit) }
+    if kind == x86_64_gotpc64 { return input.table &+ input.addend &- input.place }
+    if kind == x86_64_gotoff64 { return input.target &- input.table }
+    if kind == x86_64_tpoff32 { return x86_fit32(input.thread_offset, fit: &fit) }
+    if kind == x86_64_tpoff64 { return input.thread_offset }
+    if kind == x86_64_dtpoff32 { return x86_fit32(input.target &- input.thread_start, fit: &fit) }
+    if kind == x86_64_dtpoff64 { return input.target &- input.thread_start }
+    if kind == x86_64_size64 { return input.size &+ input.addend }
+    if kind == x86_64_size32 {
+        if (input.size &+ input.addend) >> 32 != 0 { fit = .out_of_range }
+        return (input.size &+ input.addend) & 0xffff_ffff
+    }
+    if kind == x86_64_tlsdesc_call { return old }
+    fit = .unknown
+    return old
+}
+
+@verify
+func x86_64_entry_patch(_ kind: u32, old: u64, entry: u64, place: u64, addend: u64, fit: inout Fit) -> u64
+    modifies fit
+    ensures kind == 35 ==> result == old && fit == .fits
+    ensures kind != 35 ==> result == u64(u32(truncating: entry &+ addend &- place))
+    ensures kind != 35 && fits_s32(entry &+ addend &- place) ==> fit == .fits
+    ensures kind != 35 && !fits_s32(entry &+ addend &- place) ==> fit == .out_of_range
+{
+    fit = .fits
+    if kind == x86_64_tlsdesc_call { return old }
+    return x86_fit32(entry &+ addend &- place, fit: &fit)
+}
+
+public let x86_form_none: u8 = 0
+let x86_form_ie_mov: u8 = 1
+let x86_form_ie_add: u8 = 2
+let x86_form_gd_le: u8 = 3
+let x86_form_gd_ie: u8 = 4
+let x86_form_ld_le: u8 = 5
+let x86_form_ld_le_indirect: u8 = 6
+let x86_form_desc_le: u8 = 7
+let x86_form_desc_ie: u8 = 8
+let x86_form_desc_call: u8 = 9
+let x86_form_dtpoff_le: u8 = 10
+let x86_form_gd_le_large: u8 = 11
+let x86_form_gd_ie_large: u8 = 12
+let x86_form_ld_le_large: u8 = 13
+public let x86_form_unknown: u8 = 0xff
+
+@inline(.always) func x86_bytes_are(_ code: ReadSpan<u8>, _ at: Int, _ a: u8, _ b: u8, _ c: u8, _ d: u8) -> Bool {
+    return at >= 0 && at + 4 <= code.count && code[at] == a && code[at + 1] == b && code[at + 2] == c && code[at + 3] == d
+}
+
+public func x86_64_form(_ kind: u32, _ code: ReadSpan<u8>, _ offset: Int, library: Bool) -> u8 {
+    if kind == x86_64_gottpoff {
+        if library { return x86_form_none }
+        if offset < 3 || offset + 4 > code.count { return x86_form_unknown }
+        let rex = code[offset - 3]
+        let modrm = code[offset - 1]
+        if (rex != 0x48 && rex != 0x4c) || modrm & 0xc7 != 0x05 { return x86_form_unknown }
+        if code[offset - 2] == 0x8b { return x86_form_ie_mov }
+        if code[offset - 2] == 0x03 { return x86_form_ie_add }
+        return x86_form_unknown
+    }
+    if kind == x86_64_tlsgd {
+        if offset >= 3 && offset + 19 <= code.count && code[offset - 3] == 0x48 && code[offset - 2] == 0x8d && code[offset - 1] == 0x3d &&
+            code[offset + 4] == 0x48 && code[offset + 5] == 0xb8 {
+            if library { return x86_form_gd_ie_large }
+            return x86_form_gd_le_large
+        }
+        if !x86_bytes_are(code, offset - 4, 0x66, 0x48, 0x8d, 0x3d) { return x86_form_unknown }
+        if !x86_bytes_are(code, offset + 4, 0x66, 0x66, 0x48, 0xe8) && !x86_bytes_are(code, offset + 4, 0x66, 0x48, 0xff, 0x15) { return x86_form_unknown }
+        if offset + 12 > code.count { return x86_form_unknown }
+        if library { return x86_form_gd_ie }
+        return x86_form_gd_le
+    }
+    if kind == x86_64_tlsld {
+        if offset < 3 || code[offset - 3] != 0x48 || code[offset - 2] != 0x8d || code[offset - 1] != 0x3d { return x86_form_unknown }
+        if offset + 19 <= code.count && code[offset + 4] == 0x48 && code[offset + 5] == 0xb8 { return x86_form_ld_le_large }
+        if offset + 9 <= code.count && code[offset + 4] == 0xe8 { return x86_form_ld_le }
+        if offset + 10 <= code.count && code[offset + 4] == 0xff && code[offset + 5] == 0x15 { return x86_form_ld_le_indirect }
+        return x86_form_unknown
+    }
+    if kind == x86_64_dtpoff32 { return x86_form_dtpoff_le }
+    if kind == x86_64_gotpc32_tlsdesc {
+        if offset < 3 || offset + 4 > code.count { return x86_form_unknown }
+        let rex = code[offset - 3]
+        if (rex != 0x48 && rex != 0x4c) || code[offset - 2] != 0x8d || code[offset - 1] & 0xc7 != 0x05 { return x86_form_unknown }
+        if library { return x86_form_desc_ie }
+        return x86_form_desc_le
+    }
+    if kind == x86_64_tlsdesc_call {
+        if offset + 2 > code.count || code[offset] != 0xff || code[offset + 1] != 0x10 { return x86_form_unknown }
+        return x86_form_desc_call
+    }
+    return x86_form_none
+}
+
+public func x86_64_form_takes_next(_ form: u8) -> Bool {
+    return form == x86_form_gd_le || form == x86_form_gd_ie || form == x86_form_ld_le || form == x86_form_ld_le_indirect ||
+        form == x86_form_gd_le_large || form == x86_form_gd_ie_large || form == x86_form_ld_le_large
+}
+
+public func x86_64_form_uses_entry(_ form: u8) -> Bool {
+    return form == x86_form_gd_ie || form == x86_form_desc_ie || form == x86_form_gd_ie_large
+}
+
+public struct X86Rewrite {
+    public let place: u64
+    public let thread_offset: u64
+    public let entry: u64 = 0
+}
+func x86_put(_ image: ImageBytes, _ at: Int, _ bytes: ReadSpan<u8>) { for i in 0..<bytes.count { image.put(at + i, bytes[i]) } }
+
+public func x86_64_rewrite(_ image: ImageBytes, _ position: Int, _ form: u8, _ code: ReadSpan<u8>, _ offset: Int, _ input: X86Rewrite, fit: inout Fit) {
+    fit = .fits
+    let offset32 = u32(truncating: input.thread_offset)
+    if (form == x86_form_ie_mov || form == x86_form_ie_add || form == x86_form_gd_le || form == x86_form_desc_le || form == x86_form_dtpoff_le ||
+        form == x86_form_gd_le_large) && !signed_fits(i64(truncating: input.thread_offset), 32) { fit = .out_of_range }
+    if form == x86_form_ie_mov || form == x86_form_ie_add || form == x86_form_desc_le || form == x86_form_desc_ie {
+        let extended = code[offset - 3] == 0x4c
+        let register = (code[offset - 1] >> 3) & 7
+        var rex: u8 = 0x48
+        if extended { rex = 0x49 }
+        if form == x86_form_desc_ie {
+            image.put(position - 2, 0x8b)
+            image.put32(position, u32(truncating: input.entry &- input.place &- 4))
+            if !signed_fits(i64(truncating: input.entry &- input.place &- 4), 32) { fit = .out_of_range }
+            return
+        }
+        if form == x86_form_ie_mov || form == x86_form_desc_le {
+            image.put(position - 3, rex); image.put(position - 2, 0xc7); image.put(position - 1, 0xc0 | register)
+        } else if register == 4 {
+            // %rsp and %r12 cannot be the base of a lea without another byte: add $imm.
+            image.put(position - 3, rex); image.put(position - 2, 0x81); image.put(position - 1, 0xc4)
+        } else {
+            if extended { rex = 0x4d }
+            image.put(position - 3, rex); image.put(position - 2, 0x8d); image.put(position - 1, 0x80 | (register << 3) | register)
+        }
+        image.put32(position, offset32)
+        return
+    }
+    if form == x86_form_gd_le {
+        x86_put(image, position - 4, core.static_bytes(b"\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80"))
+        image.put32(position + 8, offset32)
+        return
+    }
+    if form == x86_form_gd_ie {
+        x86_put(image, position - 4, core.static_bytes(b"\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x03\x05"))
+        let value = input.entry &- (input.place &+ 12)
+        if !signed_fits(i64(truncating: value), 32) { fit = .out_of_range }
+        image.put32(position + 8, u32(truncating: value))
+        return
+    }
+    if form == x86_form_gd_le_large {
+        x86_put(image, position - 3, core.static_bytes(b"\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80\x00\x00\x00\x00\x66\x0f\x1f\x44\x00\x00"))
+        image.put32(position + 9, offset32)
+        return
+    }
+    if form == x86_form_gd_ie_large {
+        x86_put(image, position - 3, core.static_bytes(b"\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x03\x05\x00\x00\x00\x00\x66\x0f\x1f\x44\x00\x00"))
+        let value = input.entry &- (input.place &+ 13)
+        if !signed_fits(i64(truncating: value), 32) { fit = .out_of_range }
+        image.put32(position + 9, u32(truncating: value))
+        return
+    }
+    if form == x86_form_ld_le_large {
+        x86_put(image, position - 3, core.static_bytes(b"\x66\x66\x66\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x66\x0f\x1f\x44\x00\x00\x0f\x1f\x40\x00"))
+        return
+    }
+    if form == x86_form_ld_le { x86_put(image, position - 3, core.static_bytes(b"\x66\x66\x66\x64\x48\x8b\x04\x25\x00\x00\x00\x00")); return }
+    if form == x86_form_ld_le_indirect { x86_put(image, position - 3, core.static_bytes(b"\x66\x66\x66\x66\x64\x48\x8b\x04\x25\x00\x00\x00\x00")); return }
+    if form == x86_form_desc_call { image.put(position, 0x66); image.put(position + 1, 0x90); return }
+    if form == x86_form_dtpoff_le { image.put32(position, offset32); return }
+}
+
+let x86_got_call: u8 = 1
+let x86_got_jump: u8 = 2
+let x86_got_lea: u8 = 3
+
+public func x86_64_got_form(_ kind: u32, _ code: ReadSpan<u8>, _ offset: Int) -> u8 {
+    if (kind != x86_64_gotpcrelx && kind != x86_64_rex_gotpcrelx) || offset < 2 || offset + 4 > code.count { return 0 }
+    let operation = code[offset - 2]
+    let modrm = code[offset - 1]
+    if operation == 0xff && modrm == 0x15 { return x86_got_call }
+    if operation == 0xff && modrm == 0x25 { return x86_got_jump }
+    if operation == 0x8b && modrm & 0xc7 == 0x05 { return x86_got_lea }
+    return 0
+}
+
+public func x86_64_got_rewrite(_ image: ImageBytes, _ position: Int, _ form: u8, target: u64, place: u64, fit: inout Fit) {
+    fit = .fits
+    var value = target &- place
+    if form == x86_got_call {
+        image.put(position - 2, 0x67); image.put(position - 1, 0xe8)
+    } else if form == x86_got_jump {
+        value = value &+ 1
+        if !signed_fits(i64(truncating: value), 32) { fit = .out_of_range }
+        image.put(position - 2, 0xe9); image.put32(position - 1, u32(truncating: value)); image.put(position + 3, 0x90)
+        return
+    } else {
+        image.put(position - 2, 0x8d)
+    }
+    if !signed_fits(i64(truncating: value), 32) { fit = .out_of_range }
+    image.put32(position, u32(truncating: value))
+}
+
+let x86_64_plt_header_size: Int = 32
+let x86_64_plt_entry_size: Int = 16
+
+func x86_64_write_plt_header(_ image: ImageBytes, at code: Int, address start: u64, slots: u64) {
+    x86_put(image, code, core.static_bytes(b"\xf3\x0f\x1e\xfa\x41\x53\xff\x35\x00\x00\x00\x00\xff\x25\x00\x00\x00\x00\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc"))
+    image.put32(code + 8, u32(truncating: slots &+ 8 &- (start &+ 12)))
+    image.put32(code + 14, u32(truncating: slots &+ 16 &- (start &+ 18)))
+}
+
+func x86_64_write_plt_entry(_ image: ImageBytes, at file: Int, address: u64, slot: u64, index: u32) -> u32 {
+    x86_put(image, file, core.static_bytes(b"\xf3\x0f\x1e\xfa\x41\xbb\x00\x00\x00\x00\xff\x25\x00\x00\x00\x00"))
+    image.put32(file + 6, index)
+    let value = slot &- (address &+ 16)
+    image.put32(file + 12, u32(truncating: value))
+    if !signed_fits(i64(truncating: value), 32) { return x86_64_pc32 }
+    return 0
+}

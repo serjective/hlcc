@@ -1,0 +1,240 @@
+typealias Handle = *mut Void
+@extern("C") unsafe func LLVMContextCreate() -> Handle
+@extern("C") unsafe func LLVMContextDispose(_ context: Handle)
+@extern("C") unsafe func LLVMContextSetDiscardValueNames(_ context: Handle, _ discard: i32)
+@extern("C") unsafe func LLVMModuleCreateWithNameInContext(_ name: *u8, _ context: Handle) -> Handle
+@extern("C") unsafe func LLVMDisposeModule(_ module: Handle)
+@extern("C") unsafe func LLVMIntTypeInContext(_ context: Handle, _ bits: u32) -> Handle
+@extern("C") unsafe func LLVMPointerTypeInContext(_ context: Handle, _ address_space: u32) -> Handle
+@extern("C") unsafe func LLVMVoidTypeInContext(_ context: Handle) -> Handle
+@extern("C") unsafe func LLVMFunctionType(_ result: Handle, _ params: *mut Handle, _ count: u32, _ variadic: i32) -> Handle
+@extern("C") unsafe func LLVMAddFunction(_ module: Handle, _ name: *u8, _ signature: Handle) -> Handle
+@extern("C") unsafe func LLVMAppendBasicBlockInContext(_ context: Handle, _ function: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMCreateBuilderInContext(_ context: Handle) -> Handle
+@extern("C") unsafe func LLVMDisposeBuilder(_ builder: Handle)
+@extern("C") unsafe func LLVMPositionBuilderAtEnd(_ builder: Handle, _ block: Handle)
+@extern("C") unsafe func LLVMConstInt(_ ty: Handle, _ value: u64, _ sign_extend: i32) -> Handle
+@extern("C") unsafe func LLVMBuildAdd(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildSub(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildMul(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildNSWAdd(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildNSWSub(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildNSWMul(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildRet(_ builder: Handle, _ value: Handle) -> Handle
+@extern("C") unsafe func LLVMBuildRetVoid(_ builder: Handle) -> Handle
+@extern("C") unsafe func LLVMBuildUnreachable(_ builder: Handle) -> Handle
+@extern("C") unsafe func LLVMBuildBr(_ builder: Handle, _ target: Handle) -> Handle
+@extern("C") unsafe func LLVMBuildCondBr(_ builder: Handle, _ condition: Handle, _ then: Handle, _ otherwise: Handle) -> Handle
+@extern("C") unsafe func LLVMBuildPhi(_ builder: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMAddIncoming(_ phi: Handle, _ values: *mut Handle, _ blocks: *mut Handle, _ count: u32)
+@extern("C") unsafe func LLVMGetParam(_ function: Handle, _ index: u32) -> Handle
+@extern("C") unsafe func LLVMSetLinkage(_ global: Handle, _ linkage: i32)
+@extern("C") unsafe func LLVMBuildNUWAdd(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildNUWSub(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildNUWMul(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildSDiv(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildUDiv(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildSRem(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildURem(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildAnd(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildOr(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildXor(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildShl(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildLShr(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildAShr(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildICmp(_ builder: Handle, _ predicate: i32, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildSExt(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildZExt(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildTrunc(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildCall2(_ builder: Handle, _ ty: Handle, _ function: Handle, _ arguments: *mut Handle, _ count: u32, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildCallBr(_ builder: Handle, _ ty: Handle, _ function: Handle, _ otherwise: Handle, _ targets: *mut Handle, _ target_count: u32,
+    _ arguments: *mut Handle, _ argument_count: u32, _ bundles: *mut Handle, _ bundle_count: u32, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMGetInlineAsm(_ ty: Handle, _ text: *u8, _ text_length: UInt, _ constraints: *u8, _ constraints_length: UInt,
+    _ side_effects: i32, _ align_stack: i32, _ dialect: i32, _ can_throw: i32) -> Handle
+@extern("C") unsafe func LLVMSetOrdering(_ access: Handle, _ ordering: i32)
+@extern("C") unsafe func LLVMBuildAtomicRMW(_ builder: Handle, _ operation: i32, _ address: Handle, _ operand: Handle, _ ordering: i32, _ single_thread: i32) -> Handle
+@extern("C") unsafe func LLVMBuildAtomicCmpXchg(_ builder: Handle, _ address: Handle, _ expected: Handle, _ replacement: Handle, _ success: i32, _ failure: i32,
+    _ single_thread: i32) -> Handle
+@extern("C") unsafe func LLVMBuildFence(_ builder: Handle, _ ordering: i32, _ single_thread: i32, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMLookupIntrinsicID(_ name: *u8, _ length: UInt) -> u32
+@extern("C") unsafe func LLVMGetIntrinsicDeclaration(_ module: Handle, _ id: u32, _ types: *mut Handle, _ count: UInt) -> Handle
+@extern("C") unsafe func LLVMIntrinsicGetType(_ context: Handle, _ id: u32, _ types: *mut Handle, _ count: UInt) -> Handle
+@extern("C") unsafe func LLVMCreateMemoryBufferWithMemoryRangeCopy(_ bytes: *u8, _ length: UInt, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMParseIRInContext(_ context: Handle, _ buffer: Handle, _ module: *mut Handle, _ error: *mut *mut u8) -> i32
+@extern("C") unsafe func LLVMMDStringInContext2(_ context: Handle, _ text: *u8, _ length: UInt) -> Handle
+@extern("C") unsafe func LLVMMDNodeInContext2(_ context: Handle, _ members: *mut Handle, _ count: UInt) -> Handle
+@extern("C") unsafe func LLVMMetadataAsValue(_ context: Handle, _ metadata: Handle) -> Handle
+@extern("C") unsafe func LLVMGlobalGetValueType(_ global: Handle) -> Handle
+@extern("C") unsafe func LLVMVerifyModule(_ module: Handle, _ action: i32, _ error: *mut *mut u8) -> i32
+@extern("C") unsafe func LLVMDisposeMessage(_ message: *mut u8)
+@extern("C") unsafe func LLVMInitializeAArch64TargetInfo()
+@extern("C") unsafe func LLVMInitializeAArch64Target()
+@extern("C") unsafe func LLVMInitializeAArch64TargetMC()
+@extern("C") unsafe func LLVMInitializeAArch64AsmPrinter()
+@extern("C") unsafe func LLVMInitializeAArch64AsmParser()
+@extern("C") unsafe func LLVMSetModuleInlineAsm2(_ module: Handle, _ text: *u8, _ length: UInt)
+@extern("C") unsafe func LLVMGetTargetFromTriple(_ triple: *u8, _ target: *mut Handle, _ error: *mut *mut u8) -> i32
+@extern("C") unsafe func LLVMCreateTargetMachine(_ target: Handle, _ triple: *u8, _ cpu: *u8, _ features: *u8, _ level: i32, _ reloc: i32, _ model: i32) -> Handle
+@extern("C") unsafe func LLVMDisposeTargetMachine(_ machine: Handle)
+@extern("C") unsafe func LLVMSetTarget(_ module: Handle, _ triple: *u8)
+@extern("C") unsafe func LLVMCreateTargetDataLayout(_ machine: Handle) -> Handle
+@extern("C") unsafe func LLVMCopyStringRepOfTargetData(_ layout: Handle) -> *mut u8
+@extern("C") unsafe func LLVMSetDataLayout(_ module: Handle, _ layout: *u8)
+@extern("C") unsafe func LLVMDisposeTargetData(_ layout: Handle)
+@extern("C") unsafe func LLVMPointerSize(_ layout: Handle) -> u32
+@extern("C") unsafe func LLVMABISizeOfType(_ layout: Handle, _ ty: Handle) -> u64
+@extern("C") unsafe func LLVMABIAlignmentOfType(_ layout: Handle, _ ty: Handle) -> u32
+@extern("C") unsafe func LLVMTargetMachineEmitToMemoryBuffer(_ machine: Handle, _ module: Handle, _ kind: i32, _ error: *mut *mut u8, _ buffer: *mut Handle) -> i32
+@extern("C") unsafe func LLVMGetBufferStart(_ buffer: Handle) -> *u8
+@extern("C") unsafe func LLVMGetBufferSize(_ buffer: Handle) -> UInt
+@extern("C") unsafe func LLVMDisposeMemoryBuffer(_ buffer: Handle)
+@extern("C") unsafe func LLVMPrintModuleToString(_ module: Handle) -> *mut u8
+@extern("C") unsafe func LLVMCreatePassBuilderOptions() -> Handle
+@extern("C") unsafe func LLVMDisposePassBuilderOptions(_ options: Handle)
+@extern("C") unsafe func LLVMParseCommandLineOptions(_ count: i32, _ arguments: **u8, _ overview: *u8)
+@extern("C") unsafe func LLVMBuildMemSet(_ builder: Handle, _ pointer: Handle, _ value: Handle, _ length: Handle, _ alignment: u32) -> Handle
+@extern("C") unsafe func LLVMRunPasses(_ module: Handle, _ passes: *u8, _ machine: Handle, _ options: Handle) -> Handle
+@extern("C") unsafe func LLVMConsumeError(_ error: Handle)
+@extern("C") unsafe func strlen(_ value: *u8) -> UInt
+@extern("C") unsafe func memcmp(_ first: *u8, _ second: *u8, _ count: UInt) -> i32
+@extern("C") unsafe func write(_ descriptor: i32, _ bytes: *u8, _ count: UInt) -> Int
+@extern("C") unsafe func LLVMContextSetDiagnosticHandler(_ context: Handle, _ handler: (Handle, *mut u32) -> Void, _ heard: *mut u32)
+@extern("C") unsafe func LLVMGetDiagInfoSeverity(_ information: Handle) -> i32
+@extern("C") unsafe func LLVMGetDiagInfoDescription(_ information: Handle) -> *mut u8
+@extern("C") unsafe func LLVMGetBasicBlockParent(_ block: Handle) -> Handle
+@extern("C") unsafe func LLVMGetFirstFunction(_ module: Handle) -> Handle
+@extern("C") unsafe func LLVMGetNextFunction(_ function: Handle) -> Handle
+@extern("C") unsafe func LLVMGetStringAttributeAtIndex(_ function: Handle, _ index: u32, _ key: *u8, _ key_length: u32) -> Handle
+@extern("C") unsafe func LLVMGetStringAttributeValue(_ attribute: Handle, _ length: *mut u32) -> *u8
+@extern("C") unsafe func LLVMGetFirstUse(_ value: Handle) -> Handle
+@extern("C") unsafe func LLVMGetNextUse(_ use: Handle) -> Handle
+@extern("C") unsafe func LLVMGetUser(_ use: Handle) -> Handle
+@extern("C") unsafe func LLVMIsACallInst(_ value: Handle) -> Handle
+@extern("C") unsafe func LLVMGetCalledValue(_ call: Handle) -> Handle
+@extern("C") unsafe func LLVMGetInstructionParent(_ instruction: Handle) -> Handle
+@extern("C") unsafe func LLVMGetValueName2(_ value: Handle, _ length: *mut UInt) -> *u8
+@extern("C") unsafe func LLVMGetDebugLocFilename(_ value: Handle, _ length: *mut u32) -> *u8
+@extern("C") unsafe func LLVMGetDebugLocLine(_ value: Handle) -> u32
+@extern("C") unsafe func LLVMGetDebugLocColumn(_ value: Handle) -> u32
+@extern("C") unsafe func LLVMGetInsertBlock(_ builder: Handle) -> Handle
+@extern("C") unsafe func LLVMArrayType2(_ element: Handle, _ count: u64) -> Handle
+@extern("C") unsafe func LLVMStructTypeInContext(_ context: Handle, _ elements: *mut Handle, _ count: u32, _ packed: i32) -> Handle
+@extern("C") unsafe func LLVMBuildArrayAlloca(_ builder: Handle, _ ty: Handle, _ count: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildAlloca(_ builder: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMSetAlignment(_ value: Handle, _ bytes: u32)
+@extern("C") unsafe func LLVMSetVolatile(_ access: Handle, _ volatile: i32)
+@extern("C") unsafe func LLVMBuildLoad2(_ builder: Handle, _ ty: Handle, _ address: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildStore(_ builder: Handle, _ value: Handle, _ address: Handle) -> Handle
+@extern("C") unsafe func LLVMBuildGEP2(_ builder: Handle, _ ty: Handle, _ address: Handle, _ indices: *mut Handle, _ count: u32, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildMemCpy(_ builder: Handle, _ destination: Handle, _ destination_alignment: u32, _ source: Handle, _ source_alignment: u32, _ size: Handle) -> Handle
+@extern("C") unsafe func LLVMBuildPtrToInt(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildIntToPtr(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMAddAlias2(_ module: Handle, _ ty: Handle, _ address_space: u32, _ target: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMConstArray2(_ element: Handle, _ values: *mut Handle, _ count: u64) -> Handle
+@extern("C") unsafe func LLVMConstNull(_ ty: Handle) -> Handle
+@extern("C") unsafe func LLVMConstPointerNull(_ ty: Handle) -> Handle
+@extern("C") unsafe func LLVMConstStringInContext2(_ context: Handle, _ bytes: *u8, _ count: UInt, _ no_terminator: i32) -> Handle
+@extern("C") unsafe func LLVMConstStructInContext(_ context: Handle, _ values: *mut Handle, _ count: u32, _ packed: i32) -> Handle
+@extern("C") unsafe func LLVMConstGEP2(_ ty: Handle, _ value: Handle, _ indices: *mut Handle, _ count: u32) -> Handle
+@extern("C") unsafe func LLVMAddGlobal(_ module: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMSetInitializer(_ global: Handle, _ value: Handle)
+@extern("C") unsafe func LLVMSetGlobalConstant(_ global: Handle, _ constant: i32)
+@extern("C") unsafe func LLVMSetThreadLocal(_ global: Handle, _ thread_local: i32)
+@extern("C") unsafe func LLVMBuildFAdd(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildFSub(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildFMul(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildFDiv(_ builder: Handle, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildFPExt(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildFPTrunc(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildSIToFP(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildUIToFP(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildFPToSI(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildFPToUI(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildFNeg(_ builder: Handle, _ value: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildFCmp(_ builder: Handle, _ predicate: i32, _ a: Handle, _ b: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMHalfTypeInContext(_ context: Handle) -> Handle
+@extern("C") unsafe func LLVMFloatTypeInContext(_ context: Handle) -> Handle
+@extern("C") unsafe func LLVMDoubleTypeInContext(_ context: Handle) -> Handle
+@extern("C") unsafe func LLVMFP128TypeInContext(_ context: Handle) -> Handle
+@extern("C") unsafe func LLVMConstReal(_ ty: Handle, _ value: f64) -> Handle
+@extern("C") unsafe func LLVMConstBitCast(_ value: Handle, _ ty: Handle) -> Handle
+@extern("C") unsafe func LLVMBuildSwitch(_ builder: Handle, _ value: Handle, _ otherwise: Handle, _ cases: u32) -> Handle
+@extern("C") unsafe func LLVMAddCase(_ switch_instruction: Handle, _ value: Handle, _ target: Handle)
+@extern("C") unsafe func LLVMBlockAddress(_ function: Handle, _ block: Handle) -> Handle
+@extern("C") unsafe func LLVMBuildIndirectBr(_ builder: Handle, _ address: Handle, _ destinations: u32) -> Handle
+@extern("C") unsafe func LLVMAddDestination(_ indirect_branch: Handle, _ destination: Handle)
+@extern("C") unsafe func LLVMSetUnnamedAddress(_ global: Handle, _ unnamed: i32)
+@extern("C") unsafe func LLVMTypeOf(_ value: Handle) -> Handle
+@extern("C") unsafe func LLVMGetUndef(_ ty: Handle) -> Handle
+@extern("C") unsafe func LLVMGetPoison(_ ty: Handle) -> Handle
+@extern("C") unsafe func LLVMVectorType(_ element: Handle, _ count: u32) -> Handle
+@extern("C") unsafe func LLVMConstVector(_ values: *mut Handle, _ count: u32) -> Handle
+@extern("C") unsafe func LLVMBuildInsertElement(_ builder: Handle, _ vector: Handle, _ value: Handle, _ index: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildSelect(_ builder: Handle, _ condition: Handle, _ first: Handle, _ second: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildExtractElement(_ builder: Handle, _ vector: Handle, _ index: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildShuffleVector(_ builder: Handle, _ first: Handle, _ second: Handle, _ mask: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildBitCast(_ builder: Handle, _ value: Handle, _ ty: Handle, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildInsertValue(_ builder: Handle, _ aggregate: Handle, _ element: Handle, _ index: u32, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMBuildExtractValue(_ builder: Handle, _ aggregate: Handle, _ index: u32, _ name: *u8) -> Handle
+@extern("C") unsafe func LLVMGetEnumAttributeKindForName(_ name: *u8, _ length: UInt) -> u32
+@extern("C") unsafe func LLVMCreateTypeAttribute(_ context: Handle, _ kind: u32, _ ty: Handle) -> Handle
+@extern("C") unsafe func LLVMAddAttributeAtIndex(_ function: Handle, _ index: u32, _ attribute: Handle)
+@extern("C") unsafe func LLVMCreateEnumAttribute(_ context: Handle, _ kind: u32, _ value: u64) -> Handle
+@extern("C") unsafe func LLVMCreateStringAttribute(_ context: Handle, _ key: *u8, _ key_length: u32, _ value: *u8, _ value_length: u32) -> Handle
+@extern("C") unsafe func LLVMSetVisibility(_ global: Handle, _ visibility: i32)
+@extern("C") unsafe func LLVMSetSection(_ global: Handle, _ section: *u8)
+@extern("C") unsafe func LLVMAddCallSiteAttribute(_ call: Handle, _ index: u32, _ attribute: Handle)
+@extern("C") unsafe func LLVMCreateDIBuilder(_ module: Handle) -> Handle
+@extern("C") unsafe func LLVMDisposeDIBuilder(_ builder: Handle)
+@extern("C") unsafe func LLVMDIBuilderFinalize(_ builder: Handle)
+@extern("C") unsafe func LLVMDebugMetadataVersion() -> u32
+@extern("C") unsafe func LLVMDIBuilderCreateFile(_ builder: Handle, _ name: *u8, _ name_length: UInt, _ directory: *u8, _ directory_length: UInt) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateCompileUnit(_ builder: Handle, _ language: i32, _ file: Handle, _ producer: *u8, _ producer_length: UInt,
+    _ optimized: i32, _ flags: *u8, _ flags_length: UInt, _ runtime: u32, _ split: *u8, _ split_length: UInt, _ kind: i32, _ dwo: u32,
+    _ split_inlining: i32, _ profiling: i32, _ sysroot: *u8, _ sysroot_length: UInt, _ sdk: *u8, _ sdk_length: UInt) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateSubroutineType(_ builder: Handle, _ file: Handle, _ parameters: *mut Handle, _ count: u32, _ flags: i32) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateFunction(_ builder: Handle, _ scope: Handle, _ name: *u8, _ name_length: UInt, _ linkage: *u8,
+    _ linkage_length: UInt, _ file: Handle, _ line: u32, _ ty: Handle, _ local: i32, _ definition: i32, _ scope_line: u32, _ flags: i32,
+    _ optimized: i32) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateDebugLocation(_ context: Handle, _ line: u32, _ column: u32, _ scope: Handle, _ inlined_at: Handle) -> Handle
+@extern("C") unsafe func LLVMSetSubprogram(_ function: Handle, _ subprogram: Handle)
+@extern("C") unsafe func LLVMSetCurrentDebugLocation2(_ builder: Handle, _ location: Handle)
+@extern("C") unsafe func LLVMAddModuleFlag(_ module: Handle, _ behavior: i32, _ key: *u8, _ key_length: UInt, _ value: Handle)
+@extern("C") unsafe func LLVMValueAsMetadata(_ value: Handle) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateTypedef(_ builder: Handle, _ ty: Handle, _ name: *u8, _ name_length: UInt, _ file: Handle, _ line: u32, _ scope: Handle, _ alignment: u32) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateEnumerator(_ builder: Handle, _ name: *u8, _ name_length: UInt, _ value: i64, _ unsigned: i32) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateEnumerationType(_ builder: Handle, _ scope: Handle, _ name: *u8, _ name_length: UInt, _ file: Handle, _ line: u32,
+    _ bits: u64, _ alignment: u32, _ elements: *mut Handle, _ count: u32, _ underlying: Handle) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateLexicalBlock(_ builder: Handle, _ scope: Handle, _ file: Handle, _ line: u32, _ column: u32) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateBasicType(_ builder: Handle, _ name: *u8, _ name_length: UInt, _ bits: u64, _ encoding: u32, _ flags: i32) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreatePointerType(_ builder: Handle, _ pointee: Handle, _ bits: u64, _ align_bits: u32, _ address_space: u32,
+    _ name: *u8, _ name_length: UInt) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateArrayType(_ builder: Handle, _ bits: u64, _ align_bits: u32, _ element: Handle, _ subscripts: *mut Handle, _ count: u32) -> Handle
+@extern("C") unsafe func LLVMDIBuilderGetOrCreateSubrange(_ builder: Handle, _ lower: i64, _ count: i64) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateForwardDecl(_ builder: Handle, _ tag: u32, _ name: *u8, _ name_length: UInt, _ scope: Handle,
+    _ file: Handle, _ line: u32, _ runtime: u32, _ bits: u64, _ align_bits: u32, _ unique: *u8, _ unique_length: UInt) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateReplaceableCompositeType(_ builder: Handle, _ tag: u32, _ name: *u8, _ name_length: UInt, _ scope: Handle,
+    _ file: Handle, _ line: u32, _ runtime: u32, _ bits: u64, _ align_bits: u32, _ flags: i32, _ unique: *u8, _ unique_length: UInt) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateStructType(_ builder: Handle, _ scope: Handle, _ name: *u8, _ name_length: UInt, _ file: Handle, _ line: u32,
+    _ bits: u64, _ align_bits: u32, _ flags: i32, _ derived: Handle, _ elements: *mut Handle, _ count: u32, _ runtime: u32, _ vtable: Handle,
+    _ unique: *u8, _ unique_length: UInt) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateUnionType(_ builder: Handle, _ scope: Handle, _ name: *u8, _ name_length: UInt, _ file: Handle, _ line: u32,
+    _ bits: u64, _ align_bits: u32, _ flags: i32, _ elements: *mut Handle, _ count: u32, _ runtime: u32, _ unique: *u8, _ unique_length: UInt) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateMemberType(_ builder: Handle, _ scope: Handle, _ name: *u8, _ name_length: UInt, _ file: Handle, _ line: u32,
+    _ bits: u64, _ align_bits: u32, _ offset_bits: u64, _ flags: i32, _ ty: Handle) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateBitFieldMemberType(_ builder: Handle, _ scope: Handle, _ name: *u8, _ name_length: UInt, _ file: Handle,
+    _ line: u32, _ bits: u64, _ offset_bits: u64, _ storage_offset_bits: u64, _ flags: i32, _ ty: Handle) -> Handle
+@extern("C") unsafe func LLVMMetadataReplaceAllUsesWith(_ temporary: Handle, _ replacement: Handle)
+@extern("C") unsafe func LLVMDIBuilderCreateAutoVariable(_ builder: Handle, _ scope: Handle, _ name: *u8, _ name_length: UInt, _ file: Handle, _ line: u32,
+    _ ty: Handle, _ preserve: i32, _ flags: i32, _ align_bits: u32) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateParameterVariable(_ builder: Handle, _ scope: Handle, _ name: *u8, _ name_length: UInt, _ argument: u32,
+    _ file: Handle, _ line: u32, _ ty: Handle, _ preserve: i32, _ flags: i32) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateExpression(_ builder: Handle, _ words: *mut u64, _ count: UInt) -> Handle
+@extern("C") unsafe func LLVMDIBuilderInsertDeclareRecordAtEnd(_ builder: Handle, _ storage: Handle, _ variable: Handle, _ expression: Handle,
+    _ location: Handle, _ block: Handle) -> Handle
+@extern("C") unsafe func LLVMDIBuilderCreateGlobalVariableExpression(_ builder: Handle, _ scope: Handle, _ name: *u8, _ name_length: UInt, _ linkage: *u8,
+    _ linkage_length: UInt, _ file: Handle, _ line: u32, _ ty: Handle, _ local: i32, _ expression: Handle, _ declaration: Handle, _ align_bits: u32) -> Handle
+@extern("C") unsafe func LLVMGlobalSetMetadata(_ global: Handle, _ kind: u32, _ metadata: Handle)
+@extern("C") unsafe func LLVMGetMDKindIDInContext(_ context: Handle, _ name: *u8, _ length: u32) -> u32
+
+@extern("C") unsafe func dladdr(_ address: unsafe () -> Handle, _ info: *mut *u8) -> i32

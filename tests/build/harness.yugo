@@ -1,0 +1,140 @@
+import build
+import core
+import text
+
+func package_suites(_ b: inout build.Builder, _ compiler: borrowing text.String,
+                    _ frontend: borrowing text.String, _ name: StaticString, _ label: StaticString,
+                    _ resource: StaticString, _ package: StaticString, _ timeout: Int) {
+    let flags = ["-O0", "-O2", "--interpret"]
+    let cases = ["O0", "O2", "interpreter"]
+    for i in 0..<3 {
+        b.add_test(build.test("\(name)_\(cases[i])", compiler)
+            .args(["test", "--manifest-path", package, flags[i],
+                   "--overflow-checks=on", "--borrow-check=on", "--leaks=fail", "--frozen"])
+            .labels([label, "unit"]).resource(resource).timeout(seconds: timeout))
+    }
+    b.add_test(build.test("frontend_\(name)_interpreter", frontend)
+        .args(["test", "--manifest-path", package, "--interpret",
+               "--overflow-checks=on", "--borrow-check=on", "--leaks=fail", "--frozen"])
+        .label("frontend").resource(resource).manual().timeout(seconds: timeout)
+        .require(frontend.byte_count() > 0, "set frontend-compiler to a no-LLVM yugoc or build a snapshot with --frontend"))
+}
+
+func emission(_ b: inout build.Builder, _ emitter: borrowing build.Target,
+              _ short: StaticString, _ triple: StaticString, _ level: Int,
+              _ execute: Bool) {
+    let stem = build.text_of("\(short)_O\(level)")
+    let obj = b.add(build.command("\(stem)_obj", emitter)
+        .arg(triple).output_arg("main.o").arg(level).arg("obj")
+        .manual().description("Emit a checked MIR fixture"))
+    let ir = b.add(build.command("\(stem)_ir", emitter)
+        .arg(triple).output_arg("main.ll").arg(level).arg("ir").manual())
+    let asm = b.add(build.command("\(stem)_asm", emitter)
+        .arg(triple).output_arg("main.s").arg(level).arg("asm").manual())
+    b.add_test(build.test("\(stem)_artifacts", "python3")
+        .args(["{root}/scripts/check_outputs.py", "artifacts", short])
+        .arg(obj).arg(ir).arg(asm).label("llvm"))
+    if execute {
+        let binary = b.add(build.native_program("\(stem)_run").link_file(obj).manual())
+        b.add_test(build.test("\(stem)_execute", binary).expect_exit(67).labels(["llvm", "native"]))
+        let abi = b.add(build.command("\(stem)_abi_object", emitter)
+            .arg(triple).output_arg("abi.o").arg(level).args(["obj", "abi"]).manual())
+        let caller = b.add(build.native_program("\(stem)_abi")
+            .source("tests/native/ankara.c").link_file(abi)
+            .flags(["-Wall", "-Wextra", "-Werror"]).manual())
+        b.add_test(build.test("\(stem)_abi_execute", caller).labels(["llvm", "native"]))
+    }
+}
+
+func check_package(_ b: inout build.Builder, _ compiler: borrowing text.String,
+                   _ name: StaticString, _ manifest: StaticString) {
+    b.add_test(build.test("check_\(name)", compiler)
+        .args(["check", "--manifest-path", manifest, "--frozen",
+               "--overflow-checks=on", "--borrow-check=on"])
+        .label("check").timeout(seconds: 180))
+}
+
+public func register(_ b: inout build.Builder, _ compiler: borrowing text.String,
+                     _ frontend: borrowing text.String, _ llvm: borrowing text.String,
+                     _ cli: borrowing build.Target, _ linker: borrowing build.Target,
+                     _ mir_text: borrowing build.Target, _ emitter: borrowing build.Target,
+                     _ c_smoke: borrowing build.Target) {
+    let host = b.target_triple()
+    let mac = text.equal(host.view(), text.literal("arm64-apple-macosx"))
+    b.add_test(build.test("build_modes", "python3")
+        .args(["-B", "{root}/scripts/check_build.py"]).arg(compiler)
+        .label("build").manual().timeout(seconds: 180))
+    check_package(&b, compiler, "cli", "{root}/yugo.toml")
+    check_package(&b, compiler, "core", "{root}/lib/hlcc_core/yugo.toml")
+    check_package(&b, compiler, "llvm", "{root}/lib/hlcc_llvm/yugo.toml")
+    check_package(&b, compiler, "c", "{root}/lib/cantonments/c/yugo.toml")
+    check_package(&b, compiler, "hld", "{root}/lib/hld/yugo.toml")
+
+    b.add_test(build.test("cli_contract", "python3")
+        .args(["{root}/scripts/check_outputs.py", "cli"]).arg(cli).label("cli").timeout(seconds: 300))
+    b.add_test(build.test("c_preprocess", "python3")
+        .args(["{root}/scripts/check_preprocess.py"]).arg(cli).labels(["c", "cli"]).timeout(seconds: 120))
+    b.add_test(build.test("c23", "python3")
+        .args(["{root}/scripts/check_c23.py"]).arg(cli).labels(["c", "cli"]).timeout(seconds: 240))
+    b.add_test(build.test("c_scopes", "python3")
+        .args(["{root}/scripts/check_c_scopes.py"]).arg(cli).args(["--count", "60"]).labels(["c", "cli"]).timeout(seconds: 600))
+    b.add_test(build.test("c_arithmetic", "python3")
+        .args(["{root}/scripts/check_c_arithmetic.py"]).arg(cli).args(["--count", "40"]).labels(["c", "cli"]).timeout(seconds: 600))
+    b.add_test(build.test("c_layout", "python3")
+        .args(["{root}/scripts/check_c_layout.py"]).arg(cli).args(["--count", "30"]).labels(["c", "cli"]).timeout(seconds: 600))
+    b.add_test(build.test("c_calls", "python3")
+        .args(["{root}/scripts/check_c_calls.py"]).arg(cli).args(["--count", "20"]).labels(["c", "cli"]).timeout(seconds: 600))
+    if mac {
+        b.add_test(build.test("osu_assembly", "python3")
+            .args(["{root}/scripts/check_osu_assembly.py"]).arg(cli).labels(["osu", "cli"]).timeout(seconds: 300))
+        b.add_test(build.test("osu_assembler", "python3")
+            .args(["{root}/scripts/check_osu_assembler.py"]).arg(cli).labels(["osu", "cli"]).timeout(seconds: 300))
+        b.add_test(build.test("osu_far", "python3")
+            .args(["{root}/scripts/check_osu_far.py"]).arg(cli).labels(["osu", "cli"]).timeout(seconds: 300))
+        b.add_test(build.test("osu_debug", "python3")
+            .args(["{root}/scripts/check_osu_debug.py"]).arg(cli).labels(["osu", "cli"]).timeout(seconds: 300))
+        b.add_test(build.test("c_hosted_osu", "python3")
+            .args(["{root}/scripts/check_c_hosted.py"]).arg(cli).args(["--backend", "osu"]).labels(["osu", "cli", "c"]).timeout(seconds: 300))
+    }
+    b.add_test(build.test("hld_link", "python3")
+        .args(["{root}/scripts/check_link.py"]).arg(linker).arg(cli).labels(["hld", "cli"]).timeout(seconds: 300))
+    package_suites(&b, compiler, frontend, "core", "core", "core-package", "{root}/lib/hlcc_core/yugo.toml", 180)
+    package_suites(&b, compiler, frontend, "c", "c", "c-package", "{root}/lib/cantonments/c/yugo.toml", 300)
+    package_suites(&b, compiler, frontend, "osu_arm64", "osu", "osu-package", "{root}/lib/osu/arm64/yugo.toml", 180)
+    package_suites(&b, compiler, frontend, "osu_opt", "osu", "osu-package", "{root}/lib/osu/opt/yugo.toml", 180)
+    package_suites(&b, compiler, frontend, "osu", "osu", "osu-package", "{root}/lib/osu/backend/yugo.toml", 180)
+    package_suites(&b, compiler, frontend, "hld", "hld", "hld-package", "{root}/lib/hld/yugo.toml", 180)
+
+    if mac {
+        b.add_test(build.test("hld_macho", "python3")
+            .args(["{root}/scripts/check_macho.py"]).arg(linker).arg(cli).labels(["hld", "cli"]).timeout(seconds: 300))
+        b.add_test(build.test("mir_programs", "python3")
+            .args(["{root}/scripts/check_mir_programs.py"]).arg(mir_text).labels(["osu"]).timeout(seconds: 300))
+        b.add_test(build.test("mir_text", "python3")
+            .args(["{root}/scripts/check_mir_text.py"]).arg(cli).arg(mir_text).labels(["core", "cli", "osu"]).timeout(seconds: 300))
+    }
+
+    for level in [0, 2] {
+        b.add_test(build.test("backend_O\(level)", compiler)
+            .args(["test", "--manifest-path", "{root}/lib/hlcc_llvm/yugo.toml",
+                   "--overflow-checks=on", "--borrow-check=on", "--leaks=fail", "--frozen",
+                   "--link-libc=on"])
+            .arg("-O\(level)").arg("--link-object").arg(llvm)
+            .labels(["llvm", "backend"]).resource("backend-package").timeout(seconds: 180))
+        if mac {
+            b.add_test(build.test("c_run_O\(level)", "python3")
+                .args(["{root}/scripts/check_c_run.py"]).arg(c_smoke).arg(level)
+                .labels(["llvm", "native", "c"]).timeout(seconds: 300))
+            b.add_test(build.test("c_run_O\(level)_osu", "python3")
+                .args(["{root}/scripts/check_c_run.py"]).arg(c_smoke).arg(level).arg("osu")
+                .labels(["osu", "native", "c"]).timeout(seconds: 300))
+        }
+        emission(&b, emitter, "macos", "aarch64-apple-darwin", level, mac)
+        emission(&b, emitter, "linux", "aarch64-unknown-linux-gnu", level,
+            text.equal(host.view(), text.literal("aarch64-unknown-linux-gnu")))
+    }
+    b.add_test(build.test("frontend_configuration", "python3")
+        .args(["{root}/scripts/check_outputs.py", "frontend"]).arg(frontend)
+        .label("frontend").manual().timeout(seconds: 180)
+        .require(frontend.byte_count() > 0, "set frontend-compiler to a no-LLVM yugoc or build a snapshot with --frontend"))
+}

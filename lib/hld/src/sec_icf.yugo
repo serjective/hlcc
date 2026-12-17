@@ -1,0 +1,648 @@
+import core
+import raw
+import sync
+
+let fold_place: u8 = 1   // a = file << 32 | section, b = the value in the section
+let fold_symbol: u8 = 2  // a = the symbol's number in the link's table
+let fold_other: u8 = 3   // a, b = whatever tells it apart (an absolute value; a nameless symbol)
+
+let fold_never: u64 = 0xffff_ffff_ffff_ffff
+
+struct FoldState {
+    var leader: core.Buffer<u64>
+    var folded: Int = 0
+    var saved: u64 = 0
+}
+func fold_state() -> FoldState { return FoldState(leader: core.buffer<u64>(capacity: 0)) }
+
+struct FoldEntry {
+    let digest: u64
+    let place: u64
+}
+
+// Ignore trailing FDE padding when comparing functions. Its size depends on the record's
+// position.
+func frame_end(_ bytes: ReadSpan<u8>, _ at: Int, _ size: Int) -> Int {
+    var end = at + size
+    if end < at + 12 { return at + 12 }
+    while end > at + 16 && bytes[end - 1] == 0 { end -= 1 }
+    return end
+}
+
+func zero_unit(_ bytes: ReadSpan<u8>, _ at: Int, _ unit: Int) -> Bool {
+    for k in 0..<unit { if bytes[at + k] != 0 { return false } }
+    return true
+}
+@inline(.always) func fold_mix(_ digest: u64, _ value: u64) -> u64 {
+    return core.rotate_left((digest ^ value) &* 0x9e37_79b9_7f4a_7c15, by: 27) &+ 0x1656_67b1_9e37_79f9
+}
+
+extension Link {
+    @inline(.always) func fold_slot(_ place: u64) -> Int { return self.files[Int(place >> 32)].sections_at + Int(place & 0xffff_ffff) }
+    func fold_target(_ f: Int, _ number: Int, _ definers: Cells) -> (u8, u64, u64) {
+        let bytes = self.files[f].bytes.span()
+        if number >= self.files[f].object.symbol_count { return (fold_other, u64(f), u64(number)) }
+        if number < self.files[f].object.first_global {
+            let section = self.files[f].object.symbol_section(bytes, number)
+            let value = le64(bytes, Int(self.files[f].object.symbols) + number * elf_symbol_size + 8)
+            if section == section_index_undefined || section >= section_index_reserved || Int(section) >= self.files[f].object.sections.count() {
+                return (fold_other, u64(section), value)
+            }
+            return (fold_place, (u64(f) << 32) | u64(section), value)
+        }
+        let id = self.global_id(f, number)
+        if id.index == 0 { return (fold_other, (u64(f) << 32) | 0x8000_0000, u64(number)) }
+        let claimed = self.symbols.claim_of(id)
+        if claimed == claim_none { return (fold_symbol, u64(id.index), 0) }
+        let owner = Int(claim_file(claimed))
+        if owner >= self.files.count() || self.files[owner].shared || self.preemptible(id) { return (fold_symbol, u64(id.index), 0) }
+        let definer = Int(definers.get(Int(id.index)))
+        if definer == 0 { return (fold_symbol, u64(id.index), 0) }
+        let other = self.files[owner].bytes.span()
+        let section = self.files[owner].object.symbol_section(other, definer - 1)
+        if section == section_index_undefined || section >= section_index_reserved || Int(section) >= self.files[owner].object.sections.count() {
+            return (fold_symbol, u64(id.index), 0)
+        }
+        return (fold_place, (u64(owner) << 32) | u64(section), le64(other, Int(self.files[owner].object.symbols) + (definer - 1) * elf_symbol_size + 8))
+    }
+
+    func fold_piece(_ f: Int, _ number: Int, _ addend: u64, _ definers: Cells) -> (Bool, u64, Int, u64, u64) {
+        let (kind, place, value) = self.fold_target(f, number, definers)
+        if kind != fold_place { return (false, 0, 0, 0, 0) }
+        let owner = Int(place >> 32)
+        let row = self.files[owner].object.sections[Int(place & 0xffff_ffff)]
+        if row.flags & flag_merge == 0 || row.flags & flag_write != 0 || row.kind != section_progbits || row.entry_size == 0 || row.entry_size > 0x1000 {
+            return (false, 0, 0, 0, 0)
+        }
+        var position = value
+        var rest = addend
+        let bytes = self.files[f].bytes.span()
+        if number < self.files[f].object.first_global && bytes[Int(self.files[f].object.symbols) + number * elf_symbol_size + 4] & 0x0f == 3 {
+            position = value &+ addend
+            rest = 0
+        }
+        if position >= row.size { return (false, 0, 0, 0, 0) }
+        let content = self.files[owner].bytes.span()
+        let base = Int(row.offset)
+        let unit = Int(row.entry_size)
+        var start = Int(position) / unit * unit
+        var length = unit
+        if row.flags & flag_strings != 0 {
+            while start >= unit && !zero_unit(content, base + start - unit, unit) { start -= unit }
+            var end = Int(position) / unit * unit
+            while end + unit <= Int(row.size) && !zero_unit(content, base + end, unit) { end += unit }
+            length = end - start + unit
+            if start + length > Int(row.size) { length = Int(row.size) - start }
+        } else if start + unit > Int(row.size) { return (false, 0, 0, 0, 0) }
+        return (true, place, length, (u64(start) << 32) | (position - u64(start)), rest)
+    }
+
+    func fold_note_definers(_ f: Int, _ definers: Cells) {
+        if !self.files[f].live || self.files[f].shared { return }
+        for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+            let id = self.global_id(f, s)
+            if id.index == 0 || Int(claim_file(self.symbols.claim_of(id))) != f || self.defines(f, s) == 0 { continue }
+            definers.put(Int(id.index), u64(s + 1))
+        }
+    }
+
+    func fold_frame_section(_ f: Int) -> Int {
+        let bytes = self.files[f].bytes.span()
+        for s in 1..<self.files[f].object.sections.count() {
+            let row = self.files[f].object.sections[s]
+            if row.flags & flag_alloc == 0 || row.kind == section_nobits || row.size == 0 { continue }
+            if core.bytes_equal(self.files[f].object.section_name(bytes, s), core.string_bytes(".eh_frame")) { return s }
+        }
+        return 0
+    }
+
+    func fold_note_taken(_ f: Int, _ definers: Cells, _ taken: Cells) {
+        if !self.files[f].live || self.files[f].shared { return }
+        let bytes = self.files[f].bytes.span()
+        let count = self.files[f].object.sections.count()
+        for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+            let id = self.global_id(f, s)
+            if id.index == 0 || Int(id.index) >= self.symbol_flags.count() || self.symbol_flags[Int(id.index)] & symbol_exported == 0 { continue }
+            let (kind, place, _) = self.fold_target(f, s, definers)
+            if kind == fold_place { taken.put(self.fold_slot(place), 1) }
+        }
+        for s in 1..<count {
+            let row = self.files[f].object.sections[s]
+            if row.kind != section_llvm_addrsig || row.link == 0 { continue }
+            var at = Int(row.offset)
+            let end = at + Int(row.size)
+            while at < end {
+                var number: u64 = 0
+                var shift: u64 = 0
+                while at < end {
+                    let byte = bytes[at]
+                    at += 1
+                    if shift < 63 { number = number | (u64(byte & 0x7f) << shift) }
+                    shift += 7
+                    if byte & 0x80 == 0 { break }
+                }
+                if number >= u64(self.files[f].object.symbol_count) { continue }
+                let (kind, place, _) = self.fold_target(f, Int(number), definers)
+                if kind == fold_place { taken.put(self.fold_slot(place), 1) }
+            }
+            return
+        }
+        let frames = self.fold_frame_section(f)
+        for s in 1..<count {
+            let row = self.files[f].object.sections[s]
+            if row.kind != section_rela {
+                if row.flags & flag_alloc != 0 && row.flags & flag_exec == 0 { taken.put(self.files[f].sections_at + s, 1) }
+                continue
+            }
+            let from = Int(row.info)
+            if from == 0 || from >= count || from == frames || self.files[f].object.sections[from].flags & flag_alloc == 0 { continue }
+            if self.discarded.count() != 0 && self.discarded[self.files[f].sections_at + from] != 0 { continue }
+            var at = Int(row.offset)
+            let end = at + Int(row.size)
+            while at + elf_rela_size <= end {
+                let info = le64(bytes, at + 8)
+                at += elf_rela_size
+                let kind = u32(truncating: info)
+                if reloc_is_call(self.machine, kind) { continue }
+                let (what, place, _) = self.fold_target(f, Int(info >> 32), definers)
+                if what == fold_place { taken.put(self.fold_slot(place), 1) }
+            }
+        }
+    }
+
+    func fold_note_eligible(_ f: Int, safe: Bool, _ definers: Cells, _ taken: Cells, _ eligible: Cells, _ frames: Cells, _ frame_sections: Cells) {
+        if !self.files[f].live || self.files[f].shared { return }
+        let bytes = self.files[f].bytes.span()
+        let count = self.files[f].object.sections.count()
+        let base = self.files[f].sections_at
+        let frame_section = self.fold_frame_section(f)
+        frame_sections.put(f, u64(frame_section))
+        if frame_section != 0 {
+            let row = self.files[f].object.sections[frame_section]
+            let content = bytes[Int(row.offset)..<Int(row.offset) + Int(row.size)]
+            var relocations = 0
+            var table = 0
+            if row.relocations != 0 {
+                let rela = self.files[f].object.sections[Int(row.relocations)]
+                relocations = Int(rela.size) / elf_rela_size
+                table = Int(rela.offset)
+            }
+            var next = 0
+            var at = 0
+            var readable = true
+            while at < content.count {
+                let (size, fde) = frame_record(content, at)
+                if size < 0 { readable = false; break }
+                if size == 0 { break }
+                let begin = next
+                while next < relocations && le64(bytes, table + next * elf_rela_size) < u64(at + size) {
+                    if le64(bytes, table + next * elf_rela_size) < u64(at) { readable = false }
+                    next += 1
+                }
+                if fde && begin < next && le64(bytes, table + begin * elf_rela_size) == u64(at + 8) {
+                    let (kind, place, _) = self.fold_target(f, Int(le64(bytes, table + begin * elf_rela_size + 8) >> 32), definers)
+                    if kind == fold_place && Int(place >> 32) == f {
+                        let slot = base + Int(place & 0xffff_ffff)
+                        // A second FDE, or more relocations than the function's
+                        // address (a language-specific data area): never folded.
+                        if frames.get(slot) != 0 || next - begin != 1 || le32(content, at + 4) > u32(at + 4) { frames.put(slot, fold_never) }
+                        else { frames.put(slot, (u64(at) << 32) | u64(size)) }
+                    }
+                }
+                at += size
+            }
+            if !readable { for s in 0..<count { frames.put(base + s, fold_never) } }
+        }
+        for s in 1..<count {
+            let row = self.files[f].object.sections[s]
+            if row.kind != section_progbits || row.size == 0 || row.flags & flag_alloc == 0 { continue }
+            if row.flags & (flag_merge | flag_tls | flag_retain | flag_exclude | 0x80) != 0 { continue }
+            if self.discarded.count() != 0 && self.discarded[base + s] != 0 { continue }
+            if frames.get(base + s) == fold_never { continue }
+            if (safe || row.flags & flag_exec == 0) && taken.get(base + s) != 0 { continue }
+            let name = self.files[f].object.section_name(bytes, s)
+            if is_c_identifier(name) || core.bytes_equal(name, core.string_bytes(".init")) || core.bytes_equal(name, core.string_bytes(".fini")) { continue }
+            if row.flags & flag_exec == 0 {
+                let read_only = row.flags & flag_write == 0 || core.bytes_equal(name, core.string_bytes(".data.rel.ro")) || starts_with(name, ".data.rel.ro.")
+                if !read_only || s == frame_section || starts_with(name, ".gcc_except_table") || starts_with(name, ".sframe") ||
+                    core.bytes_equal(name, core.string_bytes(".eh_frame")) { continue }
+            } else if row.flags & flag_write != 0 { continue }
+            if row.relocations != 0 && self.files[f].object.sections[Int(row.relocations)].kind != section_rela { continue }
+            eligible.put(base + s, 1)
+        }
+    }
+
+    func fold_first_digest(_ f: Int, _ s: Int, _ definers: Cells, _ eligible: Cells, _ frames: Cells, _ frame_sections: Cells, _ edges: inout core.Buffer<u32>) -> u64 {
+        let bytes = self.files[f].bytes.span()
+        let row = self.files[f].object.sections[s]
+        var digest = name_hash(bytes[Int(row.offset)..<Int(row.offset) + Int(row.size)])
+        digest = fold_mix(digest, row.size)
+        digest = fold_mix(digest, row.alignment)
+        digest = fold_mix(digest, row.flags)
+        let frame = frames.get(self.files[f].sections_at + s)
+        if frame != 0 {
+            let section = self.files[f].object.sections[Int(frame_sections.get(f))]
+            let at = Int(section.offset) + Int(frame >> 32)
+            let size = Int(frame & 0xffff_ffff)
+            digest = fold_mix(digest, name_hash(bytes[at + 12..<frame_end(bytes, at, size)]))
+            let cie = at + 4 - Int(le32(bytes, at + 4))
+            let (cie_size, _) = frame_record(bytes[Int(section.offset)..<Int(section.offset) + Int(section.size)], cie - Int(section.offset))
+            if cie_size > 0 {
+                digest = fold_mix(digest, name_hash(bytes[cie..<cie + cie_size]))
+                if section.relocations != 0 {
+                    let rela = self.files[f].object.sections[Int(section.relocations)]
+                    var r = Int(rela.offset)
+                    let end = r + Int(rela.size)
+                    while r + elf_rela_size <= end {
+                        let offset = Int(section.offset) + Int(le64(bytes, r))
+                        if offset >= cie && offset < cie + cie_size {
+                            let (kind, a, b) = self.fold_target(f, Int(le64(bytes, r + 8) >> 32), definers)
+                            digest = fold_mix(fold_mix(fold_mix(digest, u64(kind)), a), b)
+                            digest = fold_mix(fold_mix(digest, le64(bytes, r + 8) & 0xffff_ffff), le64(bytes, r + 16))
+                        }
+                        if offset >= cie + cie_size { break }
+                        r += elf_rela_size
+                    }
+                }
+            }
+        } else { digest = fold_mix(digest, 0x67) }
+        if row.relocations == 0 { return digest }
+        let rela = self.files[f].object.sections[Int(row.relocations)]
+        var r = Int(rela.offset)
+        let end = r + Int(rela.size)
+        while r + elf_rela_size <= end {
+            let info = le64(bytes, r + 8)
+            digest = fold_mix(fold_mix(digest, le64(bytes, r)), info & 0xffff_ffff)
+            let (merged, piece, length, inside, rest) = self.fold_piece(f, Int(info >> 32), le64(bytes, r + 16), definers)
+            if merged {
+                let section = self.files[Int(piece >> 32)].object.sections[Int(piece & 0xffff_ffff)]
+                let content = self.files[Int(piece >> 32)].bytes.span()
+                let start = Int(section.offset) + Int(inside >> 32)
+                digest = fold_mix(fold_mix(fold_mix(digest, name_hash(content[start..<start + length])), inside & 0xffff_ffff), rest)
+                digest = fold_mix(fold_mix(digest, section.entry_size), section.flags ^ 0x4d)
+                r += elf_rela_size
+                continue
+            }
+            digest = fold_mix(digest, le64(bytes, r + 16))
+            let (kind, a, b) = self.fold_target(f, Int(info >> 32), definers)
+            if kind == fold_place && eligible.get(self.fold_slot(a)) != 0 {
+                digest = fold_mix(digest, b ^ 0x1cf)
+                edges.append(u32(self.fold_slot(a)))
+            } else { digest = fold_mix(fold_mix(fold_mix(digest, u64(kind)), a), b) }
+            r += elf_rela_size
+        }
+        return digest
+    }
+
+    func fold_same(_ one: u64, _ other: u64, _ definers: Cells, _ eligible: Cells, _ frames: Cells, _ frame_sections: Cells) -> Bool {
+        let f = Int(one >> 32)
+        let g = Int(other >> 32)
+        let a = self.files[f].object.sections[Int(one & 0xffff_ffff)]
+        let b = self.files[g].object.sections[Int(other & 0xffff_ffff)]
+        if a.size != b.size || a.alignment != b.alignment || a.flags != b.flags || a.kind != b.kind { return false }
+        let here = self.files[f].bytes.span()
+        let there = self.files[g].bytes.span()
+        if !core.bytes_equal(here[Int(a.offset)..<Int(a.offset) + Int(a.size)], there[Int(b.offset)..<Int(b.offset) + Int(b.size)]) { return false }
+        var count = 0
+        var first = 0
+        var second = 0
+        if a.relocations != 0 {
+            let rela = self.files[f].object.sections[Int(a.relocations)]
+            count = Int(rela.size) / elf_rela_size
+            first = Int(rela.offset)
+        }
+        var other_count = 0
+        if b.relocations != 0 {
+            let rela = self.files[g].object.sections[Int(b.relocations)]
+            other_count = Int(rela.size) / elf_rela_size
+            second = Int(rela.offset)
+        }
+        if count != other_count { return false }
+        for k in 0..<count {
+            let r = first + k * elf_rela_size
+            let q = second + k * elf_rela_size
+            if le64(here, r) != le64(there, q) || le64(here, r + 8) & 0xffff_ffff != le64(there, q + 8) & 0xffff_ffff { return false }
+            let (merged, piece, length, inside, rest) = self.fold_piece(f, Int(le64(here, r + 8) >> 32), le64(here, r + 16), definers)
+            let (other_merged, other_piece, other_length, other_inside, other_rest) = self.fold_piece(g, Int(le64(there, q + 8) >> 32), le64(there, q + 16), definers)
+            if merged != other_merged { return false }
+            if merged {
+                let section = self.files[Int(piece >> 32)].object.sections[Int(piece & 0xffff_ffff)]
+                let other_section = self.files[Int(other_piece >> 32)].object.sections[Int(other_piece & 0xffff_ffff)]
+                if length != other_length || inside & 0xffff_ffff != other_inside & 0xffff_ffff || rest != other_rest { return false }
+                if section.entry_size != other_section.entry_size || section.flags != other_section.flags || section.alignment != other_section.alignment { return false }
+                let mine = self.files[Int(piece >> 32)].bytes.span()
+                let theirs = self.files[Int(other_piece >> 32)].bytes.span()
+                if !core.bytes_equal(self.files[Int(piece >> 32)].object.section_name(mine, Int(piece & 0xffff_ffff)),
+                    self.files[Int(other_piece >> 32)].object.section_name(theirs, Int(other_piece & 0xffff_ffff))) { return false }
+                let start = Int(section.offset) + Int(inside >> 32)
+                let other_start = Int(other_section.offset) + Int(other_inside >> 32)
+                if !core.bytes_equal(mine[start..<start + length], theirs[other_start..<other_start + length]) { return false }
+                continue
+            }
+            if le64(here, r + 16) != le64(there, q + 16) { return false }
+            let (kind, place, value) = self.fold_target(f, Int(le64(here, r + 8) >> 32), definers)
+            let (other_kind, other_place, other_value) = self.fold_target(g, Int(le64(there, q + 8) >> 32), definers)
+            if kind != other_kind || value != other_value { return false }
+            let both = kind == fold_place && eligible.get(self.fold_slot(place)) != 0 && eligible.get(self.fold_slot(other_place)) != 0
+            if !both && place != other_place { return false }
+        }
+        let frame = frames.get(self.fold_slot(one))
+        let other_frame = frames.get(self.fold_slot(other))
+        if (frame == 0) != (other_frame == 0) { return false }
+        if frame == 0 { return true }
+        let section = self.files[f].object.sections[Int(frame_sections.get(f))]
+        let other_section = self.files[g].object.sections[Int(frame_sections.get(g))]
+        let at = Int(section.offset) + Int(frame >> 32)
+        let other_at = Int(other_section.offset) + Int(other_frame >> 32)
+        if !core.bytes_equal(here[at + 12..<frame_end(here, at, Int(frame & 0xffff_ffff))],
+            there[other_at + 12..<frame_end(there, other_at, Int(other_frame & 0xffff_ffff))]) { return false }
+        let cie = at + 4 - Int(le32(here, at + 4))
+        let other_cie = other_at + 4 - Int(le32(there, other_at + 4))
+        let (cie_size, _) = frame_record(here[Int(section.offset)..<Int(section.offset) + Int(section.size)], cie - Int(section.offset))
+        let (other_cie_size, _) = frame_record(there[Int(other_section.offset)..<Int(other_section.offset) + Int(other_section.size)], other_cie - Int(other_section.offset))
+        if cie_size <= 0 || cie_size != other_cie_size || !core.bytes_equal(here[cie..<cie + cie_size], there[other_cie..<other_cie + cie_size]) { return false }
+        var mine = core.buffer<u64>(capacity: 4)
+        var theirs = core.buffer<u64>(capacity: 4)
+        for side in 0..<2 {
+            var file = f
+            var frames_row = section
+            var start = cie
+            if side == 1 { file = g; frames_row = other_section; start = other_cie }
+            if frames_row.relocations == 0 { continue }
+            let all = self.files[file].bytes.span()
+            let rela = self.files[file].object.sections[Int(frames_row.relocations)]
+            var r = Int(rela.offset)
+            let end = r + Int(rela.size)
+            while r + elf_rela_size <= end {
+                let offset = Int(frames_row.offset) + Int(le64(all, r))
+                if offset >= start + cie_size { break }
+                if offset >= start {
+                    let (kind, place, value) = self.fold_target(file, Int(le64(all, r + 8) >> 32), definers)
+                    for word in [u64(offset - start), le64(all, r + 8) & 0xffff_ffff, le64(all, r + 16), u64(kind), place, value] {
+                        if side == 0 { mine.append(word) } else { theirs.append(word) }
+                    }
+                }
+                r += elf_rela_size
+            }
+        }
+        if mine.count() != theirs.count() { return false }
+        for k in 0..<mine.count() { if mine[k] != theirs[k] { return false } }
+        return true
+    }
+
+    mutating func fold_identical(entry: ReadSpan<u8>, safe: Bool, _ workers: borrowing Pool) {
+        let files = self.files.count()
+        var sections = 0
+        for f in 0..<files { sections += self.files[f].object.sections.count() }
+        let total = sections + 1
+        let symbols = self.symbols.count() + 1
+        var definer_table = core.buffer_zeroed<u64>(count: symbols)
+        var taken_table = core.buffer_zeroed<u64>(count: total)
+        var eligible_table = core.buffer_zeroed<u64>(count: total)
+        var frame_table = core.buffer_zeroed<u64>(count: total)
+        var digest_one = core.buffer_zeroed<u64>(count: total)
+        var digest_two = core.buffer_zeroed<u64>(count: total)
+        var edge_span = core.buffer_zeroed<u64>(count: total)
+        var frame_section_table = core.buffer_zeroed<u64>(count: files + 1)
+        var definers = Cells(base: nil, count: 0)
+        var taken = Cells(base: nil, count: 0)
+        var eligible = Cells(base: nil, count: 0)
+        var frames = Cells(base: nil, count: 0)
+        var one = Cells(base: nil, count: 0)
+        var two = Cells(base: nil, count: 0)
+        var spans = Cells(base: nil, count: 0)
+        var frame_sections = Cells(base: nil, count: 0)
+        unsafe {
+            frame_sections = Cells(base: &frame_section_table[0], count: files + 1)
+            definers = Cells(base: &definer_table[0], count: symbols)
+            taken = Cells(base: &taken_table[0], count: total)
+            eligible = Cells(base: &eligible_table[0], count: total)
+            frames = Cells(base: &frame_table[0], count: total)
+            one = Cells(base: &digest_one[0], count: total)
+            two = Cells(base: &digest_two[0], count: total)
+            spans = Cells(base: &edge_span[0], count: total)
+        }
+        let note = { [link = borrow self, to = definers] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.fold_note_definers(f, to) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, note)
+        // What has its address used as a value: for code this matters with
+        // --icf=safe only, for data always.
+        let significant = { [link = borrow self, from = definers, to = taken] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.fold_note_taken(f, from, to) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, significant)
+        var names = core.buffer<SymId>(capacity: 3)
+        names.append(self.symbols.find(entry, self.files))
+        names.append(self.symbols.find(self.dyn.init_name.span(), self.files))
+        names.append(self.symbols.find(self.dyn.fini_name.span(), self.files))
+        for k in 0..<names.count() {
+            let id = names[k]
+            if id.index == 0 { continue }
+            let claimed = self.symbols.claim_of(id)
+            let owner = Int(claim_file(claimed))
+            if claimed == claim_none || owner >= files || self.files[owner].shared || definer_table[Int(id.index)] == 0 { continue }
+            let section = self.files[owner].object.symbol_section(self.files[owner].bytes.span(), Int(definer_table[Int(id.index)]) - 1)
+            if section != section_index_undefined && section < section_index_reserved && Int(section) < self.files[owner].object.sections.count() {
+                taken_table[self.files[owner].sections_at + Int(section)] = 1
+            }
+        }
+        let choose = { [link = borrow self, safe, from = definers, marks = taken, to = eligible, records = frames, tables = frame_sections] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.fold_note_eligible(f, safe: safe, from, marks, to, records, tables) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, choose)
+        self.mark("icf: choose sections")
+        var candidates = core.buffer<u64>(capacity: 1024)
+        for f in 0..<files {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let base = self.files[f].sections_at
+            for s in 1..<self.files[f].object.sections.count() { if eligible_table[base + s] != 0 { candidates.append((u64(f) << 32) | u64(s)) } }
+        }
+        if candidates.count() < 2 { return }
+        var edge_lists = core.buffer<core.Buffer<u32>>(capacity: files)
+        for _ in 0..<files { edge_lists.append(core.buffer<u32>(capacity: 0)) }
+        let lists = slots_of(&edge_lists)
+        let first = { [link = borrow self, from = definers, may = eligible, records = frames, tables = frame_sections, to = one, edge_at = spans, out = lists] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end {
+                if !link.pointee.files[f].live || link.pointee.files[f].shared { continue }
+                var edges = core.buffer<u32>(capacity: 64)
+                let base = link.pointee.files[f].sections_at
+                for s in 1..<link.pointee.files[f].object.sections.count() {
+                    if may.get(base + s) == 0 { continue }
+                    let before = edges.count()
+                    to.put(base + s, link.pointee.fold_first_digest(f, s, from, may, records, tables, &edges))
+                    edge_at.put(base + s, (u64(before) << 32) | u64(edges.count() - before))
+                }
+                out.put(f, consume edges)
+            }
+            return ()
+        }
+        each(workers, count: files, grain: 4, first)
+        self.mark("icf: first digests")
+        var classes = 0
+        var round = 0
+        var settled = false
+        var sorted = core.buffer<u64>(capacity: candidates.count())
+        var earlier = { [] (a: borrowing u64, b: borrowing u64) -> Bool in return a < b }
+        while !settled && round < 64 {
+            var from = one
+            var to = two
+            if round % 2 == 1 { from = two; to = one }
+            let spread = { [link = borrow self, these = borrow candidates, old = from, new = to, edge_at = spans, all = borrow edge_lists] (begin: Int, end: Int, worker: Int) -> () in
+                for i in begin..<end {
+                    let place = these.pointee[i]
+                    let f = Int(place >> 32)
+                    let slot = link.pointee.files[f].sections_at + Int(place & 0xffff_ffff)
+                    var digest = old.get(slot)
+                    let span = edge_at.get(slot)
+                    let start = Int(span >> 32)
+                    for k in 0..<Int(span & 0xffff_ffff) { digest = fold_mix(digest, old.get(Int(all.pointee[f][start + k]))) }
+                    new.put(slot, digest)
+                }
+                return ()
+            }
+            each(workers, count: candidates.count(), grain: 512, spread)
+            round += 1
+            if round % 4 != 0 { continue }
+            sorted.clear()
+            for i in 0..<candidates.count() { sorted.append(to.get(self.fold_slot(candidates[i]))) }
+            core.sort(sorted.mutable_span(), &earlier)
+            var different = 1
+            for i in 1..<sorted.count() { if sorted[i] != sorted[i - 1] { different += 1 } }
+            if different == classes { settled = true }
+            classes = different
+        }
+        self.mark("icf: rounds")
+        var last = one
+        if round % 2 == 1 { last = two }
+        var entries = core.buffer<FoldEntry>(capacity: candidates.count())
+        for i in 0..<candidates.count() { entries.append(FoldEntry(digest: last.get(self.fold_slot(candidates[i])), place: candidates[i])) }
+        var before = { [] (a: borrowing FoldEntry, b: borrowing FoldEntry) -> Bool in
+            if a.digest != b.digest { return a.digest < b.digest }
+            return a.place < b.place
+        }
+        core.sort(entries.mutable_span(), &before)
+        var kept = core.buffer_zeroed<u64>(count: total)
+        var folded = core.buffer<u64>(capacity: 256)
+        var group = 0
+        while group < entries.count() {
+            var end = group + 1
+            while end < entries.count() && entries[end].digest == entries[group].digest { end += 1 }
+            let leader = entries[group].place
+            for i in group + 1..<end {
+                if !self.fold_same(leader, entries[i].place, definers, eligible, frames, frame_sections) { continue }
+                kept[self.fold_slot(entries[i].place)] = leader
+                folded.append(entries[i].place)
+            }
+            group = end
+        }
+        var changed = true
+        while changed {
+            changed = false
+            for i in 0..<folded.count() {
+                let place = folded[i]
+                let slot = self.fold_slot(place)
+                let leader = kept[slot]
+                if leader == 0 { continue }
+                let f = Int(place >> 32)
+                let g = Int(leader >> 32)
+                let span = edge_span[slot]
+                let leader_span = edge_span[self.fold_slot(leader)]
+                var same = span & 0xffff_ffff == leader_span & 0xffff_ffff
+                if same {
+                    for k in 0..<Int(span & 0xffff_ffff) {
+                        let mine = Int(edge_lists[f][Int(span >> 32) + k])
+                        let theirs = Int(edge_lists[g][Int(leader_span >> 32) + k])
+                        var went = mine
+                        if kept[mine] != 0 { went = self.fold_slot(kept[mine]) }
+                        var leader_went = theirs
+                        if kept[theirs] != 0 { leader_went = self.fold_slot(kept[theirs]) }
+                        if went != leader_went { same = false; break }
+                    }
+                }
+                if !same {
+                    kept[slot] = 0
+                    changed = true
+                }
+            }
+        }
+        var count = 0
+        var bytes: u64 = 0
+        for i in 0..<folded.count() {
+            let place = folded[i]
+            if kept[self.fold_slot(place)] == 0 { continue }
+            count += 1
+            bytes += self.files[Int(place >> 32)].object.sections[Int(place & 0xffff_ffff)].size
+        }
+        self.fold.folded = count
+        self.fold.saved = bytes
+        if count != 0 { self.fold.leader = consume kept }
+        self.mark("icf: compare and fold")
+    }
+
+    public func folded_report(_ paths: borrowing core.Buffer<core.Buffer<u8>>) -> core.Buffer<u8> {
+        var out = core.buffer<u8>(capacity: 4096)
+        if self.fold.leader.count() == 0 { return consume out }
+        var pairs = core.buffer<FoldEntry>(capacity: self.fold.folded)
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let base = self.files[f].sections_at
+            for s in 1..<self.files[f].object.sections.count() {
+                if self.fold.leader[base + s] != 0 { pairs.append(FoldEntry(digest: self.fold.leader[base + s], place: (u64(f) << 32) | u64(s))) }
+            }
+        }
+        var before = { [] (a: borrowing FoldEntry, b: borrowing FoldEntry) -> Bool in
+            if a.digest != b.digest { return a.digest < b.digest }
+            return a.place < b.place
+        }
+        core.sort(pairs.mutable_span(), &before)
+        for i in 0..<pairs.count() {
+            if i == 0 || pairs[i].digest != pairs[i - 1].digest {
+                for byte in core.string_bytes("selected section ") { out.append(byte) }
+                self.fold_name(&out, pairs[i].digest, paths)
+            }
+            for byte in core.string_bytes("  removing identical section ") { out.append(byte) }
+            self.fold_name(&out, pairs[i].place, paths)
+        }
+        return consume out
+    }
+
+    func fold_name(_ out: inout core.Buffer<u8>, _ place: u64, _ paths: borrowing core.Buffer<core.Buffer<u8>>) {
+        let f = Int(place >> 32)
+        let origin = Int(self.files[f].origin)
+        if origin >= 1 && origin <= paths.count() { for byte in paths[origin - 1].span() { out.append(byte) } }
+        let member = self.files[f].member.span()
+        if member.count != 0 {
+            out.append(40)
+            for byte in member { out.append(byte) }
+            out.append(41)
+        }
+        out.append(58); out.append(40)
+        for byte in self.files[f].object.section_name(self.files[f].bytes.span(), Int(place & 0xffff_ffff)) { out.append(byte) }
+        out.append(41); out.append(10)
+    }
+
+    public func folded_sections() -> Int { return self.fold.folded }
+    public func folded_bytes() -> u64 { return self.fold.saved }
+
+    @inline(.always) func is_folded(_ f: Int, _ s: Int) -> Bool {
+        return self.fold.leader.count() != 0 && self.fold.leader[self.files[f].sections_at + s] != 0
+    }
+
+    mutating func place_folded() {
+        if self.fold.leader.count() == 0 { return }
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let base = self.files[f].sections_at
+            for s in 1..<self.files[f].places.count() {
+                let leader = self.fold.leader[base + s]
+                if leader == 0 { continue }
+                let there = self.files[Int(leader >> 32)].places[Int(leader & 0xffff_ffff)]
+                self.files[f].places[s] = Placement(section: there.section, offset: there.offset, folded: true)
+            }
+        }
+    }
+}

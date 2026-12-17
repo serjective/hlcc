@@ -1,0 +1,206 @@
+import core
+import text
+
+public enum ErrorCode: core.Equatable, core.Format {
+    case invalid_target; case source_limit; case invalid_span
+    case invalid_mir; case invalid_operand; case integer_range
+    case instruction_limit; case step_limit; case undefined_behavior
+    case cancelled; case unsupported; case backend_failure
+    case symbol_limit; case invalid_type; case type_limit; case memory_limit; case invalid_option; case invalid_token
+}
+public func code_name(_ code: ErrorCode) -> StaticString {
+    switch code {
+    case .invalid_target: return "H0001"
+    case .source_limit: return "H0002"
+    case .invalid_span: return "H0003"
+    case .invalid_mir: return "H0100"
+    case .invalid_operand: return "H0101"
+    case .integer_range: return "H0102"
+    case .instruction_limit: return "H0103"
+    case .step_limit: return "H0200"
+    case .undefined_behavior: return "H0201"
+    case .cancelled: return "H0004"
+    case .unsupported: return "H0300"
+    case .backend_failure: return "H0301"
+    case .symbol_limit: return "H0005"
+    case .invalid_type: return "H0104"
+    case .type_limit: return "H0105"
+    case .memory_limit: return "H0202"
+    case .invalid_option: return "H0302"
+    case .invalid_token: return "H0400"
+    }
+}
+public enum Severity: u8, core.Equatable, core.Format { case error; case warning }
+
+public struct Diagnostic {
+    public let code: ErrorCode
+    public let message: StaticString
+    public let span: Span = Span()
+    public let severity: Severity = .error
+    public let subject: SymbolId = SymbolId()
+    public let number: i64 = 0
+    public let warning: u8 = 0
+    public let promoted: Bool = false
+}
+
+public struct Note {
+    public let message: StaticString
+    public let span: Span = Span()
+    public let subject: SymbolId = SymbolId()
+    let owner: u32
+    let first: Int = 0
+    let count: Int = 0
+}
+public struct Diagnostics {
+    public var entries: core.Buffer<Diagnostic>
+    public var notes: core.Buffer<Note>
+    var literal_text: core.Buffer<u8>
+    public var suppressed: Int = 0
+    public let limit: Int
+    var errors: Int = 0
+    var warnings: Int = 0
+    var kept: Bool = false
+    public var policy: WarningPolicy
+    public mutating func report(_ diagnostic: Diagnostic) {
+        var entry = diagnostic
+        if diagnostic.severity == .warning {
+            if !self.policy.shows(diagnostic.warning) { self.kept = false; return }
+            if self.policy.is_error(diagnostic.warning) {
+                entry = Diagnostic(code: diagnostic.code, message: diagnostic.message, span: diagnostic.span, severity: .error,
+                    subject: diagnostic.subject, number: diagnostic.number, warning: diagnostic.warning, promoted: true)
+            }
+        }
+        if entry.severity == .error {
+            self.errors += 1
+            self.kept = self.errors <= self.limit
+        } else {
+            self.warnings += 1
+            self.kept = self.warnings <= self.limit * 10
+        }
+        if self.kept { self.entries.append(entry) }
+        else { self.suppressed += 1 }
+    }
+
+    public mutating func note(_ message: StaticString, span: Span = Span(), subject: SymbolId = SymbolId()) {
+        if self.kept {
+            self.notes.append(Note(message: message, span: span, subject: subject, owner: u32(self.entries.count())))
+        }
+    }
+    // Source-provided text is never a format string. Escape controls to keep
+    // the note on a single line and bound the output of repeated warnings.
+    public mutating func note_text(_ bytes: ReadSpan<u8>, span: Span = Span()) {
+        if !self.kept || bytes.count == 0 { return }
+        let first = self.literal_text.count()
+        let hex = core.string_bytes("0123456789abcdef")
+        var end = core.min(bytes.count, 4096)
+        while end > 0 && end < bytes.count && bytes[end] & 0xc0 == 0x80 { end -= 1 }
+        var escape_high = false
+        if case .err(_) = text.validate(bytes[0..<end]) { escape_high = true }
+        for index in 0..<end {
+            let byte = bytes[index]
+            if byte < 32 || byte == 127 || (escape_high && byte >= 128) {
+                self.literal_text.append(92)
+                self.literal_text.append(b'x')
+                self.literal_text.append(hex[Int(byte >> 4)])
+                self.literal_text.append(hex[Int(byte & 0x0f)])
+            } else { self.literal_text.append(byte) }
+        }
+        if bytes.count > 4096 { put_text(&self.literal_text, "...") }
+        self.notes.append(Note(message: "", span: span, owner: u32(self.entries.count()),
+            first: first, count: self.literal_text.count() - first))
+    }
+    // Truncation never hides a failure: suppressed errors still count.
+    public func has_errors() -> Bool { return self.errors != 0 }
+    public func error_count() -> Int { return self.errors }
+}
+public func diagnostics(limit: Int = 20) -> Diagnostics {
+    return Diagnostics(entries: core.buffer<Diagnostic>(capacity: 0), notes: core.buffer<Note>(capacity: 0),
+        literal_text: core.buffer<u8>(capacity: 0), limit: core.max(limit, 0), policy: warning_defaults())
+}
+func put_text(_ output: inout core.Buffer<u8>, _ text: StaticString) {
+    for byte in core.string_bytes(text) { output.append(byte) }
+}
+func put_decimal(_ output: inout core.Buffer<u8>, _ value: i64) {
+    var digits: [u8; 20] = [0; 20]
+    var count = 0
+    var rest = u64(truncating: value)
+    if value < 0 {
+        output.append(b'-')
+        rest = 0 &- rest
+    }
+    while true {
+        digits[count] = u8(48 + rest % 10)
+        count += 1
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    while count > 0 {
+        count -= 1
+        output.append(digits[count])
+    }
+}
+
+func put_location(_ output: inout core.Buffer<u8>, _ sources: borrowing core.Buffer<SourceFile>, _ span: Span) {
+    if span.file.index == 0 || Int(span.file.index) > sources.count() { return }
+    let file = sources.at(Int(span.file.index) - 1)
+    guard case .some(let location) = file.pointee.locate(Int(span.begin)) else { return }
+    for byte in text.bytes(file.pointee.name.view()) { output.append(byte) }
+    output.append(b':')
+    put_decimal(&output, i64(location.line))
+    output.append(b':')
+    put_decimal(&output, i64(location.byte_column))
+    put_text(&output, ": ")
+}
+func put_message(_ output: inout core.Buffer<u8>, _ symbols: borrowing Interner, _ message: StaticString,
+    _ subject: SymbolId, _ number: i64) {
+    let text = core.string_bytes(message)
+    var index = 0
+    while index < text.count {
+        if text[index] == b'{' && index + 1 < text.count && text[index + 1] == b'}' {
+            for byte in symbols.bytes(subject) { output.append(byte) }
+            index += 2
+        } else if text[index] == b'{' && index + 2 < text.count && text[index + 1] == b'#' && text[index + 2] == b'}' {
+            put_decimal(&output, number)
+            index += 3
+        } else {
+            output.append(text[index])
+            index += 1
+        }
+    }
+}
+
+public func render(_ diagnostics: borrowing Diagnostics, _ sources: borrowing core.Buffer<SourceFile>,
+    _ symbols: borrowing Interner, _ output: inout core.Buffer<u8>) {
+    var number: u32 = 0
+    var note = 0
+    for entry in diagnostics.entries.span() {
+        number += 1
+        put_location(&output, sources, entry.span)
+        if entry.severity == .error { put_text(&output, "error[") } else { put_text(&output, "warning[") }
+        put_text(&output, code_name(entry.code))
+        put_text(&output, "]: ")
+        put_message(&output, symbols, entry.message, entry.subject, entry.number)
+        if entry.promoted || (entry.severity == .warning && entry.warning != 0) {
+            put_text(&output, " [-W")
+            if entry.promoted { put_text(&output, "error") }
+            if entry.promoted && entry.warning != 0 { output.append(b'=') }
+            put_text(&output, warning_name(entry.warning))
+            output.append(b']')
+        }
+        output.append(10)
+        while note < diagnostics.notes.count() && diagnostics.notes[note].owner == number {
+            let item = diagnostics.notes[note]
+            put_location(&output, sources, item.span)
+            put_text(&output, "note: ")
+            if item.count != 0 {
+                for index in item.first..<(item.first + item.count) { output.append(diagnostics.literal_text[index]) }
+            } else { put_message(&output, symbols, item.message, item.subject, 0) }
+            output.append(10)
+            note += 1
+        }
+    }
+    if diagnostics.suppressed != 0 {
+        put_decimal(&output, i64(diagnostics.suppressed))
+        put_text(&output, " further diagnostics not shown\n")
+    }
+}

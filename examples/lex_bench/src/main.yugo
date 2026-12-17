@@ -1,0 +1,73 @@
+import cantonments_c
+import core
+import hlcc_core
+import io
+import system
+import text
+
+func number(_ bytes: ReadSpan<u8>) -> Int {
+    guard case .ok(let view) = text.validate(bytes) else { return -1 }
+    guard case .ok(let value) = text.parse_integer<Int>(view) else { return -1 }
+    return value
+}
+func mix(_ sum: u64, _ token: cantonments_c.Token) -> u64 {
+    return (sum &* 0x0000_0100_0000_01b3) ^ u64(token.loc) ^ (u64(token.kind.raw_value()) << 32)
+}
+func main() -> Int {
+    let allocator = core.system_allocator()
+    guard case .ok(let arguments) = system.Environment.arguments(allocator: allocator) else { return 2 }
+    if arguments.count() != 4 { return 2 }
+    guard case .ok(let path) = text.validate(arguments[1].span()) else { return 2 }
+    let rounds = number(arguments[2].span())
+    let mode = number(arguments[3].span())
+    if rounds < 1 || rounds > 100000 || mode < 0 || mode > 3 { return 2 }
+    guard case .ok(let source) = io.read_file(path, max_bytes: 1073741824, allocator: allocator) else { return 1 }
+    let bytes = source.span()
+    let dialect = cantonments_c.Dialect(standard: .c17)
+    var count = 0
+    var sum: u64 = 0
+    for _ in 0..<rounds {
+        var symbols = hlcc_core.interner()
+        var diagnostics = hlcc_core.diagnostics()
+        var scanner = cantonments_c.lexer(hlcc_core.FileId(index: 1), base: 1, dialect, bytes)
+        count = 0
+        sum = 0
+        if mode == 0 {
+            while true {
+                let token = scanner.next(bytes, &symbols, &diagnostics)
+                sum = mix(sum, token)
+                count += 1
+                if token.kind == .end_of_file { break }
+            }
+        } else if mode == 1 {
+            var tokens = core.columns<cantonments_c.Token>(capacity: 1024)
+            cantonments_c.lex_file(&scanner, bytes, &symbols, &diagnostics, &tokens)
+            for token in borrow tokens { sum = (sum &* 0x0000_0100_0000_01b3) ^ u64(token.loc) ^ (u64(token.kind.raw_value()) << 32) }
+            count = tokens.count()
+        } else if mode == 2 {
+            var tokens = core.buffer<cantonments_c.Token>(capacity: 1024)
+            while true {
+                let token = scanner.next(bytes, &symbols, &diagnostics)
+                tokens.append(token)
+                if token.kind == .end_of_file { break }
+            }
+            for token in tokens.span() { sum = mix(sum, token) }
+            count = tokens.count()
+        } else {
+            region kumasi {
+                var tokens = kumasi.columns<cantonments_c.Token>(capacity: 1024)
+                while true {
+                    let token = scanner.next(bytes, &symbols, &diagnostics)
+                    tokens.append(token)
+                    if token.kind == .end_of_file { break }
+                }
+                for token in borrow tokens { sum = (sum &* 0x0000_0100_0000_01b3) ^ u64(token.loc) ^ (u64(token.kind.raw_value()) << 32) }
+                count = tokens.count()
+            }
+        }
+        if diagnostics.has_errors() { return 1 }
+    }
+    print(count)
+    print(sum)
+    return 0
+}

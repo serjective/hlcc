@@ -1,0 +1,347 @@
+import core
+import hlcc_core
+
+const legal_parts: Int = 8
+struct Legal {
+    var first: core.Buffer<u32>
+    var parts: core.Buffer<u32>
+    var bits: u32
+}
+
+func is_wide(_ module: borrowing hlcc_core.Module, _ ty: hlcc_core.TypeId, _ bits: u32) -> Bool {
+    return module.types.is_vector(ty) && module.types.bits(ty, module.target) > bits
+}
+
+func part_count(_ module: borrowing hlcc_core.Module, _ ty: hlcc_core.TypeId, _ bits: u32) -> Int {
+    return Int(module.types.bits(ty, module.target) / bits)
+}
+func part_type(_ module: borrowing hlcc_core.Module, _ types: borrowing VectorTypes, _ ty: hlcc_core.TypeId, _ bits: u32) -> hlcc_core.TypeId {
+    let lane = module.types.element(ty)
+    return types.with(lane, bits / module.types.bits(lane, module.target))
+}
+
+func widen_step(_ out: inout hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ types: borrowing VectorTypes, _ pieces: inout core.Buffer<u32>,
+    _ width: u32, _ count: u32, _ signed: Bool, _ bits: u32, _ place: hlcc_core.Place) -> Result<u32, hlcc_core.Diagnostic> {
+    let narrow = module.types.integer(width)?
+    let wide = module.types.integer(width * 2)?
+    var next = core.buffer<u32>(capacity: pieces.count() * 2)
+    var lanes = count
+    if count * width * 2 <= bits {
+        let to = types.with(wide, count)
+        if to.index == 0 { return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu has no vector type for a vector made wider")) }
+        for index in 0..<pieces.count() { next.append(put_made(&out, hlcc_core.Instruction(opcode: .extend, signed: signed, ty: to, a: pieces[index]), place)) }
+    } else {
+        lanes = count / 2
+        let half = types.with(narrow, lanes)
+        let to = types.with(wide, lanes)
+        if half.index == 0 || to.index == 0 { return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu has no vector type for half a vector made wider")) }
+        for index in 0..<pieces.count() {
+            for which in 0..<2 {
+                let taken = put_made(&out, hlcc_core.Instruction(opcode: .part, ty: half, a: pieces[index], b: u32(which)), place)
+                next.append(put_made(&out, hlcc_core.Instruction(opcode: .extend, signed: signed, ty: to, a: taken), place))
+            }
+        }
+    }
+    pieces.clear()
+    for index in 0..<next.count() { pieces.append(next[index]) }
+    return .ok(lanes)
+}
+
+func narrow_step(_ out: inout hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ types: borrowing VectorTypes, _ pieces: inout core.Buffer<u32>,
+    _ width: u32, _ count: u32, _ place: hlcc_core.Place) -> Result<u32, hlcc_core.Diagnostic> {
+    let narrow = module.types.integer(width / 2)?
+    let to = types.with(narrow, count)
+    if to.index == 0 { return .err(hlcc_core.Diagnostic(code: .unsupported, message: "Osu cannot make a vector narrower than 64 bits of a vector's lanes cut down")) }
+    var next = core.buffer<u32>(capacity: pieces.count())
+    for index in 0..<pieces.count() { next.append(put_made(&out, hlcc_core.Instruction(opcode: .truncate, ty: to, a: pieces[index]), place)) }
+    pieces.clear()
+    var lanes = count
+    if next.count() >= 2 {
+        let joined = types.with(narrow, count * 2)
+        if joined.index == 0 { return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu has no vector type for two vectors joined")) }
+        var index = 0
+        while index + 1 < next.count() {
+            pieces.append(put_made(&out, hlcc_core.Instruction(opcode: .join, ty: joined, a: next[index], b: next[index + 1]), place))
+            index += 2
+        }
+        lanes = count * 2
+    } else { for index in 0..<next.count() { pieces.append(next[index]) } }
+    return .ok(lanes)
+}
+
+public func legalized(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ types: borrowing VectorTypes) -> Result<Optional<hlcc_core.MirFunction>, hlcc_core.Diagnostic> {
+    let count = f.instructions.count()
+    let bits = types.bits
+    if bits == 0 || count == 0 { return .ok(.none) }
+    var any = false
+    for made in f.instructions.span() { if is_wide(module, made.ty, bits) { any = true } }
+    if !any { return .ok(.none) }
+    let wide_integer = module.types.integer(64)?
+    let pointer = module.types.pointer()
+    let lost = hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's legalization of vectors lost a part, in function '{}'", subject: f.name)
+    var out = hlcc_core.shell_of(f)
+    for word in f.pool.span() { out.pool.append(word) }
+    var kinds = core.buffer<hlcc_core.TypeId>(capacity: 8)
+    var blocks = core.buffer<u32>(capacity: f.blocks.count() + 1)
+    blocks.append(0)
+    for block in 0..<f.blocks.count() {
+        kinds.clear()
+        let old = f.blocks[block]
+        for at in Int(old.first)..<Int(old.first) + f.parameter_count(old) {
+            let ty = f.instructions[at].ty
+            if is_wide(module, ty, bits) { for _ in 0..<part_count(module, ty, bits) { kinds.append(part_type(module, types, ty, bits)) } } else { kinds.append(ty) }
+        }
+        blocks.append(out.block_taking(kinds.span()).index)
+    }
+    var legal = Legal(first: core.buffer_repeating<u32>(0, count: count + 1), parts: core.buffer<u32>(capacity: 64), bits: bits)
+    var names = core.buffer_repeating<u32>(0, count: count + 1)
+    var pieces = core.buffer<u32>(capacity: 8)
+    var read = core.buffer<u32>(capacity: 8)
+    let order = standing_order(f)
+    for turn in 0..<order.count() {
+        let block = Int(order[turn])
+        let old = f.blocks[block]
+        let began = out.instructions.count()
+        for at in Int(old.first)..<Int(old.first) + Int(old.count) {
+            let made = f.instructions[at]
+            let value = at + 1
+            var place = hlcc_core.Place()
+            if f.traced && at < f.places.count() { place = f.places[at] }
+            let result_wide = is_wide(module, made.ty, bits)
+            var reads_wide = false
+            operands(f, at, &read)
+            for position in 0..<read.count() { if read[position] != 0 && Int(read[position]) <= count && legal.first[Int(read[position])] != 0 { reads_wide = true } }
+            if !result_wide && !reads_wide {
+                carry(&out, f, at, names, blocks, 0, place)
+                names[value] = u32(out.instructions.count())
+                continue
+            }
+            if made.opcode == .jump || made.opcode == .branch {
+                var cursor = Int(made.b)
+                let list_at = u32(out.pool.count())
+                var edges = 1
+                if made.opcode == .branch { edges = 2 }
+                for _ in 0..<edges {
+                    var target: u32 = 0
+                    var first = 0
+                    var handed = 0
+                    if made.opcode == .jump {
+                        guard case .some(let list) = f.list(cursor) else { return .err(lost) }
+                        target = made.a
+                        first = list.first
+                        handed = list.count
+                    } else {
+                        guard case .some(let edge) = f.edge(cursor) else { return .err(lost) }
+                        target = edge.target
+                        first = edge.first
+                        handed = edge.count
+                        cursor = edge.first + edge.count
+                        out.pool.append(blocks[Int(target)])
+                    }
+                    let count_at = out.pool.count()
+                    out.pool.append(0)
+                    var written: u32 = 0
+                    for item in 0..<handed {
+                        let given = Int(f.pool[first + item])
+                        if legal.first[given] != 0 {
+                            let parts = part_count(module, f.instructions[given - 1].ty, bits)
+                            for part in 0..<parts { out.pool.append(legal.parts[Int(legal.first[given]) - 1 + part]) }
+                            written += u32(parts)
+                        } else { out.pool.append(names[given]); written += 1 }
+                    }
+                    out.pool[count_at] = written
+                }
+                var a = names[Int(made.a)]
+                if made.opcode == .jump { a = blocks[Int(made.a)] }
+                _ = put_made(&out, hlcc_core.Instruction(opcode: made.opcode, a: a, b: list_at, span: made.span), place)
+                names[value] = u32(out.instructions.count())
+                continue
+            }
+            let given = made.a
+            var given_first = 0
+            var given_parts = 0
+            var given_type = hlcc_core.TypeId()
+            if given != 0 && Int(given) <= count && made.opcode != .constant && made.opcode != .parameter {
+                given_type = f.instructions[Int(given) - 1].ty
+                if legal.first[Int(given)] != 0 { given_first = Int(legal.first[Int(given)]) - 1; given_parts = part_count(module, given_type, bits) }
+            }
+            if !result_wide {
+                switch made.opcode {
+                case .store:
+                    guard case .some(let what) = f.pair(Int(made.b)) else { return .err(lost) }
+                    let ty = f.instructions[Int(what.first) - 1].ty
+                    let parts = part_count(module, ty, bits)
+                    let from = Int(legal.first[Int(what.first)]) - 1
+                    for part in 0..<parts {
+                        let address = put_address(&out, names[Int(made.a)], u64(part) * u64(bits / 8), wide_integer, pointer, place, made.span)
+                        put_store_aligned(&out, legal.parts[from + part], address, what.second, place, made.span)
+                    }
+                    names[value] = u32(out.instructions.count())
+                case .extract:
+                    let lanes = Int(module.types.lanes(given_type)) / given_parts
+                    names[value] = put_made(&out, hlcc_core.Instruction(opcode: .extract, ty: made.ty, a: legal.parts[given_first + Int(made.b) / lanes], b: made.b % u32(lanes), span: made.span), place)
+                case .reduce_add:
+                    let ty = part_type(module, types, given_type, bits)
+                    var sum = legal.parts[given_first]
+                    for part in 1..<given_parts { sum = put_made(&out, hlcc_core.Instruction(opcode: .add, overflow: .wrapping, ty: ty, a: sum, b: legal.parts[given_first + part], span: made.span), place) }
+                    names[value] = put_made(&out, hlcc_core.Instruction(opcode: .reduce_add, ty: made.ty, a: sum, span: made.span), place)
+                case .part:
+                    let lanes = module.types.lanes(given_type) / u32(given_parts)
+                    let wanted = module.types.lanes(made.ty)
+                    if wanted == lanes { names[value] = legal.parts[given_first + Int(made.b)] }
+                    else {
+                        let inside = lanes / wanted
+                        names[value] = put_made(&out, hlcc_core.Instruction(opcode: .part, ty: made.ty, a: legal.parts[given_first + Int(made.b / inside)], b: made.b % inside, span: made.span), place)
+                    }
+                case .truncate:
+                    pieces.clear()
+                    for part in 0..<given_parts { pieces.append(legal.parts[given_first + part]) }
+                    var width = module.types.bits(module.types.element(given_type), module.target)
+                    var lanes = module.types.lanes(given_type) / u32(given_parts)
+                    let target = module.types.bits(module.types.element(made.ty), module.target)
+                    while width > target {
+                        lanes = narrow_step(&out, module, types, &pieces, width, lanes, place)?
+                        width = width / 2
+                    }
+                    if pieces.count() != 1 { return .err(lost) }
+                    names[value] = pieces[0]
+                default:
+                    return .err(hlcc_core.Diagnostic(code: .unsupported, message: "Osu cannot make of parts an instruction on a vector wider than the machine's, in function '{}'", span: made.span, subject: f.name))
+                }
+                continue
+            }
+            let parts = part_count(module, made.ty, bits)
+            if parts > legal_parts { return .err(lost) }
+            let ty = part_type(module, types, made.ty, bits)
+            if ty.index == 0 { return .err(lost) }
+            let first = legal.parts.count()
+            legal.first[value] = u32(first) + 1
+            switch made.opcode {
+            case .parameter:
+                for _ in 0..<parts { legal.parts.append(put_made(&out, hlcc_core.Instruction(opcode: .parameter, ty: ty, span: made.span), place)) }
+            case .constant:
+                let one = put_made(&out, hlcc_core.Instruction(opcode: .constant, ty: ty, a: made.a, b: made.b, span: made.span), place)
+                for _ in 0..<parts { legal.parts.append(one) }
+            case .splat:
+                let one = put_made(&out, hlcc_core.Instruction(opcode: .splat, ty: ty, a: names[Int(made.a)], span: made.span), place)
+                for _ in 0..<parts { legal.parts.append(one) }
+            case .load:
+                if made.volatile || made.atomic != .none { return .err(lost) }
+                for part in 0..<parts {
+                    let address = put_address(&out, names[Int(made.a)], u64(part) * u64(bits / 8), wide_integer, pointer, place, made.span)
+                    legal.parts.append(put_made(&out, hlcc_core.Instruction(opcode: .load, ty: ty, a: address, b: made.b, span: made.span), place))
+                }
+            case .add, .subtract, .multiply, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .compare, .float_add, .float_subtract, .float_multiply, .float_divide,
+                 .float_compare:
+                if given_parts != parts || made.b == 0 || Int(made.b) > count || legal.first[Int(made.b)] == 0 { return .err(lost) }
+                let other = Int(legal.first[Int(made.b)]) - 1
+                for part in 0..<parts {
+                    legal.parts.append(put_made(&out, hlcc_core.Instruction(opcode: made.opcode, overflow: made.overflow, predicate: made.predicate, signed: made.signed,
+                        ty: ty, a: legal.parts[given_first + part], b: legal.parts[other + part], span: made.span), place))
+                }
+            case .float_fused:
+                guard case .some(let others) = f.pair(Int(made.b)) else { return .err(lost) }
+                if given_parts != parts || legal.first[Int(others.first)] == 0 || legal.first[Int(others.second)] == 0 { return .err(lost) }
+                let ys = Int(legal.first[Int(others.first)]) - 1
+                let zs = Int(legal.first[Int(others.second)]) - 1
+                for part in 0..<parts {
+                    let pair = u32(out.pool.count())
+                    out.pool.append(legal.parts[ys + part])
+                    out.pool.append(legal.parts[zs + part])
+                    legal.parts.append(put_made(&out, hlcc_core.Instruction(opcode: .float_fused, ty: ty, a: legal.parts[given_first + part], b: pair, span: made.span), place))
+                }
+            case .select:
+                guard case .some(let arms) = f.pair(Int(made.b)) else { return .err(lost) }
+                if given_parts != parts || legal.first[Int(arms.first)] == 0 || legal.first[Int(arms.second)] == 0 { return .err(lost) }
+                let one = Int(legal.first[Int(arms.first)]) - 1
+                let two = Int(legal.first[Int(arms.second)]) - 1
+                for part in 0..<parts {
+                    let pair = u32(out.pool.count())
+                    out.pool.append(legal.parts[one + part])
+                    out.pool.append(legal.parts[two + part])
+                    legal.parts.append(put_made(&out, hlcc_core.Instruction(opcode: .select, ty: ty, a: legal.parts[given_first + part], b: pair, span: made.span), place))
+                }
+            case .float_negate, .reinterpret, .integer_to_float, .float_saturate:
+                if given_parts != parts { return .err(lost) }
+                for part in 0..<parts {
+                    legal.parts.append(put_made(&out, hlcc_core.Instruction(opcode: made.opcode, signed: made.signed, ty: ty, a: legal.parts[given_first + part], span: made.span), place))
+                }
+            case .extend:
+                pieces.clear()
+                if given_parts != 0 { for part in 0..<given_parts { pieces.append(legal.parts[given_first + part]) } } else { pieces.append(names[Int(given)]) }
+                var width = module.types.bits(module.types.element(given_type), module.target)
+                var lanes = module.types.lanes(given_type)
+                if given_parts != 0 { lanes = lanes / u32(given_parts) }
+                let target = module.types.bits(module.types.element(made.ty), module.target)
+                while width < target {
+                    lanes = widen_step(&out, module, types, &pieces, width, lanes, made.signed, bits, place)?
+                    width = width * 2
+                }
+                if pieces.count() != parts { return .err(lost) }
+                for part in 0..<parts { legal.parts.append(pieces[part]) }
+            case .truncate:
+                pieces.clear()
+                for part in 0..<given_parts { pieces.append(legal.parts[given_first + part]) }
+                var width = module.types.bits(module.types.element(given_type), module.target)
+                var lanes = module.types.lanes(given_type) / u32(core.max(given_parts, 1))
+                let target = module.types.bits(module.types.element(made.ty), module.target)
+                while width > target {
+                    lanes = narrow_step(&out, module, types, &pieces, width, lanes, place)?
+                    width = width / 2
+                }
+                if pieces.count() != parts { return .err(lost) }
+                for part in 0..<parts { legal.parts.append(pieces[part]) }
+            case .part:
+                if given_parts == 0 { return .err(lost) }
+                for part in 0..<parts { legal.parts.append(legal.parts[given_first + Int(made.b) * parts + part]) }
+            case .join:
+                if made.b == 0 || Int(made.b) > count { return .err(lost) }
+                if given_parts == 0 {
+                    if parts != 2 { return .err(lost) }
+                    legal.parts.append(names[Int(made.a)])
+                    legal.parts.append(names[Int(made.b)])
+                } else {
+                    let other = Int(legal.first[Int(made.b)]) - 1
+                    for part in 0..<given_parts { legal.parts.append(legal.parts[given_first + part]) }
+                    for part in 0..<given_parts { legal.parts.append(legal.parts[other + part]) }
+                }
+            default:
+                return .err(hlcc_core.Diagnostic(code: .unsupported, message: "Osu cannot make of parts an instruction on a vector wider than the machine's, in function '{}'", span: made.span, subject: f.name))
+            }
+            if legal.parts.count() - first != parts { return .err(lost) }
+        }
+        out.blocks[block].first = u32(began)
+        out.blocks[block].count = u32(out.instructions.count() - began)
+        out.blocks[block].begun = true
+    }
+    for position in 0..<out.variables.count() {
+        let variable = out.variables[position]
+        var storage = variable.storage.index
+        if storage != 0 && Int(storage) <= count { storage = names[Int(storage)] }
+        out.variables[position] = hlcc_core.DebugVariable(name: variable.name, ty: variable.ty, place: variable.place,
+            storage: hlcc_core.ValueId(index: storage), argument: variable.argument, scope: variable.scope)
+    }
+    return .ok(.some(consume out))
+}
+
+func put_store_aligned(_ out: inout hlcc_core.MirFunction, _ value: u32, _ address: u32, _ alignment: u32, _ place: hlcc_core.Place, _ span: hlcc_core.Span) {
+    let at = u32(out.pool.count())
+    out.pool.append(value)
+    out.pool.append(alignment)
+    _ = put_made(&out, hlcc_core.Instruction(opcode: .store, a: address, b: at, span: span), place)
+}
+
+public func legalize_vectors(_ module: inout hlcc_core.Module, bits: u32) -> Result<(), hlcc_core.Diagnostic> {
+    if bits == 0 { return .ok(()) }
+    let types = vector_types(&module, bits: bits)
+    for index in 0..<module.functions.count() {
+        if module.functions[index].is_declaration() { continue }
+        guard case .some(let made) = legalized(module.functions[index], module, types)? else { continue }
+        module.functions[index] = consume made
+        if case .err(let problem) = hlcc_core.verify_one(module, hlcc_core.FunctionId(index: u32(index) + 1)) {
+            return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's legalization of vectors wrote MIR that does not verify, in function '{}'", span: problem.span,
+                subject: module.functions[index].name))
+        }
+    }
+    return .ok(())
+}

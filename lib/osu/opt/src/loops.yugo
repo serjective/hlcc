@@ -1,0 +1,128 @@
+import core
+import hlcc_core
+
+struct Loop {
+    let header: u32
+    let entering: u32
+    let first: u32
+    let count: u32
+    var parent: u32 = no_block
+}
+struct Loops {
+    var loops: core.Buffer<Loop>
+    var members: core.Buffer<u32>
+    var innermost: core.Buffer<u32>
+    var leading_first: core.Buffer<u32>
+    var leading: core.Buffer<u32>
+}
+
+func runs_before(_ before: borrowing Before, _ above: u32, _ below: u32) -> Bool {
+    var at = below
+    while true {
+        if at == above { return true }
+        if at == no_block || Int(at) >= before.above.count() { return false }
+        let next = before.above[Int(at)]
+        if next == at || next == no_block { return false }
+        at = next
+    }
+}
+extension Loops {
+    func holds(_ place: Int, _ block: u32) -> Bool {
+        var at = self.innermost[Int(block)]
+        while at != 0 {
+            if Int(at) - 1 == place { return true }
+            let parent = self.loops[Int(at) - 1].parent
+            if parent == no_block { return false }
+            at = parent + 1
+        }
+        return false
+    }
+}
+func loops_of(_ f: borrowing hlcc_core.MirFunction, _ shape: borrowing Shape, _ before: borrowing Before) -> Loops {
+    let blocks = f.blocks.count()
+    var found = Loops(loops: core.buffer<Loop>(capacity: 8), members: core.buffer<u32>(capacity: 32),
+        innermost: core.buffer_repeating<u32>(0, count: blocks), leading_first: core.buffer_repeating<u32>(0, count: blocks + 1),
+        leading: core.buffer<u32>(capacity: blocks * 2))
+    let reached = shape.order.count()
+    if reached == 0 { return consume found }
+    var out = core.buffer<Way>(capacity: 8)
+    for at in 0..<reached {
+        ways(f, last_of(f.blocks[Int(shape.order[at])]), &out)
+        for which in 0..<out.count() {
+            let target = Int(out[which].target) - 1
+            if target >= 0 && target < blocks { found.leading_first[target + 1] += 1 }
+        }
+    }
+    for block in 0..<blocks { found.leading_first[block + 1] += found.leading_first[block] }
+    for _ in 0..<Int(found.leading_first[blocks]) { found.leading.append(0) }
+    var filled = core.buffer_repeating<u32>(0, count: blocks)
+    var is_header = core.buffer_repeating<Bool>(false, count: blocks)
+    for at in 0..<reached {
+        let block = shape.order[at]
+        ways(f, last_of(f.blocks[Int(block)]), &out)
+        for which in 0..<out.count() {
+            let target = Int(out[which].target) - 1
+            if target < 0 || target >= blocks { continue }
+            found.leading[Int(found.leading_first[target]) + Int(filled[target])] = block
+            filled[target] += 1
+            if runs_before(before, u32(target), block) { is_header[target] = true }
+        }
+    }
+    var inside = core.buffer_repeating<u32>(no_block, count: blocks)
+    var work = core.buffer<u32>(capacity: 32)
+    var raw = core.buffer<Loop>(capacity: 8)
+    var raw_members = core.buffer<u32>(capacity: 32)
+    for at in 0..<reached {
+        let header = shape.order[at]
+        if !is_header[Int(header)] { continue }
+        let first = raw_members.count()
+        raw_members.append(header)
+        inside[Int(header)] = header
+        work.clear()
+        var entering = no_block
+        var entries = 0
+        for index in Int(found.leading_first[Int(header)])..<Int(found.leading_first[Int(header) + 1]) {
+            let from = found.leading[index]
+            if runs_before(before, header, from) { if inside[Int(from)] != header { inside[Int(from)] = header; raw_members.append(from); work.append(from) } }
+            else { entries += 1; entering = from }
+        }
+        while work.count() != 0 {
+            let block = work[work.count() - 1]
+            _ = work.pop()
+            for index in Int(found.leading_first[Int(block)])..<Int(found.leading_first[Int(block) + 1]) {
+                let from = found.leading[index]
+                if inside[Int(from)] == header { continue }
+                inside[Int(from)] = header
+                raw_members.append(from)
+                work.append(from)
+            }
+        }
+        if entries != 1 { entering = no_block }
+        raw.append(Loop(header: header, entering: entering, first: u32(first), count: u32(raw_members.count() - first)))
+    }
+    var taken = core.buffer_repeating<Bool>(false, count: raw.count())
+    for _ in 0..<raw.count() {
+        var least = -1
+        for index in 0..<raw.count() { if !taken[index] && (least < 0 || raw[index].count < raw[least].count) { least = index } }
+        taken[least] = true
+        let first = found.members.count()
+        for index in Int(raw[least].first)..<Int(raw[least].first) + Int(raw[least].count) { found.members.append(raw_members[index]) }
+        found.loops.append(Loop(header: raw[least].header, entering: raw[least].entering, first: u32(first), count: raw[least].count))
+    }
+    for place in 0..<found.loops.count() {
+        let loop = found.loops[place]
+        for index in Int(loop.first)..<Int(loop.first) + Int(loop.count) {
+            let block = Int(found.members[index])
+            if found.innermost[block] == 0 { found.innermost[block] = u32(place) + 1 }
+        }
+    }
+    for place in 0..<found.loops.count() {
+        for larger in place + 1..<found.loops.count() {
+            var has = false
+            let loop = found.loops[larger]
+            for index in Int(loop.first)..<Int(loop.first) + Int(loop.count) { if found.members[index] == found.loops[place].header { has = true } }
+            if has { found.loops[place].parent = u32(larger); break }
+        }
+    }
+    return consume found
+}

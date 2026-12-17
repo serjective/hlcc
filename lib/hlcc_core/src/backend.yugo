@@ -1,0 +1,130 @@
+import core
+
+public enum OutputKind: core.Equatable, core.Format { case object; case assembly; case llvm_ir }
+
+public enum BackendChoice: u8, core.Equatable, core.Format { case llvm; case osu }
+
+public enum FramePointers: u8, core.Equatable, core.Format { case usual; case all; case none }
+
+public enum Arm64Cpu: u8, core.Equatable, core.Format { case generic; case cortex_a53 }
+
+public struct CodeOptions {
+    public var frame_pointers: FramePointers = .usual
+    public var unwind_tables: Bool = true
+    public var stack_protector: u8 = 0
+    public var function_sections: Bool = false
+    public var data_sections: Bool = false
+    public var no_builtins: Bool = false
+    // 0: code that must be linked at a fixed address. 1 and 2: position
+    // independent code with the small or the unlimited offset table. macOS
+    // has only position independent code.
+    public var position_independent: u8 = 2
+    public var executable_only: Bool = false
+    public var cpu: Arm64Cpu = .generic
+    public var explicit_neon: Bool = false
+    public var general_registers_only: Bool = false
+    public var strict_alignment: Bool = false
+    public var null_valid: Bool = false
+    public var no_tail_calls: Bool = false
+    public var function_alignment: u32 = 0
+    public var reserved_platform_register: Bool = false
+    public var tiny: Bool = false
+    public var assembler_arch: SymbolId = SymbolId()
+    public var branch_targets: Bool = false
+    public var sign_return: u8 = 0
+    public var sign_with_b_key: Bool = false
+    public var guard_register: u8 = 0
+    public var guard_offset: i64 = 0
+    public var patchable_entry: u32 = 0
+    public var patchable_prefix: u32 = 0
+    public var zero_call_used: u8 = 0
+    public var shadow_call_stack: Bool = false
+    public var fatal_assembler_warnings: Bool = false
+    public var sanitize: u8 = 0
+    public var frame_limit: u64 = 0
+    public var frame_limit_fatal: Bool = false
+    // Calls surviving optimization use 0 to suppress, 1 to warn and 2 to reject a warning
+    // attribute.
+    public var attribute_warnings: u8 = 1
+    public var sanitizer_parameters: SanitizerParameters = SanitizerParameters()
+
+    public func cpu_name() -> StaticString {
+        if self.cpu == .cortex_a53 { return "cortex-a53" }
+        return "generic"
+    }
+}
+public const sanitize_address: u8 = 0x01
+public const sanitize_hwaddress: u8 = 0x02
+public const sanitize_thread: u8 = 0x04
+public const sanitize_coverage: u8 = 0x08
+public const sanitize_comparisons: u8 = 0x10
+public const sanitize_all: u8 = 0x1f
+public const check_shift_exponent: u16 = 0x01
+public const check_shift_base: u16 = 0x02
+public const check_divide_by_zero: u16 = 0x04
+public const check_unreachable: u16 = 0x08
+public const check_bool: u16 = 0x10
+public const check_enum: u16 = 0x20
+public const check_bounds: u16 = 0x40
+public const check_bounds_strict: u16 = 0x80
+public const check_all: u16 = 0xff
+
+public func check_named(_ name: ReadSpan<u8>) -> u16 {
+    if core.bytes_equal(name, core.string_bytes("shift")) { return check_shift_exponent | check_shift_base }
+    if core.bytes_equal(name, core.string_bytes("shift-exponent")) { return check_shift_exponent }
+    if core.bytes_equal(name, core.string_bytes("shift-base")) { return check_shift_base }
+    if core.bytes_equal(name, core.string_bytes("integer-divide-by-zero")) { return check_divide_by_zero }
+    if core.bytes_equal(name, core.string_bytes("unreachable")) { return check_unreachable }
+    if core.bytes_equal(name, core.string_bytes("bool")) { return check_bool }
+    if core.bytes_equal(name, core.string_bytes("enum")) { return check_enum }
+    if core.bytes_equal(name, core.string_bytes("bounds")) || core.bytes_equal(name, core.string_bytes("array-bounds")) { return check_bounds }
+    if core.bytes_equal(name, core.string_bytes("bounds-strict")) { return check_bounds | check_bounds_strict }
+    return 0
+}
+
+public func sanitizer_parameter_names() -> [StaticString; 14] {
+    return ["asan-instrumentation-with-call-threshold", "asan-stack", "asan-instrument-allocas", "asan-globals",
+        "asan-kernel-mem-intrinsic-prefix", "hwasan-instrument-stack", "hwasan-instrument-with-calls", "hwasan-use-short-granules",
+        "hwasan-inline-all-checks", "hwasan-mapping-offset", "tsan-distinguish-volatile", "tsan-compound-read-before-write",
+        "tsan-instrument-func-entry-exit", "asan-shadow-offset"]
+}
+public const sanitizer_parameter_count: Int = 14
+
+public struct SanitizerParameters {
+    public var given: u32 = 0
+    public var values: [u64; 14] = [0; 14]
+}
+public func stack_guard_registers() -> [StaticString; 5] { return ["sp_el0", "tpidr_el0", "tpidr_el1", "tpidr_el2", "tpidrro_el0"] }
+
+public func zero_call_used_kinds() -> [StaticString; 9] {
+    return ["skip", "used-gpr-arg", "used-gpr", "used-arg", "used", "all-gpr-arg", "all-gpr", "all-arg", "all"]
+}
+public struct EmitOptions {
+    public let kind: OutputKind = .object
+    public let optimization: u32 = 0
+    public let debug: Bool = false
+    public let unit_name: SymbolId = SymbolId()
+    public let directory: SymbolId = SymbolId()
+    public let code: CodeOptions = CodeOptions()
+}
+public struct BackendCapabilities {
+    public let objects: Bool
+    public let assembly: Bool
+    public let llvm_ir: Bool
+    public let checked_arithmetic: Bool
+    public let parallel_emission: Bool
+}
+public struct Artifact {
+    public let kind: OutputKind
+    public let bytes: core.Buffer<u8>
+    public var warnings: core.Buffer<Diagnostic>
+}
+
+public func artifact(_ kind: OutputKind, _ bytes: core.Buffer<u8>) -> Artifact {
+    return Artifact(kind: kind, bytes: consume bytes, warnings: core.buffer<Diagnostic>(capacity: 0))
+}
+public protocol Backend {
+    func capabilities() -> BackendCapabilities
+    func emit(_ module: borrowing Module, _ symbols: borrowing Interner, _ options: EmitOptions)
+        -> Result<Artifact, Diagnostic>
+}

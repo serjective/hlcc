@@ -1,0 +1,39 @@
+import core
+import system
+
+struct MachShortFile: system.FileBackend {
+    var next: Int
+    let limit: Int
+    let stall: Bool = false
+    func failure() -> system.Error { return system.Error(kind: .resource_exhausted, native_code: 0) }
+    mutating func write_at(_ part: ReadSpan<u8>, offset: Int) -> Result<Int, system.Error> {
+        assert(offset == self.next && part[0] == u8(48 + offset))
+        if offset >= self.limit {
+            if self.stall { return .ok(0) }
+            return .err(self.failure())
+        }
+        self.next += 1
+        return .ok(1)
+    }
+    mutating func write(_ part: ReadSpan<u8>) -> Result<Int, system.Error> {
+        let offset = self.next
+        return self.write_at(part, offset: offset)
+    }
+    mutating func read(_ destination: WriteSpan<u8>) -> Result<Int, system.Error> { return .err(self.failure()) }
+    mutating func seek(offset: Int, origin: system.SeekOrigin) -> Result<Int, system.Error> { return .err(self.failure()) }
+    func info() -> Result<system.FileInfo, system.Error> { return .err(self.failure()) }
+    func sync() -> Result<(), system.Error> { return .ok(()) }
+    mutating func close() -> Result<(), system.Error> { return .ok(()) }
+}
+
+@test func labone_short_writes_and_failures() {
+    let bytes = core.static_bytes(b"01234567")
+    let all = core.mutex(system.file(MachShortFile(next: 0, limit: 8)))
+    let body = core.mutex(system.file(MachShortFile(next: 2, limit: 6)))
+    let full = core.mutex(system.file(MachShortFile(next: 2, limit: 4)))
+    let stuck = core.mutex(system.file(MachShortFile(next: 0, limit: 4, stall: true)))
+    assert(mach_write(all, bytes, 0, 8))
+    assert(mach_write(body, bytes, 2, 6))
+    assert(!mach_write(full, bytes, 2, 6))
+    assert(!mach_write(stuck, bytes, 0, 8))
+}

@@ -1,0 +1,184 @@
+import core
+
+// Give block parameters their own lane storage. On a loop back edge, recomputing an incoming
+// vector must leave the parameter's previous value intact.
+func vector_stride(_ module: borrowing Module, _ function: borrowing MirFunction) -> Int {
+    var stride = 0
+    for instruction in function.instructions.span() {
+        if module.types.is_vector(instruction.ty) { stride = core.max(stride, Int(module.types.lanes(instruction.ty))) }
+    }
+    return stride
+}
+
+func reads_vector(_ module: borrowing Module, _ function: borrowing MirFunction, _ instruction: Instruction) -> Bool {
+    switch instruction.opcode {
+    case .extract, .reduce_add: return true
+    case .store:
+        guard case .some(let words) = function.pair(Int(instruction.b)) else { return false }
+        if words.first == 0 || Int(words.first) > function.instructions.count() { return false }
+        return module.types.is_vector(function.instructions[Int(words.first) - 1].ty)
+    default: return false
+    }
+}
+
+func transfer_lanes(_ module: borrowing Module, _ function: borrowing MirFunction, _ target: u32, _ count: Int, _ passed: borrowing core.Buffer<u64>,
+    _ values: inout core.Buffer<u64>, _ lanes: inout core.Buffer<u64>, _ stride: Int) {
+    let first = Int(function.blocks[Int(target) - 1].first)
+    var held = core.buffer<u64>(capacity: 16)
+    for item in 0..<count {
+        let ty = function.instructions[first + item].ty
+        if !module.types.is_vector(ty) { continue }
+        for lane in 0..<Int(module.types.lanes(ty)) { held.append(lanes[Int(passed[item]) + lane]) }
+    }
+    var at = 0
+    for item in 0..<count {
+        let ty = function.instructions[first + item].ty
+        if !module.types.is_vector(ty) { continue }
+        let own = (first + item) * stride
+        for lane in 0..<Int(module.types.lanes(ty)) { lanes[own + lane] = held[at]; at += 1 }
+        values[first + item] = u64(own)
+    }
+}
+
+func vector_step(_ module: borrowing Module, _ function: borrowing MirFunction, _ instruction: Instruction, _ position: Int,
+    _ values: borrowing core.Buffer<u64>, _ lanes: inout core.Buffer<u64>, _ stride: Int, _ machine: inout Machine) -> Result<u64, Diagnostic> {
+    let own = position * stride
+    var first = 0
+    if instruction.opcode != .constant && instruction.opcode != .parameter && instruction.a != 0 && Int(instruction.a) <= values.count() &&
+        module.types.is_vector(function.instructions[Int(instruction.a) - 1].ty) { first = Int(values[Int(instruction.a) - 1]) }
+    switch instruction.opcode {
+    case .extract:
+        let from = function.instructions[Int(instruction.a) - 1].ty
+        if instruction.b >= module.types.lanes(from) { return .err(invalid_mir("extract of a lane the vector does not have")) }
+        return .ok(lanes[first + Int(instruction.b)])
+    case .reduce_add:
+        let from = function.instructions[Int(instruction.a) - 1].ty
+        var sum: u64 = 0
+        for lane in 0..<Int(module.types.lanes(from)) { sum = sum &+ lanes[first + lane] }
+        return .ok(keep_bits(sum, module.types.bits(instruction.ty, module.target)))
+    case .store:
+        guard case .some(let words) = function.pair(Int(instruction.b)) else { return .err(invalid_mir("malformed store")) }
+        let ty = function.instructions[Int(words.first) - 1].ty
+        let count = Int(module.types.lanes(ty))
+        let bytes = Int(module.types.bits(module.types.element(ty), module.target)) / 8
+        let start = locate_bytes(machine, values[Int(instruction.a) - 1], u64(count * bytes), words.second, true, instruction.span)?
+        let from = Int(values[Int(words.first) - 1])
+        for lane in 0..<count {
+            for byte in 0..<bytes { machine.bytes[start + lane * bytes + byte] = u8(truncating: lanes[from + lane] >> u64(byte * 8)) }
+        }
+        return .ok(0)
+    default: first += 0
+    }
+    let count = Int(module.types.lanes(instruction.ty))
+    let element = module.types.element(instruction.ty)
+    let bits = module.types.bits(element, module.target)
+    var second = 0
+    switch instruction.opcode {
+    case .add, .subtract, .multiply, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .compare, .float_add, .float_subtract, .float_multiply, .float_divide,
+         .float_compare:
+        if instruction.b == 0 || Int(instruction.b) > values.count() { return .err(invalid_mir("malformed vector arithmetic")) }
+        second = Int(values[Int(instruction.b) - 1])
+    default: second = 0
+    }
+    switch instruction.opcode {
+    case .constant:
+        for lane in 0..<count { lanes[own + lane] = keep_bits(u64(truncating: instruction.immediate()), bits) }
+    case .splat:
+        for lane in 0..<count { lanes[own + lane] = keep_bits(values[Int(instruction.a) - 1], bits) }
+    case .add, .subtract, .multiply, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right:
+        var made = core.buffer<u64>(capacity: count)
+        for lane in 0..<count {
+            guard case .some(let value) = fold(instruction, lanes[first + lane], lanes[second + lane], bits, bits) else {
+                return .err(undefined_behaviour("vector arithmetic without an answer in one lane", instruction.span))
+            }
+            made.append(value)
+        }
+        for lane in 0..<count { lanes[own + lane] = made[lane] }
+    case .compare:
+        var made = core.buffer<u64>(capacity: count)
+        for lane in 0..<count {
+            var holds = compare_values(instruction, lanes[first + lane], lanes[second + lane], bits) != 0
+            if instruction.predicate == .not_equal { holds = lanes[first + lane] != lanes[second + lane] }
+            if holds { made.append(keep_bits(0xffff_ffff_ffff_ffff, bits)) } else { made.append(0) }
+        }
+        for lane in 0..<count { lanes[own + lane] = made[lane] }
+    case .float_saturate:
+        for lane in 0..<count { lanes[own + lane] = saturated(instruction.signed, as_double(lanes[first + lane], bits), bits) }
+    case .integer_to_float:
+        for lane in 0..<count {
+            let value = lanes[first + lane]
+            if bits == 32 {
+                if instruction.signed { lanes[own + lane] = u64(core.bit_pattern32(f32(signed_value(value, bits)))) } else { lanes[own + lane] = u64(core.bit_pattern32(f32(value))) }
+            } else if instruction.signed { lanes[own + lane] = core.bit_pattern(f64(signed_value(value, bits))) } else { lanes[own + lane] = core.bit_pattern(f64(value)) }
+        }
+    case .float_compare:
+        var made = core.buffer<u64>(capacity: count)
+        for lane in 0..<count {
+            if float_comparison(instruction.predicate, as_double(lanes[first + lane], bits), as_double(lanes[second + lane], bits)) != 0 { made.append(keep_bits(0xffff_ffff_ffff_ffff, bits)) }
+            else { made.append(0) }
+        }
+        for lane in 0..<count { lanes[own + lane] = made[lane] }
+    case .float_add, .float_subtract, .float_multiply, .float_divide, .float_negate:
+        var made = core.buffer<u64>(capacity: count)
+        for lane in 0..<count {
+            var right: u64 = 0
+            if instruction.opcode != .float_negate { right = lanes[second + lane] }
+            made.append(float_arithmetic(instruction.opcode, lanes[first + lane], right, bits))
+        }
+        for lane in 0..<count { lanes[own + lane] = made[lane] }
+    case .extend, .truncate:
+        let from = module.types.bits(module.types.element(function.instructions[Int(instruction.a) - 1].ty), module.target)
+        for lane in 0..<count {
+            var value = lanes[first + lane]
+            if instruction.opcode == .extend && instruction.signed { value = u64(truncating: signed_value(value, from)) }
+            lanes[own + lane] = keep_bits(value, bits)
+        }
+    case .float_fused:
+        guard case .some(let others) = function.pair(Int(instruction.b)) else { return .err(invalid_mir("malformed fused multiply-add")) }
+        let ys = Int(values[Int(others.first) - 1])
+        let zs = Int(values[Int(others.second) - 1])
+        var made = core.buffer<u64>(capacity: count)
+        for lane in 0..<count { made.append(fused_value(lanes[first + lane], lanes[ys + lane], lanes[zs + lane], bits)) }
+        for lane in 0..<count { lanes[own + lane] = made[lane] }
+    case .select:
+        guard case .some(let chosen) = function.pair(Int(instruction.b)) else { return .err(invalid_mir("malformed select")) }
+        let one = Int(values[Int(chosen.first) - 1])
+        let two = Int(values[Int(chosen.second) - 1])
+        var made = core.buffer<u64>(capacity: count)
+        for lane in 0..<count { made.append((lanes[first + lane] & lanes[one + lane]) | (~lanes[first + lane] & lanes[two + lane])) }
+        for lane in 0..<count { lanes[own + lane] = keep_bits(made[lane], bits) }
+    case .part:
+        for lane in 0..<count { lanes[own + lane] = lanes[first + Int(instruction.b) * count + lane] }
+    case .join:
+        if instruction.b == 0 || Int(instruction.b) > values.count() { return .err(invalid_mir("malformed join")) }
+        let other = Int(values[Int(instruction.b) - 1])
+        var made = core.buffer<u64>(capacity: count)
+        for lane in 0..<count / 2 { made.append(lanes[first + lane]) }
+        for lane in 0..<count / 2 { made.append(lanes[other + lane]) }
+        for lane in 0..<count { lanes[own + lane] = made[lane] }
+    case .reinterpret:
+        let from = function.instructions[Int(instruction.a) - 1].ty
+        let from_bytes = Int(module.types.bits(module.types.element(from), module.target)) / 8
+        var bytes = core.buffer<u8>(capacity: 64)
+        for lane in 0..<Int(module.types.lanes(from)) {
+            for byte in 0..<from_bytes { bytes.append(u8(truncating: lanes[first + lane] >> u64(byte * 8))) }
+        }
+        let own_bytes = Int(bits) / 8
+        for lane in 0..<count {
+            var value: u64 = 0
+            for byte in 0..<own_bytes { value = value | (u64(bytes[lane * own_bytes + byte]) << u64(byte * 8)) }
+            lanes[own + lane] = value
+        }
+    case .load:
+        let bytes = Int(bits) / 8
+        let start = locate_bytes(machine, values[Int(instruction.a) - 1], u64(count * bytes), instruction.b, false, instruction.span)?
+        for lane in 0..<count {
+            var value: u64 = 0
+            for byte in 0..<bytes { value = value | (u64(machine.bytes[start + lane * bytes + byte]) << u64(byte * 8)) }
+            lanes[own + lane] = value
+        }
+    default:
+        return .err(Diagnostic(code: .unsupported, message: "the interpreter does not compute this instruction on vectors", span: instruction.span))
+    }
+    return .ok(u64(own))
+}

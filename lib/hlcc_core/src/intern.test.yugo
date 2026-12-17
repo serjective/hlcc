@@ -1,0 +1,65 @@
+import core
+import test
+
+@test func tamale_equal_bytes_share_one_identity() {
+    var symbols = interner()
+    let kofi = test.expect_ok(symbols.intern(core.string_bytes("kofi")))
+    let ama = test.expect_ok(symbols.intern(core.string_bytes("ama")))
+    let again = test.expect_ok(symbols.intern(core.string_bytes("kofi")))
+    assert(kofi.index == 1 && ama.index == 2 && again == kofi && symbols.count() == 2)
+    assert(core.bytes_equal(symbols.bytes(kofi), core.string_bytes("kofi")))
+    assert(core.bytes_equal(symbols.bytes(ama), core.string_bytes("ama")))
+    assert(symbols.find(core.string_bytes("ama")) == ama && symbols.find(core.string_bytes("yaa")).index == 0)
+    assert(symbols.byte_count() == 7)
+}
+@test func bitola_empty_and_invalid_symbols() {
+    var symbols = interner()
+    let empty = test.expect_ok(symbols.intern(core.string_bytes("")))
+    assert(empty.index == 1 && symbols.bytes(empty).count == 0)
+    assert(test.expect_ok(symbols.intern(core.string_bytes(""))) == empty)
+    assert(symbols.bytes(SymbolId()).count == 0 && symbols.bytes(SymbolId(index: 67)).count == 0)
+}
+@test func konya_growth_preserves_every_identity() {
+    var symbols = interner()
+    var text = core.buffer<u8>(capacity: 8)
+    var first = core.buffer<u32>(capacity: 6700)
+    for i in 0..<6700 {
+        text.clear()
+        var value = i
+        text.append(b'k')
+        while true {
+            text.append(u8(48 + value % 10))
+            value = value / 10
+            if value == 0 { break }
+        }
+        first.append(test.expect_ok(symbols.intern(text.span())).index)
+    }
+    assert(symbols.count() == 6700)
+    for i in 0..<6700 {
+        text.clear()
+        var value = i
+        text.append(b'k')
+        while true {
+            text.append(u8(48 + value % 10))
+            value = value / 10
+            if value == 0 { break }
+        }
+        assert(symbols.find(text.span()).index == first[i] && first[i] == u32(i + 1))
+        assert(core.bytes_equal(symbols.bytes(SymbolId(index: first[i])), text.span()))
+    }
+}
+@test func varna_byte_budget_is_enforced_without_partial_state() {
+    var symbols = interner(byte_limit: 6)
+    _ = test.expect_ok(symbols.intern(core.string_bytes("varna")))
+    assert(test.expect_err(symbols.intern(core.string_bytes("accra"))).code == .symbol_limit)
+    assert(symbols.count() == 1 && symbols.byte_count() == 5 && symbols.find(core.string_bytes("accra")).index == 0)
+    _ = test.expect_ok(symbols.intern(core.string_bytes("a")))
+    assert(test.expect_ok(symbols.intern(core.string_bytes("varna"))).index == 1)
+}
+@test func bursa_precomputed_hash_matches() {
+    var symbols = interner()
+    let bytes = core.string_bytes("bursa")
+    let id = test.expect_ok(symbols.intern_hashed(bytes, symbol_hash(bytes)))
+    assert(test.expect_ok(symbols.intern(bytes)) == id)
+    assert(symbol_hash(core.string_bytes("bursa")) != symbol_hash(core.string_bytes("bursb")))
+}

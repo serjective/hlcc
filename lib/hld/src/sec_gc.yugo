@@ -1,0 +1,541 @@
+import core
+import raw
+import sync
+
+struct NamedSection {
+    let name: u32
+    let file: u32
+    let section: u32
+}
+public struct NameSpan {
+    let at: u32
+    let length: u32
+}
+struct CollectorState {
+    var names: core.Buffer<u8>
+    var spans: core.Buffer<NameSpan>
+    var sections: core.Buffer<NamedSection>
+    var definer: core.Buffer<u64>
+    var target: core.Buffer<u64>
+    var group_of: core.Buffer<u64>
+    var live: core.Buffer<u8>
+    var named_done: core.Buffer<u8>
+    var removed: Int = 0
+}
+func collector_state() -> CollectorState {
+    return CollectorState(names: core.buffer<u8>(capacity: 0), spans: core.buffer<NameSpan>(capacity: 0),
+        sections: core.buffer<NamedSection>(capacity: 0), definer: core.buffer<u64>(capacity: 0), target: core.buffer<u64>(capacity: 0),
+        group_of: core.buffer<u64>(capacity: 0), live: core.buffer<u8>(capacity: 0), named_done: core.buffer<u8>(capacity: 0))
+}
+func is_c_identifier(_ name: ReadSpan<u8>) -> Bool {
+    if name.count == 0 { return false }
+    for i in 0..<name.count {
+        let c = name[i]
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+        if !letter && !(i > 0 && c >= 48 && c <= 57) { return false }
+    }
+    return true
+}
+
+struct Marks {
+    let live: *mut u8
+    let count: Int
+    let found: *mut core.Buffer<u64>
+    let undefined: *mut core.Buffer<u64>
+    let workers: Int
+    let named: *mut u8
+    let names: Int
+    let followed: *mut u8
+    let follows: Int
+    // True the first time (two workers at the same moment may both be told so:
+    // following twice changes nothing).
+    @inline(.always) func first_follow(_ at: Int) -> Bool {
+        if at < 0 || at >= self.follows { core.panic("followed mark out of range") }
+        unsafe {
+            let cell = raw.cast<u8, sync.Atomic<u8>>(raw.offset(self.followed, by: at))
+            if (*cell).load(ordering: .relaxed) != 0 { return false }
+            (*cell).store(1, ordering: .relaxed)
+            return true
+        }
+    }
+
+    @inline(.always) func first(_ slot: Int) -> Bool {
+        if slot < 0 || slot >= self.count { core.panic("section mark out of range") }
+        unsafe {
+            let cell = raw.cast<u8, sync.Atomic<u8>>(raw.offset(self.live, by: slot))
+            if (*cell).load(ordering: .relaxed) != 0 { return false }
+            return (*cell).fetch_or(1, ordering: .relaxed) == 0
+        }
+    }
+
+    func first_name(_ k: Int) -> Bool {
+        if k < 0 || k >= self.names { core.panic("name mark out of range") }
+        unsafe { return (*raw.cast<u8, sync.Atomic<u8>>(raw.offset(self.named, by: k))).fetch_or(1, ordering: .relaxed) == 0 }
+    }
+    func add(_ worker: Int, _ entry: u64) {
+        if worker < 0 || worker >= self.workers { core.panic("worker out of range") }
+        unsafe { (*raw.offset(self.found, by: worker)).append(entry) }
+    }
+
+    func take(_ worker: Int) -> Optional<u64> {
+        if worker < 0 || worker >= self.workers { core.panic("worker out of range") }
+        unsafe { return (*raw.offset(self.found, by: worker)).pop() }
+    }
+    func undefined_use(_ worker: Int, _ entry: u64) {
+        if worker < 0 || worker >= self.workers { core.panic("worker out of range") }
+        unsafe { (*raw.offset(self.undefined, by: worker)).append(entry) }
+    }
+}
+unsafe extension Marks: Send {}
+unsafe extension Marks: Sync {}
+
+extension Link {
+    mutating func define_start_stop_symbols() {
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            for s in 0..<self.files[f].object.sections.count() {
+                let row = self.files[f].object.sections[s]
+                if row.flags & flag_alloc == 0 || row.name_length == 0 || bytes[Int(row.name)] == 46 { continue }
+                if self.discarded.count() != 0 && self.discarded[self.files[f].sections_at + s] != 0 { continue }
+                let name = self.files[f].object.section_name(bytes, s)
+                if !is_c_identifier(name) { continue }
+                var known = -1
+                for k in 0..<self.gc.spans.count() {
+                    let span = self.gc.spans[k]
+                    let all = self.gc.names.span()
+                    if core.bytes_equal(all[Int(span.at)..<Int(span.at) + Int(span.length)], name) { known = k }
+                }
+                if known < 0 {
+                    let at = u32(self.gc.names.count())
+                    for byte in name { self.gc.names.append(byte) }
+                    self.gc.spans.append(NameSpan(at: at, length: u32(name.count)))
+                    known = self.gc.spans.count() - 1
+                }
+                self.gc.sections.append(NamedSection(name: u32(known), file: u32(f), section: u32(s)))
+            }
+        }
+        self.gc.named_done = core.buffer_zeroed<u8>(count: self.gc.spans.count() + 1)
+        for k in 0..<self.gc.spans.count() {
+            for stop in [false, true] {
+                var wanted = core.buffer<u8>(capacity: 32)
+                if stop { for byte in core.string_bytes("__stop_") { wanted.append(byte) } }
+                else { for byte in core.string_bytes("__start_") { wanted.append(byte) } }
+                let span = self.gc.spans[k]
+                for i in 0..<Int(span.length) { wanted.append(self.gc.names[Int(span.at) + i]) }
+                let id = self.symbols.find(wanted.span(), self.files)
+                if id.index == 0 || self.symbols.claim_of(id) != claim_none { continue }
+                self.symbols.offer(id, claim(rank: rank_strong, file: linker_file))
+                if stop { self.linker_symbols.append(LinkerSymbol(symbol: id, value: .section_end(k))) }
+                else { self.linker_symbols.append(LinkerSymbol(symbol: id, value: .section_start(k))) }
+            }
+        }
+    }
+
+    func named_bounds(_ k: Int) -> (u64, u64) {
+        let span = self.gc.spans[k]
+        let all = self.gc.names.span()
+        let name = all[Int(span.at)..<Int(span.at) + Int(span.length)]
+        var start: u64 = 0
+        var end: u64 = 0
+        var found = false
+        for i in 0..<self.outputs.count() {
+            if self.outputs[i].flags & flag_alloc == 0 || !core.bytes_equal(self.output_section_name(i), name) { continue }
+            let here = self.outputs[i].address
+            let there = here + self.outputs[i].size
+            if !found || here < start { start = here }
+            if !found || there > end { end = there }
+            found = true
+        }
+        return (start, end)
+    }
+
+    func note_definitions(_ f: Int, _ definers: Cells, _ groups: Cells, _ targets: Cells) {
+        if !self.files[f].live || self.files[f].shared { return }
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+            let id = self.global_id(f, s)
+            if id.index == 0 || Int(claim_file(self.symbols.claim_of(id))) != f || self.defines(f, s) == 0 { continue }
+            definers.put(Int(id.index), u64(s + 1))
+            let section = self.files[f].object.symbol_section(bytes, s)
+            if section != section_index_undefined && section < section_index_reserved && Int(section) < self.files[f].object.sections.count() {
+                let markable = self.files[f].object.sections[Int(section)].flags & flag_alloc != 0 && self.discarded[self.files[f].sections_at + Int(section)] == 0
+                if markable { targets.put(Int(id.index), (u64(f) << 32) | u64(section)) } else { targets.put(Int(id.index), 0xffff_ffff_ffff_ffff) }
+            }
+        }
+        let base = self.files[f].sections_at
+        for g in 0..<self.files[f].object.sections.count() {
+            let row = self.files[f].object.sections[g]
+            if row.kind != section_group { continue }
+            for word in 1..<Int(row.size / 4) {
+                let member = Int(le32(bytes, Int(row.offset) + word * 4))
+                if member > 0 && member < self.files[f].object.sections.count() { groups.put(base + member, u64(base + g + 1)) }
+            }
+        }
+    }
+
+    func mark_section(_ file: Int, _ section: Int, _ marks: Marks, worker: Int) {
+        if section <= 0 || section >= self.files[file].object.sections.count() { return }
+        let slot = self.files[file].sections_at + section
+        if self.discarded[slot] != 0 || self.files[file].object.sections[section].flags & flag_alloc == 0 { return }
+        if marks.first(slot) { marks.add(worker, (u64(file) << 32) | u64(section)) }
+    }
+
+    func section_of_symbol(_ file: Int, _ number: Int) -> i64 {
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        if number < self.files[file].object.first_global {
+            let section = self.files[file].object.symbol_section(bytes, number)
+            if section == section_index_undefined || section >= section_index_reserved { return -1 }
+            return i64((u64(file) << 32) | u64(section))
+        }
+        let id = self.global_id(file, number)
+        if id.index == 0 { return -1 }
+        let value = self.symbols.claim_of(id)
+        if value == claim_none { return -1 }
+        let owner = Int(claim_file(value))
+        if owner >= self.files.count() || self.files[owner].shared { return -1 }
+        let definer = Int(self.gc.definer[Int(id.index)])
+        if definer == 0 { return -1 }
+        let other = self.files[owner].bytes
+        let section = self.files[owner].object.symbol_section(other.span(), definer - 1)
+        if section == section_index_undefined || section >= section_index_reserved { return -1 }
+        return i64((u64(owner) << 32) | u64(section))
+    }
+
+    func follow(_ file: Int, _ number: Int, _ marks: Marks, _ flags: SymbolBits, worker: Int) {
+        if number >= self.files[file].object.first_global {
+            if !marks.first_follow(self.files[file].globals_at + number - self.files[file].object.first_global) { return }
+            let id = self.global_id(file, number)
+            if id.index == 0 { return }
+            let input = self.files[file].bytes
+            let bytes = input.span()
+            if self.defines(file, number) == 0 {
+                flags.refer(Int(id.index))
+                var bits = symbol_used
+                if is_strong_reference(bytes, self.files[file].object, number) { bits = bits | symbol_strong_use }
+                flags.or(Int(id.index), bits)
+            }
+            let known = self.gc.target[Int(id.index)]
+            if known != 0 {
+                if known != 0xffff_ffff_ffff_ffff && marks.first(self.files[Int(known >> 32)].sections_at + Int(known & 0xffff_ffff)) {
+                    marks.add(worker, known)
+                }
+                return
+            }
+            let value = self.symbols.claim_of(id)
+            if value == claim_none {
+                let visibility = bytes[Int(self.files[file].object.symbols) + number * elf_symbol_size + 5] & 3
+                let allowed = self.shared && !self.no_undefined && visibility != 1 && visibility != 2
+                if is_strong_reference(bytes, self.files[file].object, number) && !allowed {
+                    marks.undefined_use(worker, (u64(file) << 32) | u64(number))
+                }
+                return
+            }
+            if claim_file(value) == linker_file {
+                self.mark_named(id, marks, worker: worker)
+                return
+            }
+        }
+        let found = self.section_of_symbol(file, number)
+        if found >= 0 { self.mark_section(Int(u64(found) >> 32), Int(u64(found) & 0xffff_ffff), marks, worker: worker) }
+    }
+
+    func mark_named(_ id: SymId, _ marks: Marks, worker: Int) {
+        for i in 0..<self.linker_symbols.count() {
+            if self.linker_symbols[i].symbol != id { continue }
+            var k = -1
+            switch self.linker_symbols[i].value {
+            case .section_start(let name): k = name
+            case .section_end(let name): k = name
+            default: {}
+            }
+            if k < 0 { return }
+            if !marks.first_name(k) { return }
+            for n in 0..<self.gc.sections.count() {
+                let named = self.gc.sections[n]
+                if Int(named.name) == k { self.mark_section(Int(named.file), Int(named.section), marks, worker: worker) }
+            }
+            return
+        }
+    }
+
+    func visit_live(_ file: Int, _ section: Int, _ marks: Marks, _ flags: SymbolBits, worker: Int) {
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let base = self.files[file].sections_at
+        let group = Int(self.gc.group_of[base + section])
+        if group != 0 && marks.first(group - 1) {
+            let row = self.files[file].object.sections[group - 1 - base]
+            for word in 1..<Int(row.size / 4) {
+                self.mark_section(file, Int(le32(bytes, Int(row.offset) + word * 4)), marks, worker: worker)
+            }
+        }
+        self.follow_all(file, section, marks, flags, worker: worker)
+    }
+
+    func follow_all(_ file: Int, _ section: Int, _ marks: Marks, _ flags: SymbolBits, worker: Int) {
+        let row = self.files[file].object.sections[section]
+        if row.relocations == 0 { return }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let table = self.files[file].object.sections[Int(row.relocations)]
+        var taken = false
+        for r in 0..<Int(table.size) / elf_rela_size {
+            let info = le64(bytes, Int(table.offset) + r * elf_rela_size + 8)
+            let number = Int(info >> 32)
+            let skip = taken
+            taken = !taken && !self.shared && reloc_takes_next(self.machine, u32(truncating: info))
+            if skip { continue }
+            if reloc_is_none(self.machine, u32(truncating: info)) || number == 0 || number >= self.files[file].object.symbol_count { continue }
+            self.follow(file, number, marks, flags, worker: worker)
+        }
+    }
+
+    func frame_roots(_ file: Int, _ section: Int, _ marks: Marks, _ flags: SymbolBits, worker: Int) {
+        let row = self.files[file].object.sections[section]
+        if row.relocations == 0 { return }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let table = self.files[file].object.sections[Int(row.relocations)]
+        var record: u64 = 0
+        var record_end: u64 = 0
+        var description = false
+        for r in 0..<Int(table.size) / elf_rela_size {
+            let at = Int(table.offset) + r * elf_rela_size
+            let offset = le64(bytes, at)
+            let info = le64(bytes, at + 8)
+            let number = Int(info >> 32)
+            if reloc_is_none(self.machine, u32(truncating: info)) || number == 0 || number >= self.files[file].object.symbol_count { continue }
+            if offset < record {
+                record = 0
+                record_end = 0
+            }
+            var whole = true
+            while offset >= record_end && whole {
+                record = record_end
+                if record + 8 > row.size {
+                    whole = false
+                } else {
+                    let length = u64(le32(bytes, Int(row.offset + record)))
+                    if length == 0 || length == 0xffff_ffff || record + 4 + length > row.size {
+                        whole = false
+                    } else {
+                        record_end = record + 4 + length
+                        description = le32(bytes, Int(row.offset + record + 4)) != 0
+                    }
+                }
+            }
+            if !whole {
+                self.follow(file, number, marks, flags, worker: worker)
+                continue
+            }
+            if description {
+                if offset == record + 8 { continue }
+                let found = self.section_of_symbol(file, number)
+                if found >= 0 {
+                    let owner = Int(u64(found) >> 32)
+                    let target = Int(u64(found) & 0xffff_ffff)
+                    if target < self.files[owner].object.sections.count() {
+                        let target_row = self.files[owner].object.sections[target]
+                        if target_row.flags & flag_exec != 0 || self.gc.group_of[self.files[owner].sections_at + target] != 0 { continue }
+                    }
+                }
+            }
+            self.follow(file, number, marks, flags, worker: worker)
+        }
+    }
+
+    func is_seen_outside(_ file: Int, _ number: Int) -> Bool {
+        let id = self.global_id(file, number)
+        let bits = self.symbol_flags[Int(id.index)]
+        if bits & symbol_shared_mention != 0 { return true }
+        if bits & symbol_hidden != 0 { return false }
+        if self.export_dynamic { return true }
+        if !self.shared { return self.listed_dynamic(id, kind: self.files[file].bytes.span()[Int(self.files[file].object.symbols) + number * elf_symbol_size + 4] & 0x0f) }
+        if self.dyn.has_script {
+            let name = self.symbols.name_of(id, self.files)
+            let base = name[0..<version_suffix(name).base]
+            let (matched, local, _) = self.dyn.script.version_of(base)
+            if matched && local { return false }
+        }
+        return true
+    }
+
+    func file_roots(_ f: Int, _ marks: Marks, _ flags: SymbolBits, worker: Int) {
+        if !self.files[f].live || self.files[f].shared { return }
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        for s in 1..<self.files[f].object.sections.count() {
+            let row = self.files[f].object.sections[s]
+            if row.flags & flag_alloc == 0 {
+                // A note keeps what it refers to even when it is not loaded:
+                // SystemTap's probe notes point at .stapsdt.base (as with GNU ld).
+                if row.kind == section_note && row.relocations != 0 { self.follow_all(f, s, marks, flags, worker: worker) }
+                continue
+            }
+            let name = self.files[f].object.section_name(bytes, s)
+            if core.bytes_equal(name, core.string_bytes(".eh_frame")) && row.kind == section_progbits {
+                self.frame_roots(f, s, marks, flags, worker: worker)
+                continue
+            }
+            let description = self.description_of(f, s)
+            if description != 0 && self.script_matcher.descriptions[Int(description) - 1].keep {
+                self.mark_section(f, s, marks, worker: worker)
+                continue
+            }
+            let kept = row.kind == section_init_array || row.kind == section_fini_array || row.kind == section_preinit_array ||
+                row.kind == section_note || row.flags & flag_retain != 0 ||
+                core.bytes_equal(name, core.string_bytes(".init")) || core.bytes_equal(name, core.string_bytes(".fini")) ||
+                core.bytes_equal(name, core.string_bytes(".ctors")) || core.bytes_equal(name, core.string_bytes(".dtors")) ||
+                core.bytes_equal(name, core.string_bytes(".jcr")) || starts_with(name, ".ctors.") || starts_with(name, ".dtors.")
+            if kept { self.mark_section(f, s, marks, worker: worker) }
+        }
+        for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+            let id = self.global_id(f, s)
+            if id.index == 0 || Int(claim_file(self.symbols.claim_of(id))) != f || self.defines(f, s) == 0 { continue }
+            if !self.is_seen_outside(f, s) { continue }
+            let section = self.files[f].object.symbol_section(bytes, s)
+            if section != section_index_undefined && section < section_index_reserved { self.mark_section(f, Int(section), marks, worker: worker) }
+        }
+    }
+
+    func sweep_file(_ f: Int, _ out: Flags) -> Int {
+        if !self.files[f].live || self.files[f].shared { return 0 }
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        let base = self.files[f].sections_at
+        var removed = 0
+        for s in 1..<self.files[f].object.sections.count() {
+            let row = self.files[f].object.sections[s]
+            if row.flags & flag_alloc == 0 || self.discarded[base + s] != 0 || self.gc.live[base + s] != 0 { continue }
+            if core.bytes_equal(self.files[f].object.section_name(bytes, s), core.string_bytes(".eh_frame")) { continue }
+            out.set(base + s)
+            removed += 1
+        }
+        return removed
+    }
+
+    mutating func collect_garbage(entry: ReadSpan<u8>, _ workers: borrowing Pool) {
+        let files = self.files.count()
+        var sections = 0
+        for f in 0..<files { sections += self.files[f].object.sections.count() }
+        let symbols = self.symbols.count() + 1
+        self.gc.definer = core.buffer_zeroed<u64>(count: symbols)
+        self.gc.target = core.buffer_zeroed<u64>(count: symbols)
+        var targets = Cells(base: nil, count: symbols)
+        unsafe { targets = Cells(base: &self.gc.target[0], count: symbols) }
+        self.gc.group_of = core.buffer_zeroed<u64>(count: sections + 1)
+        self.gc.live = core.buffer_zeroed<u8>(count: sections + 1)
+        var definers = Cells(base: nil, count: symbols)
+        var groups = Cells(base: nil, count: sections + 1)
+        unsafe {
+            definers = Cells(base: &self.gc.definer[0], count: symbols)
+            groups = Cells(base: &self.gc.group_of[0], count: sections + 1)
+        }
+        let note = { [link = borrow self, to = definers, members = groups, spots = targets] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.note_definitions(f, to, members, spots) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, note)
+        self.mark("note definitions")
+        for i in 0..<self.symbol_flags.count() { self.symbol_flags[i] = self.symbol_flags[i] & ~(symbol_used | symbol_strong_use) }
+        for i in 0..<self.referenced.count() { self.referenced[i] = 0 }
+        let width = workers.width()
+        var found = core.buffer<core.Buffer<u64>>(capacity: width)
+        var undefined = core.buffer<core.Buffer<u64>>(capacity: width)
+        for _ in 0..<width {
+            found.append(core.buffer<u64>(capacity: 64))
+            undefined.append(core.buffer<u64>(capacity: 0))
+        }
+        var followed = core.buffer_zeroed<u8>(count: self.global_ids.count() + 1)
+        var marks = Marks(live: nil, count: 0, found: nil, undefined: nil, workers: 0, named: nil, names: 0, followed: nil, follows: 0)
+        var flags = SymbolBits(bits: nil, referenced: nil, count: 0)
+        unsafe {
+            marks = Marks(live: &self.gc.live[0], count: sections + 1, found: &found[0], undefined: &undefined[0], workers: width,
+                named: &self.gc.named_done[0], names: self.gc.named_done.count(), followed: &followed[0], follows: followed.count())
+            flags = SymbolBits(bits: &self.symbol_flags[0], referenced: &self.referenced[0], count: symbols)
+        }
+        let roots = { [link = borrow self, to = marks, uses = flags] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.file_roots(f, to, uses, worker: worker) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, roots)
+        self.mark("find roots")
+        let start = self.symbols.find(entry, self.files)
+        if start.index != 0 {
+            let value = self.symbols.claim_of(start)
+            let owner = Int(claim_file(value))
+            if value != claim_none && owner < files && !self.files[owner].shared && self.gc.definer[Int(start.index)] != 0 {
+                let found_entry = self.section_of_symbol(owner, Int(self.gc.definer[Int(start.index)]) - 1)
+                if found_entry >= 0 { self.mark_section(Int(u64(found_entry) >> 32), Int(u64(found_entry) & 0xffff_ffff), marks, worker: 0) }
+            }
+        }
+        var forced_at = 0
+        while forced_at < self.forced.count() {
+            let (id, next) = self.forced_symbol(forced_at)
+            forced_at = next
+            if id.index == 0 { continue }
+            let value = self.symbols.claim_of(id)
+            let owner = Int(claim_file(value))
+            if value != claim_none && owner < files && !self.files[owner].shared && self.gc.definer[Int(id.index)] != 0 {
+                let found = self.section_of_symbol(owner, Int(self.gc.definer[Int(id.index)]) - 1)
+                if found >= 0 { self.mark_section(Int(u64(found) >> 32), Int(u64(found) & 0xffff_ffff), marks, worker: 0) }
+            }
+        }
+        var level = core.buffer<u64>(capacity: 1024)
+        while true {
+            level.clear()
+            for w in 0..<width {
+                for i in 0..<found[w].count() { level.append(found[w][i]) }
+                found[w].clear()
+            }
+            if level.count() == 0 { break }
+            let visit = { [link = borrow self, to = marks, uses = flags, these = borrow level] (begin: Int, end: Int, worker: Int) -> () in
+                for i in begin..<end {
+                    let entry = these.pointee[i]
+                    link.pointee.visit_live(Int(entry >> 32), Int(entry & 0xffff_ffff), to, uses, worker: worker)
+                    var more = 0
+                    while more < 64 {
+                        guard case .some(let next) = to.take(worker) else { break }
+                        link.pointee.visit_live(Int(next >> 32), Int(next & 0xffff_ffff), to, uses, worker: worker)
+                        more += 1
+                    }
+                }
+                return ()
+            }
+            if level.count() <= 256 { visit(0, level.count(), 0) } else { each(workers, count: level.count(), grain: 16, visit) }
+        }
+        self.mark("mark live sections")
+        var removed = core.buffer_zeroed<u64>(count: files + 1)
+        var counts = Cells(base: nil, count: files + 1)
+        var out = Flags(base: nil, count: sections + 1)
+        unsafe {
+            counts = Cells(base: &removed[0], count: files + 1)
+            out = Flags(base: &self.discarded[0], count: sections + 1)
+        }
+        let sweep = { [link = borrow self, to = out, tally = counts] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { tally.put(f, u64(link.pointee.sweep_file(f, to))) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, sweep)
+        for f in 0..<files { self.gc.removed += Int(removed[f]) }
+        self.mark("sweep")
+        var uses = core.buffer<u64>(capacity: 0)
+        for w in 0..<width { for i in 0..<undefined[w].count() { uses.append(undefined[w][i]) } }
+        var earlier = { [] (a: borrowing u64, b: borrowing u64) -> Bool in return a < b }
+        core.sort(uses.mutable_span(), &earlier)
+        for i in 0..<uses.count() {
+            if i > 0 && uses[i] == uses[i - 1] { continue }
+            let file = Int(uses[i] >> 32)
+            let number = Int(uses[i] & 0xffff_ffff)
+            let id = self.global_id(file, number)
+            self.problems.append(Problem(code: .undefined_symbol, message: "symbol is not defined", input: u32(file + 1), symbol: id.index))
+        }
+        self.bind_versioned_uses()
+        self.demote_unresolved()
+        self.decide_imports()
+    }
+}

@@ -1,0 +1,139 @@
+import core
+
+@test func adenta_only_independent_debug_fields_can_be_split() {
+    var entries = core.buffer<u8>(capacity: 72)
+    rela_entry(&entries, offset: 3, kind: aarch64_abs32, symbol: 1, addend: 0)
+    rela_entry(&entries, offset: 7, kind: aarch64_abs64, symbol: 1, addend: 0)
+    rela_entry(&entries, offset: 15, kind: aarch64_abs32, symbol: 1, addend: 0)
+    let table = InputSection(name: 0, name_length: 0, kind: section_rela, flags: 0, offset: 0,
+        size: 72, link: 0, info: 0, alignment: 8, entry_size: 24)
+    let workers = pool(threads: 2)
+    assert(independent_fields(handle(entries), elf_machine_aarch64, table, 19, workers))
+    assert(!independent_fields(handle(entries), elf_machine_aarch64, table, 18, workers))
+    patch(&entries, 48, 14, 8)
+    assert(!independent_fields(handle(entries), elf_machine_aarch64, table, 19, workers))
+    patch(&entries, 48, 0, 8)
+    assert(!independent_fields(handle(entries), elf_machine_aarch64, table, 19, workers))
+    patch(&entries, 48, 15, 8)
+    patch(&entries, 56, u64(aarch64_call26), 4)
+    assert(!independent_fields(handle(entries), elf_machine_aarch64, table, 19, workers))
+}
+
+@test func labadi_scan_looks_across_the_worker_boundary() {
+    let count = copy_relocations + 1
+    let start = 3
+    var bytes = core.buffer_zeroed<u8>(count: start + count * elf_rela_size)
+    for i in 0..<count {
+        let at = start + i * elf_rela_size
+        put32(&bytes, at, u64(4 * i))
+        bytes[at + 8] = u8(x86_64_32)
+    }
+    let table = InputSection(name: 0, name_length: 0, kind: section_rela, flags: 0, offset: u64(start),
+        size: u64(count * elf_rela_size), link: 0, info: 0, alignment: 1, entry_size: 24)
+    let workers = pool(threads: 2)
+    let size = u64(4 * count)
+    let split = debug_limit(0, count)
+    assert(split == copy_relocations && debug_limit(split, count) == count)
+    assert(independent_fields(handle(bytes), elf_machine_x86_64, table, size, workers))
+    put32(&bytes, start + split * elf_rela_size, u64(4 * split - 1))
+    let rows = debug_rows(bytes.span(), start, count)
+    assert(!independent_range(rows, elf_machine_x86_64, size, count, 0, split))
+    assert(independent_range(rows, elf_machine_x86_64, size, count, split, count))
+    assert(!independent_fields(handle(bytes), elf_machine_x86_64, table, size, workers))
+}
+
+@test func madina_parts_own_the_prefix_gaps_and_suffix() {
+    var entries = core.buffer<u8>(capacity: 49)
+    entries.append(67)
+    rela_entry(&entries, offset: 3, kind: aarch64_abs32, symbol: 0xffff_ffff, addend: 0)
+    rela_entry(&entries, offset: 9, kind: aarch64_abs64, symbol: 67, addend: 0)
+    let rows = debug_rows(entries.span(), 1, 2)
+    let info = rela_info(rows, 0)
+    assert(info.symbol == 0xffff_ffff && info.kind == aarch64_abs32)
+    assert(independent_range(rows, elf_machine_aarch64, 21, 2, 0, 2))
+    assert(independent_range(rows, elf_machine_aarch64, 21, 2, 2, 2))
+    assert(debug_boundary(rows, 21, 2, 0) == 0)
+    assert(debug_boundary(rows, 21, 2, 1) == 9)
+    assert(debug_boundary(rows, 21, 2, 2) == 21)
+    assert(!independent_range(rows, elf_machine_aarch64, 16, 2, 1, 2))
+}
+
+@test func akosombo_debug_patches_preserve_other_bytes_and_diagnostics() {
+    var bytes = core.buffer_zeroed<u8>(count: 14)
+    let image = x86_image(&bytes)
+    image.put(0, 67)
+    image.put(13, 0xee)
+    assert(apply_debug_field(image, 1, 4, 0xffff_ffff, true, 1, true))
+    assert(le32(image.span(), 1) == 0xffff_ffff)
+    assert(apply_debug_field(image, 5, 8, 67, true, 1, true))
+    assert(le64(image.span(), 5) == 1)
+    assert(!apply_debug_field(image, 1, 4, 0x1_0000_0000, false, 0, true))
+    assert(!apply_debug_field(image, 1, 4, 0xffff_ffff_7fff_ffff, false, 0, false))
+    assert(apply_debug_field(image, 1, 4, 67, false, 0, false))
+    assert(apply_debug_field(image, 5, 8, 67, false, 0, false))
+    assert(le32(image.span(), 1) == 0xffff_ffff && le64(image.span(), 5) == 1)
+    assert(apply_debug_field(image, 1, 4, 0xffff_ffff_8000_0000, false, 0, true))
+    assert(le32(image.span(), 1) == 0x8000_0000)
+    assert(image.get(0) == 67 && image.get(13) == 0xee)
+}
+
+@test func tema_symbol_addresses_use_the_index_and_the_placed_section() {
+    var bytes = core.buffer_zeroed<u8>(count: 59)
+    let object = ObjectFile(machine: elf_machine_x86_64, flags: 0,
+        sections: core.buffer<InputSection>(capacity: 0), symbols: 3, symbol_count: 2,
+        extended_indices: 51, version_names: core.buffer<u64>(capacity: 0))
+    put16(&bytes, 33, 0xfeff)
+    put64(&bytes, 35, 61)
+    put32(&bytes, 55, 0x1_0067)
+    assert(object.symbol_section(bytes.span(), 0) == 0)
+    assert(object.symbol_section(bytes.span(), 1) == 0xfeff)
+    put16(&bytes, 33, 0xff00)
+    assert(object.symbol_section(bytes.span(), 1) == section_index_reserved)
+    put16(&bytes, 33, 0xfff1)
+    assert(object.symbol_section(bytes.span(), 1) == section_index_absolute)
+    put16(&bytes, 33, 0xffff)
+    assert(object.symbol_section(bytes.span(), 1) == 0x1_0067)
+    assert(local_address(bytes.span(), 3, 1, 4, 2) == 67)
+    var values = core.buffer<u64>(capacity: 2)
+    values.append(1)
+    values.append(67)
+    assert(global_address(values, SymId(index: 2)) == 67)
+}
+
+@test func osu_debug_destination_includes_the_placement_once() {
+    var bytes = core.buffer_zeroed<u8>(count: 19)
+    let image = x86_image(&bytes)
+    let site = RelocationSite(output: 3, placement: 5, offset: 2)
+    image.put(9, 0xaa)
+    image.put(18, 0xbb)
+    let ordinary = RelocationBase(address: 0xffff_ffff_ffff_fffe)
+    assert(relocate_debug(image, site, 8, ordinary, 69, 0, true))
+    assert(le64(image.span(), 10) == 67)
+    let merged = RelocationBase(address: 70, inside: 8)
+    assert(relocate_debug(image, site, 8, merged, 11, 0, true))
+    assert(le64(image.span(), 10) == 73)
+    assert(!relocate_debug(image, site, 4, ordinary, 0x1_0000_0002, 0, true))
+    assert(relocate_debug(image, site, 8, ordinary, 69, 0, false))
+    assert(le64(image.span(), 10) == 73)
+    let dropped = RelocationBase(address: 0, dropped: true)
+    assert(relocate_debug(image, site, 8, dropped, 67, debug_tombstone(named(".debug_loc")), true))
+    assert(le64(image.span(), 10) == 1)
+    assert(image.get(9) == 0xaa && image.get(18) == 0xbb)
+    assert(debug_tombstone(named(".debug_ranges")) == 1)
+    assert(debug_tombstone(named(".debug_ranges.dwo")) == 0)
+    assert(debug_tombstone(named(".debug_loclists")) == 0)
+}
+
+@test func takoradi_signed_merge_offsets_and_field_edges() {
+    let last: u64 = 0xffff_ffff_ffff_ffff
+    assert(merged_lookup_offset(last, 67) == 0)
+    assert(merged_lookup_offset(0x8000_0000_0000_0000, last) == 0)
+    assert(merged_lookup_offset(66, 67) == 66)
+    assert(merged_lookup_offset(67, 67) == 67)
+    assert(merged_lookup_offset(68, 67) == 67)
+    assert(merged_lookup_offset(67, 0) == 0)
+    assert(RelocationBase(address: 0, inside: 1).target(0) == last)
+    assert(field_fits(last - 8, 8, last))
+    assert(!field_fits(last - 7, 8, last))
+    assert(!field_fits(last, 4, 0))
+}

@@ -1,0 +1,239 @@
+import core
+import hlcc_core
+
+// Together these bounds leave room for bit offsets and alignment rounding in 64 bits.
+const record_bit_limit: u64 = 0x3_ffff_ffff_ffff
+const member_size_limit: u64 = 0x7fff_ffff_ffff
+
+struct MemberShape {
+    let size: u64
+    let natural: u32
+    let aligned: u32
+    let width: u32 = 0xffff_ffff
+    let own_alignment: u32 = 0
+    let named: Bool = true
+    let packed: Bool = false
+}
+struct RecordRules {
+    let is_union: Bool = false
+    let aapcs: Bool = false
+    let pack: u32 = 0
+}
+
+struct MemberPlace: core.Equatable {
+    let stored: Bool
+    let ends_run: Bool
+    let start: u64
+    let offset: u64
+    let shift: u32 = 0
+}
+
+struct RecordCursor {
+    var bits: u64 = 0
+    var widest: u64 = 0
+    var needed: u32 = 1
+}
+
+spec func larger_u32(_ a: u32, _ b: u32) -> u32 { return if a > b { a } else { b } }
+spec func larger_u64(_ a: u64, _ b: u64) -> u64 { return if a > b { a } else { b } }
+
+spec func member_extent(_ member: MemberShape) -> MathInt {
+    if member.width == ctype_no_width { return MathInt(member.size) * 8 }
+    return MathInt(member.width)
+}
+
+spec func member_padded(_ member: MemberShape, _ rules: RecordRules) -> Bool {
+    return !member.packed && rules.pack == 0
+}
+
+@verify
+func ctype_round_up(_ value: u64, _ step: u64) -> u64
+    requires value <= 0x7_ffff_ffff_ffff && step <= 0xf_ffff_ffff
+    ensures step == 0 ==> result == value
+    ensures step > 0 ==> result >= value && result < value + step && result % step == 0
+{
+    if step == 0 { return value }
+    return (value + step - 1) / step * step
+}
+@verify
+func ctype_larger(_ a: u32, _ b: u32) -> u32
+    ensures result == larger_u32(a, b)
+{
+    if a > b { return a }
+    return b
+}
+proof func whole_multiple(_ count: MathInt, _ of: MathInt)
+    requires count >= 0 && of > 0
+    ensures (count * of) % of == 0
+{}
+extension RecordCursor {
+    @verify
+    mutating func place(_ member: MemberShape, _ rules: RecordRules) -> Optional<MemberPlace>
+        modifies self
+        ensures result == .none ==> self == old(self)
+        ensures result != .none ==> MathInt(old(self.bits)) <= MathInt(record_bit_limit) && member.size <= member_size_limit
+        ensures result != .none && !rules.is_union ==> placed_start(result) >= MathInt(old(self.bits))
+        ensures result != .none && rules.is_union ==> placed_start(result) == 0 || member.width == 0
+        ensures result != .none && member.width != 0 ==> MathInt(self.bits) == placed_start(result) + member_extent(member)
+        ensures result != .none && member.width == ctype_no_width ==>
+            placed_start(result) % (MathInt(member.aligned) * 8) == 0 &&
+            placed_start(result) < MathInt(old(self.bits)) + MathInt(member.aligned) * 8 &&
+            placed_offset(result) * 8 == placed_start(result) && placed_shift(result) == 0 && placed_stored(result)
+        ensures result != .none && member.width == 0 && !rules.is_union ==>
+            MathInt(self.bits) % (MathInt(member.natural) * 8) == 0 && self.bits >= old(self.bits) &&
+            MathInt(self.bits) < MathInt(old(self.bits)) + MathInt(member.natural) * 8 && !placed_stored(result)
+        ensures result != .none && member.width == 0 && rules.is_union ==> self.bits == old(self.bits) && !placed_stored(result)
+        ensures result != .none && member.width != ctype_no_width && member.width != 0 ==>
+            placed_offset(result) * 8 + placed_shift(result) == placed_start(result)
+        ensures result != .none && member.width != ctype_no_width && member.width != 0 ==>
+            placed_shift(result) < MathInt(member.aligned) * 8 && placed_shift(result) <= 0xffff && member.width <= 0xff
+        ensures result != .none && member.width != ctype_no_width && member.width != 0 ==>
+            placed_offset(result) % MathInt(member.aligned) == 0 && placed_stored(result) == member.named
+        ensures result != .none && member.width != ctype_no_width && member.width != 0 && !rules.is_union &&
+            member_padded(member, rules) && member.aligned == member.natural && (rules.aapcs || member.own_alignment == 0) ==>
+            placed_shift(result) + MathInt(member.width) <= MathInt(member.size) * 8
+        ensures self.needed >= old(self.needed) && self.widest >= old(self.widest)
+        ensures result != .none && member.width != 0 ==> MathInt(self.widest) >= member_extent(member)
+        ensures result != .none && placed_stored(result) ==> self.needed >= member.aligned
+    {
+        if member.size > member_size_limit || self.bits > record_bit_limit { return .none }
+        if member.natural == 0 || member.aligned == 0 { return .none }
+        let unit = u64(member.aligned) * 8
+        if member.width == ctype_no_width {
+            var start: u64 = 0
+            if !rules.is_union { start = ctype_round_up(self.bits, unit) }
+            self.bits = start + member.size * 8
+            if member.size * 8 > self.widest { self.widest = member.size * 8 }
+            self.needed = ctype_larger(self.needed, member.aligned)
+            return .some(MemberPlace(stored: true, ends_run: true, start: start, offset: start / 8))
+        }
+        if member.width == 0 {
+            if !rules.is_union { self.bits = ctype_round_up(self.bits, u64(member.natural) * 8) }
+            if rules.aapcs { self.needed = ctype_larger(self.needed, member.natural) }
+            return .some(MemberPlace(stored: false, ends_run: true, start: self.bits, offset: 0))
+        }
+        let span = member.size * 8
+        let width = u64(member.width)
+        if width > span || member.width > 0xff { return .none }
+        var start: u64 = 0
+        if !rules.is_union {
+            // A packed field can straddle storage units and span more bytes than its type.
+            // Even aligned(1) forces a byte boundary.
+            let padded = !(member.packed || rules.pack != 0)
+            if rules.aapcs {
+                // GCC applies the field alignment before testing whether the field straddles
+                // a unit.
+                var step = u64(member.own_alignment) * 8
+                if rules.pack != 0 && member.own_alignment > rules.pack { step = u64(rules.pack) * 8 }
+                start = ctype_round_up(self.bits, step)
+                let own = u64(member.natural) * 8
+                if padded && start % own + width > span { start = ctype_round_up(start, own) }
+            } else if padded && self.bits % unit + width > span {
+                // Clang tests for straddling at the previous field's end, before applying
+                // alignment.
+                start = ctype_round_up(self.bits, unit)
+            } else if rules.pack == 0 || member.own_alignment <= rules.pack {
+                start = ctype_round_up(self.bits, u64(member.own_alignment) * 8)
+            } else { start = self.bits }
+        }
+        let offset = start / unit * (unit / 8)
+        proof {
+            let units = MathInt(start / unit)
+            assert(MathInt(unit / 8) == MathInt(member.aligned))
+            assert(MathInt(offset) == units * MathInt(member.aligned))
+            assert(MathInt(offset) * 8 == units * MathInt(unit))
+            assert(units * MathInt(unit) <= MathInt(start) && MathInt(start) < units * MathInt(unit) + MathInt(unit))
+            whole_multiple(units, MathInt(member.aligned))
+        }
+        let shift = start - offset * 8
+        if shift > 0xffff { return .none }
+        self.bits = start + width
+        if width > self.widest { self.widest = width }
+        if member.named || rules.aapcs { self.needed = ctype_larger(self.needed, member.aligned) }
+        return .some(MemberPlace(stored: member.named, ends_run: false, start: start, offset: offset, shift: u32(shift)))
+    }
+}
+spec func placed_start(_ place: Optional<MemberPlace>) -> MathInt {
+    switch place {
+    case .some(let found): return MathInt(found.start)
+    case .none: return 0
+    }
+}
+spec func placed_offset(_ place: Optional<MemberPlace>) -> MathInt {
+    switch place {
+    case .some(let found): return MathInt(found.offset)
+    case .none: return 0
+    }
+}
+spec func placed_shift(_ place: Optional<MemberPlace>) -> MathInt {
+    switch place {
+    case .some(let found): return MathInt(found.shift)
+    case .none: return 0
+    }
+}
+spec func placed_stored(_ place: Optional<MemberPlace>) -> Bool {
+    switch place {
+    case .some(let found): return found.stored
+    case .none: return false
+    }
+}
+
+@verify
+func record_size(_ bits: u64, _ alignment: u32) -> Optional<u64>
+    ensures (result == .none) == (bits > 0x7_ffff_ffff_ffff || !hlcc_core.is_alignment(alignment))
+    ensures result != .none ==> sized(result) * 8 >= MathInt(bits) && sized(result) % MathInt(alignment) == 0
+    ensures result != .none ==> sized(result) < (MathInt(bits) + 7) / 8 + MathInt(alignment)
+{
+    if bits > 0x7_ffff_ffff_ffff || !hlcc_core.power_of_two(alignment) { return .none }
+    let bytes = (bits + 7) / 8
+    proof { hlcc_core.aligned_up_is_least(MathInt(bytes), alignment) }
+    return hlcc_core.round_up(bytes, alignment)
+}
+spec func sized(_ size: Optional<u64>) -> MathInt {
+    switch size {
+    case .some(let bytes): return MathInt(bytes)
+    case .none: return 0
+    }
+}
+
+// The word of a record's entry that says where a bit-field is: its width in
+// bits 0 to 7 and its bit offset in bits 8 to 23. (The top byte holds the
+// member's own alignment and whether it is exact.)
+spec func word_shift(_ word: u32) -> u32 { return (word >> 8) & 0xffff }
+spec func word_width(_ word: u32) -> u32 { return word & 0xff }
+@verify
+func member_word(_ shift: u32, _ width: u32) -> u32
+    requires shift <= 0xffff && width <= 0xff
+    ensures word_shift(result) == shift && word_width(result) == width && result >> 24 == 0
+{
+    return (shift << 8) | width
+}
+@verify
+func member_word_shift(_ word: u32) -> u32
+    ensures result == word_shift(word) && result <= 0xffff
+{
+    return (word >> 8) & 0xffff
+}
+@verify
+func member_word_width(_ word: u32) -> u32
+    ensures result == word_width(word) && result <= 0xff
+{
+    return word & 0xff
+}
+
+@verify
+func member_word_exact(_ word: u32) -> u32
+    ensures word_width(result) == word_width(word)
+    ensures word_shift(result) == word_shift(word) % 8
+    ensures result & ctype_exact_bits != 0 && (result >> 24) & 0x7f == (word >> 24) & 0x7f
+{
+    return (word & 0x7f00_0000) | ctype_exact_bits | ((member_word_shift(word) % 8) << 8) | (word & 0xff)
+}
+
+@verify
+func exact_byte(_ offset: u64, _ shift: u32) -> u64
+    requires offset <= 0x7_ffff_ffff_ffff
+    ensures MathInt(result) * 8 + MathInt(shift) % 8 == MathInt(offset) * 8 + MathInt(shift)
+{
+    return offset + u64(shift) / 8
+}

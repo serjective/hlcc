@@ -1,0 +1,188 @@
+import core
+import hlcc_core
+
+// An embed request holds ranges in work, the expanded directive. While
+// suspended, the driver uses the ordinary header search but supplies raw
+// bytes instead of entering a file on the lexer's stack.
+struct EmbedRequest {
+    var active: Bool = false
+    var limit: u64 = 0xffff_ffff_ffff_ffff
+    var ranges: [Int; 8] = [0; 8]
+    let first: Int = 0
+    let after: Int = 0
+}
+extension Preprocessor {
+    public func embedding() -> Bool { return self.resource.active }
+
+    mutating func embed_probe(_ from: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        var index = from
+        while index + 1 < self.line.count() {
+            let name = self.line[index]
+            if self.line[index + 1].kind != .l_paren || !self.word_is(name, "__has_embed", symbols) {
+                index += 1
+                continue
+            }
+            var end = index + 2
+            var level = 1
+            while end < self.line.count() {
+                if self.line[end].kind == .l_paren { level += 1 }
+                if self.line[end].kind == .r_paren { level -= 1 }
+                if level == 0 { break }
+                end += 1
+            }
+            if level != 0 {
+                diagnostics.report(self.problem("unterminated __has_embed", name))
+                return false
+            }
+            self.work.clear()
+            for at in (index + 2)..<end { self.work.append(self.line[at]) }
+            let request = EmbedRequest(first: index, after: end + 1)
+            if self.request_resource(name, request, sources, symbols, &diagnostics) { return true }
+            self.replace_embed_probe(request, "0")
+            index += 1
+        }
+        return false
+    }
+    mutating func replace_embed_probe(_ request: EmbedRequest, _ result: StaticString) {
+        let flags = self.line[request.first].flags
+        let answer = self.scratch_token(.number, core.string_bytes(result), flags & flag_leading_space)
+        self.line[request.first] = answer
+        var kept = request.first + 1
+        for index in request.after..<self.line.count() {
+            self.line[kept] = self.line[index]
+            kept += 1
+        }
+        self.line.truncate(count: kept)
+    }
+    mutating func request_resource(_ name: Token, _ request: EmbedRequest, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: borrowing hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        self.include_text.clear()
+        self.include_site = name
+        self.include_after = false
+        self.include_from = self.files[self.files.count() - 1].file
+        var at = 0
+        if self.work.count() > 0 && self.work[0].kind == .string && token_prefix(self.work[0].flags) == .none {
+            self.include_angled = false
+            var text = core.buffer<u8>(capacity: 64)
+            self.append_text(self.work[0], sources, symbols, &text)
+            if text.count() >= 2 {
+                for index in 1..<(text.count() - 1) { self.include_text.append(text[index]) }
+            }
+            at = 1
+        } else if self.work.count() > 0 && self.work[0].kind == .less {
+            self.include_angled = true
+            var text = core.buffer<u8>(capacity: 64)
+            at = 1
+            while at < self.work.count() && self.work[at].kind != .greater {
+                if at > 1 && self.work[at].flags & flag_leading_space != 0 { text.append(32) }
+                self.append_text(self.work[at], sources, symbols, &text)
+                at += 1
+            }
+            if at < self.work.count() {
+                for byte in text.span() { self.include_text.append(byte) }
+                at += 1
+            }
+        }
+        if self.include_text.count() == 0 {
+            diagnostics.report(self.problem("expected a quoted or bracketed resource name", name))
+            return false
+        }
+        var parsed = request
+        while at < self.work.count() {
+            let key = self.work[at]
+            var slot = -1
+            if self.word_is(key, "prefix", symbols) || self.word_is(key, "__prefix__", symbols) { slot = 0 }
+            if self.word_is(key, "suffix", symbols) || self.word_is(key, "__suffix__", symbols) { slot = 2 }
+            if self.word_is(key, "if_empty", symbols) || self.word_is(key, "__if_empty__", symbols) { slot = 4 }
+            if self.word_is(key, "limit", symbols) || self.word_is(key, "__limit__", symbols) { slot = 6 }
+            if slot < 0 {
+                if request.after == 0 || key.kind != .identifier { diagnostics.report(self.problem("unsupported embed parameter", key)) }
+                return false
+            }
+            at += 1
+            if parsed.ranges[slot] != 0 || at >= self.work.count() || self.work[at].kind != .l_paren {
+                diagnostics.report(self.problem("duplicate or malformed embed parameter", key))
+                return false
+            }
+            at += 1
+            parsed.ranges[slot] = at
+            var stack = core.buffer<TokenKind>(capacity: 8)
+            stack.append(.r_paren)
+            while at < self.work.count() {
+                let kind = self.work[at].kind
+                if kind == .l_paren { stack.append(.r_paren) }
+                if kind == .l_bracket { stack.append(.r_bracket) }
+                if kind == .l_brace { stack.append(.r_brace) }
+                if kind == .r_paren || kind == .r_bracket || kind == .r_brace {
+                    if kind != stack[stack.count() - 1] { break }
+                    _ = stack.pop()
+                    if stack.count() == 0 { break }
+                }
+                at += 1
+            }
+            if stack.count() != 0 {
+                diagnostics.report(self.problem("unbalanced embed parameter", key))
+                return false
+            }
+            parsed.ranges[slot + 1] = at
+            if slot == 6 {
+                self.work_at = parsed.ranges[slot]
+                self.work_failed = false
+                let amount = self.ternary(true, key, sources, symbols, &diagnostics)
+                if self.work_failed || self.work_at != at || (!amount.unsigned && amount.bits >> 63 != 0) {
+                    diagnostics.report(self.problem("embed limit needs a nonnegative integer expression", key))
+                    return false
+                }
+                parsed.limit = amount.bits
+            }
+            at += 1
+        }
+        parsed.active = true
+        self.resource = parsed
+        return true
+    }
+    public mutating func supply_resource(_ file: hlcc_core.FileId, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) {
+        let request = self.resource
+        self.resource = EmbedRequest()
+        if request.after != 0 {
+            var answer: StaticString = "0"
+            if file.index != 0 {
+                answer = "1"
+                if request.limit == 0 || sources.at(Int(file.index) - 1).pointee.bytes.count() == 0 { answer = "2" }
+            }
+            self.replace_embed_probe(request, answer)
+            return
+        }
+        if file.index == 0 { self.include_failed(&symbols, &diagnostics); return }
+        let bytes = sources.at(Int(file.index) - 1).pointee.bytes.span()
+        let count = Int(core.min(request.limit, u64(bytes.count)))
+        if count > 1048576 - self.embedded_bytes {
+            diagnostics.report(self.problem("embedded data exceeds 1 MiB in one translation unit", self.include_site))
+            return
+        }
+        self.embedded_bytes += count
+        self.carried = self.carried | flag_start_of_line
+        let ranges = request.ranges
+        if count == 0 {
+            for index in ranges[4]..<ranges[5] { self.emit(self.work[index]) }
+            return
+        }
+        for index in ranges[0]..<ranges[1] { self.emit(self.work[index]) }
+        let comma = self.scratch_token(.comma, core.string_bytes(","), 0)
+        var numbers = core.buffer_repeating<Token>(Token(kind: .unknown, flags: 0, loc: 0, payload: 0), count: 256)
+        var decimal = core.buffer<u8>(capacity: 3)
+        for index in 0..<count {
+            if index != 0 { self.emit(comma) }
+            let byte = Int(bytes[index])
+            if numbers[byte].kind == .unknown {
+                decimal.clear()
+                append_decimal(&decimal, byte)
+                numbers[byte] = self.scratch_token(.number, decimal.span(), 0)
+            }
+            self.emit(numbers[byte])
+        }
+        for index in ranges[2]..<ranges[3] { self.emit(self.work[index]) }
+    }
+}

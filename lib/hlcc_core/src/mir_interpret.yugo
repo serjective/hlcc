@@ -1,0 +1,610 @@
+import core
+
+struct Machine {
+    var steps: Int = 0
+    var depth: Int = 0
+    let limits: Limits
+    // Memory is one byte table. Each object (a global or a live slot) is a range
+    // of it; an address is data_base plus a position in the table. Slots are
+    // released in stack order when their call returns, so a pointer to a dead
+    // slot names no object. Function addresses are small and never name bytes.
+    var bytes: core.Buffer<u8>
+    var objects: core.Buffer<MemoryObject>
+    var global_addresses: core.Buffer<u64>
+    var results: [u64; 3] = [0; 3]
+}
+struct MemoryObject {
+    let start: u64
+    let size: u64
+    let writable: Bool
+}
+const data_base: u64 = 0x1_0000_0000
+func undefined_behaviour(_ message: StaticString, _ span: Span) -> Diagnostic {
+    return Diagnostic(code: .undefined_behavior, message: message, span: span)
+}
+func keep_bits(_ value: u64, _ bits: u32) -> u64 {
+    if bits >= 64 { return value }
+    return value & ((1 << u64(bits)) - 1)
+}
+func signed_value(_ value: u64, _ bits: u32) -> i64 {
+    if bits >= 64 { return i64(truncating: value) }
+    let shift = u64(64 - bits)
+    return i64(truncating: value << shift) >> i64(shift)
+}
+
+public func interpret(_ module: borrowing Module, _ symbols: borrowing Interner,
+    entry: FunctionId = FunctionId(index: 1), arguments: ReadSpan<u64>,
+    limits: Limits = Limits(), cancelled: Bool = false) -> Result<i64, Diagnostic> {
+    if cancelled { return .err(Diagnostic(code: .cancelled, message: "compilation cancelled")) }
+    verify(module, symbols, limits: limits)?
+    if entry.index == 0 || Int(entry.index) > module.functions.count() {
+        return .err(Diagnostic(code: .invalid_operand, message: "invalid entry function"))
+    }
+    let signature = module.functions.at(Int(entry.index) - 1).pointee.signature
+    if arguments.count != module.types.parameter_count(signature) {
+        return .err(Diagnostic(code: .invalid_operand, message: "entry argument count does not match its signature"))
+    }
+    var machine = Machine(limits: limits, bytes: core.buffer<u8>(capacity: 4096),
+        objects: core.buffer<MemoryObject>(capacity: 64),
+        global_addresses: core.buffer<u64>(capacity: module.globals.count()))
+    place_globals(module, &machine)?
+    let bits = run_function(module, Int(entry.index) - 1, arguments, &machine)?
+    return .ok(signed_value(bits, module.types.bits(module.types.result(signature), module.target)))
+}
+func run_function(_ module: borrowing Module, _ index: Int, _ arguments: ReadSpan<u64>, _ machine: inout Machine)
+    -> Result<u64, Diagnostic> {
+    let function = module.functions.at(index)
+    if function.pointee.is_declaration() {
+        return .err(Diagnostic(code: .unsupported, message: "the interpreter cannot call a function defined outside the module"))
+    }
+    if machine.depth >= machine.limits.call_depth {
+        return .err(Diagnostic(code: .step_limit, message: "interpreter call depth exceeded"))
+    }
+    machine.depth += 1
+    let frame_objects = machine.objects.count()
+    let frame_bytes = machine.bytes.count()
+    var values = core.buffer_repeating<u64>(0, count: function.pointee.instructions.count())
+    let stride = vector_stride(module, function.pointee)
+    var lanes = core.buffer_repeating<u64>(0, count: stride * function.pointee.instructions.count())
+    var position = 0
+    let fixed = core.min(module.types.parameter_count(function.pointee.signature), arguments.count)
+    for index in 0..<fixed {
+        let ty = function.pointee.instructions[position].ty
+        values[position] = keep_bits(arguments[index], module.types.bits(ty, module.target))
+        position += 1
+    }
+    var variable_area: u64 = 0
+    if module.types.is_variadic(function.pointee.signature) {
+        variable_area = allocate(&machine, u64(core.max(arguments.count - fixed, 1)) * 8, 8, true, 170)?
+        var at = Int(variable_area - data_base)
+        for index in fixed..<arguments.count {
+            for byte in 0..<8 { machine.bytes[at + byte] = u8(truncating: arguments[index] >> u64(byte * 8)) }
+            at += 8
+        }
+    }
+    var passed = core.buffer<u64>(capacity: 8)
+    while true {
+        if machine.steps >= machine.limits.steps {
+            return .err(Diagnostic(code: .step_limit, message: "interpreter step budget exceeded"))
+        }
+        machine.steps += 1
+        let instruction = function.pointee.instructions[position]
+        if instruction.opcode != .parameter && (module.types.is_vector(instruction.ty) || reads_vector(module, function.pointee, instruction)) {
+            values[position] = vector_step(module, function.pointee, instruction, position, values, &lanes, stride, &machine)?
+            position += 1
+            continue
+        }
+        if module.types.is_float(instruction.ty) && module.types.bits(instruction.ty, module.target) == 128 {
+            return .err(Diagnostic(code: .unsupported, message: "the interpreter does not compute with binary128 values", span: instruction.span))
+        }
+        switch instruction.opcode {
+        case .parameter, .barrier: position += 1
+        case .variable_arguments:
+            values[position] = variable_area
+            position += 1
+        case .stack_allocate:
+            let size = values[Int(instruction.a) - 1]
+            values[position] = allocate(&machine, core.max(size, 1), instruction.b, true, 170)?
+            if size == 0 { machine.objects[machine.objects.count() - 1] = MemoryObject(start: machine.objects[machine.objects.count() - 1].start, size: 0, writable: true) }
+            position += 1
+        case .stack_save:
+            if machine.bytes.count() > 0xffff_ffff {
+                return .err(Diagnostic(code: .memory_limit, message: "interpreter memory budget exceeded"))
+            }
+            values[position] = (u64(machine.objects.count()) << 32) | u64(machine.bytes.count())
+            position += 1
+        case .stack_restore:
+            let token = values[Int(instruction.a) - 1]
+            let objects = Int(token >> 32)
+            let bytes = Int(token & 0xffff_ffff)
+            if objects < frame_objects || objects > machine.objects.count() || bytes > machine.bytes.count() {
+                return .err(undefined_behaviour("stack restored to a state that is not this call's", instruction.span))
+            }
+            machine.objects.truncate(count: objects)
+            machine.bytes.truncate(count: bytes)
+            position += 1
+        case .ret:
+            machine.depth -= 1
+            machine.objects.truncate(count: frame_objects)
+            machine.bytes.truncate(count: frame_bytes)
+            if instruction.a == 0 { return .ok(0) }
+            if instruction.b != 0 {
+                guard case .some(let rest) = function.pointee.list(Int(instruction.b) - 1) else { return .err(invalid_mir("malformed return")) }
+                for item in 0..<rest.count { machine.results[item] = values[Int(function.pointee.pool[rest.first + item]) - 1] }
+            }
+            return .ok(values[Int(instruction.a) - 1])
+        case .unreachable: return .err(undefined_behaviour("reached an unreachable instruction", instruction.span))
+        case .jump:
+            guard case .some(let arguments) = function.pointee.list(Int(instruction.b)) else { return .err(invalid_mir("malformed jump")) }
+            position = transfer_edge(function.pointee, instruction.a, arguments, &values, &passed)
+            if stride != 0 { transfer_lanes(module, function.pointee, instruction.a, arguments.count, passed, &values, &lanes, stride) }
+        case .branch:
+            guard case .some(let first) = function.pointee.edge(Int(instruction.b)) else { return .err(invalid_mir("malformed branch")) }
+            guard case .some(let second) = function.pointee.edge(first.first + first.count) else { return .err(invalid_mir("malformed branch")) }
+            if values[Int(instruction.a) - 1] != 0 {
+                position = transfer_edge(function.pointee, first.target, first, &values, &passed)
+                if stride != 0 { transfer_lanes(module, function.pointee, first.target, first.count, passed, &values, &lanes, stride) }
+            } else {
+                position = transfer_edge(function.pointee, second.target, second, &values, &passed)
+                if stride != 0 { transfer_lanes(module, function.pointee, second.target, second.count, passed, &values, &lanes, stride) }
+            }
+        case .call:
+            guard case .some(let list) = function.pointee.list(Int(instruction.b)) else { return .err(invalid_mir("malformed call")) }
+            var outgoing = core.buffer<u64>(capacity: list.count)
+            for item in 0..<list.count { outgoing.append(values[Int(function.pointee.pool[list.first + item]) - 1]) }
+            let result = run_function(module, Int(instruction.a) - 1, outgoing.span(), &machine)?
+            values[position] = keep_bits(result, module.types.bits(instruction.ty, module.target))
+            position += 1
+        case .multiway, .dispatch:
+            guard case .some(let count) = function.pointee.arm_count(Int(instruction.b)) else { return .err(invalid_mir("malformed multiway branch")) }
+            let selector = values[Int(instruction.a) - 1]
+            let width = module.types.bits(function.pointee.instructions[Int(instruction.a) - 1].ty, module.target)
+            var target = function.pointee.pool[Int(instruction.b)]
+            for item in 0..<count {
+                let arm = function.pointee.arm(Int(instruction.b), item)
+                if keep_bits(u64(truncating: arm.value), width) == selector { target = arm.target.index }
+            }
+            position = Int(function.pointee.blocks[Int(target) - 1].first)
+        case .call_indirect:
+            guard case .some(let list) = function.pointee.list(Int(instruction.b) + 1) else { return .err(invalid_mir("malformed call")) }
+            let address = values[Int(instruction.a) - 1]
+            if address == 0 || address % 16 != 0 || address / 16 > u64(module.functions.count()) {
+                return .err(undefined_behaviour("indirect call through an address that is not a function", instruction.span))
+            }
+            let callee = Int(address / 16) - 1
+            if module.functions.at(callee).pointee.signature.index != function.pointee.pool[Int(instruction.b)] {
+                return .err(undefined_behaviour("indirect call through an incompatible function type", instruction.span))
+            }
+            var outgoing = core.buffer<u64>(capacity: list.count)
+            for item in 0..<list.count { outgoing.append(values[Int(function.pointee.pool[list.first + item]) - 1]) }
+            let result = run_function(module, callee, outgoing.span(), &machine)?
+            values[position] = keep_bits(result, module.types.bits(instruction.ty, module.target))
+            position += 1
+        case .piece:
+            values[position] = machine.results[Int(instruction.b) - 1]
+            position += 1
+        case .slot, .load, .store, .copy, .fill, .global_address, .atomic_update, .atomic_replace:
+            values[position] = access_memory(module, function.pointee, instruction, values, &machine)?
+            position += 1
+        case .register_read:
+            return .err(Diagnostic(code: .unsupported, message: "the interpreter has no machine registers", span: instruction.span))
+        case .is_constant:
+            values[position] = 0
+            position += 1
+        case .frame_address, .return_address:
+            return .err(Diagnostic(code: .unsupported, message: "the interpreter has no machine frames or return addresses", span: instruction.span))
+        case .argument_record:
+            return .err(Diagnostic(code: .unsupported, message: "the interpreter has no argument registers to record", span: instruction.span))
+        case .assembly, .assembly_branch:
+            return .err(Diagnostic(code: .unsupported, message: "the interpreter runs no machine instructions", span: instruction.span))
+        default:
+            values[position] = evaluate_value(module, function.pointee, instruction, values)?
+            position += 1
+        }
+    }
+}
+
+func transfer_edge(_ function: borrowing MirFunction, _ target: u32, _ arguments: Edge,
+    _ values: inout core.Buffer<u64>, _ passed: inout core.Buffer<u64>) -> Int {
+    passed.clear()
+    for item in 0..<arguments.count { passed.append(values[Int(function.pool[arguments.first + item]) - 1]) }
+    let first = Int(function.blocks[Int(target) - 1].first)
+    for item in 0..<arguments.count { values[first + item] = passed[item] }
+    return first + arguments.count
+}
+func evaluate_value(_ module: borrowing Module, _ function: borrowing MirFunction, _ instruction: Instruction,
+    _ values: borrowing core.Buffer<u64>) -> Result<u64, Diagnostic> {
+    let bits = module.types.bits(instruction.ty, module.target)
+    switch instruction.opcode {
+    case .constant: return .ok(keep_bits(u64(truncating: instruction.immediate()), bits))
+    case .extend:
+        let source = module.types.bits(function.instructions[Int(instruction.a) - 1].ty, module.target)
+        let value = values[Int(instruction.a) - 1]
+        if instruction.signed { return .ok(keep_bits(u64(truncating: signed_value(value, source)), bits)) }
+        return .ok(value)
+    case .truncate: return .ok(keep_bits(values[Int(instruction.a) - 1], bits))
+    case .float_fused:
+        guard case .some(let others) = function.pair(Int(instruction.b)) else { return .err(invalid_mir("malformed fused multiply-add", instruction.span)) }
+        return .ok(fused_value(values[Int(instruction.a) - 1], values[Int(others.first) - 1], values[Int(others.second) - 1], bits))
+    case .select:
+        guard case .some(let chosen) = function.pair(Int(instruction.b)) else { return .err(invalid_mir("malformed select", instruction.span)) }
+        if values[Int(instruction.a) - 1] != 0 { return .ok(values[Int(chosen.first) - 1]) }
+        return .ok(values[Int(chosen.second) - 1])
+    case .byte_swap, .leading_zeros, .trailing_zeros: return .ok(bits_value(instruction.opcode, values[Int(instruction.a) - 1], bits))
+    case .pointer_to_integer, .integer_to_pointer: return .ok(values[Int(instruction.a) - 1])
+    case .offset: return .ok(values[Int(instruction.a) - 1] &+ values[Int(instruction.b) - 1])
+    case .function_address: return .ok(u64(instruction.a) * 16)
+    case .float_add, .float_subtract, .float_multiply, .float_divide, .float_negate:
+        var right: u64 = 0
+        if instruction.opcode != .float_negate { right = values[Int(instruction.b) - 1] }
+        return .ok(float_arithmetic(instruction.opcode, values[Int(instruction.a) - 1], right, bits))
+    case .float_compare:
+        let width = module.types.bits(function.instructions[Int(instruction.a) - 1].ty, module.target)
+        return .ok(float_comparison(instruction.predicate, as_double(values[Int(instruction.a) - 1], width),
+            as_double(values[Int(instruction.b) - 1], width)))
+    case .float_convert:
+        let width = module.types.bits(function.instructions[Int(instruction.a) - 1].ty, module.target)
+        return .ok(from_double(as_double(values[Int(instruction.a) - 1], width), bits))
+    case .integer_to_float:
+        let width = module.types.bits(function.instructions[Int(instruction.a) - 1].ty, module.target)
+        let value = values[Int(instruction.a) - 1]
+        if bits == 32 {
+            if instruction.signed { return .ok(u64(core.bit_pattern32(f32(signed_value(value, width))))) }
+            return .ok(u64(core.bit_pattern32(f32(value))))
+        }
+        if instruction.signed { return .ok(from_double(f64(signed_value(value, width)), bits)) }
+        return .ok(from_double(f64(value), bits))
+    case .float_saturate:
+        let from = module.types.bits(function.instructions[Int(instruction.a) - 1].ty, module.target)
+        return .ok(saturated(instruction.signed, as_double(values[Int(instruction.a) - 1], from), bits))
+    case .float_to_integer:
+        let width = module.types.bits(function.instructions[Int(instruction.a) - 1].ty, module.target)
+        return float_to_integer(instruction, as_double(values[Int(instruction.a) - 1], width), bits)
+    case .compare:
+        let width = module.types.bits(function.instructions[Int(instruction.a) - 1].ty, module.target)
+        return .ok(compare_values(instruction, values[Int(instruction.a) - 1], values[Int(instruction.b) - 1], width))
+    case .add, .subtract, .multiply:
+        return exact_arithmetic(instruction, values[Int(instruction.a) - 1], values[Int(instruction.b) - 1], bits)
+    case .divide, .remainder:
+        return divide_values(instruction, values[Int(instruction.a) - 1], values[Int(instruction.b) - 1], bits)
+    case .bit_and: return .ok(values[Int(instruction.a) - 1] & values[Int(instruction.b) - 1])
+    case .bit_or: return .ok(values[Int(instruction.a) - 1] | values[Int(instruction.b) - 1])
+    case .bit_xor: return .ok(values[Int(instruction.a) - 1] ^ values[Int(instruction.b) - 1])
+    case .shift_left, .shift_right:
+        return shift_value(instruction, values[Int(instruction.a) - 1], values[Int(instruction.b) - 1], bits)
+    default: return .err(invalid_mir("instruction has no value", instruction.span))
+    }
+}
+
+public func fold(_ instruction: Instruction, _ left: u64, _ right: u64, _ bits: u32, _ source: u32) -> Optional<u64> {
+    if bits == 0 || bits > 64 { return .none }
+    var result: Result<u64, Diagnostic> = .ok(0)
+    switch instruction.opcode {
+    case .add, .subtract, .multiply: result = exact_arithmetic(instruction, left, right, bits)
+    case .divide, .remainder: result = divide_values(instruction, left, right, bits)
+    case .bit_and: result = .ok(left & right)
+    case .bit_or: result = .ok(left | right)
+    case .bit_xor: result = .ok(left ^ right)
+    case .shift_left, .shift_right: result = shift_value(instruction, left, right, bits)
+    case .compare:
+        if source == 0 || source > 64 { return .none }
+        result = .ok(compare_values(instruction, left, right, source))
+    case .extend:
+        if source == 0 || source > 64 { return .none }
+        if instruction.signed { result = .ok(keep_bits(u64(truncating: signed_value(left, source)), bits)) } else { result = .ok(left) }
+    case .truncate: result = .ok(keep_bits(left, bits))
+    case .byte_swap, .leading_zeros, .trailing_zeros:
+        if bits != 16 && bits != 32 && bits != 64 { return .none }
+        result = .ok(bits_value(instruction.opcode, left, bits))
+    default: return .none
+    }
+    if case .ok(let value) = result { return .some(value) }
+    return .none
+}
+
+public func bits_value(_ opcode: Opcode, _ given: u64, _ bits: u32) -> u64 {
+    let value = keep_bits(given, bits)
+    if opcode == .byte_swap {
+        var swapped: u64 = 0
+        let count = bits / 8
+        for index in 0..<count { swapped = swapped | (((value >> u64(index * 8)) & 0xff) << u64((count - 1 - index) * 8)) }
+        return swapped
+    }
+    var zeros: u64 = 0
+    for step in 0..<bits {
+        var at = step
+        if opcode == .leading_zeros { at = bits - 1 - step }
+        if ((value >> u64(at)) & 1) != 0 { break }
+        zeros += 1
+    }
+    return zeros
+}
+func compare_values(_ instruction: Instruction, _ left: u64, _ right: u64, _ bits: u32) -> u64 {
+    var less = left < right
+    if instruction.signed { less = signed_value(left, bits) < signed_value(right, bits) }
+    let equal = left == right
+    var result = false
+    switch instruction.predicate {
+    case .equal: result = equal
+    case .not_equal: result = !equal
+    case .less: result = less
+    case .less_equal: result = less || equal
+    case .greater: result = !less && !equal
+    case .greater_equal: result = !less
+    }
+    if result { return 1 }
+    return 0
+}
+
+func exact_arithmetic(_ instruction: Instruction, _ left: u64, _ right: u64, _ bits: u32) -> Result<u64, Diagnostic> {
+    var wrapped = left &+ right
+    if instruction.opcode == .subtract { wrapped = left &- right }
+    if instruction.opcode == .multiply { wrapped = left &* right }
+    wrapped = keep_bits(wrapped, bits)
+    if instruction.overflow == .wrapping || result_fits(instruction, left, right, bits) { return .ok(wrapped) }
+    if instruction.overflow == .checked {
+        return .err(Diagnostic(code: .integer_range, message: "checked arithmetic overflow", span: instruction.span))
+    }
+    return .err(undefined_behaviour("arithmetic overflow", instruction.span))
+}
+func result_fits(_ instruction: Instruction, _ left: u64, _ right: u64, _ bits: u32) -> Bool {
+    if instruction.signed {
+        let a = signed_value(left, bits)
+        let b = signed_value(right, bits)
+        var exact: Optional<i64> = core.checked_add<i64>(a, b)
+        if instruction.opcode == .subtract { exact = core.checked_subtract<i64>(a, b) }
+        if instruction.opcode == .multiply { exact = core.checked_multiply<i64>(a, b) }
+        guard case .some(let value) = exact else { return false }
+        if bits >= 64 { return true }
+        return value >= -(1 << i64(bits - 1)) && value <= (1 << i64(bits - 1)) - 1
+    }
+    var exact: Optional<u64> = core.checked_add<u64>(left, right)
+    if instruction.opcode == .subtract { exact = core.checked_subtract<u64>(left, right) }
+    if instruction.opcode == .multiply { exact = core.checked_multiply<u64>(left, right) }
+    guard case .some(let value) = exact else { return false }
+    return bits >= 64 || value <= (1 << u64(bits)) - 1
+}
+func divide_values(_ instruction: Instruction, _ left: u64, _ right: u64, _ bits: u32) -> Result<u64, Diagnostic> {
+    if right == 0 { return .err(undefined_behaviour("division by zero", instruction.span)) }
+    if !instruction.signed {
+        if instruction.opcode == .divide { return .ok(left / right) }
+        return .ok(left % right)
+    }
+    let a = signed_value(left, bits)
+    let b = signed_value(right, bits)
+    if b == -1 {
+        if left == keep_bits(1 << u64(bits - 1), bits) { return .err(undefined_behaviour("signed division overflow", instruction.span)) }
+        if instruction.opcode == .remainder { return .ok(0) }
+        return .ok(keep_bits(u64(truncating: 0 &- a), bits))
+    }
+    if instruction.opcode == .divide { return .ok(keep_bits(u64(truncating: a / b), bits)) }
+    return .ok(keep_bits(u64(truncating: a % b), bits))
+}
+func shift_value(_ instruction: Instruction, _ left: u64, _ right: u64, _ bits: u32) -> Result<u64, Diagnostic> {
+    if right >= u64(bits) { return .err(undefined_behaviour("shift amount is not less than the operand width", instruction.span)) }
+    if instruction.opcode == .shift_left { return .ok(keep_bits(left << right, bits)) }
+    if instruction.signed { return .ok(keep_bits(u64(truncating: signed_value(left, bits) >> i64(right)), bits)) }
+    return .ok(left >> right)
+}
+
+public func interpret_entry(_ module: borrowing Module, _ symbols: borrowing Interner,
+    entry: FunctionId = FunctionId(index: 1), limits: Limits = Limits(), cancelled: Bool = false)
+    -> Result<i64, Diagnostic> {
+    let none: [u64; 0] = []
+    return interpret(module, symbols, entry: entry, arguments: none[0..<0], limits: limits, cancelled: cancelled)
+}
+
+func allocate(_ machine: inout Machine, _ size: u64, _ alignment: u32, _ writable: Bool, _ fill: u8)
+    -> Result<u64, Diagnostic> {
+    let mask = u64(alignment) - 1
+    let start = (u64(machine.bytes.count()) + mask) & ~mask
+    if machine.limits.memory_bytes < 0 || size > u64(machine.limits.memory_bytes) ||
+        start > u64(machine.limits.memory_bytes) - size {
+        return .err(Diagnostic(code: .memory_limit, message: "interpreter memory budget exceeded"))
+    }
+    while u64(machine.bytes.count()) < start + size { machine.bytes.append(fill) }
+    machine.objects.append(MemoryObject(start: start, size: size, writable: writable))
+    return .ok(data_base + start)
+}
+
+func place_globals(_ module: borrowing Module, _ machine: inout Machine) -> Result<(), Diagnostic> {
+    for global in module.globals.span() {
+        if !global.defined { machine.global_addresses.append(0); continue }
+        let address = allocate(&machine, global.size, global.alignment, !global.constant, 0)?
+        machine.global_addresses.append(address)
+        let start = Int(address - data_base)
+        for index in 0..<Int(global.data_count) { machine.bytes[start + index] = module.data[Int(global.data_first) + index] }
+    }
+    for relocation in module.relocations.span() {
+        var target = u64(relocation.target) * 16
+        if !relocation.to_function {
+            target = machine.global_addresses[Int(relocation.target) - 1]
+            if target == 0 {
+                return .err(Diagnostic(code: .unsupported, message: "the interpreter cannot address a global defined outside the module"))
+            }
+        }
+        let value = target &+ u64(truncating: relocation.addend)
+        let start = Int(machine.global_addresses[Int(relocation.global.index) - 1] - data_base + relocation.offset)
+        for index in 0..<8 { machine.bytes[start + index] = u8(truncating: value >> u64(index * 8)) }
+    }
+    return .ok(())
+}
+
+func locate_bytes(_ machine: borrowing Machine, _ address: u64, _ size: u64, _ alignment: u32, _ write: Bool,
+    _ span: Span) -> Result<Int, Diagnostic> {
+    if address < data_base { return .err(undefined_behaviour("memory access through a null or non-data address", span)) }
+    if address & (u64(alignment) - 1) != 0 { return .err(undefined_behaviour("misaligned memory access", span)) }
+    let position = address - data_base
+    var low = 0
+    var high = machine.objects.count()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if machine.objects[middle].start <= position { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return .err(undefined_behaviour("memory access outside every live object", span)) }
+    let object = machine.objects[low - 1]
+    if position - object.start > object.size || size > object.size - (position - object.start) {
+        return .err(undefined_behaviour("memory access outside every live object", span))
+    }
+    if write && !object.writable { return .err(undefined_behaviour("write to constant storage", span)) }
+    return .ok(Int(position))
+}
+func access_memory(_ module: borrowing Module, _ function: borrowing MirFunction, _ instruction: Instruction,
+    _ values: borrowing core.Buffer<u64>, _ machine: inout Machine) -> Result<u64, Diagnostic> {
+    switch instruction.opcode {
+    case .slot:
+        guard case .some(let words) = function.triple(Int(instruction.a)) else { return .err(invalid_mir("malformed slot")) }
+        // Fresh slot bytes hold a recognizable pattern, not zero, so that code
+        // reading storage it never wrote does not pass by accident.
+        return allocate(&machine, u64(words.first) | (u64(words.second) << 32), words.third, true, 170)
+    case .global_address:
+        let address = machine.global_addresses[Int(instruction.a) - 1]
+        if address == 0 {
+            return .err(Diagnostic(code: .unsupported, message: "the interpreter cannot address a global defined outside the module"))
+        }
+        return .ok(address)
+    case .load:
+        let size = (module.types.bits(instruction.ty, module.target) + 7) / 8
+        let start = locate_bytes(machine, values[Int(instruction.a) - 1], u64(size), instruction.b, false, instruction.span)?
+        var value: u64 = 0
+        for index in 0..<Int(size) { value = value | (u64(machine.bytes[start + index]) << u64(index * 8)) }
+        return .ok(value)
+    case .store:
+        guard case .some(let words) = function.pair(Int(instruction.b)) else { return .err(invalid_mir("malformed store")) }
+        let size = (module.types.bits(function.instructions[Int(words.first) - 1].ty, module.target) + 7) / 8
+        let start = locate_bytes(machine, values[Int(instruction.a) - 1], u64(size), words.second, true, instruction.span)?
+        let value = values[Int(words.first) - 1]
+        for index in 0..<Int(size) { machine.bytes[start + index] = u8(truncating: value >> u64(index * 8)) }
+        return .ok(0)
+    case .atomic_update, .atomic_replace:
+        let width = module.types.bits(instruction.ty, module.target)
+        let size = (width + 7) / 8
+        var mask: u64 = 0xffff_ffff_ffff_ffff
+        if width < 64 { mask = (u64(1) << u64(width)) - 1 }
+        var held: u64 = 0
+        if instruction.opcode == .atomic_update {
+            guard case .some(let words) = function.triple(Int(instruction.b)) else { return .err(invalid_mir("malformed atomic update")) }
+            let start = locate_bytes(machine, values[Int(instruction.a) - 1], u64(size), words.second, true, instruction.span)?
+            for index in 0..<Int(size) { held = held | (u64(machine.bytes[start + index]) << u64(index * 8)) }
+            let operand = values[Int(words.first) - 1]
+            var next = operand
+            if words.third == atomic_add { next = held &+ operand }
+            else if words.third == atomic_subtract { next = held &- operand }
+            else if words.third == atomic_and { next = held & operand }
+            else if words.third == atomic_nand { next = ~(held & operand) }
+            else if words.third == atomic_or { next = held | operand }
+            else if words.third == atomic_xor { next = held ^ operand }
+            next = next & mask
+            for index in 0..<Int(size) { machine.bytes[start + index] = u8(truncating: next >> u64(index * 8)) }
+        } else {
+            if Int(instruction.b) > function.pool.count() - 4 { return .err(invalid_mir("malformed atomic replace")) }
+            let at = Int(instruction.b)
+            let start = locate_bytes(machine, values[Int(instruction.a) - 1], u64(size), function.pool[at + 2], true, instruction.span)?
+            for index in 0..<Int(size) { held = held | (u64(machine.bytes[start + index]) << u64(index * 8)) }
+            if held == values[Int(function.pool[at]) - 1] & mask {
+                let next = values[Int(function.pool[at + 1]) - 1]
+                for index in 0..<Int(size) { machine.bytes[start + index] = u8(truncating: next >> u64(index * 8)) }
+            }
+        }
+        return .ok(held)
+    case .copy:
+        guard case .some(let words) = function.triple(Int(instruction.b)) else { return .err(invalid_mir("malformed copy")) }
+        let size = values[Int(words.second) - 1]
+        if size == 0 { return .ok(0) }
+        let to = locate_bytes(machine, values[Int(instruction.a) - 1], size, words.third, true, instruction.span)?
+        let from = locate_bytes(machine, values[Int(words.first) - 1], size, words.third, false, instruction.span)?
+        if (to <= from && from - to < Int(size)) || (from < to && to - from < Int(size)) {
+            if to != from { return .err(undefined_behaviour("copy between overlapping ranges", instruction.span)) }
+        }
+        for index in 0..<Int(size) { machine.bytes[to + index] = machine.bytes[from + index] }
+        return .ok(0)
+    case .fill:
+        guard case .some(let words) = function.triple(Int(instruction.b)) else { return .err(invalid_mir("malformed fill")) }
+        let size = values[Int(words.second) - 1]
+        if size == 0 { return .ok(0) }
+        let to = locate_bytes(machine, values[Int(instruction.a) - 1], size, words.third, true, instruction.span)?
+        let byte = u8(truncating: values[Int(words.first) - 1])
+        for index in 0..<Int(size) { machine.bytes[to + index] = byte }
+        return .ok(0)
+    default: return .err(invalid_mir("not a memory instruction", instruction.span))
+    }
+}
+
+func as_double(_ bits: u64, _ width: u32) -> f64 {
+    if width == 16 { return binary16_value(u16(truncating: bits)) }
+    if width == 32 { return f64(core.f32_from_bits(u32(truncating: bits))) }
+    return core.f64_from_bits(bits)
+}
+func from_double(_ value: f64, _ width: u32) -> u64 {
+    if width == 16 { return u64(binary16_bits(value)) }
+    if width == 32 { return u64(core.bit_pattern32(f32(value))) }
+    return core.bit_pattern(value)
+}
+func float_arithmetic(_ opcode: Opcode, _ left: u64, _ right: u64, _ width: u32) -> u64 {
+    if width == 32 {
+        let a = core.f32_from_bits(u32(truncating: left))
+        let b = core.f32_from_bits(u32(truncating: right))
+        var result = a + b
+        if opcode == .float_subtract { result = a - b }
+        if opcode == .float_multiply { result = a * b }
+        if opcode == .float_divide { result = a / b }
+        if opcode == .float_negate { return (left ^ 0x8000_0000) & 0xffff_ffff }
+        return u64(core.bit_pattern32(result))
+    }
+    if opcode == .float_negate { return left ^ (u64(1) << u64(width - 1)) }
+    let a = as_double(left, width)
+    let b = as_double(right, width)
+    var result = a + b
+    if opcode == .float_subtract { result = a - b }
+    if opcode == .float_multiply { result = a * b }
+    if opcode == .float_divide { result = a / b }
+    return from_double(result, width)
+}
+func float_comparison(_ predicate: Predicate, _ left: f64, _ right: f64) -> u64 {
+    var result = false
+    switch predicate {
+    case .equal: result = left == right
+    case .not_equal: result = left != right
+    case .less: result = left < right
+    case .less_equal: result = left <= right
+    case .greater: result = left > right
+    case .greater_equal: result = left >= right
+    }
+    if result { return 1 }
+    return 0
+}
+
+func fused_value(_ x: u64, _ y: u64, _ z: u64, _ width: u32) -> u64 {
+    if width == 32 {
+        return u64(core.bit_pattern32(core.fma(core.f32_from_bits(u32(truncating: x)), core.f32_from_bits(u32(truncating: y)), core.f32_from_bits(u32(truncating: z)))))
+    }
+    return core.bit_pattern(core.fma(core.f64_from_bits(x), core.f64_from_bits(y), core.f64_from_bits(z)))
+}
+
+func saturated(_ signed: Bool, _ value: f64, _ bits: u32) -> u64 {
+    if value != value { return 0 }
+    if signed {
+        let half = core.f64_from_bits(u64(1022 + bits) << 52)
+        if value >= half { return keep_bits(0x7fff_ffff_ffff_ffff >> u64(64 - bits), bits) }
+        if value <= -half { return keep_bits(u64(1) << u64(bits - 1), bits) }
+        return keep_bits(u64(truncating: i64(value)), bits)
+    }
+    let limit = core.f64_from_bits(u64(1023 + bits) << 52)
+    if value >= limit { return keep_bits(0xffff_ffff_ffff_ffff, bits) }
+    if value <= 0.0 { return 0 }
+    return keep_bits(u64(value), bits)
+}
+
+func float_to_integer(_ instruction: Instruction, _ value: f64, _ bits: u32) -> Result<u64, Diagnostic> {
+    let limit = core.f64_from_bits(u64(1023 + bits) << 52)
+    var fits = value > -1.0 && value < limit
+    if instruction.signed {
+        let half = core.f64_from_bits(u64(1022 + bits) << 52)
+        fits = value < half && value > -half - 1.0
+        // -2^63 - 1 is not a binary64 value; the lower bound itself is allowed.
+        if bits == 64 { fits = value < half && value >= -half }
+    }
+    if !fits { return .err(undefined_behaviour("float value is outside the range of the integer type", instruction.span)) }
+    if instruction.signed { return .ok(keep_bits(u64(truncating: i64(value)), bits)) }
+    return .ok(keep_bits(u64(value), bits))
+}

@@ -1,0 +1,621 @@
+import core
+import raw
+import sync
+
+struct MergedCursor {
+    let section: Int
+    let start: u64
+    let first: Int
+    let count: Int
+    let size: u64
+    var piece: Int = 0
+}
+
+struct TailParts {
+    let base: *mut TailPiece
+    let count: Int
+}
+unsafe extension TailParts: Send {}
+unsafe extension TailParts: Sync {}
+
+struct TailPiece {
+    let pool: u32
+    let id: u32
+    let length: u64
+    let alignment: u64
+    // The string's last eight bytes, the last one highest (zeros beyond a shorter
+    // string's start): where two keys differ, the greater key's string sorts first
+    // by the bytes read backwards, so most comparisons never read the strings.
+    let key: u64
+}
+struct MergePool {
+    let section: u32
+    let entry_size: u64
+    let strings: Bool
+    let alignment: u64
+    var size: u64 = 0
+    var base: u64 = 0
+}
+
+let distinct_registers: Int = 4096
+struct DistinctRegisters {
+    let base: *mut u8
+    let count: Int
+    @inline(.always) func note(_ worker: Int, _ hash: u32) {
+        let at = worker * distinct_registers + Int(hash & 0xfff)
+        if at < 0 || at >= self.count { core.panic("write outside the distinct count registers") }
+        let rank = core.leading_zeros(hash | 0xfff) + 1
+        unsafe {
+            let cell = raw.offset(self.base, by: at)
+            if Int(*cell) < rank { *cell = u8(truncating: rank) }
+        }
+    }
+}
+unsafe extension DistinctRegisters: Send {}
+unsafe extension DistinctRegisters: Sync {}
+
+func distinct_estimate(_ registers: borrowing core.Buffer<u8>, workers: Int) -> u64 {
+    var sum: u64 = 0
+    for r in 0..<distinct_registers {
+        var most: u8 = 0
+        for w in 0..<workers { if registers[w * distinct_registers + r] > most { most = registers[w * distinct_registers + r] } }
+        sum += u64(1) << u64(50 - Int(most))
+    }
+    if sum >> 20 == 0 { return 0 }
+    return (u64(12098219) << 30) / (sum >> 20)
+}
+
+extension Link {
+    mutating func merge_pool(_ section: u32, _ row: InputSection) -> u32 {
+        var alignment = row.alignment
+        if alignment == 0 { alignment = 1 }
+        let strings = row.flags & flag_strings != 0
+        for i in 0..<self.pools.count() {
+            if self.pools[i].section == section && self.pools[i].entry_size == row.entry_size && self.pools[i].strings == strings &&
+                self.pools[i].alignment == alignment { return u32(i + 1) }
+        }
+        self.pools.append(MergePool(section: section, entry_size: row.entry_size, strings: strings, alignment: alignment))
+        return u32(self.pools.count())
+    }
+
+    @inline(.always) func piece_end(_ bytes: ReadSpan<u8>, _ start: Int, _ entry: Int, strings: Bool) -> Int {
+        if !strings {
+            if start + entry > bytes.count { return bytes.count }
+            return start + entry
+        }
+        var at = start
+        if entry == 1 {
+            at = zero_byte_at(bytes, start, bytes.count)
+            if at < bytes.count { return at + 1 }
+            return bytes.count
+        }
+        while at + entry <= bytes.count {
+            var zero = true
+            for k in 0..<entry { if bytes[at + k] != 0 { zero = false } }
+            at += entry
+            if zero { return at }
+        }
+        return bytes.count
+    }
+
+    func count_pieces(_ file: Int, _ counts: Cells, _ totals: Cells) {
+        if !self.files[file].live { return }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        var all: u64 = 0
+        for s in 0..<self.files[file].places.count() {
+            let place = self.files[file].places[s]
+            if place.pool == 0 { continue }
+            let row = self.files[file].object.sections[s]
+            let pool = self.pools[Int(place.pool) - 1]
+            let content = bytes[Int(row.offset)..<Int(row.offset) + Int(row.size)]
+            var start = 0
+            var count: u64 = 0
+            if pool.strings && pool.entry_size == 1 {
+                count = count_strings(content)
+            } else {
+                while start < content.count {
+                    start = self.piece_end(content, start, Int(pool.entry_size), strings: pool.strings)
+                    count += 1
+                }
+            }
+            counts.put(self.files[file].sections_at + s, count)
+            all += count
+        }
+        totals.put(file, all)
+    }
+
+    @inline(.always) func piece_hash(_ content: ReadSpan<u8>, pool: u32) -> u32 {
+        return u32(truncating: self.merged.hash_of(content, pool: pool) >> 32)
+    }
+
+    func cut_pieces(_ file: Int, worker: Int, first: u64, _ firsts: Cells, _ pieces: Cells, _ registers: DistinctRegisters) {
+        if !self.files[file].live { return }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        var number = Int(first)
+        for s in 0..<self.files[file].places.count() {
+            let place = self.files[file].places[s]
+            if place.pool == 0 { continue }
+            let row = self.files[file].object.sections[s]
+            let pool = self.pools[Int(place.pool) - 1]
+            let content = bytes[Int(row.offset)..<Int(row.offset) + Int(row.size)]
+            firsts.put(self.files[file].sections_at + s, u64(number))
+            var start = 0
+            while start < content.count {
+                let end = self.piece_end(content, start, Int(pool.entry_size), strings: pool.strings)
+                let hash = self.piece_hash(content[start..<end], pool: place.pool)
+                pieces.put(number, (u64(hash) << 32) | u64(start))
+                registers.note(worker, hash)
+                number += 1
+                start = end
+            }
+        }
+    }
+
+    func enter_pieces(_ file: Int, worker: Int, _ pieces: Cells, limit: Int, again: Bool) -> Bool {
+        if !self.files[file].live { return true }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        for s in 0..<self.files[file].places.count() {
+            let place = self.files[file].places[s]
+            if place.pool == 0 { continue }
+            let row = self.files[file].object.sections[s]
+            let slot = self.files[file].sections_at + s
+            let first = Int(self.merge_first[slot])
+            let count = Int(self.merge_count[slot])
+            for k in 0..<count {
+                if !again {
+                    if k + 8 < count { self.merged.fetch_slot(pieces.get(first + k + 8) >> 32) }
+                    if k + 4 < count { self.merged.fetch_row(pieces.get(first + k + 4) >> 32) }
+                }
+                let cell = pieces.get(first + k)
+                let start = cell & 0xffff_ffff
+                var end = row.size
+                if k + 1 < count { end = pieces.get(first + k + 1) & 0xffff_ffff }
+                var hash = cell >> 32
+                if again { hash = u64(self.piece_hash(bytes[Int(row.offset + start)..<Int(row.offset + end)], pool: place.pool)) }
+                let id = self.merged.intern_hashed(file: u32(file), at: u32(row.offset + start), length: u32(end - start), pool: place.pool,
+                    hash: hash, worker: worker, limit: limit, self.files)
+                if id.index == 0 { return false }
+                self.merged.offer(id, u64(first + k))
+                pieces.put(first + k, (u64(id.index) << 32) | start)
+            }
+        }
+        return true
+    }
+
+    func each_kept_piece<F: ?Owned & CallMut<(Int, SymId, u64, u64) -> ()>>(_ file: Int, _ visit: inout F) {
+        if !self.files[file].live { return }
+        for s in 0..<self.files[file].places.count() {
+            let pool = Int(self.files[file].places[s].pool)
+            if pool == 0 { continue }
+            let slot = self.files[file].sections_at + s
+            let first = Int(self.merge_first[slot])
+            let count = Int(self.merge_count[slot])
+            let size = self.files[file].object.sections[s].size
+            for k in 0..<count {
+                let cell = self.pieces[first + k]
+                let id = SymId(index: u32(truncating: cell >> 32))
+                if self.merged.claim_of(id) != u64(first + k) || self.is_tail(id) { continue }
+                var end = size
+                if k + 1 < count { end = self.pieces[first + k + 1] & 0xffff_ffff }
+                visit(pool, id, end - (cell & 0xffff_ffff), self.piece_alignment(pool, id))
+            }
+        }
+    }
+
+    func piece_alignment(_ pool: Int, _ id: SymId) -> u64 {
+        let shape = self.pools[pool - 1]
+        if !shape.strings || shape.alignment <= shape.entry_size { return shape.alignment }
+        if Int(id.index) < self.piece_aligned.count() && self.piece_aligned[Int(id.index)] != 0 { return shape.alignment }
+        return shape.entry_size
+    }
+
+    @inline(.always) func is_tail(_ id: SymId) -> Bool {
+        return Int(id.index) < self.tail_root.count() && self.tail_root[Int(id.index)] != 0
+    }
+
+    func tail_pieces(_ file: Int, _ strings: borrowing core.Buffer<Bool>) -> core.Buffer<TailPiece> {
+        var found = core.buffer<TailPiece>(capacity: 0)
+        if !self.files[file].live { return consume found }
+        for s in 0..<self.files[file].places.count() {
+            let pool = Int(self.files[file].places[s].pool)
+            if pool == 0 || !strings[pool - 1] { continue }
+            let slot = self.files[file].sections_at + s
+            let first = Int(self.merge_first[slot])
+            let count = Int(self.merge_count[slot])
+            let size = self.files[file].object.sections[s].size
+            for k in 0..<count {
+                let cell = self.pieces[first + k]
+                let id = SymId(index: u32(truncating: cell >> 32))
+                if self.merged.claim_of(id) != u64(first + k) { continue }
+                var end = size
+                if k + 1 < count { end = self.pieces[first + k + 1] & 0xffff_ffff }
+                let text = self.merged.name_of(id, self.files)
+                var key: u64 = 0
+                if text.count >= 8 {
+                    key = le64(text, text.count - 8)
+                } else {
+                    for t in 0..<8 {
+                        key = key << 8
+                        if t < text.count { key = key | u64(text[text.count - 1 - t]) }
+                    }
+                }
+                found.append(TailPiece(pool: u32(pool), id: id.index, length: end - (cell & 0xffff_ffff), alignment: self.piece_alignment(pool, id), key: key))
+            }
+        }
+        return consume found
+    }
+
+    func tail_before(_ a: borrowing TailPiece, _ b: borrowing TailPiece) -> Bool {
+        if a.pool != b.pool { return a.pool < b.pool }
+        if a.key != b.key { return a.key > b.key }
+        let x = self.merged.name_of(SymId(index: a.id), self.files)
+        let y = self.merged.name_of(SymId(index: b.id), self.files)
+        var i = x.count
+        var j = y.count
+        while i > 0 && j > 0 {
+            i -= 1
+            j -= 1
+            if x[i] != y[j] { return x[i] > y[j] }
+        }
+        if x.count != y.count { return x.count > y.count }
+        return a.id < b.id
+    }
+
+    mutating func merge_tails(_ workers: borrowing Pool) {
+        let count = self.merged.count() + 1
+        self.tail_root = core.buffer_zeroed<u32>(count: count)
+        self.tail_delta = core.buffer_zeroed<u64>(count: count)
+        var any = false
+        var strings = core.buffer<Bool>(capacity: self.pools.count())
+        for p in 0..<self.pools.count() {
+            let debug = starts_with(self.output_section_name(Int(self.pools[p].section) - 1), ".debug")
+            let merged = self.pools[p].strings && (!debug || self.tail_merge_debug)
+            strings.append(merged)
+            if merged { any = true }
+        }
+        if !any { return }
+        let files = self.files.count()
+        var lists = core.buffer<core.Buffer<TailPiece>>(capacity: files)
+        for _ in 0..<files { lists.append(core.buffer<TailPiece>(capacity: 0)) }
+        let into = slots_of(&lists)
+        let list = { [link = borrow self, to = into, which = borrow strings] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end {
+                let pieces = link.pointee.tail_pieces(f, which.pointee)
+                if pieces.count() != 0 { to.put(f, consume pieces) }
+            }
+            return ()
+        }
+        each(workers, count: files, grain: 8, list)
+        self.mark("list strings for tail merging")
+        var total = 0
+        for f in 0..<files { total += lists[f].count() }
+        var found = core.buffer<TailPiece>(capacity: total)
+        // Sorting backwards with larger keys first puts a longer string before its suffixes,
+        // so the suffixes can reuse its storage.
+        let heaps_per_pool = 0x1_0000
+        var dense = core.buffer<u32>(capacity: self.pools.count())
+        var merged_pools = 0
+        for p in 0..<self.pools.count() {
+            dense.append(u32(merged_pools))
+            if strings[p] { merged_pools += 1 }
+        }
+        if total >= self.tail_heaps_from && merged_pools <= 16 {
+            let heaps = merged_pools * heaps_per_pool
+            var starts = core.buffer_zeroed<u32>(count: heaps + 1)
+            for f in 0..<files {
+                for i in 0..<lists[f].count() {
+                    let piece = lists[f][i]
+                    starts[Int(dense[Int(piece.pool) - 1]) * heaps_per_pool + (0xffff - Int(piece.key >> 48)) + 1] += 1
+                }
+            }
+            for h in 1..<starts.count() { starts[h] += starts[h - 1] }
+            var next = core.buffer<u32>(capacity: heaps)
+            for h in 0..<heaps { next.append(starts[h]) }
+            for f in 0..<files { for i in 0..<lists[f].count() { if found.count() < total { found.append(lists[f][i]) } } }
+            for f in 0..<files {
+                for i in 0..<lists[f].count() {
+                    let piece = lists[f][i]
+                    let heap = Int(dense[Int(piece.pool) - 1]) * heaps_per_pool + (0xffff - Int(piece.key >> 48))
+                    found[Int(next[heap])] = piece
+                    next[heap] += 1
+                }
+            }
+            var busy = core.buffer<u32>(capacity: 256)
+            for h in 0..<heaps { if starts[h + 1] - starts[h] > 1 { busy.append(u32(h)) } }
+            var parts = TailParts(base: nil, count: total)
+            unsafe { parts = TailParts(base: &found[0], count: total) }
+            let sort = { [link = borrow self, of = parts, bounds = borrow starts, which = borrow busy] (begin: Int, end: Int, worker: Int) -> () in
+                for n in begin..<end {
+                    let h = Int(which.pointee[n])
+                    let low = Int(bounds.pointee[h])
+                    let high = Int(bounds.pointee[h + 1])
+                    if low < 0 || high > of.count { core.panic("tail heap out of range") }
+                    var anchor = 0
+                    var before = { [inner = link] (a: borrowing TailPiece, b: borrowing TailPiece) -> Bool in return inner.pointee.tail_before(a, b) }
+                    unsafe { core.sort(raw.anchored_write_span<TailPiece, Int>(raw.offset(of.base, by: low), anchor: &anchor, count: high - low), &before) }
+                }
+                return ()
+            }
+            each(workers, count: busy.count(), grain: 1, sort)
+        } else {
+            for f in 0..<files { for i in 0..<lists[f].count() { found.append(lists[f][i]) } }
+            var before = { [link = borrow self] (a: borrowing TailPiece, b: borrowing TailPiece) -> Bool in return link.pointee.tail_before(a, b) }
+            core.sort(found.mutable_span(), &before)
+        }
+        self.mark("sort strings for tail merging")
+        var root = -1
+        for k in 0..<found.count() {
+            let piece = found[k]
+            if root >= 0 && found[root].pool == piece.pool {
+                let whole = self.merged.name_of(SymId(index: found[root].id), self.files)
+                let end = self.merged.name_of(SymId(index: piece.id), self.files)
+                let pool = self.pools[Int(piece.pool) - 1]
+                if end.count <= whole.count && core.bytes_equal(whole[whole.count - end.count..<whole.count], end) {
+                    let delta = u64(whole.count - end.count)
+                    let fits = delta % piece.alignment == 0 && (piece.alignment <= pool.entry_size || found[root].alignment == piece.alignment)
+                    if fits && delta % pool.entry_size == 0 {
+                        self.tail_root[Int(piece.id)] = found[root].id
+                        self.tail_delta[Int(piece.id)] = delta
+                        continue
+                    }
+                }
+            }
+            root = k
+        }
+    }
+
+    func place_pieces(_ file: Int, _ places: Cells, _ shares: Cells) {
+        let pools = self.pools.count()
+        var sizes = core.buffer_zeroed<u64>(count: pools)
+        var place = { [to = places, inout sizes] mutating (pool: Int, id: SymId, length: u64, alignment: u64) -> () in
+            let at = align_up(sizes.pointee[pool - 1], alignment)
+            to.put(Int(id.index), at)
+            sizes.pointee[pool - 1] = at + length
+            return ()
+        }
+        self.each_kept_piece(file, &place)
+        for p in 0..<pools { if sizes[p] != 0 { shares.put(file * pools + p, sizes[p]) } }
+    }
+
+    func shift_pieces(_ file: Int, _ places: Cells, _ starts: Cells) {
+        let pools = self.pools.count()
+        var shift = { [to = places, from = starts, row = file * pools] mutating (pool: Int, id: SymId, length: u64, alignment: u64) -> () in
+            to.put(Int(id.index), to.get(Int(id.index)) + from.get(row + pool - 1))
+            return ()
+        }
+        self.each_kept_piece(file, &shift)
+    }
+
+    mutating func merge_sections(_ workers: borrowing Pool) {
+        if self.pools.count() == 0 { return }
+        let files = self.files.count()
+        let pools = self.pools.count()
+        var sections = 0
+        for f in 0..<files { sections += self.files[f].object.sections.count() }
+        self.merge_first = core.buffer_zeroed<u64>(count: sections + 1)
+        self.merge_count = core.buffer_zeroed<u64>(count: sections + 1)
+        var totals = core.buffer_zeroed<u64>(count: files + 1)
+        var counts = Cells(base: nil, count: sections + 1)
+        unsafe { counts = Cells(base: &self.merge_count[0], count: sections + 1) }
+        var file_totals = Cells(base: nil, count: files + 1)
+        unsafe { file_totals = Cells(base: &totals[0], count: files + 1) }
+        let count = { [link = borrow self, to = counts, all = file_totals] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.count_pieces(f, to, all) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, count)
+        var total: u64 = 0
+        for f in 0..<files {
+            let here = totals[f]
+            totals[f] = total
+            total += here
+        }
+        if total > 0xffff_ffff || row_capacity(Int(total)) == 0 {
+            self.problems.append(Problem(code: .input_limit, message: "the inputs have more mergeable pieces than the limit"))
+            return
+        }
+        self.pieces = core.buffer_zeroed<u64>(count: Int(total) + 1)
+        var cells = Cells(base: nil, count: Int(total) + 1)
+        unsafe { cells = Cells(base: &self.pieces[0], count: Int(total) + 1) }
+        var firsts = Cells(base: nil, count: sections + 1)
+        unsafe { firsts = Cells(base: &self.merge_first[0], count: sections + 1) }
+        let width = workers.width()
+        var registers = core.buffer_zeroed<u8>(count: width * distinct_registers)
+        var noted = DistinctRegisters(base: nil, count: width * distinct_registers)
+        unsafe { noted = DistinctRegisters(base: &registers[0], count: width * distinct_registers) }
+        let cut = { [link = borrow self, to = cells, starts = firsts, numbers = borrow totals, seen = noted] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.cut_pieces(f, worker: worker, first: numbers.pointee[f], starts, to, seen) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, cut)
+        self.mark("cut and hash mergeable pieces")
+        var expected = -1
+        if total >= 0x10_0000 {
+            let estimate = distinct_estimate(registers, workers: width)
+            if estimate != 0 && estimate < total / 2 { expected = Int(estimate + estimate / 8) + 0x1_0000 }
+        }
+        if self.assume_distinct_pieces >= 0 { expected = self.assume_distinct_pieces }
+        var entered = false
+        var again = false
+        while !entered {
+            var limit = -1
+            if expected >= 0 { limit = 4096 }
+            _ = self.merged.reserve(Int(total), distinct: expected)
+            let short = sync.atomic(0)
+            let enter = { [link = borrow self, to = cells, bad = borrow short, most = limit, redo = again] (begin: Int, end: Int, worker: Int) -> () in
+                for f in begin..<end {
+                    if bad.pointee.load(ordering: .relaxed) != 0 { break }
+                    if !link.pointee.enter_pieces(f, worker: worker, to, limit: most, again: redo) { _ = bad.pointee.fetch_add(1, ordering: .relaxed) }
+                }
+                return ()
+            }
+            each(workers, count: files, grain: 8, enter)
+            entered = short.load(ordering: .relaxed) == 0
+            if !entered {
+                again = true
+                expected = -1
+            }
+        }
+        self.mark("share mergeable pieces")
+        self.piece_aligned = core.buffer_zeroed<u8>(count: self.merged.count() + 1)
+        for f in 0..<files {
+            if !self.files[f].live { continue }
+            for s in 0..<self.files[f].places.count() {
+                let pool_number = Int(self.files[f].places[s].pool)
+                if pool_number == 0 { continue }
+                let shape = self.pools[pool_number - 1]
+                if !shape.strings || shape.alignment <= shape.entry_size { continue }
+                let slot = self.files[f].sections_at + s
+                for k in 0..<Int(self.merge_count[slot]) {
+                    let cell = self.pieces[Int(self.merge_first[slot]) + k]
+                    if (cell & 0xffff_ffff) % shape.alignment == 0 { self.piece_aligned[Int(cell >> 32)] = 1 }
+                }
+            }
+        }
+        self.mark("note aligned strings")
+        self.merge_tails(workers); self.mark("merge string tails")
+        self.piece_place = core.buffer_zeroed<u64>(count: self.merged.count() + 1)
+        var shares = core.buffer_zeroed<u64>(count: files * pools + 1)
+        var places = Cells(base: nil, count: self.merged.count() + 1)
+        unsafe { places = Cells(base: &self.piece_place[0], count: self.merged.count() + 1) }
+        var share_cells = Cells(base: nil, count: files * pools + 1)
+        unsafe { share_cells = Cells(base: &shares[0], count: files * pools + 1) }
+        let place = { [link = borrow self, to = places, sizes = share_cells] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.place_pieces(f, to, sizes) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, place)
+        for f in 0..<files {
+            for p in 0..<pools {
+                let size = shares[f * pools + p]
+                if size == 0 { continue }
+                let start = align_up(self.pools[p].size, self.pools[p].alignment)
+                shares[f * pools + p] = start
+                self.pools[p].size = start + size
+            }
+        }
+        let shift = { [link = borrow self, to = places, starts = share_cells] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.shift_pieces(f, to, starts) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, shift)
+        for id in 1..<self.tail_root.count() {
+            let root = self.tail_root[id]
+            if root != 0 { self.piece_place[id] = self.piece_place[Int(root)] + self.tail_delta[id] }
+        }
+        for i in 0..<self.pools.count() {
+            let out = Int(self.pools[i].section) - 1
+            let base = align_up(self.outputs[out].size, self.pools[i].alignment)
+            self.pools[i].base = base
+            self.outputs[out].size = base + self.pools[i].size
+            if self.outputs[out].alignment < self.pools[i].alignment { self.outputs[out].alignment = self.pools[i].alignment }
+        }
+    }
+
+    func merged_cursor(_ file: Int, _ section: Int) -> MergedCursor {
+        let place = self.files[file].places[section]
+        let pool = self.pools[Int(place.pool) - 1]
+        let slot = self.files[file].sections_at + section
+        return MergedCursor(section: section, start: self.outputs[Int(place.section) - 1].address + pool.base,
+            first: Int(self.merge_first[slot]), count: Int(self.merge_count[slot]), size: self.files[file].object.sections[section].size)
+    }
+
+    @inline(.always) func merged_at(_ cursor: inout MergedCursor, _ offset: u64) -> u64 {
+        if cursor.count == 0 { return cursor.start }
+        let first = cursor.first
+        var low = 0
+        var high = cursor.count
+        if cursor.piece > 0 && cursor.piece < high {
+            if self.pieces[first + cursor.piece] & 0xffff_ffff <= offset {
+                low = cursor.piece
+                var step = 1
+                high = low + 1
+                while high < cursor.count && self.pieces[first + high] & 0xffff_ffff <= offset {
+                    low = high
+                    step = step * 2
+                    high = low + step
+                }
+                if high > cursor.count { high = cursor.count }
+            } else {
+                high = cursor.piece
+                var step = 1
+                low = high - 1
+                while low > 0 && self.pieces[first + low] & 0xffff_ffff > offset {
+                    high = low
+                    step = step * 2
+                    low = high - step
+                }
+                if low < 0 { low = 0 }
+            }
+        }
+        var span = high - low
+        while span > 1 {
+            let half = span / 2
+            var ahead = 0
+            if self.pieces[first + low + half] & 0xffff_ffff <= offset { ahead = half }
+            low += ahead
+            span -= half
+        }
+        cursor.piece = low
+        let cell = self.pieces[first + low]
+        return cursor.start + self.piece_place[Int(cell >> 32)] + offset - (cell & 0xffff_ffff)
+    }
+    func merged_address(_ file: Int, _ section: Int, _ offset: u64) -> u64 {
+        var hint = 0
+        return self.merged_address_near(file, section, offset, &hint)
+    }
+
+    func merged_address_near(_ file: Int, _ section: Int, _ offset: u64, _ hint: inout Int) -> u64 {
+        let place = self.files[file].places[section]
+        let pool = self.pools[Int(place.pool) - 1]
+        let start = self.outputs[Int(place.section) - 1].address + pool.base
+        let slot = self.files[file].sections_at + section
+        let first = Int(self.merge_first[slot])
+        let count = Int(self.merge_count[slot])
+        if count == 0 { return start }
+        var low = 0
+        var high = count
+        if hint > 0 && hint < count && self.pieces[first + hint] & 0xffff_ffff <= offset {
+            low = hint
+            var step = 1
+            high = low + 1
+            while high < count && self.pieces[first + high] & 0xffff_ffff <= offset {
+                low = high
+                step = step * 2
+                high = low + step
+            }
+            if high > count { high = count }
+        }
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if self.pieces[first + middle] & 0xffff_ffff <= offset { low = middle } else { high = middle }
+        }
+        hint = low
+        let cell = self.pieces[first + low]
+        return start + self.piece_place[Int(cell >> 32)] + offset - (cell & 0xffff_ffff)
+    }
+
+    func write_merged(_ image: ImageBytes, _ file: Int, _ s: Int) {
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let place = self.files[file].places[s]
+        let pool = self.pools[Int(place.pool) - 1]
+        let row = self.files[file].object.sections[s]
+        let base = self.outputs[Int(place.section) - 1].offset + pool.base
+        let slot = self.files[file].sections_at + s
+        let first = Int(self.merge_first[slot])
+        let count = Int(self.merge_count[slot])
+        for k in 0..<count {
+            let cell = self.pieces[first + k]
+            let id = SymId(index: u32(truncating: cell >> 32))
+            if self.merged.claim_of(id) != u64(first + k) || self.is_tail(id) { continue }
+            var end = row.size
+            if k + 1 < count { end = self.pieces[first + k + 1] & 0xffff_ffff }
+            let start = cell & 0xffff_ffff
+            image.put_bytes(Int(base + self.piece_place[Int(id.index)]), bytes[Int(row.offset + start)..<Int(row.offset + end)])
+        }
+    }
+}

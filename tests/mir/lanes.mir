@@ -1,0 +1,57 @@
+function sums fn(ptr, ptr, ptr, ptr, ptr) -> void {
+b1(%1: ptr, %2: ptr, %3: ptr, %4: ptr, %5: ptr):
+  %6 = load i8x16 %1 align 1
+  %7 = reduce_add %6
+  %8 = extend unsigned i64 %7
+  store %8, %5 align 8
+  %10 = load i16x8 %2 align 2
+  %11 = reduce_add %10
+  %12 = extend unsigned i64 %11
+  %13 = constant i64 8
+  %14 = offset %5, %13
+  store %12, %14 align 8
+  %16 = load i32x4 %3 align 4
+  %17 = reduce_add %16
+  %18 = extend unsigned i64 %17
+  %19 = constant i64 16
+  %20 = offset %5, %19
+  store %18, %20 align 8
+  %22 = load i64x2 %4 align 8
+  %23 = reduce_add %22
+  %24 = constant i64 24
+  %25 = offset %5, %24
+  store %23, %25 align 8
+  %27 = load i32x2 %3 align 4
+  %28 = reduce_add %27
+  %29 = extend unsigned i64 %28
+  %30 = constant i64 32
+  %31 = offset %5, %30
+  store %29, %31 align 8
+  return
+}
+function picks fn(ptr, ptr, ptr, ptr, ptr, ptr) -> i64 {
+b1(%1: ptr, %2: ptr, %3: ptr, %4: ptr, %5: ptr, %6: ptr):
+  %7 = load i8x16 %1 align 1
+  %8 = extract %7, 13
+  %9 = load i16x8 %2 align 2
+  %10 = extract %9, 5
+  %11 = load i32x4 %3 align 4
+  %12 = extract %11, 3
+  %13 = load i64x2 %4 align 8
+  %14 = extract %13, 1
+  %15 = load f32x4 %5 align 4
+  %16 = extract %15, 2
+  %17 = load f64x2 %5 align 8
+  %18 = extract %17, 1
+  store %16, %6 align 4
+  %20 = constant i64 8
+  %21 = offset %6, %20
+  store %18, %21 align 8
+  %23 = extend unsigned i64 %8
+  %24 = extend unsigned i64 %10
+  %25 = extend unsigned i64 %12
+  %26 = add wrapping i64 %23, %24
+  %27 = add wrapping i64 %26, %25
+  %28 = add wrapping i64 %27, %14
+  return %28
+}

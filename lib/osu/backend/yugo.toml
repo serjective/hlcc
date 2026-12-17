@@ -1,0 +1,18 @@
+[package]
+name = "osu"
+version = "0.1.0"
+kind = "library"
+yugo = "0.1"
+[dependencies]
+hlcc_core = { path = "../../hlcc_core" }
+osu_core = { path = "../core" }
+osu_arm64 = { path = "../arm64" }
+osu_opt = { path = "../opt" }
+
+[profile.debug]
+optimization = 0
+overflow-checks = true
+
+[profile.release]
+optimization = 2
+overflow-checks = true

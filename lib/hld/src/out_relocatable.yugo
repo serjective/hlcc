@@ -1,0 +1,545 @@
+import core
+import raw
+import sync
+
+let flag_info_link: u64 = 64
+let script_global: u32 = 0xffff_ffff
+
+struct RelocatablePlan {
+    var local_base: core.Buffer<u64>
+    var local_index: core.Buffer<u32>
+    var global_index: core.Buffer<u32>
+    var globals: core.Buffer<SymId>
+    var global_file: core.Buffer<u32>
+    var global_number: core.Buffer<u32>
+    var section_symbol: core.Buffer<u32>
+    var rela_of: core.Buffer<u32>
+    var rela_first: core.Buffer<u64>
+    var groups: core.Buffer<u64>
+    var group_output: core.Buffer<u32>
+    var number_of: core.Buffer<u32>
+    var extended: u32 = 0
+    var symbol_count: u32 = 0
+    var first_global: u32 = 0
+}
+func relocatable_plan() -> RelocatablePlan {
+    return RelocatablePlan(local_base: core.buffer<u64>(capacity: 0), local_index: core.buffer<u32>(capacity: 0),
+        global_index: core.buffer<u32>(capacity: 0), globals: core.buffer<SymId>(capacity: 0), global_file: core.buffer<u32>(capacity: 0),
+        global_number: core.buffer<u32>(capacity: 0), section_symbol: core.buffer<u32>(capacity: 0), rela_of: core.buffer<u32>(capacity: 0),
+        rela_first: core.buffer<u64>(capacity: 0), groups: core.buffer<u64>(capacity: 0), group_output: core.buffer<u32>(capacity: 0),
+        number_of: core.buffer<u32>(capacity: 0))
+}
+
+extension Link {
+    func keeps_relocatable_local(_ f: Int, _ number: Int, _ bytes: ReadSpan<u8>) -> Bool {
+        let entry = Int(self.files[f].object.symbols) + number * elf_symbol_size
+        let kind = bytes[entry + 4] & 0x0f
+        if kind == 3 { return false }
+        let section = self.files[f].object.symbol_section(bytes, number)
+        if section == section_index_undefined || section >= section_index_reserved { return true }
+        if Int(section) >= self.files[f].places.count() { return false }
+        return self.files[f].places[Int(section)].section != 0
+    }
+
+    func in_object(_ o: Int) -> Bool {
+        return self.outputs[o].parent == 0 && (self.outputs[o].outer || !self.script.has_sections)
+    }
+
+    func object_place(_ section: u32) -> (Int, u64) {
+        let owner = self.header_owner(section)
+        if owner == Int(section) - 1 { return (owner, 0) }
+        return (owner, self.outputs[Int(section) - 1].address - self.outputs[owner].address)
+    }
+
+    mutating func object_table(_ name: StaticString, kind: u32, size: u64, alignment: u64) -> u32 {
+        let at = u32(self.names.count())
+        for byte in core.string_bytes(name) { self.names.append(byte) }
+        var made = OutputSection(name: at, name_length: u32(core.string_bytes(name).count), kind: kind, flags: 0, rank: 9, alignment: alignment, size: size)
+        made.outer = true
+        self.outputs.append(made)
+        return u32(self.outputs.count())
+    }
+
+    mutating func plan_relocatable(_ workers: borrowing Pool) -> Optional<Int> {
+        self.resolve(workers)
+        if self.problems.count() != 0 { return .none }
+        for f in 0..<self.files.count() {
+            if !self.files[f].live { continue }
+            if self.files[f].shared {
+                self.problems.append(Problem(code: .unsupported_input, message: "shared library in a relocatable link (-r)", input: u32(f + 1)))
+                continue
+            }
+            for s in 0..<self.files[f].object.sections.count() {
+                if self.files[f].object.sections[s].kind == section_group && self.script.has_sections {
+                    self.problems.append(Problem(code: .unsupported_input, message: "section groups in a relocatable link with a linker script",
+                        input: u32(f + 1)))
+                    break
+                }
+            }
+        }
+        if self.problems.count() != 0 { return .none }
+        self.merge_properties()
+        if self.problems.count() != 0 { return .none }
+        self.place_sections(workers); self.mark("place sections")
+        if self.problems.count() != 0 { return .none }
+        if self.build_id {
+            (self.note_section, self.note_base) = self.reserve(".note.gnu.build-id", kind: section_note, flags: flag_alloc, size: u64(16 + (self.build_id_size() + 3) / 4 * 4), alignment: 4)
+        }
+        if self.script.has_sections {
+            self.lay_out_script(); self.mark("lay out")
+            if self.problems.count() != 0 { return .none }
+        } else if self.script.items.count() != 0 {
+            self.evaluate_script_symbols()
+            if self.problems.count() != 0 { return .none }
+        }
+        let sections_made = self.outputs.count()
+        var plan = relocatable_plan()
+        var next: u32 = 1
+        plan.section_symbol = core.buffer_zeroed<u32>(count: sections_made)
+        for o in 0..<sections_made {
+            if !self.in_object(o) { continue }
+            plan.section_symbol[o] = next
+            next += 1
+        }
+        var locals = 0
+        plan.local_base = core.buffer_zeroed<u64>(count: self.files.count() + 1)
+        for f in 0..<self.files.count() {
+            plan.local_base[f] = u64(locals)
+            if self.files[f].live && !self.files[f].shared { locals += self.files[f].object.first_global }
+        }
+        plan.local_index = core.buffer_zeroed<u32>(count: locals + 1)
+        var names: u64 = 1
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            for s in 1..<self.files[f].object.first_global {
+                if !self.keeps_relocatable_local(f, s, bytes) { continue }
+                guard case .ok(let name) = self.files[f].object.symbol_name(bytes, s) else { continue }
+                plan.local_index[Int(plan.local_base[f]) + s] = next
+                next += 1
+                names += u64(name.count) + 1
+            }
+        }
+        plan.first_global = next
+        plan.global_index = core.buffer_zeroed<u32>(count: self.symbols.count() + 1)
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+                let id = self.global_id(f, s)
+                if id.index == 0 { continue }
+                if plan.global_index[Int(id.index)] != 0 {
+                    if self.defines(f, s) != 0 && Int(claim_file(self.symbols.claim_of(id))) == f {
+                        let at = Int(plan.global_index[Int(id.index)] - plan.first_global)
+                        plan.global_file[at] = u32(f)
+                        plan.global_number[at] = u32(s)
+                    }
+                    continue
+                }
+                guard case .ok(let name) = self.files[f].object.symbol_name(bytes, s) else { continue }
+                plan.global_index[Int(id.index)] = next
+                plan.globals.append(id)
+                plan.global_file.append(u32(f))
+                plan.global_number.append(u32(s))
+                next += 1
+                names += u64(name.count) + 1
+            }
+        }
+        for k in 0..<self.script_layout.symbols.count() {
+            let symbol = self.script_layout.symbols[k]
+            if symbol.id.index == 0 || !symbol.known || claim_file(self.symbols.claim_of(symbol.id)) != linker_file { continue }
+            let id = symbol.id
+            if plan.global_index[Int(id.index)] != 0 {
+                let at = Int(plan.global_index[Int(id.index)] - plan.first_global)
+                plan.global_file[at] = script_global
+                plan.global_number[at] = u32(k)
+                continue
+            }
+            plan.global_index[Int(id.index)] = next
+            plan.globals.append(id)
+            plan.global_file.append(script_global)
+            plan.global_number.append(u32(k))
+            next += 1
+            names += u64(symbol.length) + 1
+        }
+        plan.symbol_count = next
+        var sections = 0
+        for f in 0..<self.files.count() { sections += self.files[f].object.sections.count() }
+        plan.rela_first = core.buffer_zeroed<u64>(count: sections + 1)
+        var counts = core.buffer_zeroed<u64>(count: sections_made)
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            for s in 0..<self.files[f].places.count() {
+                let place = self.files[f].places[s]
+                let row = self.files[f].object.sections[s]
+                if place.section == 0 || row.relocations == 0 { continue }
+                let (o, _) = self.object_place(place.section)
+                plan.rela_first[self.files[f].sections_at + s] = counts[o]
+                counts[o] += self.files[f].object.sections[Int(row.relocations)].size / u64(elf_rela_size)
+            }
+        }
+        self.symtab_section = self.object_table(".symtab", kind: section_symtab, size: u64(plan.symbol_count) * u64(elf_symbol_size), alignment: 8)
+        self.strtab_section = self.object_table(".strtab", kind: section_strtab, size: names, alignment: 1)
+        self.symtab_base = 0
+        self.strtab_base = 0
+        self.first_global_entry = u64(plan.first_global)
+        plan.rela_of = core.buffer_zeroed<u32>(count: sections_made)
+        for o in 0..<sections_made {
+            if counts[o] == 0 { continue }
+            let at = u32(self.names.count())
+            for byte in core.string_bytes(".rela") { self.names.append(byte) }
+            let named = self.outputs[o]
+            for i in 0..<Int(named.name_length) { self.names.append(self.names[Int(named.name) + i]) }
+            var rela = OutputSection(name: at, name_length: named.name_length + 5, kind: section_rela, flags: flag_info_link, rank: 9,
+                alignment: 8, size: counts[o] * u64(elf_rela_size))
+            rela.link = self.symtab_section
+            rela.entry_size = u64(elf_rela_size)
+            rela.outer = true
+            if self.outputs[o].grouped { rela.flags = rela.flags | flag_group }
+            self.outputs.append(rela)
+            plan.rela_of[o] = u32(self.outputs.count())
+        }
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            for s in 0..<self.files[f].object.sections.count() {
+                let row = self.files[f].object.sections[s]
+                if row.kind != section_group || row.size < 4 { continue }
+                let first = Int(le32(bytes, Int(row.offset) + 4))
+                if row.size >= 8 && (first >= self.files[f].places.count() || self.files[f].places[first].section == 0) { continue }
+                var members = 0
+                for word in 1..<Int(row.size / 4) {
+                    let member = Int(le32(bytes, Int(row.offset) + word * 4))
+                    if member >= self.files[f].places.count() { continue }
+                    let place = self.files[f].places[member]
+                    if place.section == 0 { continue }
+                    members += 1
+                    if plan.rela_of[Int(place.section) - 1] != 0 { members += 1 }
+                }
+                let at = u32(self.names.count())
+                for byte in core.string_bytes(".group") { self.names.append(byte) }
+                var group = OutputSection(name: at, name_length: 6, kind: section_group, flags: 0, rank: 9, alignment: 4, size: u64(1 + members) * 4)
+                group.link = self.symtab_section
+                group.entry_size = 4
+                group.outer = true
+                group.info = self.group_signature(f, Int(row.info), bytes, plan)
+                self.outputs.append(group)
+                plan.groups.append((u64(f) << 32) | u64(s))
+                plan.group_output.append(u32(self.outputs.count()))
+            }
+        }
+        var headers = plan.group_output.count() + 4
+        for o in 0..<sections_made {
+            if !self.in_object(o) { continue }
+            headers += 1
+            if plan.rela_of[o] != 0 { headers += 1 }
+        }
+        if headers >= Int(section_number_reserved) {
+            let symbols = self.outputs[Int(self.symtab_section) - 1].size / u64(elf_symbol_size)
+            plan.extended = self.object_table(".symtab_shndx", kind: section_symtab_shndx, size: symbols * 4, alignment: 4)
+            self.outputs[Int(plan.extended) - 1].link = self.symtab_section
+            self.outputs[Int(plan.extended) - 1].entry_size = 4
+        }
+        var order = core.buffer<u32>(capacity: self.outputs.count())
+        var offset = u64(elf_header_size)
+        for g in 0..<plan.group_output.count() {
+            let o = Int(plan.group_output[g]) - 1
+            offset = align_up(offset, 4)
+            self.outputs[o].offset = offset
+            offset += self.outputs[o].size
+            order.append(u32(o))
+        }
+        for o in 0..<sections_made {
+            if !self.in_object(o) { continue }
+            offset = align_up(offset, self.outputs[o].alignment)
+            self.outputs[o].offset = offset
+            if self.outputs[o].kind != section_nobits { offset += self.outputs[o].size }
+            order.append(u32(o))
+            let rela = plan.rela_of[o]
+            if rela != 0 {
+                offset = align_up(offset, 8)
+                self.outputs[Int(rela) - 1].offset = offset
+                offset += self.outputs[Int(rela) - 1].size
+                order.append(rela - 1)
+            }
+        }
+        for table in [self.symtab_section, self.strtab_section, plan.extended] {
+            if table == 0 { continue }
+            let o = Int(table) - 1
+            offset = align_up(offset, self.outputs[o].alignment)
+            self.outputs[o].offset = offset
+            offset += self.outputs[o].size
+            order.append(u32(o))
+        }
+        var position_of = core.buffer_zeroed<u32>(count: self.outputs.count())
+        for position in 0..<order.count() { position_of[Int(order[position])] = u32(position + 1) }
+        plan.number_of = core.buffer_zeroed<u32>(count: self.outputs.count())
+        for n in 0..<self.outputs.count() { plan.number_of[n] = position_of[self.header_owner(u32(n + 1))] }
+        self.order = consume order
+        for n in 0..<self.outputs.count() {
+            if self.outputs[n].parent == 0 { continue }
+            let outer = self.outputs[Int(self.outputs[n].parent) - 1]
+            self.outputs[n].offset = outer.offset + (self.outputs[n].address - outer.address)
+        }
+        for o in 0..<sections_made {
+            let rela = plan.rela_of[o]
+            if rela != 0 { self.outputs[Int(rela) - 1].info = plan.number_of[o] }
+        }
+        self.section_end = offset
+        self.relocatable_plan = consume plan
+        return .some(self.image_size())
+    }
+
+    func group_signature(_ f: Int, _ number: Int, _ bytes: ReadSpan<u8>, _ plan: borrowing RelocatablePlan) -> u32 {
+        if number >= self.files[f].object.symbol_count { return 0 }
+        if number >= self.files[f].object.first_global {
+            let id = self.global_id(f, number)
+            if id.index != 0 { return plan.global_index[Int(id.index)] }
+            return 0
+        }
+        let entry = Int(self.files[f].object.symbols) + number * elf_symbol_size
+        if bytes[entry + 4] & 0x0f == 3 {
+            let section = Int(self.files[f].object.symbol_section(bytes, number))
+            if section >= self.files[f].places.count() || self.files[f].places[section].section == 0 { return 0 }
+            let (owner, _) = self.object_place(self.files[f].places[section].section)
+            return plan.section_symbol[owner]
+        }
+        return plan.local_index[Int(plan.local_base[f]) + number]
+    }
+
+    func write_groups(_ image: ImageBytes) {
+        for g in 0..<self.relocatable_plan.groups.count() {
+            let f = Int(self.relocatable_plan.groups[g] >> 32)
+            let s = Int(self.relocatable_plan.groups[g] & 0xffff_ffff)
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            let row = self.files[f].object.sections[s]
+            var at = Int(self.outputs[Int(self.relocatable_plan.group_output[g]) - 1].offset)
+            image.put32(at, le32(bytes, Int(row.offset)))
+            at += 4
+            for word in 1..<Int(row.size / 4) {
+                let member = Int(le32(bytes, Int(row.offset) + word * 4))
+                if member >= self.files[f].places.count() { continue }
+                let place = self.files[f].places[member]
+                if place.section == 0 { continue }
+                image.put32(at, self.object_number(place.section))
+                at += 4
+                let rela = self.relocatable_plan.rela_of[Int(place.section) - 1]
+                if rela != 0 {
+                    image.put32(at, self.object_number(rela))
+                    at += 4
+                }
+            }
+        }
+    }
+
+    func object_number(_ section: u32) -> u32 {
+        if section == 0 || Int(section) > self.relocatable_plan.number_of.count() { return 0 }
+        return self.relocatable_plan.number_of[Int(section) - 1]
+    }
+
+    func put_relocatable_symbol(_ image: ImageBytes, _ index: u32, name: u32, info: u8, other: u8, section: u32, value: u64, size: u64) {
+        let table = self.outputs[Int(self.symtab_section) - 1]
+        let at = Int(table.offset) + Int(index) * elf_symbol_size
+        image.field32(at, u64(name))
+        image.put(at + 4, info)
+        image.put(at + 5, other)
+        var short = section
+        if section >= section_number_reserved && section < section_index_reserved {
+            short = section_number_extended
+            let extended = self.relocatable_plan.extended
+            if extended == 0 { core.panic("a section number too large for a symbol, and no table for it") }
+            image.put32(Int(self.outputs[Int(extended) - 1].offset) + Int(index) * 4, section)
+        }
+        image.field16(at + 6, u64(short))
+        image.field64(at + 8, value)
+        image.field64(at + 16, size)
+    }
+
+    func relocatable_place(_ f: Int, _ number: Int, _ bytes: ReadSpan<u8>) -> (u32, u64) {
+        let entry = Int(self.files[f].object.symbols) + number * elf_symbol_size
+        let value = le64(bytes, entry + 8)
+        let section = self.files[f].object.symbol_section(bytes, number)
+        if section == section_index_absolute { return (section_index_absolute, value) }
+        if section == section_index_undefined || section >= section_index_reserved || Int(section) >= self.files[f].places.count() { return (0, 0) }
+        let place = self.files[f].places[Int(section)]
+        if place.section == 0 { return (0, 0) }
+        let (_, base) = self.object_place(place.section)
+        return (self.object_number(place.section), base + place.offset + value)
+    }
+
+    func write_relocatable_file(_ image: ImageBytes, _ f: Int) {
+        if !self.files[f].live || self.files[f].shared { return }
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        for s in 0..<self.files[f].places.count() {
+            let place = self.files[f].places[s]
+            if place.section == 0 { continue }
+            let row = self.files[f].object.sections[s]
+            let out = self.outputs[Int(place.section) - 1]
+            if row.kind != section_nobits {
+                image.put_bytes(Int(out.offset + place.offset), bytes[Int(row.offset)..<Int(row.offset + row.size)])
+            }
+            if row.relocations == 0 { continue }
+            let (owner, base) = self.object_place(place.section)
+            let rela = self.relocatable_plan.rela_of[owner]
+            let table = self.files[f].object.sections[Int(row.relocations)]
+            let first = self.relocatable_plan.rela_first[self.files[f].sections_at + s]
+            for r in 0..<Int(table.size) / elf_rela_size {
+                let at = Int(table.offset) + r * elf_rela_size
+                let offset = le64(bytes, at)
+                let info = le64(bytes, at + 8)
+                var addend = le64(bytes, at + 16)
+                let number = Int(info >> 32)
+                var symbol: u64 = 0
+                if number != 0 && number < self.files[f].object.symbol_count {
+                    if number >= self.files[f].object.first_global {
+                        let id = self.global_id(f, number)
+                        if id.index != 0 { symbol = u64(self.relocatable_plan.global_index[Int(id.index)]) }
+                    } else {
+                        let entry = Int(self.files[f].object.symbols) + number * elf_symbol_size
+                        let named = Int(self.files[f].object.symbol_section(bytes, number))
+                        if bytes[entry + 4] & 0x0f == 3 && named < self.files[f].places.count() && self.files[f].places[named].section != 0 {
+                            let target = self.files[f].places[named]
+                            let (target_owner, target_base) = self.object_place(target.section)
+                            symbol = u64(self.relocatable_plan.section_symbol[target_owner])
+                            addend = addend &+ target_base &+ target.offset
+                        } else {
+                            symbol = u64(self.relocatable_plan.local_index[Int(self.relocatable_plan.local_base[f]) + number])
+                        }
+                    }
+                }
+                let into = Int(self.outputs[Int(rela) - 1].offset) + Int(first + u64(r)) * elf_rela_size
+                image.field64(into, offset + base + place.offset)
+                image.field64(into + 8, (symbol << 32) | (info & 0xffff_ffff))
+                image.field64(into + 16, addend)
+            }
+        }
+    }
+
+    func write_script_global(_ image: ImageBytes, _ g: Int, name_at: u64) -> u64 {
+        let symbol = self.script_layout.symbols[Int(self.relocatable_plan.global_number[g])]
+        let strings = self.outputs[Int(self.strtab_section) - 1]
+        let name = self.script.span(symbol.at, symbol.length)
+        var section = section_index_absolute
+        var value = symbol.value
+        if symbol.section != 0 {
+            let (owner, _) = self.object_place(symbol.section)
+            section = self.object_number(symbol.section)
+            value = symbol.value - self.outputs[owner].address
+        }
+        var other: u8 = 0
+        if symbol.hidden { other = 2 }
+        image.put_bytes(Int(strings.offset + name_at), name)
+        self.put_relocatable_symbol(image, self.relocatable_plan.first_global + u32(g), name: u32(name_at), info: (1 << 4) | symbol.kind, other: other,
+            section: section, value: value, size: 0)
+        return name_at + u64(name.count) + 1
+    }
+
+    mutating func write_relocatable(into image: ImageBytes, _ workers: borrowing Pool) -> Bool {
+        let (names, name_at, names_name) = self.header_names()
+        let names_offset = Int(self.section_end)
+        let table = Int(align_up(u64(names_offset + names.count()), 8))
+        let section_count = self.order.count() + 2
+        image.put(0, 0x7f); image.put(1, 0x45); image.put(2, 0x4c); image.put(3, 0x46); image.put(4, 2); image.put(5, 1); image.put(6, 1)
+        image.field16(16, 1); image.field16(18, u64(self.machine)); image.field32(20, 1)
+        image.field64(40, u64(table)); image.field16(52, u64(elf_header_size)); image.field16(58, u64(elf_section_size))
+        if section_count >= Int(section_number_reserved) { image.field64(table + 32, u64(section_count)) } else { image.field16(60, u64(section_count)) }
+        if section_count - 1 >= Int(section_number_reserved) {
+            image.field16(62, u64(section_number_extended))
+            image.field32(table + 40, u64(section_count - 1))
+        } else { image.field16(62, u64(section_count - 1)) }
+        let copy = { [link = borrow self, to = image] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.write_relocatable_file(to, f) }
+            return ()
+        }
+        each(workers, count: self.files.count(), grain: 4, copy)
+        if self.script.has_sections {
+            self.write_script_fill(image)
+            self.write_script_data(image)
+        }
+        self.write_property_note(image)
+        self.write_groups(image)
+        let strings = self.outputs[Int(self.strtab_section) - 1]
+        var name_offset: u64 = 1
+        for o in 0..<self.relocatable_plan.section_symbol.count() {
+            if self.relocatable_plan.section_symbol[o] == 0 { continue }
+            let number = self.object_number(u32(o + 1))
+            if number == 0 { continue }
+            self.put_relocatable_symbol(image, self.relocatable_plan.section_symbol[o], name: 0, info: 3, other: 0, section: number, value: 0, size: 0)
+        }
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            for s in 1..<self.files[f].object.first_global {
+                let index = self.relocatable_plan.local_index[Int(self.relocatable_plan.local_base[f]) + s]
+                if index == 0 { continue }
+                guard case .ok(let name) = self.files[f].object.symbol_name(bytes, s) else { continue }
+                let entry = Int(self.files[f].object.symbols) + s * elf_symbol_size
+                let (section, value) = self.relocatable_place(f, s, bytes)
+                image.put_bytes(Int(strings.offset + name_offset), name)
+                self.put_relocatable_symbol(image, index, name: u32(name_offset), info: bytes[entry + 4], other: bytes[entry + 5], section: section,
+                    value: value, size: le64(bytes, entry + 16))
+                name_offset += u64(name.count) + 1
+            }
+        }
+        for g in 0..<self.relocatable_plan.globals.count() {
+            if self.relocatable_plan.global_file[g] == script_global {
+                name_offset = self.write_script_global(image, g, name_at: name_offset)
+                continue
+            }
+            let f = Int(self.relocatable_plan.global_file[g])
+            let s = Int(self.relocatable_plan.global_number[g])
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            guard case .ok(let name) = self.files[f].object.symbol_name(bytes, s) else { continue }
+            let entry = Int(self.files[f].object.symbols) + s * elf_symbol_size
+            var section: u32 = 0
+            var value: u64 = 0
+            var size: u64 = 0
+            var info = bytes[entry + 4]
+            let id = self.relocatable_plan.globals[g]
+            if self.defines(f, s) != 0 && self.files[f].object.symbol_section(bytes, s) == section_index_common && self.common_of[Int(id.index)] != 0 {
+                let block = self.commons[Int(self.common_of[Int(id.index)]) - 1]
+                section = section_index_common
+                value = block.alignment
+                size = block.size
+            } else if self.defines(f, s) != 0 {
+                (section, value) = self.relocatable_place(f, s, bytes)
+                size = le64(bytes, entry + 16)
+            } else {
+                info = bytes[entry + 4]
+            }
+            image.put_bytes(Int(strings.offset + name_offset), name)
+            self.put_relocatable_symbol(image, self.relocatable_plan.first_global + u32(g), name: u32(name_offset), info: info, other: bytes[entry + 5],
+                section: section, value: value, size: size)
+            name_offset += u64(name.count) + 1
+        }
+        image.put_bytes(names_offset, names.span())
+        for position in 0..<self.order.count() {
+            let i = Int(self.order[position])
+            let at = table + (position + 1) * elf_section_size
+            let section = self.outputs[i]
+            image.field32(at, u64(name_at[i])); image.field32(at + 4, u64(section.kind)); image.field64(at + 8, section.flags)
+            image.field64(at + 24, section.offset); image.field64(at + 32, section.size); image.field64(at + 48, section.alignment)
+            if self.script.has_sections { image.field64(at + 16, section.address) }
+            if section.link != 0 { image.field32(at + 40, u64(self.object_number(section.link))) }
+            if section.info != 0 { image.field32(at + 44, u64(section.info)) }
+            if section.entry_size != 0 { image.field64(at + 56, section.entry_size) }
+            if i == Int(self.symtab_section) - 1 {
+                image.field32(at + 40, u64(self.object_number(self.strtab_section))); image.field32(at + 44, u64(self.first_global_entry))
+                image.field64(at + 56, u64(elf_symbol_size))
+            }
+        }
+        let last = table + (section_count - 1) * elf_section_size
+        image.field32(last, u64(names_name)); image.field32(last + 4, u64(section_strtab))
+        image.field64(last + 24, u64(names_offset)); image.field64(last + 32, u64(names.count())); image.field64(last + 48, 1)
+        self.write_build_id(image, workers)
+        self.mark("write relocatable object")
+        return self.problems.count() == 0
+    }
+}

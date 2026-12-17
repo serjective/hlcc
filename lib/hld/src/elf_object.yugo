@@ -1,0 +1,419 @@
+import core
+
+public struct InputSection {
+    public let name: u32
+    public let name_length: u32
+    public let kind: u32
+    public let flags: u64
+    public let offset: u64
+    public let size: u64
+    public let link: u32
+    public let info: u32
+    public let alignment: u64
+    public let entry_size: u64
+    public var relocations: u32 = 0
+    public let address: u64 = 0
+}
+// Reserved 16-bit codes live above the range of real section indices.
+// SHN_XINDEX instead selects a full index from the companion table.
+spec func decoded_section(_ bytes: Seq<u8>, _ symbols: MathInt, _ extended: MathInt,
+                          _ number: MathInt) -> MathInt {
+    let short = little16(bytes, symbols + number * 24 + 6)
+    if short < 0xff00 { return short }
+    if short == 0xffff && extended != 0 { return little32(bytes, extended + number * 4) }
+    return 0xffff_0000 + short
+}
+
+@verify
+@inline(.always) func symbol_section_index(_ bytes: ReadSpan<u8>, _ symbols: u64,
+                                           _ extended: u64, _ number: Int) -> u32
+    requires 0 <= number
+    requires MathInt(symbols) + (MathInt(number) + 1) * 24 <= MathInt(bytes.count)
+    requires extended == 0 ||
+        MathInt(extended) + (MathInt(number) + 1) * 4 <= MathInt(bytes.count)
+    ensures MathInt(result) == decoded_section(snapshot(bytes), MathInt(symbols),
+        MathInt(extended), MathInt(number))
+{
+    let short = u32(le16(bytes, Int(symbols) + number * elf_symbol_size + 6))
+    if short < section_number_reserved { return short }
+    if short == section_number_extended && extended != 0 {
+        return le32(bytes, Int(extended) + number * 4)
+    }
+    return 0xffff_0000 + short
+}
+
+// A nonempty name table must fit the 32-bit file offsets stored in
+// InputSection and SymbolKey. An empty table can start at EOF, even when
+// EOF is 2^32. Use an empty slice at zero if that position cannot fit.
+@verify
+func name_table_base(_ offset: u64, _ size: u64) -> Int
+    ensures (result == -1) == (size != 0 && MathInt(offset) + MathInt(size) > 0x1_0000_0000)
+    ensures result != -1 ==> 0 <= result && result <= 0xffff_ffff &&
+        MathInt(result) + MathInt(size) <= 0x1_0000_0000
+    ensures result != -1 && (size != 0 || offset <= 0xffff_ffff) ==>
+        MathInt(result) == MathInt(offset)
+    ensures size == 0 && offset > 0xffff_ffff ==> result == 0
+{
+    if size == 0 && offset > 0xffff_ffff { return 0 }
+    if offset > 0xffff_ffff || size > 0x1_0000_0000 - offset { return -1 }
+    return Int(offset)
+}
+
+@verify
+@inline(.always) func symbol_name_start(_ bytes: ReadSpan<u8>, _ symbols: u64,
+                                       _ strings: u64, _ size: u64, _ number: Int) -> Int
+    requires 0 <= number
+    requires MathInt(symbols) + (MathInt(number) + 1) * 24 <= MathInt(bytes.count)
+    requires MathInt(strings) + MathInt(size) <= MathInt(bytes.count)
+    ensures (result == -1) == (little32(snapshot(bytes), MathInt(symbols) +
+        MathInt(number) * 24) >= MathInt(size))
+    ensures result != -1 ==> MathInt(result) == MathInt(strings) +
+        little32(snapshot(bytes), MathInt(symbols) + MathInt(number) * 24)
+    ensures result != -1 ==> MathInt(strings) <= MathInt(result) &&
+        MathInt(result) < MathInt(strings) + MathInt(size)
+{
+    let entry = Int(symbols) + number * elf_symbol_size
+    let offset = u64(le32(bytes, entry))
+    if offset >= size { return -1 }
+    return Int(strings + offset)
+}
+
+struct NameRange {
+    let begin: Int
+    let end: Int
+}
+
+@verify
+@inline(.always) func section_text(_ bytes: ReadSpan<u8>, _ base: Int, _ limit: Int,
+                                  _ offset: u64) -> NameRange
+    requires 0 <= base && base <= limit && limit <= bytes.count
+    requires base <= 0xffff_ffff && limit <= 0x1_0000_0000
+    ensures (result.begin == -1) == (MathInt(offset) >= MathInt(limit) - MathInt(base) &&
+        (base != limit || offset != 0))
+    ensures result.begin == -1 ==> result.end == -1
+    ensures result.begin != -1 ==> MathInt(result.begin) == MathInt(base) + MathInt(offset) &&
+        0 <= result.begin && result.begin <= 0xffff_ffff &&
+        result.begin <= result.end && result.end <= limit
+    ensures result.begin != -1 && result.end < limit ==> bytes[result.end] == 0
+    ensures forall (i: MathInt) { result.begin != -1 && MathInt(result.begin) <= i &&
+        i < MathInt(result.end) ==> bytes[i] != 0 }
+    ensures result.begin != -1 && (base == limit || result.end < limit) ==>
+        MathInt(result.end) - MathInt(result.begin) <= 0xffff_ffff
+{
+    let size = u64(limit - base)
+    if offset > size || (offset == size && size != 0) { return NameRange(begin: -1, end: -1) }
+    let begin = base + Int(offset)
+    return NameRange(begin: begin, end: zero_byte_at(bytes, begin, limit))
+}
+
+@verify
+@inline(.always) func symbol_text(_ bytes: ReadSpan<u8>, _ symbols: u64,
+                                 _ strings: u64, _ size: u64, _ number: Int) -> NameRange
+    requires 0 <= number
+    requires MathInt(symbols) + (MathInt(number) + 1) * 24 <= MathInt(bytes.count)
+    requires MathInt(strings) + MathInt(size) <= MathInt(bytes.count)
+    ensures (result.begin == -1) == (little32(snapshot(bytes), MathInt(symbols) +
+        MathInt(number) * 24) >= MathInt(size))
+    ensures result.begin == -1 ==> result.end == -1
+    ensures result.begin != -1 ==> MathInt(result.begin) == MathInt(strings) +
+        little32(snapshot(bytes), MathInt(symbols) + MathInt(number) * 24)
+    ensures result.begin != -1 ==> 0 <= result.begin && result.begin <= result.end &&
+        MathInt(result.end) <= MathInt(strings) + MathInt(size)
+    ensures result.begin != -1 && MathInt(result.end) < MathInt(strings) + MathInt(size) ==>
+        bytes[result.end] == 0
+    ensures forall (i: MathInt) { MathInt(result.begin) <= i && i < MathInt(result.end) ==>
+        bytes[i] != 0 }
+    ensures result.begin != -1 && MathInt(strings) + MathInt(size) <= 0x1_0000_0000 ==>
+        result.begin <= 0xffff_ffff
+    ensures result.begin != -1 && size != 0 && MathInt(strings) + MathInt(size) <= 0x1_0000_0000 &&
+        bytes[MathInt(strings) + MathInt(size) - 1] == 0 ==>
+        MathInt(result.end) < MathInt(strings) + MathInt(size) &&
+        MathInt(result.end) - MathInt(result.begin) <= 0xffff_ffff
+{
+    let begin = symbol_name_start(bytes, symbols, strings, size, number)
+    if begin < 0 { return NameRange(begin: -1, end: -1) }
+    let end = zero_byte_at(bytes, begin, Int(strings + size))
+    return NameRange(begin: begin, end: end)
+}
+
+public struct ObjectFile {
+    public let machine: u16
+    public let flags: u32
+    public var sections: core.Buffer<InputSection>
+    public let symbols: u64 = 0
+    public let symbol_count: Int = 0
+    public let first_global: Int = 0
+    public let strings: u64 = 0
+    public let string_size: u64 = 0
+    public let extended_indices: u64 = 0
+    public let rewrite: Bool = false
+    public let shared: Bool = false
+    public let versions: u64 = 0
+    public var version_names: core.Buffer<u64>
+    public let soname: u64 = 0
+    public let soname_length: u64 = 0
+
+    public func section_name(_ bytes: ReadSpan<u8>, _ number: Int) -> ReadSpan<u8> from bytes {
+        let row = self.sections[number]
+        return bytes[Int(row.name)..<Int(row.name) + Int(row.name_length)]
+    }
+
+    public func symbol_name(_ bytes: ReadSpan<u8>, _ number: Int) -> Result<ReadSpan<u8>, Problem> from bytes {
+        if number < 0 || number >= self.symbol_count { return .err(malformed("symbol number outside the symbol table", number)) }
+        let text = symbol_text(bytes, self.symbols, self.strings, self.string_size, number)
+        if text.begin < 0 { return .err(malformed("symbol name outside the string table", number)) }
+        return .ok(bytes[text.begin..<text.end])
+    }
+
+    public func symbol_section(_ bytes: ReadSpan<u8>, _ number: Int) -> u32 {
+        return symbol_section_index(bytes, self.symbols, self.extended_indices, number)
+    }
+}
+
+func array_section_kind(_ name: ReadSpan<u8>) -> u32 {
+    let families: [StaticString; 3] = [".init_array", ".fini_array", ".preinit_array"]
+    let kinds: [u32; 3] = [section_init_array, section_fini_array, section_preinit_array]
+    for k in 0..<3 {
+        let family = core.string_bytes(families[k])
+        if name.count < family.count || !core.bytes_equal(name[0..<family.count], family) { continue }
+        if name.count == family.count || name[family.count] == 46 { return kinds[k] }
+    }
+    return 0
+}
+
+public func read_object(_ bytes: ReadSpan<u8>, limits: LinkLimits) -> Result<ObjectFile, Problem> {
+    return read_elf(bytes, limits: limits, shared: false)
+}
+
+public func read_shared(_ bytes: ReadSpan<u8>, limits: LinkLimits) -> Result<ObjectFile, Problem> {
+    return read_elf(bytes, limits: limits, shared: true)
+}
+
+public func is_shared_library(_ bytes: ReadSpan<u8>) -> Bool {
+    return bytes.count >= elf_header_size && bytes[0] == 0x7f && bytes[1] == 0x45 && bytes[2] == 0x4c && bytes[3] == 0x46 &&
+        bytes[5] == 1 && le16(bytes, 16) == elf_type_shared
+}
+func read_elf(_ bytes: ReadSpan<u8>, limits: LinkLimits, shared: Bool) -> Result<ObjectFile, Problem> {
+    let total = bytes.count
+    if total > limits.input_bytes { return .err(Problem(code: .input_limit, message: "input file is larger than the limit")) }
+    if total < elf_header_size { return .err(malformed("file is too short for an ELF header")) }
+    if bytes[0] != 0x7f || bytes[1] != 0x45 || bytes[2] != 0x4c || bytes[3] != 0x46 { return .err(malformed("file does not start with the ELF magic")) }
+    if bytes[4] != 2 { return .err(unsupported("ELF file is not 64-bit")) }
+    if bytes[5] != 1 { return .err(unsupported("ELF file is not little-endian")) }
+    if bytes[6] != 1 { return .err(malformed("unknown ELF identification version")) }
+    if !shared && le16(bytes, 16) != elf_type_relocatable { return .err(unsupported("ELF file is not a relocatable object")) }
+    if shared && le16(bytes, 16) != elf_type_shared { return .err(unsupported("ELF file is not a shared library")) }
+    let machine = le16(bytes, 18)
+    if machine != elf_machine_aarch64 && machine != elf_machine_x86_64 { return .err(unsupported("ELF machine is neither AArch64 nor x86-64", Int(machine))) }
+    let table = le64(bytes, 40)
+    if table == 0 { return .err(malformed("object has no section header table")) }
+    if le16(bytes, 58) != u16(elf_section_size) { return .err(malformed("section header entries are not 64 bytes")) }
+    if !inside(table, u64(elf_section_size), total) { return .err(malformed("section header table lies outside the file")) }
+    let first = Int(table)
+    var count = u64(le16(bytes, 60))
+    if count == 0 { count = le64(bytes, first + 32) }
+    var names = u32(le16(bytes, 62))
+    if names == section_number_extended { names = le32(bytes, first + 40) }
+    if count == 0 { return .err(malformed("object has no sections")) }
+    if count > u64(limits.sections) { return .err(Problem(code: .input_limit, message: "object has more sections than the limit")) }
+    if !inside(table, count * u64(elf_section_size), total) { return .err(malformed("section header table lies outside the file")) }
+    let section_count = Int(count)
+    if Int(names) >= section_count { return .err(malformed("section name table number is out of range", Int(names))) }
+    let names_at = first + Int(names) * elf_section_size
+    if le32(bytes, names_at + 4) != section_strtab { return .err(malformed("section name table is not a string table", Int(names))) }
+    let names_offset = le64(bytes, names_at + 24)
+    let names_size = le64(bytes, names_at + 32)
+    if !inside(names_offset, names_size, total) { return .err(malformed("section name table lies outside the file", Int(names))) }
+
+    let names_base = name_table_base(names_offset, names_size)
+    if names_base < 0 {
+        return .err(Problem(code: .input_limit, message: "section name table exceeds 32-bit file offsets"))
+    }
+    let name_limit = names_base + Int(names_size)
+    var sections = core.buffer<InputSection>(capacity: section_count)
+    var symbol_table = 0
+    var extended_table = 0
+    var rewrite = false
+    for number in 0..<section_count {
+        let at = first + number * elf_section_size
+        let name = u64(le32(bytes, at))
+        let kind = le32(bytes, at + 4)
+        let offset = le64(bytes, at + 24)
+        let size = le64(bytes, at + 32)
+        let alignment = le64(bytes, at + 48)
+        if kind != section_nobits && kind != section_null && !inside(offset, size, total) {
+            return .err(malformed("section contents lie outside the file", number))
+        }
+        if alignment & (alignment &- 1) != 0 { return .err(malformed("section alignment is not a power of two", number)) }
+        let text = section_text(bytes, names_base, name_limit, name)
+        if text.begin < 0 { return .err(malformed("section name lies outside the name table", number)) }
+        let name_begin = text.begin
+        let name_end = text.end
+        if name_end == name_limit && names_size != 0 { return .err(malformed("section name is not terminated", number)) }
+        if (kind == section_symtab && !shared) || (kind == section_dynsym && shared) {
+            if symbol_table != 0 { return .err(malformed("object has more than one symbol table", number)) }
+            symbol_table = number
+        }
+        if kind == section_symtab_shndx {
+            if extended_table != 0 { return .err(malformed("object has more than one extended section number table", number)) }
+            extended_table = number
+        }
+        if kind == section_rel && !shared { return .err(unsupported("relocations without addends", number)) }
+        if !shared && kind == section_progbits && name_end - name_begin >= 6 && bytes[name_begin + 2] == 116 && bytes[name_begin + 5] == 115 &&
+            is_constructor_section(bytes[name_begin..<name_end]) { rewrite = true }
+        if !shared && kind != section_nobits && (le64(bytes, at + 8) & flag_compressed != 0 ||
+            (name_end - name_begin > 7 && bytes[name_begin + 1] == 122 && is_old_compressed_name(bytes[name_begin..<name_end]))) { rewrite = true }
+        var taken_kind = kind
+        var taken_flags = le64(bytes, at + 8)
+        if machine == elf_machine_x86_64 && kind == section_x86_64_unwind { taken_kind = section_progbits }
+        if !shared && kind == section_progbits && name_end - name_begin >= 11 && bytes[name_begin] == 46 &&
+            (bytes[name_begin + 1] == 105 || bytes[name_begin + 1] == 102 || bytes[name_begin + 1] == 112) {
+            let array = array_section_kind(bytes[name_begin..<name_end])
+            if array != 0 {
+                taken_kind = array
+                taken_flags = taken_flags | flag_alloc | flag_write
+            }
+        }
+        sections.append(InputSection(name: u32(name_begin), name_length: u32(name_end - name_begin), kind: taken_kind,
+            flags: taken_flags, offset: offset, size: size, link: le32(bytes, at + 40),
+            info: le32(bytes, at + 44), alignment: alignment, entry_size: le64(bytes, at + 56), address: le64(bytes, at + 16)))
+    }
+
+    var symbols: u64 = 0
+    var symbol_count = 0
+    var first_global = 0
+    var strings: u64 = 0
+    var string_size: u64 = 0
+    if symbol_table != 0 {
+        let row = sections[symbol_table]
+        if row.entry_size != u64(elf_symbol_size) || row.size % u64(elf_symbol_size) != 0 {
+            return .err(malformed("symbol table entries are not 24 bytes", symbol_table))
+        }
+        if row.size / u64(elf_symbol_size) > u64(limits.symbols) { return .err(Problem(code: .input_limit, message: "object has more symbols than the limit")) }
+        symbol_count = Int(row.size / u64(elf_symbol_size))
+        if u64(row.info) > u64(symbol_count) { return .err(malformed("first global symbol number is past the symbol table", symbol_table)) }
+        first_global = Int(row.info)
+        if Int(row.link) >= section_count || sections[Int(row.link)].kind != section_strtab {
+            return .err(malformed("symbol table does not name a string table", symbol_table))
+        }
+        let names_row = sections[Int(row.link)]
+        if name_table_base(names_row.offset, names_row.size) < 0 {
+            return .err(Problem(code: .input_limit, message: "symbol name table exceeds 32-bit file offsets"))
+        }
+        if names_row.size != 0 && bytes[Int(names_row.offset + names_row.size) - 1] != 0 {
+            return .err(malformed("symbol string table is not terminated", Int(row.link)))
+        }
+        symbols = row.offset
+        strings = names_row.offset
+        string_size = names_row.size
+    }
+    var extended_indices: u64 = 0
+    if extended_table != 0 {
+        let row = sections[extended_table]
+        if symbol_table == 0 || Int(row.link) != symbol_table || row.size / 4 < u64(symbol_count) {
+            return .err(malformed("extended section number table does not match the symbol table", extended_table))
+        }
+        extended_indices = row.offset
+    }
+    let version_names = core.buffer<u64>(capacity: 0)
+    if shared {
+        return read_versions(bytes, consume sections, symbol_table, symbols, symbol_count, first_global, strings, string_size,
+            extended_indices, consume version_names)
+    }
+    for number in 0..<section_count {
+        let row = sections[number]
+        if row.kind != section_rela { continue }
+        if row.entry_size != u64(elf_rela_size) || row.size % u64(elf_rela_size) != 0 {
+            return .err(malformed("relocation entries are not 24 bytes", number))
+        }
+        if symbol_table == 0 || Int(row.link) != symbol_table { return .err(malformed("relocation section does not name the symbol table", number)) }
+        let target = Int(row.info)
+        if target == 0 || target >= section_count { return .err(malformed("relocation section names no section to apply to", number)) }
+        if sections[target].relocations != 0 { return .err(unsupported("section with more than one relocation section", target)) }
+        sections[target].relocations = u32(number)
+    }
+    for number in 0..<section_count {
+        let row = sections[number]
+        if row.kind != section_group { continue }
+        if row.size < 4 || row.size % 4 != 0 { return .err(malformed("section group is not a list of words", number)) }
+        if symbol_table == 0 || Int(row.link) != symbol_table || Int(row.info) >= symbol_count {
+            return .err(malformed("section group does not name a symbol", number))
+        }
+        for word in 1..<Int(row.size / 4) {
+            let member = le32(bytes, Int(row.offset) + word * 4)
+            if member == 0 || u64(member) >= u64(section_count) { return .err(malformed("section group member is out of range", number)) }
+        }
+    }
+    return .ok(ObjectFile(machine: machine, flags: le32(bytes, 48), sections: consume sections,
+        symbols: symbols, symbol_count: symbol_count, first_global: first_global,
+        strings: strings, string_size: string_size, extended_indices: extended_indices, rewrite: rewrite, version_names: consume version_names))
+}
+
+func read_versions(_ bytes: ReadSpan<u8>, _ sections: core.Buffer<InputSection>, _ symbol_table: Int, _ symbols: u64, _ symbol_count: Int,
+                   _ first_global: Int, _ strings: u64, _ string_size: u64, _ extended_indices: u64,
+                   _ names: core.Buffer<u64>) -> Result<ObjectFile, Problem> {
+    var version_names = consume names
+    if symbol_table == 0 { return .err(malformed("shared library has no dynamic symbol table")) }
+    if u64(bytes.count) >> 32 != 0 { return .err(Problem(code: .input_limit, message: "input file is larger than the limit")) }
+    var versions: u64 = 0
+    var soname: u64 = 0
+    var soname_length: u64 = 0
+    for number in 0..<sections.count() {
+        let row = sections[number]
+        if row.kind == section_gnu_versym {
+            if Int(row.link) != symbol_table || row.size < u64(symbol_count) * 2 {
+                return .err(malformed("symbol version table does not match the dynamic symbol table", number))
+            }
+            versions = row.offset
+        }
+        if row.kind == section_gnu_verdef {
+            if Int(row.link) >= sections.count() || sections[Int(row.link)].kind != section_strtab {
+                return .err(malformed("version definitions do not name a string table", number))
+            }
+            let table = sections[Int(row.link)]
+            let section = bytes[Int(row.offset)..<Int(row.offset + row.size)]
+            switch read_definitions(section, Int(row.info), bytes, table.offset, table.size, &version_names) {
+            case .accepted: continue
+            case .outside:
+                return .err(malformed("version definition lies outside its section", number))
+            case .short_chain:
+                return .err(malformed("version definitions end before their count", number))
+            case .long_chain:
+                return .err(malformed("version definitions continue past their count", number))
+            case .bad_auxiliaries:
+                return .err(malformed("invalid version definition auxiliary chain", number))
+            case .bad_name:
+                return .err(malformed("version name lies outside the string table", number))
+            case .bad_index:
+                return .err(malformed("version index is out of range", number))
+            case .no_space:
+                return .err(Problem(code: .input_limit, message: "cannot allocate version name table",
+                    number: i64(number)))
+            }
+        }
+        if row.kind == section_dynamic {
+            if Int(row.link) >= sections.count() || sections[Int(row.link)].kind != section_strtab {
+                return .err(malformed("dynamic section does not name a string table", number))
+            }
+            let table = sections[Int(row.link)]
+            var at: u64 = 0
+            while at + 16 <= row.size {
+                let tag = le64(bytes, Int(row.offset + at))
+                if tag == 0 { break }
+                if tag == 14 {
+                    let name = version_string(bytes, table.offset, table.size, le64(bytes, Int(row.offset + at + 8)))
+                    if name == no_version {
+                        return .err(malformed("library name lies outside the string table", number))
+                    }
+                    soname = u64(version_high(name))
+                    soname_length = u64(version_low(name))
+                }
+                at += 16
+            }
+        }
+    }
+    return .ok(ObjectFile(machine: le16(bytes, 18), flags: le32(bytes, 48), sections: consume sections,
+        symbols: symbols, symbol_count: symbol_count, first_global: first_global, strings: strings, string_size: string_size,
+        extended_indices: extended_indices, shared: true, versions: versions,
+        version_names: consume version_names, soname: soname, soname_length: soname_length))
+}

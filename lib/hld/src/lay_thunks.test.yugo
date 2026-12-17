@@ -1,0 +1,28 @@
+import core
+import test
+
+@test func bolgatanga_branches_reach_128_mib_and_thunks_reach_further() {
+    let place: u64 = 0x1000_0000
+    let arm = elf_machine_aarch64
+    assert(branch_fits(arm, place + 0x07ff_fffc, place) && !branch_fits(arm, place + 0x0800_0000, place))
+    assert(branch_fits(arm, place - 0x0800_0000, place) && !branch_fits(arm, place - 0x0800_0004, place))
+    assert(!branch_fits(arm, place + 2, place))
+    assert(branch_reach(arm) == 0x800_0000 && thunk_size(arm) == 12)
+    let other: u16 = 243
+    assert(!machine_is_linked(other) && machine_is_linked(arm) && machine_is_linked(elf_machine_x86_64))
+    assert(machine_of_emulation(core.string_bytes("elf_x86_64")) == elf_machine_x86_64 && machine_of_emulation(core.string_bytes("aarch64linux")) == arm)
+    assert(machine_of_emulation(core.string_bytes("elf64lriscv")) == 0)
+    assert(reloc_width(other, aarch64_abs64) == 0 && reloc_width(arm, aarch64_abs64) == 8)
+    assert(!reloc_is_call(other, aarch64_call26) && reloc_is_call(arm, aarch64_call26) && reloc_is_call(arm, aarch64_jump26))
+    assert(branch_reach(other) == 0 && branch_fits(other, place + 0x4000_0000, place) && plt_entry_size(other, guarded: false) == 0)
+    assert(plt_header_size(arm) == 32 && plt_entry_size(arm, guarded: false) == 16 && plt_entry_size(arm, guarded: true) == 24)
+    assert(dynamic_relative(arm) == 1027 && dynamic_symbolic(arm) == 257 && dynamic_irelative(arm) == 1032 && dynamic_relative(other) == 0)
+    assert(machine_page_size(arm) == 0x1_0000 && thread_bias(arm, 0x1_0040, 64, 100) == 16 + 48)
+    let target = place + 0x12c0_0000 + 0x524
+    let (page, low, jump) = aarch64_thunk_words(place, target)
+    assert(page & 0x9f00_001f == 0x9000_0010 && jump == 0xd61f_0200)
+    let pages = ((target >> 12) - (place >> 12)) & 0x1f_ffff
+    let word = u64(page)
+    assert(((word >> 29) & 3) | (((word >> 5) & 0x7_ffff) << 2) == pages)
+    assert((low >> 10) & 0xfff == u32(target & 0xfff) && low & 0xffc0_03bf == 0x9100_0210)
+}

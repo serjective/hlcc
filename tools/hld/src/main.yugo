@@ -1,0 +1,8 @@
+import core
+import hld
+import system
+
+func main() -> Int {
+    guard case .ok(let arguments) = system.Environment.arguments(allocator: core.system_allocator()) else { return 2 }
+    return hld.run_standalone(arguments, first: 1)
+}

@@ -1,0 +1,247 @@
+import core
+import io
+import system
+import text
+
+func number(_ data: borrowing core.Array<core.Array<u8>>, _ index: Int) -> Int {
+    guard case .ok(let view) = text.validate(data[index].span()) else { return -1 }
+    guard case .ok(let value) = text.parse_integer<Int>(view) else { return -1 }
+    return value
+}
+enum Vrsta: u8 {
+    case zavrsetak
+    case ime
+    case broj
+    case niska
+    case znak
+    case plus
+    case minus
+    case puta
+    case podeljeno
+    case ostatak
+    case i
+    case ili
+    case iskljucivo
+    case nije
+    case manje
+    case vece
+    case jednako
+    case razlicito
+    case lijeva_zagrada
+    case desna_zagrada
+    case lijeva_viticasta
+    case desna_viticasta
+    case lijeva_uglasta
+    case desna_uglasta
+    case zarez
+    case tacka
+    case tacka_zarez
+    case dvotacka
+    case upitnik
+    case strelica
+    case uvecaj
+    case umanji
+    case pomak_lijevo
+    case pomak_desno
+    case dodijeli
+    case kofi
+    case ama
+    case kwame
+    case akosua
+    case yaa
+    case esi
+    case kojo
+    case abena
+    case kwesi
+    case adwoa
+    case yaw
+    case afia
+    case kweku
+}
+@inline(.never)
+func dispatch(_ kinds: borrowing core.Buffer<Vrsta>, _ seed: u64) -> u64 {
+    var acc: u64 = seed
+    var x: u64 = 67
+    for kind in kinds.span() {
+        x = x &+ 1
+        switch kind {
+            case .zavrsetak:
+                acc = acc &+ x
+                acc = acc &+ 0
+            case .ime:
+                acc = acc ^ x
+                acc = acc &+ 7919
+            case .broj:
+                acc = (acc &* 31) &+ x
+                acc = acc &+ 15838
+            case .niska:
+                acc = acc &- x
+                acc = acc &+ 23757
+            case .znak:
+                acc = (acc << 1) ^ x
+                acc = acc &+ 31676
+            case .plus:
+                acc = (acc >> 1) &+ x
+                acc = acc &+ 39595
+            case .minus:
+                acc = acc | (x & 73)
+                acc = acc &+ 47514
+            case .puta:
+                acc = acc &+ x
+                acc = acc &+ 55433
+            case .podeljeno:
+                acc = acc ^ x
+                acc = acc &+ 63352
+            case .ostatak:
+                acc = (acc &* 31) &+ x
+                acc = acc &+ 71271
+            case .i:
+                acc = acc &- x
+                acc = acc &+ 79190
+            case .ili:
+                acc = (acc << 1) ^ x
+                acc = acc &+ 87109
+            case .iskljucivo:
+                acc = (acc >> 1) &+ x
+                acc = acc &+ 95028
+            case .nije:
+                acc = acc | (x & 80)
+                acc = acc &+ 102947
+            case .manje:
+                acc = acc &+ x
+                acc = acc &+ 110866
+            case .vece:
+                acc = acc ^ x
+                acc = acc &+ 118785
+            case .jednako:
+                acc = (acc &* 31) &+ x
+                acc = acc &+ 126704
+            case .razlicito:
+                acc = acc &- x
+                acc = acc &+ 134623
+            case .lijeva_zagrada:
+                acc = (acc << 1) ^ x
+                acc = acc &+ 142542
+            case .desna_zagrada:
+                acc = (acc >> 1) &+ x
+                acc = acc &+ 150461
+            case .lijeva_viticasta:
+                acc = acc | (x & 87)
+                acc = acc &+ 158380
+            case .desna_viticasta:
+                acc = acc &+ x
+                acc = acc &+ 166299
+            case .lijeva_uglasta:
+                acc = acc ^ x
+                acc = acc &+ 174218
+            case .desna_uglasta:
+                acc = (acc &* 31) &+ x
+                acc = acc &+ 182137
+            case .zarez:
+                acc = acc &- x
+                acc = acc &+ 190056
+            case .tacka:
+                acc = (acc << 1) ^ x
+                acc = acc &+ 197975
+            case .tacka_zarez:
+                acc = (acc >> 1) &+ x
+                acc = acc &+ 205894
+            case .dvotacka:
+                acc = acc | (x & 94)
+                acc = acc &+ 213813
+            case .upitnik:
+                acc = acc &+ x
+                acc = acc &+ 221732
+            case .strelica:
+                acc = acc ^ x
+                acc = acc &+ 229651
+            case .uvecaj:
+                acc = (acc &* 31) &+ x
+                acc = acc &+ 237570
+            case .umanji:
+                acc = acc &- x
+                acc = acc &+ 245489
+            case .pomak_lijevo:
+                acc = (acc << 1) ^ x
+                acc = acc &+ 253408
+            case .pomak_desno:
+                acc = (acc >> 1) &+ x
+                acc = acc &+ 261327
+            case .dodijeli:
+                acc = acc | (x & 101)
+                acc = acc &+ 269246
+            case .kofi:
+                acc = acc &+ x
+                acc = acc &+ 277165
+            case .ama:
+                acc = acc ^ x
+                acc = acc &+ 285084
+            case .kwame:
+                acc = (acc &* 31) &+ x
+                acc = acc &+ 293003
+            case .akosua:
+                acc = acc &- x
+                acc = acc &+ 300922
+            case .yaa:
+                acc = (acc << 1) ^ x
+                acc = acc &+ 308841
+            case .esi:
+                acc = (acc >> 1) &+ x
+                acc = acc &+ 316760
+            case .kojo:
+                acc = acc | (x & 108)
+                acc = acc &+ 324679
+            case .abena:
+                acc = acc &+ x
+                acc = acc &+ 332598
+            case .kwesi:
+                acc = acc ^ x
+                acc = acc &+ 340517
+            case .adwoa:
+                acc = (acc &* 31) &+ x
+                acc = acc &+ 348436
+            case .yaw:
+                acc = acc &- x
+                acc = acc &+ 356355
+            case .afia:
+                acc = (acc << 1) ^ x
+                acc = acc &+ 364274
+            case .kweku:
+                acc = (acc >> 1) &+ x
+                acc = acc &+ 372193
+        }
+    }
+    return acc
+}
+@inline(.never)
+func chain(_ kinds: borrowing core.Buffer<Vrsta>, _ seed: u64) -> u64 {
+    var acc: u64 = seed
+    var x: u64 = 67
+    for kind in kinds.span() {
+        x = x &+ 1
+        let raw = u64(kind.raw_value())
+        if raw < 16 { acc = acc &+ x &+ raw } else if raw < 32 { acc = acc ^ (x &+ raw) } else { acc = (acc &* 31) &+ raw }
+    }
+    return acc
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else { return 2 }
+    if args.count() != 4 { return 2 }
+    let mode = number(args, 1)
+    let count = number(args, 2)
+    let rounds = number(args, 3)
+    if mode < 0 || mode > 1 || count < 1 || count > 4000000 || rounds < 1 || rounds > 1000000 { return 2 }
+    var kinds = core.buffer<Vrsta>(capacity: count)
+    var state: u64 = 67
+    for _ in 0..<count {
+        state = (state &* 6364136223846793005) &+ 1442695040888963407
+        guard case .some(let kind) = Vrsta.from_raw_value(u8((state >> 33) % 48)) else { return 3 }
+        kinds.append(kind)
+    }
+    var sum: u64 = 0
+    for pass in 0..<rounds {
+        sum = sum &+ (if mode == 0 { dispatch(kinds, u64(pass)) } else { chain(kinds, u64(pass)) })
+    }
+    print(sum)
+    return 0
+}

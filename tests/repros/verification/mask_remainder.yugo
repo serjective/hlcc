@@ -1,0 +1,15 @@
+// HL-YUGO-015: Z3 does not relate a mask to a remainder when the power of two is one of
+// several constants, although it decides each constant alone.
+// yugoc --verify: `accra_remainder` is unknown ("canceled"); `accra_sixteen` is proved.
+// hlcc proves the general statement in HOL4 (lib/hlcc_core/proofs/LayoutScript.sml).
+spec func accra_alignment(_ alignment: u32) -> Bool {
+    return alignment == 0x1 || alignment == 0x2 || alignment == 0x4 || alignment == 0x8 ||
+        alignment == 0x10 || alignment == 0x20 || alignment == 0x40 || alignment == 0x80
+}
+proof func accra_remainder(_ value: u64, _ alignment: u32)
+    ensures accra_alignment(alignment) ==>
+        MathInt(value & u64(alignment - 1)) == MathInt(value) % MathInt(alignment)
+{}
+proof func accra_sixteen(_ value: u64)
+    ensures MathInt(value & 15) == MathInt(value) % 16
+{}

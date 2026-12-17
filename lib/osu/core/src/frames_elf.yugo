@@ -1,0 +1,105 @@
+import core
+import hlcc_core
+
+public struct FrameEntry {
+    public let symbol: ObjectSymbolId
+    public let length: u32
+    // The pairs kept below the frame record, in this order from the top:
+    // bits 0 to 4 for x19 and x20 up to x27 and x28, bits 8 to 11 for d8
+    // and d9 up to d14 and d15 (the bits of Mach-O's unwind entries).
+    public let pairs: u32
+    public let lead: u32 = 0
+    public let signed: u32 = 0
+}
+const cfa_advance: u8 = 0x40
+const cfa_offset: u8 = 0x80
+const cfa_define: u8 = 0x0c
+const cfa_offset_extended: u8 = 0x05
+const cfa_define_register: u8 = 0x0d
+const cfa_define_offset: u8 = 0x0e
+const cfa_negate_signed: u8 = 0x2d
+const cfa_advance_byte: u8 = 0x02
+func advance(_ bytes: inout core.Buffer<u8>, _ instructions: u32) {
+    if instructions == 0 { return }
+    if instructions < 64 { bytes.append(cfa_advance | u8(instructions)); return }
+    var rest = instructions
+    while rest > 255 { bytes.append(cfa_advance_byte); bytes.append(255); rest -= 255 }
+    bytes.append(cfa_advance_byte)
+    bytes.append(u8(rest))
+}
+func end_record(_ bytes: inout core.Buffer<u8>, _ start: Int) {
+    while ((bytes.count() - start) & 7) != 0 { bytes.append(0) }
+    let length = u32(bytes.count() - start - 4)
+    bytes[start] = u8(truncating: length)
+    bytes[start + 1] = u8(truncating: length >> 8)
+    bytes[start + 2] = u8(truncating: length >> 16)
+    bytes[start + 3] = u8(truncating: length >> 24)
+}
+public func write_frames(_ object: inout Object, _ entries: borrowing core.Buffer<FrameEntry>) {
+    if entries.count() == 0 { return }
+    let section = object.section(.unwind)
+    object.sections[Int(section.index) - 1].alignment = 8
+    var bytes = core.buffer<u8>(capacity: 64 + entries.count() * 40)
+    put32(&bytes, 0)
+    put32(&bytes, 0)
+    bytes.append(1)
+    bytes.append(b'z')
+    bytes.append(b'R')
+    bytes.append(0)
+    bytes.append(4)
+    bytes.append(0x78)
+    bytes.append(30)
+    bytes.append(1)
+    bytes.append(0x1b)
+    bytes.append(cfa_define)
+    bytes.append(31)
+    bytes.append(0)
+    end_record(&bytes, 0)
+    for index in 0..<entries.count() {
+        let entry = entries[index]
+        let start = bytes.count()
+        put32(&bytes, 0)
+        put32(&bytes, u32(start + 4))
+        object.relocate(section, u32(bytes.count()), entry.symbol, .relative32)
+        put32(&bytes, 0)
+        put32(&bytes, entry.length)
+        bytes.append(0)
+        var passed: u32 = 0
+        if entry.signed != 0 {
+            advance(&bytes, entry.signed)
+            bytes.append(cfa_negate_signed)
+            passed = entry.signed
+        }
+        advance(&bytes, entry.lead + 1 - passed)
+        bytes.append(cfa_define_offset)
+        bytes.append(16)
+        bytes.append(cfa_offset | 29)
+        bytes.append(2)
+        bytes.append(cfa_offset | 30)
+        bytes.append(1)
+        bytes.append(cfa_advance | 1)
+        bytes.append(cfa_define_register)
+        bytes.append(29)
+        var units: u8 = 3
+        for pair in 0..<12 {
+            if (entry.pairs & (u32(1) << u32(pair))) == 0 { continue }
+            bytes.append(cfa_advance | 1)
+            if pair < 5 {
+                bytes.append(cfa_offset | u8(19 + pair * 2))
+                bytes.append(units)
+                bytes.append(cfa_offset | u8(20 + pair * 2))
+                bytes.append(units + 1)
+            } else if pair >= 8 {
+                bytes.append(cfa_offset_extended)
+                bytes.append(u8(72 + (pair - 8) * 2))
+                bytes.append(units)
+                bytes.append(cfa_offset_extended)
+                bytes.append(u8(73 + (pair - 8) * 2))
+                bytes.append(units + 1)
+            }
+            units += 2
+        }
+        end_record(&bytes, start)
+    }
+    object.sections[Int(section.index) - 1].bytes = consume bytes
+}

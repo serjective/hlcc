@@ -1,0 +1,15 @@
+import core
+func copy_bytes(_ destination: inout core.LocalVector<u8>, _ source: ReadSpan<u8>) {
+    for byte in source { destination.append(byte) }
+}
+func invoke(_ destination: inout core.LocalVector<u8>) {
+    let bytes: [u8; 2] = [60, 7]
+    copy_bytes(&destination, core.read_span(bytes))
+}
+func main() {
+    region accra {
+        var destination = region.vector<u8>()
+        invoke(&destination)
+        assert(destination.count() == 2)
+    }
+}

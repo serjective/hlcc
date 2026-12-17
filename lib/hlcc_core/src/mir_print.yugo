@@ -1,0 +1,608 @@
+import core
+
+func put(_ output: inout core.Buffer<u8>, _ text: StaticString) {
+    for byte in core.string_bytes(text) { output.append(byte) }
+}
+func put_number(_ output: inout core.Buffer<u8>, _ value: u64) {
+    var digits: [u8; 20] = [0; 20]
+    var count = 0
+    var rest = value
+    while true {
+        digits[count] = u8(48 + rest % 10)
+        count += 1
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    while count > 0 {
+        count -= 1
+        output.append(digits[count])
+    }
+}
+func put_signed(_ output: inout core.Buffer<u8>, _ value: i64) {
+    if value < 0 {
+        output.append(b'-')
+        put_number(&output, 0 &- u64(truncating: value))
+    } else { put_number(&output, u64(truncating: value)) }
+}
+func put_type(_ output: inout core.Buffer<u8>, _ module: borrowing Module, _ ty: TypeId) {
+    switch module.types.kind(ty) {
+    case .void: put(&output, "void")
+    case .pointer: put(&output, "ptr")
+    case .float:
+        output.append(b'f')
+        put_number(&output, u64(module.types.bits(ty, module.target)))
+    case .integer:
+        output.append(b'i')
+        put_number(&output, u64(module.types.bits(ty, module.target)))
+    case .vector:
+        put_type(&output, module, module.types.element(ty))
+        output.append(b'x')
+        put_number(&output, u64(module.types.lanes(ty)))
+    case .function:
+        put(&output, "fn(")
+        for index in 0..<module.types.parameter_count(ty) {
+            if index != 0 { put(&output, ", ") }
+            if index == 0 && module.types.has_indirect_result(ty) { put(&output, "result ") }
+            put_type(&output, module, module.types.parameter(ty, index))
+        }
+        if module.types.is_variadic(ty) { put(&output, ", ...") }
+        put(&output, ") -> ")
+        put_type(&output, module, module.types.result(ty))
+        if module.types.result_pieces(ty) > 1 {
+            put(&output, " x ")
+            put_number(&output, u64(module.types.result_pieces(ty)))
+        }
+    }
+}
+func opcode_name(_ opcode: Opcode) -> StaticString {
+    switch opcode {
+    case .parameter: return "parameter"
+    case .constant: return "constant"
+    case .add: return "add"
+    case .subtract: return "subtract"
+    case .multiply: return "multiply"
+    case .divide: return "divide"
+    case .remainder: return "remainder"
+    case .bit_and: return "and"
+    case .bit_or: return "or"
+    case .bit_xor: return "xor"
+    case .shift_left: return "shift_left"
+    case .shift_right: return "shift_right"
+    case .compare: return "compare"
+    case .extend: return "extend"
+    case .truncate: return "truncate"
+    case .call: return "call"
+    case .jump: return "jump"
+    case .branch: return "branch"
+    case .ret: return "return"
+    case .unreachable: return "unreachable"
+    case .barrier: return "barrier"
+    case .is_constant: return "is_constant"
+    case .register_read: return "register_read"
+    case .splat: return "splat"
+    case .reinterpret: return "reinterpret"
+    case .byte_swap: return "byte_swap"
+    case .extract: return "extract"
+    case .part: return "part"
+    case .select: return "select"
+    case .float_fused: return "float_fused"
+    case .join: return "join"
+    case .reduce_add: return "reduce_add"
+    case .leading_zeros: return "leading_zeros"
+    case .trailing_zeros: return "trailing_zeros"
+    case .table_lookup: return "table_lookup"
+    case .polynomial_multiply: return "polynomial_multiply"
+    case .argument_record: return "argument_record"
+    case .assembly: return "assembly"
+    case .assembly_branch: return "assembly_branch"
+    case .frame_address: return "frame_address"
+    case .return_address: return "return_address"
+    case .atomic_update: return "atomic_update"
+    case .atomic_replace: return "atomic_replace"
+    case .stack_allocate: return "stack_allocate"
+    case .stack_save: return "stack_save"
+    case .stack_restore: return "stack_restore"
+    case .slot: return "slot"
+    case .load: return "load"
+    case .store: return "store"
+    case .offset: return "offset"
+    case .copy: return "copy"
+    case .fill: return "fill"
+    case .global_address: return "global_address"
+    case .variable_arguments: return "variable_arguments"
+    case .function_address: return "function_address"
+    case .pointer_to_integer: return "pointer_to_integer"
+    case .integer_to_pointer: return "integer_to_pointer"
+    case .float_add: return "float_add"
+    case .float_subtract: return "float_subtract"
+    case .float_multiply: return "float_multiply"
+    case .float_divide: return "float_divide"
+    case .float_negate: return "float_negate"
+    case .float_compare: return "float_compare"
+    case .float_convert: return "float_convert"
+    case .integer_to_float: return "integer_to_float"
+    case .float_to_integer: return "float_to_integer"
+    case .float_saturate: return "float_saturate"
+    case .call_indirect: return "call_indirect"
+    case .multiway: return "multiway"
+    case .dispatch: return "dispatch"
+    case .piece: return "piece"
+    }
+}
+func predicate_name(_ predicate: Predicate) -> StaticString {
+    switch predicate {
+    case .equal: return "equal"
+    case .not_equal: return "not_equal"
+    case .less: return "less"
+    case .less_equal: return "less_equal"
+    case .greater: return "greater"
+    case .greater_equal: return "greater_equal"
+    }
+}
+func put_value(_ output: inout core.Buffer<u8>, _ value: u32) {
+    output.append(b'%')
+    put_number(&output, u64(value))
+}
+func put_values(_ output: inout core.Buffer<u8>, _ function: borrowing MirFunction, _ list: Edge) {
+    output.append(b'(')
+    for item in 0..<list.count {
+        if item != 0 { put(&output, ", ") }
+        put_value(&output, function.pool[list.first + item])
+    }
+    output.append(b')')
+}
+func put_edge(_ output: inout core.Buffer<u8>, _ function: borrowing MirFunction, _ edge: Edge) {
+    output.append(b'b')
+    put_number(&output, u64(edge.target))
+    put_values(&output, function, edge)
+}
+func put_signedness(_ output: inout core.Buffer<u8>, _ instruction: Instruction) {
+    if instruction.signed { put(&output, " signed") } else { put(&output, " unsigned") }
+}
+func put_instruction(_ output: inout core.Buffer<u8>, _ module: borrowing Module, _ symbols: borrowing Interner,
+    _ function: borrowing MirFunction, _ index: Int) {
+    let instruction = function.instructions[index]
+    put(&output, "  ")
+    if module.types.is_value(instruction.ty) {
+        put_value(&output, u32(index + 1))
+        put(&output, " = ")
+    }
+    put(&output, opcode_name(instruction.opcode))
+    switch instruction.opcode {
+    case .register_read:
+        output.append(b' ')
+        for index in Int(instruction.a)..<Int(instruction.a) + Int(instruction.b) { output.append(function.text[index]) }
+    case .frame_address, .return_address:
+        if instruction.b != 0 {
+            output.append(b' ')
+            put_number(&output, u64(instruction.b))
+        }
+    case .parameter, .unreachable, .variable_arguments, .barrier, .stack_save: return
+    case .argument_record, .is_constant:
+        output.append(b' ')
+        put_value(&output, instruction.a)
+    case .assembly, .assembly_branch:
+        let at = Int(instruction.a)
+        if at < 0 || at > function.pool.count() - 5 || at + 5 + Int(function.pool[at + 4]) * 6 > function.pool.count() { put(&output, " <invalid>"); return }
+        put(&output, " \"")
+        for index in 0..<Int(function.pool[at + 1]) {
+            let position = Int(function.pool[at]) + index
+            if position >= function.text.count() { break }
+            let byte = function.text[position]
+            if byte == 10 { put(&output, "\\n") } else if byte == 9 { output.append(32) } else { output.append(byte) }
+        }
+        put(&output, "\"")
+        for index in 0..<Int(function.pool[at + 4]) {
+            let operand = at + 5 + index * 6
+            if function.pool[operand + 1] & assembly_output != 0 { put(&output, ", out ") } else { put(&output, ", in ") }
+            let kinds: [StaticString; 6] = ["register", "float_register", "memory", "immediate", "named", "same"]
+            if function.pool[operand] < 6 { put(&output, kinds[Int(function.pool[operand])]) }
+            output.append(b' ')
+            put_value(&output, function.pool[operand + 2])
+        }
+        if instruction.opcode == .assembly_branch && Int(instruction.b) + 2 <= function.pool.count() {
+            put(&output, " then b")
+            put_number(&output, u64(function.pool[Int(instruction.b)]))
+            for index in 0..<Int(function.pool[Int(instruction.b) + 1]) {
+                if Int(instruction.b) + 2 + index >= function.pool.count() { break }
+                put(&output, ", or b")
+                put_number(&output, u64(function.pool[Int(instruction.b) + 2 + index]))
+            }
+        }
+    case .stack_allocate:
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        put(&output, " align ")
+        put_number(&output, u64(instruction.b))
+    case .stack_restore:
+        output.append(b' ')
+        put_value(&output, instruction.a)
+    case .constant:
+        output.append(b' ')
+        put_type(&output, module, instruction.ty)
+        output.append(b' ')
+        if module.types.is_float(instruction.ty) {
+            put(&output, "bits ")
+            put_number(&output, u64(truncating: instruction.immediate()))
+        } else { put_signed(&output, instruction.immediate()) }
+    case .add, .subtract, .multiply:
+        if instruction.overflow == .wrapping { put(&output, " wrapping") }
+        else {
+            if instruction.overflow == .checked { put(&output, " checked") } else { put(&output, " undefined") }
+            put_signedness(&output, instruction)
+        }
+        put_operands(&output, module, instruction)
+    case .divide, .remainder, .shift_right:
+        put_signedness(&output, instruction)
+        put_operands(&output, module, instruction)
+    case .bit_and, .bit_or, .bit_xor, .shift_left: put_operands(&output, module, instruction)
+    case .compare:
+        output.append(b' ')
+        put(&output, predicate_name(instruction.predicate))
+        put_signedness(&output, instruction)
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        put(&output, ", ")
+        put_value(&output, instruction.b)
+    case .select, .float_fused:
+        output.append(b' ')
+        put_type(&output, module, instruction.ty)
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        if Int(instruction.b) + 1 < function.pool.count() {
+            put(&output, ", ")
+            put_value(&output, function.pool[Int(instruction.b)])
+            put(&output, ", ")
+            put_value(&output, function.pool[Int(instruction.b) + 1])
+        }
+    case .part:
+        output.append(b' ')
+        put_type(&output, module, instruction.ty)
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        put(&output, ", ")
+        put_number(&output, u64(instruction.b))
+    case .table_lookup, .polynomial_multiply, .join:
+        output.append(b' ')
+        put_type(&output, module, instruction.ty)
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        put(&output, ", ")
+        put_value(&output, instruction.b)
+    case .splat, .reinterpret, .byte_swap, .leading_zeros, .trailing_zeros:
+        output.append(b' ')
+        put_type(&output, module, instruction.ty)
+        output.append(b' ')
+        put_value(&output, instruction.a)
+    case .extend, .truncate:
+        if instruction.opcode == .extend { put_signedness(&output, instruction) }
+        output.append(b' ')
+        put_type(&output, module, instruction.ty)
+        output.append(b' ')
+        put_value(&output, instruction.a)
+    case .call:
+        output.append(b' ')
+        if instruction.a != 0 && Int(instruction.a) <= module.functions.count() {
+            for byte in symbols.bytes(module.functions.at(Int(instruction.a) - 1).pointee.name) { output.append(byte) }
+        } else { put(&output, "<invalid>") }
+        if case .some(let list) = function.list(Int(instruction.b)) { put_values(&output, function, list) }
+        else { put(&output, "<invalid>") }
+    case .jump:
+        output.append(b' ')
+        if case .some(let list) = function.list(Int(instruction.b)) {
+            put_edge(&output, function, Edge(target: instruction.a, first: list.first, count: list.count))
+        } else { put(&output, "<invalid>") }
+    case .branch:
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        guard case .some(let first) = function.edge(Int(instruction.b)) else { put(&output, ", <invalid>"); return }
+        put(&output, ", ")
+        put_edge(&output, function, first)
+        guard case .some(let second) = function.edge(first.first + first.count) else { put(&output, ", <invalid>"); return }
+        put(&output, ", ")
+        put_edge(&output, function, second)
+    case .ret:
+        if instruction.a != 0 {
+            output.append(b' ')
+            put_value(&output, instruction.a)
+        }
+        if instruction.b != 0 {
+            if case .some(let rest) = function.list(Int(instruction.b) - 1) {
+                for item in 0..<rest.count {
+                    put(&output, ", ")
+                    put_value(&output, function.pool[rest.first + item])
+                }
+            }
+        }
+    case .piece, .extract:
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        put(&output, ", ")
+        put_number(&output, u64(instruction.b))
+    case .reduce_add:
+        output.append(b' ')
+        put_value(&output, instruction.a)
+    case .slot, .load, .store, .offset, .copy, .fill, .atomic_update, .atomic_replace: put_memory(&output, module, function, instruction)
+    case .global_address:
+        output.append(b' ')
+        if instruction.a != 0 && Int(instruction.a) <= module.globals.count() {
+            for byte in symbols.bytes(module.globals[Int(instruction.a) - 1].name) { output.append(byte) }
+        } else { put(&output, "<invalid>") }
+    case .function_address:
+        output.append(b' ')
+        if instruction.a != 0 && Int(instruction.a) <= module.functions.count() {
+            for byte in symbols.bytes(module.functions.at(Int(instruction.a) - 1).pointee.name) { output.append(byte) }
+        } else { put(&output, "<invalid>") }
+    case .pointer_to_integer, .integer_to_pointer:
+        output.append(b' ')
+        put_value(&output, instruction.a)
+    case .float_add, .float_subtract, .float_multiply, .float_divide: put_operands(&output, module, instruction)
+    case .float_negate, .float_convert, .integer_to_float, .float_to_integer, .float_saturate:
+        if instruction.opcode == .integer_to_float || instruction.opcode == .float_to_integer || instruction.opcode == .float_saturate { put_signedness(&output, instruction) }
+        output.append(b' ')
+        put_type(&output, module, instruction.ty)
+        output.append(b' ')
+        put_value(&output, instruction.a)
+    case .float_compare:
+        output.append(b' ')
+        put(&output, predicate_name(instruction.predicate))
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        put(&output, ", ")
+        put_value(&output, instruction.b)
+    case .call_indirect:
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        output.append(b' ')
+        if Int(instruction.b) < function.pool.count() { put_type(&output, module, TypeId(index: function.pool[Int(instruction.b)])) }
+        if case .some(let list) = function.list(Int(instruction.b) + 1) { put_values(&output, function, list) }
+        else { put(&output, "<invalid>") }
+    case .multiway, .dispatch:
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        guard case .some(let count) = function.arm_count(Int(instruction.b)) else { put(&output, ", <invalid>"); return }
+        for item in 0..<count {
+            let arm = function.arm(Int(instruction.b), item)
+            put(&output, ", ")
+            put_signed(&output, arm.value)
+            put(&output, " -> b")
+            put_number(&output, u64(arm.target.index))
+        }
+        put(&output, ", otherwise b")
+        put_number(&output, u64(function.pool[Int(instruction.b)]))
+    }
+}
+func put_alignment(_ output: inout core.Buffer<u8>, _ alignment: u32, _ instruction: Instruction) {
+    put(&output, " align ")
+    put_number(&output, u64(alignment))
+    if instruction.volatile { put(&output, " volatile") }
+    switch instruction.atomic {
+    case .none: return
+    case .relaxed: put(&output, " relaxed")
+    case .acquire: put(&output, " acquire")
+    case .release: put(&output, " release")
+    case .acquire_release: put(&output, " acquire_release")
+    case .sequential: put(&output, " sequential")
+    }
+}
+func put_alignment_ordering(_ output: inout core.Buffer<u8>, _ ordering: Ordering) {
+    switch ordering {
+    case .none: put(&output, " none")
+    case .relaxed: put(&output, " relaxed")
+    case .acquire: put(&output, " acquire")
+    case .release: put(&output, " release")
+    case .acquire_release: put(&output, " acquire_release")
+    case .sequential: put(&output, " sequential")
+    }
+}
+func put_memory(_ output: inout core.Buffer<u8>, _ module: borrowing Module, _ function: borrowing MirFunction,
+    _ instruction: Instruction) {
+    output.append(b' ')
+    switch instruction.opcode {
+    case .slot:
+        guard case .some(let words) = function.triple(Int(instruction.a)) else { put(&output, "<invalid>"); return }
+        put_number(&output, u64(words.first) | (u64(words.second) << 32))
+        put_alignment(&output, words.third, instruction)
+    case .load:
+        put_type(&output, module, instruction.ty)
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        put_alignment(&output, instruction.b, instruction)
+    case .store:
+        guard case .some(let words) = function.pair(Int(instruction.b)) else { put(&output, "<invalid>"); return }
+        put_value(&output, words.first)
+        put(&output, ", ")
+        put_value(&output, instruction.a)
+        put_alignment(&output, words.second, instruction)
+    case .atomic_update:
+        guard case .some(let words) = function.triple(Int(instruction.b)) else { put(&output, "<invalid>"); return }
+        let names: [StaticString; 7] = ["exchange", "add", "subtract", "and", "nand", "or", "xor"]
+        if words.third < 7 { put(&output, names[Int(words.third)]) } else { put(&output, "<invalid>") }
+        output.append(b' ')
+        put_type(&output, module, instruction.ty)
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        put(&output, ", ")
+        put_value(&output, words.first)
+        put_alignment(&output, words.second, instruction)
+    case .atomic_replace:
+        guard case .some(let words) = function.triple(Int(instruction.b)) else { put(&output, "<invalid>"); return }
+        put_type(&output, module, instruction.ty)
+        output.append(b' ')
+        put_value(&output, instruction.a)
+        put(&output, ", ")
+        put_value(&output, words.first)
+        put(&output, ", ")
+        put_value(&output, words.second)
+        put_alignment(&output, words.third, instruction)
+        if Int(instruction.b) + 3 < function.pool.count() && function.pool[Int(instruction.b) + 3] != ordering_code(.sequential) {
+            put(&output, " failing")
+            put_alignment_ordering(&output, ordering_of(function.pool[Int(instruction.b) + 3]))
+        }
+    case .offset:
+        put_value(&output, instruction.a)
+        put(&output, ", ")
+        put_value(&output, instruction.b)
+    case .copy, .fill:
+        guard case .some(let words) = function.triple(Int(instruction.b)) else { put(&output, "<invalid>"); return }
+        put_value(&output, instruction.a)
+        put(&output, ", ")
+        put_value(&output, words.first)
+        put(&output, ", ")
+        put_value(&output, words.second)
+        put_alignment(&output, words.third, instruction)
+    default: return
+    }
+}
+func put_hex(_ output: inout core.Buffer<u8>, _ byte: u8) {
+    let digits = core.string_bytes("0123456789abcdef")
+    output.append(digits[Int(byte >> 4)])
+    output.append(digits[Int(byte & 0x0f)])
+}
+
+func put_quoted(_ output: inout core.Buffer<u8>, _ word: StaticString, _ text: ReadSpan<u8>) {
+    put(&output, word)
+    put(&output, " \"")
+    for byte in text {
+        if byte == 34 || byte == 92 { output.append(92); output.append(byte) }
+        else if byte < 32 || byte > 126 { output.append(92); put_hex(&output, byte) }
+        else { output.append(byte) }
+    }
+    put(&output, "\" ")
+}
+func put_global(_ output: inout core.Buffer<u8>, _ module: borrowing Module, _ symbols: borrowing Interner,
+    _ number: u32) {
+    let global = module.globals[Int(number) - 1]
+    if !global.defined { put(&output, "declare ") }
+    else if global.linkage == .local { put(&output, "local ") }
+    if global.visibility == .hidden { put(&output, "hidden ") }
+    if global.visibility == .protected { put(&output, "protected ") }
+    if global.weak { put(&output, "weak ") }
+    if global.kept { put(&output, "kept ") }
+    if global.thread_local { put(&output, "thread_local ") }
+    if global.constant { put(&output, "constant ") }
+    if global.section.index != 0 { put_quoted(&output, "section", symbols.bytes(global.section)) }
+    put(&output, "global ")
+    for byte in symbols.bytes(global.name) { output.append(byte) }
+    put(&output, " size ")
+    put_number(&output, global.size)
+    put(&output, " align ")
+    put_number(&output, u64(global.alignment))
+    if global.margin != 0 {
+        put(&output, " margin ")
+        put_number(&output, global.margin)
+    }
+    let end = core.min(Int(global.data_first) + Int(global.data_count), module.data.count())
+    if Int(global.data_first) < end {
+        put(&output, " = ")
+        for index in Int(global.data_first)..<end { put_hex(&output, module.data[index]) }
+    }
+    output.append(10)
+    for relocation in module.relocations.span() {
+        if relocation.global.index != number { continue }
+        put(&output, "  relocate +")
+        put_number(&output, relocation.offset)
+        put(&output, " -> ")
+        var name = SymbolId()
+        if relocation.to_function && relocation.target != 0 && Int(relocation.target) <= module.functions.count() {
+            name = module.functions.at(Int(relocation.target) - 1).pointee.name
+        }
+        if !relocation.to_function && relocation.target != 0 && Int(relocation.target) <= module.globals.count() {
+            name = module.globals[Int(relocation.target) - 1].name
+        }
+        if name.index == 0 { put(&output, "<invalid>") }
+        for byte in symbols.bytes(name) { output.append(byte) }
+        if relocation.addend != 0 {
+            put(&output, " + ")
+            put_signed(&output, relocation.addend)
+        }
+        output.append(10)
+    }
+}
+func put_operands(_ output: inout core.Buffer<u8>, _ module: borrowing Module, _ instruction: Instruction) {
+    output.append(b' ')
+    put_type(&output, module, instruction.ty)
+    output.append(b' ')
+    put_value(&output, instruction.a)
+    put(&output, ", ")
+    put_value(&output, instruction.b)
+}
+func put_function(_ output: inout core.Buffer<u8>, _ module: borrowing Module, _ symbols: borrowing Interner,
+    _ function: borrowing MirFunction) {
+    if function.is_declaration() { put(&output, "declare ") }
+    else if function.linkage == .local { put(&output, "local function ") }
+    else { put(&output, "function ") }
+    if function.weak { put(&output, "weak ") }
+    if function.kept { put(&output, "kept ") }
+    if function.bare { put(&output, "bare ") }
+    if function.inlining == .always { put(&output, "inline ") }
+    if function.inlining == .never { put(&output, "outline ") }
+    if function.visibility == .hidden { put(&output, "hidden ") }
+    if function.visibility == .protected { put(&output, "protected ") }
+    if function.complains == 1 { put_quoted(&output, "error", symbols.bytes(function.complaint)) }
+    else if function.complains != 0 { put_quoted(&output, "warning", symbols.bytes(function.complaint)) }
+    if function.section.index != 0 { put_quoted(&output, "section", symbols.bytes(function.section)) }
+    for byte in symbols.bytes(function.name) { output.append(byte) }
+    output.append(b' ')
+    put_type(&output, module, function.signature)
+    if function.is_declaration() { output.append(10); return }
+    put(&output, " {\n")
+    var number: u64 = 0
+    for block in function.blocks.span() {
+        number += 1
+        output.append(b'b')
+        put_number(&output, number)
+        output.append(b'(')
+        let parameters = function.parameter_count(block)
+        for item in 0..<parameters {
+            if item != 0 { put(&output, ", ") }
+            put_value(&output, block.first + u32(item) + 1)
+            put(&output, ": ")
+            put_type(&output, module, function.instructions[Int(block.first) + item].ty)
+        }
+        put(&output, "):\n")
+        let end = core.min(Int(block.first) + Int(block.count), function.instructions.count())
+        var index = Int(block.first) + parameters
+        while index < end {
+            put_instruction(&output, module, symbols, function, index)
+            output.append(10)
+            index += 1
+        }
+    }
+    put(&output, "}\n")
+}
+public func print_module(_ module: borrowing Module, _ symbols: borrowing Interner, _ output: inout core.Buffer<u8>) {
+    var fresh = true
+    for byte in module.assembly.span() {
+        if fresh { put(&output, "assembly | ") }
+        output.append(byte)
+        fresh = byte == 10
+    }
+    if !fresh { output.append(10) }
+    for number in 0..<module.globals.count() { put_global(&output, module, symbols, u32(number) + 1) }
+    for function in borrow module.functions { put_function(&output, module, symbols, function.pointee) }
+    for alias in module.aliases.span() {
+        put(&output, "alias ")
+        for byte in symbols.bytes(alias.name) { output.append(byte) }
+        put(&output, " = ")
+        if alias.function.index != 0 && Int(alias.function.index) <= module.functions.count() {
+            for byte in symbols.bytes(module.functions.at(Int(alias.function.index) - 1).pointee.name) { output.append(byte) }
+        } else if alias.global.index != 0 && Int(alias.global.index) <= module.globals.count() {
+            put(&output, "global ")
+            for byte in symbols.bytes(module.globals[Int(alias.global.index) - 1].name) { output.append(byte) }
+        }
+        if alias.weak { put(&output, " weak") }
+        if alias.visibility == .hidden { put(&output, " hidden") }
+        if alias.visibility == .protected { put(&output, " protected") }
+        output.append(10)
+    }
+    for initializer in module.initializers.span() {
+        if initializer.after { put(&output, "at exit ") } else { put(&output, "at start ") }
+        if initializer.function.index != 0 && Int(initializer.function.index) <= module.functions.count() {
+            for byte in symbols.bytes(module.functions.at(Int(initializer.function.index) - 1).pointee.name) { output.append(byte) }
+        }
+        put(&output, " priority ")
+        put_number(&output, u64(initializer.priority))
+        output.append(10)
+    }
+}

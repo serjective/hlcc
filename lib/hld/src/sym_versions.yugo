@@ -1,0 +1,351 @@
+import core
+
+// Both a definition's string (offset, length) and a binding (file, symbol)
+// occupy one word. Neither can use the all-ones sentinel. Shared inputs
+// have fewer than 2^32 bytes and each symbol needs 24 of them.
+const no_version: u64 = 0xffff_ffff_ffff_ffff
+
+@verify
+@inline(.always) func version_pair(_ high: Int, _ low: Int) -> u64
+    requires 0 <= high && high <= 0xffff_ffff && 0 <= low && low < 0xffff_ffff
+    ensures result != no_version
+    ensures MathInt(result) == MathInt(high) * 0x1_0000_0000 + MathInt(low)
+    ensures MathInt(result) / 0x1_0000_0000 == MathInt(high)
+    ensures MathInt(result) % 0x1_0000_0000 == MathInt(low)
+{
+    return (u64(high) << 32) | u64(low)
+}
+
+@verify
+@inline(.always) func version_high(_ pair: u64) -> Int
+    ensures 0 <= result && result <= 0xffff_ffff
+    ensures MathInt(result) == MathInt(pair) / 0x1_0000_0000
+{
+    return Int(pair >> 32)
+}
+
+@verify
+@inline(.always) func version_low(_ pair: u64) -> Int
+    ensures 0 <= result && result <= 0xffff_ffff
+    ensures MathInt(result) == MathInt(pair) % 0x1_0000_0000
+{
+    return Int(pair & 0xffff_ffff)
+}
+
+@verify
+func version_string(_ bytes: ReadSpan<u8>, _ strings: u64, _ size: u64, _ name: u64) -> u64
+    requires MathInt(strings) + MathInt(size) <= MathInt(bytes.count)
+    requires bytes.count <= 0xffff_ffff
+    ensures name >= size ==> result == no_version
+    ensures name < size && bytes[MathInt(strings) + MathInt(size) - 1] == 0 ==> result != no_version
+    ensures name < size && result == no_version ==>
+        forall (i: MathInt) { MathInt(strings) + MathInt(name) <= i &&
+            i < MathInt(strings) + MathInt(size) ==> bytes[i] != 0 }
+    ensures result != no_version ==> name < size &&
+        MathInt(result) / 0x1_0000_0000 == MathInt(strings) + MathInt(name) &&
+        MathInt(name) + MathInt(result) % 0x1_0000_0000 < MathInt(size) &&
+        bytes[MathInt(strings) + MathInt(name) + MathInt(result) % 0x1_0000_0000] == 0
+    ensures forall (i: MathInt) { result != no_version && MathInt(strings) + MathInt(name) <= i &&
+        i < MathInt(strings) + MathInt(name) + MathInt(result) % 0x1_0000_0000 ==> bytes[i] != 0 }
+{
+    if name >= size { return no_version }
+    let begin = Int(strings + name)
+    let limit = Int(strings + size)
+    let end = zero_byte_at(bytes, begin, limit)
+    if end == limit { return no_version }
+    return version_pair(begin, end - begin)
+}
+
+@verify
+@inline(.always) func version_word(_ bytes: ReadSpan<u8>, _ versions: u64, _ number: Int) -> u16
+    requires 0 <= number
+    requires MathInt(versions) + (MathInt(number) + 1) * 2 <= MathInt(bytes.count)
+    ensures MathInt(result) == little16(snapshot(bytes), MathInt(versions) + MathInt(number) * 2)
+{
+    return le16(bytes, Int(versions) + number * 2)
+}
+
+@verify
+@inline(.always) func default_version(_ word: u16) -> Bool
+    ensures result == (0 < word && word < 0x8000)
+{
+    return word != 0 && word & 0x8000 == 0
+}
+
+@verify
+@inline(.always) func version_index(_ word: u16) -> u16
+    ensures MathInt(result) == MathInt(word) % 0x8000
+{
+    return word & 0x7fff
+}
+
+spec func text_at(_ bytes: Seq<u8>, _ begin: MathInt, _ text: Seq<u8>,
+                  _ i: MathInt, _ base: Bool) -> Bool
+    decreases text.count - i
+{
+    if i < 0 || i >= text.count { return i == text.count }
+    if begin < 0 || begin + text.count > bytes.count { return false }
+    return bytes[begin + i] == text[i] && (!base || bytes[begin + i] != 0) &&
+        text_at(bytes, begin, text, i + 1, base)
+}
+
+@verify
+@inline(.always) func matches_text(_ bytes: ReadSpan<u8>, _ begin: Int,
+                                   _ text: ReadSpan<u8>, _ base: Bool) -> Bool
+    requires 0 <= begin && MathInt(begin) + MathInt(text.count) <= MathInt(bytes.count)
+    ensures result == text_at(snapshot(bytes), MathInt(begin), snapshot(text), 0, base)
+{
+    var i = 0
+    while i < text.count
+        invariant 0 <= i && i <= text.count
+        invariant text_at(snapshot(bytes), MathInt(begin), snapshot(text), 0, base) ==
+            text_at(snapshot(bytes), MathInt(begin), snapshot(text), MathInt(i), base)
+        decreases MathInt(text.count) - MathInt(i)
+    {
+        let byte = bytes[begin + i]
+        if byte != text[i] || (base && byte == 0) { return false }
+        i += 1
+    }
+    return true
+}
+
+spec func names_version(_ bytes: Seq<u8>, _ names: Seq<u64>, _ index: MathInt,
+                        _ version: Seq<u8>) -> Bool {
+    if index < 2 || index >= names.count || version.count == 0 { return false }
+    let begin = MathInt(names[index]) / 0x1_0000_0000
+    let length = MathInt(names[index]) % 0x1_0000_0000
+    return length == version.count && begin + length <= bytes.count &&
+        text_at(bytes, begin, version, 0, false)
+}
+
+// Indices zero and one mean local and global. A missing definition
+// has a zero descriptor, which cannot name a nonempty version.
+@verify
+@inline(.always) func version_name_start(_ names: ReadSpan<u64>, _ index: Int,
+                                         _ length: Int, _ size: Int) -> Int
+    requires 0 <= length && 0 <= size
+    ensures index < 2 || index >= names.count || length == 0 ==> result == -1
+    ensures 2 <= index && index < names.count && length > 0 ==>
+        ((result == -1) == (MathInt(names[index]) % 0x1_0000_0000 != MathInt(length) ||
+            MathInt(names[index]) / 0x1_0000_0000 + MathInt(length) > MathInt(size)))
+    ensures result != -1 ==> 2 <= index && index < names.count && 0 <= result &&
+        MathInt(result) == MathInt(names[index]) / 0x1_0000_0000 &&
+        MathInt(result) + MathInt(length) <= MathInt(size)
+{
+    if index < 2 || index >= names.count || length == 0 { return -1 }
+    let named = names[index]
+    if version_low(named) != length { return -1 }
+    let begin = version_high(named)
+    if begin > size - length { return -1 }
+    return begin
+}
+
+@verify
+@inline(.always) func matches_version(_ bytes: ReadSpan<u8>, _ names: ReadSpan<u64>,
+                                      _ index: Int, _ version: ReadSpan<u8>) -> Bool
+    ensures result == names_version(snapshot(bytes), snapshot(names), MathInt(index), snapshot(version))
+{
+    let begin = version_name_start(names, index, version.count, bytes.count)
+    if begin < 0 { return false }
+    return matches_text(bytes, begin, version, false)
+}
+
+spec func names_symbol(_ bytes: Seq<u8>, _ begin: MathInt, _ limit: MathInt,
+                       _ name: Seq<u8>) -> Bool {
+    if begin < 0 || limit > bytes.count || begin + name.count >= limit { return false }
+    if bytes[begin + name.count] != 0 { return false }
+    return text_at(bytes, begin, name, 0, true)
+}
+
+spec func version_at(_ bytes: Seq<u8>, _ versions: MathInt, _ number: MathInt) -> MathInt {
+    return little16(bytes, versions + number * 2) % 0x8000
+}
+
+spec func version_candidate(_ bytes: Seq<u8>, _ table: ObjectFile, _ number: MathInt,
+                            _ name: Seq<u8>, _ version: Seq<u8>) -> Bool {
+    let index = version_at(bytes, MathInt(table.versions), number)
+    let offset = little32(bytes, MathInt(table.symbols) + number * 24)
+    return decoded_section(bytes, MathInt(table.symbols), MathInt(table.extended_indices), number) != 0 &&
+        names_version(bytes, core.contents(table.version_names), index, version) &&
+        offset < MathInt(table.string_size) && names_symbol(bytes, MathInt(table.strings) + offset,
+            MathInt(table.strings) + MathInt(table.string_size), name)
+}
+
+@verify
+@inline(.always) func symbol_ends_at(_ bytes: ReadSpan<u8>, _ begin: Int,
+                                     _ limit: Int, _ length: Int) -> Bool
+    requires 0 <= begin && begin < limit && limit <= bytes.count && length >= 0
+    ensures result == (MathInt(begin) + MathInt(length) < MathInt(limit) &&
+        bytes[MathInt(begin) + MathInt(length)] == 0)
+{
+    if length >= limit - begin { return false }
+    return bytes[begin + length] == 0
+}
+
+@verify
+@inline(.always) func matches_definition(_ bytes: ReadSpan<u8>, _ table: borrowing ObjectFile,
+                                        _ number: Int, _ name: ReadSpan<u8>,
+                                        _ version: ReadSpan<u8>) -> Bool
+    requires 0 <= number
+    requires MathInt(table.symbols) + (MathInt(number) + 1) * 24 <= MathInt(bytes.count)
+    requires table.extended_indices == 0 ||
+        MathInt(table.extended_indices) + (MathInt(number) + 1) * 4 <= MathInt(bytes.count)
+    requires MathInt(table.strings) + MathInt(table.string_size) <= MathInt(bytes.count)
+    requires MathInt(table.versions) + (MathInt(number) + 1) * 2 <= MathInt(bytes.count)
+    ensures result == version_candidate(snapshot(bytes), table, MathInt(number),
+        snapshot(name), snapshot(version))
+{
+    if symbol_section_index(bytes, table.symbols, table.extended_indices, number) == section_index_undefined {
+        return false
+    }
+    let index = version_index(version_word(bytes, table.versions, number))
+    if !matches_version(bytes, table.version_names.span(), Int(index), version) { return false }
+    let begin = symbol_name_start(bytes, table.symbols, table.strings, table.string_size, number)
+    if begin < 0 { return false }
+    let limit = Int(table.strings + table.string_size)
+    if !symbol_ends_at(bytes, begin, limit, name.count) { return false }
+    return matches_text(bytes, begin, name, true)
+}
+
+@verify
+func find_versioned_symbol(_ file: Int, _ bytes: ReadSpan<u8>,
+                           _ table: borrowing ObjectFile,
+                           _ name: ReadSpan<u8>, _ version: ReadSpan<u8>) -> u64
+    requires 0 <= file && file <= 0xffff_ffff && bytes.count <= 0xffff_ffff
+    requires 0 <= table.first_global && table.first_global <= table.symbol_count
+    requires MathInt(table.symbols) + MathInt(table.symbol_count) * 24 <= MathInt(bytes.count)
+    requires table.extended_indices == 0 ||
+        MathInt(table.extended_indices) + MathInt(table.symbol_count) * 4 <= MathInt(bytes.count)
+    requires MathInt(table.strings) + MathInt(table.string_size) <= MathInt(bytes.count)
+    requires MathInt(table.versions) + MathInt(table.symbol_count) * 2 <= MathInt(bytes.count)
+    ensures result != no_version ==> MathInt(result) / 0x1_0000_0000 == MathInt(file) &&
+        MathInt(table.first_global) <= MathInt(result) % 0x1_0000_0000 &&
+        MathInt(result) % 0x1_0000_0000 < MathInt(table.symbol_count) &&
+        version_candidate(snapshot(bytes), table, MathInt(result) % 0x1_0000_0000,
+            snapshot(name), snapshot(version))
+    ensures forall (i: MathInt) { MathInt(table.first_global) <= i && i < MathInt(table.symbol_count) &&
+        (result == no_version || i < MathInt(result) % 0x1_0000_0000) ==>
+        !version_candidate(snapshot(bytes), table, i, snapshot(name), snapshot(version)) }
+{
+    var number = table.first_global
+    while number < table.symbol_count
+        invariant table.first_global <= number && number <= table.symbol_count
+        invariant forall (i: MathInt) { MathInt(table.first_global) <= i && i < MathInt(number) ==>
+            !version_candidate(snapshot(bytes), table, i, snapshot(name), snapshot(version)) }
+        decreases MathInt(table.symbol_count) - MathInt(number)
+    {
+        if matches_definition(bytes, table, number, name, version) {
+            return version_pair(file, number)
+        }
+        number += 1
+    }
+    return no_version
+}
+
+spec func version_library(_ file: InputFile) -> Bool {
+    return file.shared && file.live && file.object.versions != 0
+}
+
+spec func version_tables_fit(_ file: InputFile) -> Bool {
+    let size = MathInt(file.bytes.count)
+    let count = MathInt(file.object.symbol_count)
+    return 0 <= size && size <= 0xffff_ffff &&
+        0 <= MathInt(file.object.first_global) && MathInt(file.object.first_global) <= count &&
+        MathInt(file.object.symbols) + count * 24 <= size &&
+        (file.object.extended_indices == 0 || MathInt(file.object.extended_indices) + count * 4 <= size) &&
+        MathInt(file.object.strings) + MathInt(file.object.string_size) <= size &&
+        MathInt(file.object.versions) + count * 2 <= size
+}
+
+spec func no_earlier_symbol(_ bytes: Seq<u8>, _ table: ObjectFile, _ name: Seq<u8>,
+                            _ version: Seq<u8>, _ end: MathInt) -> Bool {
+    return forall (i: MathInt) { MathInt(table.first_global) <= i && i < end ==>
+        !version_candidate(bytes, table, i, name, version) }
+}
+
+@verify
+func library_version_of(_ files: borrowing core.Buffer<InputFile>, _ name: ReadSpan<u8>,
+                        _ version: ReadSpan<u8>) -> u64
+    requires core.contents(files).count <= 0xffff_ffff
+    requires forall (f: MathInt) { 0 <= f && f < core.contents(files).count &&
+        version_library(core.contents(files)[f]) ==> version_tables_fit(core.contents(files)[f]) &&
+        raw_readable(core.contents(files)[f].bytes.base, 0, core.contents(files)[f].bytes.count) }
+    ensures version.count == 0 ==> result == no_version
+    ensures result != no_version ==> MathInt(result) / 0x1_0000_0000 < core.contents(files).count &&
+        version_library(core.contents(files)[MathInt(result) / 0x1_0000_0000])
+    ensures forall (f: MathInt) { 0 <= f && f < core.contents(files).count &&
+        version_library(core.contents(files)[f]) &&
+        raw_readable(core.contents(files)[f].bytes.base, 0, core.contents(files)[f].bytes.count) &&
+        result != no_version && f == MathInt(result) / 0x1_0000_0000 ==>
+        MathInt(core.contents(files)[f].object.first_global) <= MathInt(result) % 0x1_0000_0000 &&
+        MathInt(result) % 0x1_0000_0000 < MathInt(core.contents(files)[f].object.symbol_count) &&
+        version_candidate(
+            raw_bytes(core.contents(files)[f].bytes.base, 0, core.contents(files)[f].bytes.count),
+            core.contents(files)[f].object, MathInt(result) % 0x1_0000_0000, snapshot(name), snapshot(version)) &&
+        no_earlier_symbol(
+            raw_bytes(core.contents(files)[f].bytes.base, 0, core.contents(files)[f].bytes.count),
+            core.contents(files)[f].object, snapshot(name), snapshot(version), MathInt(result) % 0x1_0000_0000) }
+    ensures forall (f: MathInt) { 0 <= f && f < core.contents(files).count &&
+        version_library(core.contents(files)[f]) &&
+        raw_readable(core.contents(files)[f].bytes.base, 0, core.contents(files)[f].bytes.count) &&
+        version.count > 0 && (result == no_version || f < MathInt(result) / 0x1_0000_0000) ==>
+        no_earlier_symbol(
+            raw_bytes(core.contents(files)[f].bytes.base, 0, core.contents(files)[f].bytes.count),
+            core.contents(files)[f].object, snapshot(name), snapshot(version),
+            MathInt(core.contents(files)[f].object.symbol_count)) }
+{
+    if version.count == 0 { return no_version }
+    var file = 0
+    while file < files.count()
+        invariant 0 <= file && MathInt(file) <= core.contents(files).count
+        invariant forall (f: MathInt) { 0 <= f && f < core.contents(files).count && f < MathInt(file) &&
+            version_library(core.contents(files)[f]) &&
+            raw_readable(core.contents(files)[f].bytes.base, 0, core.contents(files)[f].bytes.count) ==>
+            no_earlier_symbol(
+                raw_bytes(core.contents(files)[f].bytes.base, 0, core.contents(files)[f].bytes.count),
+                core.contents(files)[f].object, snapshot(name), snapshot(version),
+                MathInt(core.contents(files)[f].object.symbol_count)) }
+        decreases core.contents(files).count - MathInt(file)
+    {
+        if files[file].shared && files[file].live && files[file].object.versions != 0 {
+            let bytes = files[file].bytes.span()
+            let found = find_versioned_symbol(file, bytes, files[file].object, name, version)
+            if found != no_version { return found }
+        }
+        file += 1
+    }
+    return no_version
+}
+
+@verify
+@inline(.always) func named_text(_ bytes: ReadSpan<u8>, _ named: u64) -> ReadSpan<u8> from bytes
+    requires MathInt(named) / 0x1_0000_0000 + MathInt(named) % 0x1_0000_0000 <= MathInt(bytes.count)
+    ensures snapshot(result) == snapshot(bytes).subrange(MathInt(named) / 0x1_0000_0000,
+        MathInt(named) / 0x1_0000_0000 + MathInt(named) % 0x1_0000_0000)
+{
+    let begin = version_high(named)
+    return bytes[begin..<begin + version_low(named)]
+}
+
+struct LibrarySymbol {
+    let kind: u8
+    let version: u16
+}
+
+@verify
+@inline(.always) func library_symbol(_ bytes: ReadSpan<u8>, _ symbols: u64, _ versions: u64,
+                                     _ number: Int) -> LibrarySymbol
+    requires 0 <= number
+    requires MathInt(symbols) + (MathInt(number) + 1) * 24 <= MathInt(bytes.count)
+    requires versions == 0 || MathInt(versions) + (MathInt(number) + 1) * 2 <= MathInt(bytes.count)
+    ensures result.kind == ((bytes[MathInt(symbols) + MathInt(number) * 24 + 4] & 0x0f) |
+        (bytes[MathInt(symbols) + MathInt(number) * 24 + 5] & 0x80))
+    ensures versions == 0 ==> result.version == 0
+    ensures versions != 0 ==> MathInt(result.version) ==
+        version_at(snapshot(bytes), MathInt(versions), MathInt(number))
+{
+    let entry = Int(symbols) + number * elf_symbol_size
+    let kind = (bytes[entry + 4] & 0x0f) | (bytes[entry + 5] & 0x80)
+    if versions == 0 { return LibrarySymbol(kind: kind, version: 0) }
+    return LibrarySymbol(kind: kind, version: version_index(version_word(bytes, versions, number)))
+}

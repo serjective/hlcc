@@ -1,0 +1,162 @@
+import core
+
+let discard_output: u32 = 0xffff_ffff
+struct ScriptDescription {
+    let item: u32
+    let output: u32
+    let keep: Bool
+    let sort: u8
+}
+
+struct ScriptPattern {
+    let hash: u64
+    let description: u32
+    let pattern: u32
+}
+struct ScriptMatcher {
+    var descriptions: core.Buffer<ScriptDescription>
+    var exact: core.Buffer<ScriptPattern>
+    var wild: core.Buffer<ScriptPattern>
+    var common: u32 = 0
+}
+func script_matcher() -> ScriptMatcher {
+    return ScriptMatcher(descriptions: core.buffer<ScriptDescription>(capacity: 0), exact: core.buffer<ScriptPattern>(capacity: 0),
+        wild: core.buffer<ScriptPattern>(capacity: 0))
+}
+let script_discard: u32 = 0xffff_ffff
+func has_wildcard(_ pattern: ReadSpan<u8>) -> Bool {
+    for c in pattern { if c == 42 || c == 63 || c == 91 { return true } }
+    return false
+}
+
+extension Link {
+    mutating func build_script_matcher() {
+        var matcher = script_matcher()
+        let first = Int(self.script.sections_first)
+        let count = Int(self.script.sections_count)
+        var output: u32 = 0
+        var output_end = 0
+        for i in first..<first + count {
+            let item = self.script.items[i]
+            if item.kind == item_output {
+                let name = self.script.span(item.name_at, item.name_length)
+                if core.bytes_equal(name, core.string_bytes("/DISCARD/")) { output = discard_output } else { output = u32(i) }
+                output_end = i + 1 + Int(item.count)
+                continue
+            }
+            if item.kind != item_input { continue }
+            if i >= output_end {
+                self.script_problem(.malformed_input, "input section description outside an output section", item.at)
+                continue
+            }
+            let file = self.script.span(item.name_at, item.name_length)
+            if !core.bytes_equal(file, core.string_bytes("*")) || item.names_count != 0 {
+                self.script_problem(.unsupported_input, "file name patterns other than * in a linker script", item.at)
+                continue
+            }
+            var sort = sort_none
+            let number = u32(matcher.descriptions.count())
+            for p in Int(item.first)..<Int(item.first + item.count) {
+                let pattern = self.script.patterns[p]
+                if pattern.excluded_count != 0 {
+                    self.script_problem(.unsupported_input, "EXCLUDE_FILE in a linker script", item.at)
+                }
+                if pattern.sort != sort_none { sort = pattern.sort }
+                let text = self.script.span(pattern.at, pattern.length)
+                if core.bytes_equal(text, core.string_bytes("COMMON")) {
+                    if matcher.common == 0 && output != discard_output { matcher.common = number + 1 }
+                    continue
+                }
+                if has_wildcard(text) { matcher.wild.append(ScriptPattern(hash: 0, description: number, pattern: u32(p))) }
+                else { matcher.exact.append(ScriptPattern(hash: name_hash(text), description: number, pattern: u32(p))) }
+            }
+            matcher.descriptions.append(ScriptDescription(item: u32(i), output: output, keep: item.flags & input_keep != 0, sort: sort))
+        }
+        var by_hash = { [] (a: borrowing ScriptPattern, b: borrowing ScriptPattern) -> Bool in
+            return a.hash < b.hash || (a.hash == b.hash && a.description < b.description)
+        }
+        core.sort(matcher.exact.mutable_span(), &by_hash)
+        self.script_matcher = consume matcher
+    }
+
+    func script_description(_ name: ReadSpan<u8>) -> u32 {
+        var best: u32 = 0xffff_ffff
+        let hash = name_hash(name)
+        var low = 0
+        var high = self.script_matcher.exact.count()
+        while low < high {
+            let middle = (low + high) / 2
+            if self.script_matcher.exact[middle].hash < hash { low = middle + 1 } else { high = middle }
+        }
+        while low < self.script_matcher.exact.count() && self.script_matcher.exact[low].hash == hash {
+            let candidate = self.script_matcher.exact[low]
+            let pattern = self.script.patterns[Int(candidate.pattern)]
+            if candidate.description < best && core.bytes_equal(self.script.span(pattern.at, pattern.length), name) { best = candidate.description }
+            low += 1
+        }
+        for w in 0..<self.script_matcher.wild.count() {
+            let candidate = self.script_matcher.wild[w]
+            if candidate.description >= best { break }
+            let pattern = self.script.patterns[Int(candidate.pattern)]
+            if glob_matches(self.script.span(pattern.at, pattern.length), name) { best = candidate.description }
+        }
+        if best == 0xffff_ffff { return 0 }
+        return best + 1
+    }
+
+    func script_discards(_ name: ReadSpan<u8>) -> Bool {
+        let description = self.script_description(name)
+        return description != 0 && self.script_matcher.descriptions[Int(description) - 1].output == discard_output
+    }
+    func map_section(_ f: Int, _ s: Int, _ bytes: ReadSpan<u8>) -> u32 {
+        let row = self.files[f].object.sections[s]
+        let kept = row.kind == section_progbits || row.kind == section_nobits || row.kind == section_note ||
+            row.kind == section_init_array || row.kind == section_fini_array || row.kind == section_preinit_array
+        if !kept { return 0 }
+        let description = self.script_description(self.files[f].object.section_name(bytes, s))
+        if description == 0 { return 0 }
+        if self.script_matcher.descriptions[Int(description) - 1].output == discard_output { return script_discard }
+        return description
+    }
+
+    mutating func map_script_sections(_ workers: borrowing Pool) {
+        self.build_script_matcher()
+        var sections = 0
+        for f in 0..<self.files.count() { sections += self.files[f].object.sections.count() }
+        self.script_slot = core.buffer_zeroed<u64>(count: sections + 1)
+        var slots = Cells(base: nil, count: sections + 1)
+        var thrown = Flags(base: nil, count: sections + 1)
+        unsafe {
+            slots = Cells(base: &self.script_slot[0], count: sections + 1)
+            thrown = Flags(base: &self.discarded[0], count: sections + 1)
+        }
+        let map = { [link = borrow self, to = slots, out = thrown] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end {
+                if !link.pointee.files[f].live || link.pointee.files[f].shared { continue }
+                let input = link.pointee.files[f].bytes
+                let bytes = input.span()
+                let base = link.pointee.files[f].sections_at
+                for s in 1..<link.pointee.files[f].object.sections.count() {
+                    let mapped = link.pointee.map_section(f, s, bytes)
+                    if mapped == script_discard { out.set(base + s) } else if mapped != 0 { to.put(base + s, u64(mapped)) }
+                }
+            }
+            return ()
+        }
+        each(workers, count: self.files.count(), grain: 8, map)
+    }
+
+    func description_of(_ f: Int, _ s: Int) -> u32 {
+        if self.script_slot.count() == 0 { return 0 }
+        return u32(truncating: self.script_slot[self.files[f].sections_at + s])
+    }
+
+    mutating func script_problem(_ code: LinkCode, _ message: StaticString, _ at: u32) {
+        self.problems.append(Problem(code: code, message: message, number: i64(self.script.line_of(at))))
+    }
+    func has_script_sections() -> Bool { return self.script.has_sections }
+
+    mutating func script_discards_own(_ name: ReadSpan<u8>) {
+        self.problems.append(Problem(code: .unsupported_input, message: "linker script discards a section hld makes (not done yet)"))
+    }
+}

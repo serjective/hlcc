@@ -1,0 +1,848 @@
+import core
+
+public enum Action: u8, core.Equatable, core.Format {
+    case executable
+    case object; case assembly; case check; case emit_mir; case dump_tokens; case dump_ast; case preprocess
+}
+public enum Standard: u8, core.Equatable, core.Format { case c89; case c99; case c11; case c17; case c23 }
+
+public struct OptionText: core.Equatable, core.Format {
+    public let first: u32 = 0
+    public let count: u32 = 0
+}
+public struct CMacro {
+    public let name: OptionText
+    public let value: OptionText
+    public let undefine: Bool
+}
+public struct COptions {
+    public var action: Action = .executable
+    public var target: Platform = .macos_arm64
+    public var target_given: Bool = false
+    public var backend: BackendChoice = .llvm
+    public var host_linux: Bool = false
+    public var question: u8 = 0
+    public var asked_file: OptionText = OptionText()
+    public var standard: Standard = .c17
+    public var gnu: Bool = true
+    public var optimization: u32 = 0
+    public var debug: Bool = false
+    public var warnings: WarningPolicy
+    public var unknown_warnings: core.Buffer<OptionText>
+    public var output: OptionText = OptionText()
+    public var has_output: Bool = false
+    public var inputs: core.Buffer<OptionText>
+    // What each input is: 0 C, 1 assembly to preprocess first (".S", or
+    // "-x assembler-with-cpp"), 2 assembly (".s", "-x assembler").
+    public var input_kinds: core.Buffer<u8>
+    public var link_inputs: core.Buffer<OptionText>
+    public var include_directories: core.Buffer<OptionText>
+    public var system_directories: core.Buffer<OptionText>
+    public var sysroot: OptionText = OptionText()
+    public var has_sysroot: Bool = false
+    public var no_predefined_macros: Bool = false
+    public var no_standard_includes: Bool = false
+    public var macros: core.Buffer<CMacro>
+    public var forced_includes: core.Buffer<OptionText>
+    public var macro_prefix_maps: core.Buffer<OptionText>
+    // -MD and -M (1) or -MMD and -MM (2, leaving out system headers): a
+    // makefile rule naming the files each input was made from is written.
+    // -M and -MM write it instead of compiling.
+    public var dependencies: u8 = 0
+    public var dependencies_only: Bool = false
+    public var dependency_file: OptionText = OptionText()
+    public var has_dependency_file: Bool = false
+    public var dependency_targets: core.Buffer<OptionText>
+    public var phony_dependencies: Bool = false
+    public var link_files: u32 = 0
+    public var code: CodeOptions = CodeOptions()
+    public var wrap_signed: Bool = false
+    public var fp_contract: Bool = true
+    public var checks: u16 = 0
+    public var char_sign: u8 = 0
+    public var visibility: u8 = 0
+    public var freestanding: Bool = false
+    public var threads: Bool = false
+    public var gnuc: [u32; 3] = [4, 2, 1]
+    public var gnuc_given: Bool = false
+    public var plain_names: core.Buffer<OptionText>
+    public var quiet_unknown: Bool = false
+    public var keep_comments: Bool = false
+    public var silence_preprocessor: Bool = false
+    public var pic_given: Bool = false
+    public var no_pie: Bool = false
+    public var assembler_arch: OptionText = OptionText()
+    public var has_assembler_arch: Bool = false
+    public var auto_var_init: u8 = 0
+    public var struct_debug_base_only: Bool = false
+    public var guard_sysreg: Bool = false
+    public var short_wchar: Bool = false
+    public var strict_flex_arrays: u8 = 0
+    // Linker codes select the host or cross default (0), in-process hld (1), or ld.lld (2).
+    public var linker: u8 = 0
+    var text: core.Buffer<u8>
+    public func bytes(_ value: OptionText) -> ReadSpan<u8> from self {
+        let all = self.text.span()
+        return all[Int(value.first)..<Int(value.first) + Int(value.count)]
+    }
+}
+enum Awaiting: u8, core.Equatable { case nothing; case output; case include; case define; case undefine; case system; case sysroot; case library; case library_directory
+    case target; case forced_include; case dependency_file; case dependency_target; case quoted_target; case link_value; case language
+    case parameter }
+
+public struct COptionParser {
+    public var options: COptions
+    var awaiting: Awaiting = .nothing
+    var only_inputs: Bool = false
+    var action_set: Bool = false
+    var language: u8 = 0
+    public var offending: OptionText = OptionText()
+    mutating func keep(_ bytes: ReadSpan<u8>) -> OptionText {
+        let first = u32(self.options.text.count())
+        for byte in bytes { self.options.text.append(byte) }
+        return OptionText(first: first, count: u32(bytes.count))
+    }
+    mutating func fail(_ message: StaticString, _ argument: ReadSpan<u8>) -> Result<(), Diagnostic> {
+        self.offending = self.keep(argument)
+        return .err(Diagnostic(code: .invalid_option, message: message))
+    }
+    mutating func choose(_ action: Action, _ argument: ReadSpan<u8>) -> Result<(), Diagnostic> {
+        if self.action_set && self.options.action != action {
+            return self.fail("option conflicts with an earlier action option", argument)
+        }
+        self.options.action = action
+        self.action_set = true
+        return .ok(())
+    }
+    mutating func macro(_ text: ReadSpan<u8>, _ undefine: Bool, _ argument: ReadSpan<u8>) -> Result<(), Diagnostic> {
+        var name = text.count
+        if !undefine {
+            if case .some(let equals) = core.find_byte(text, b'=') { name = equals }
+        }
+        if name == 0 { return self.fail("macro option needs a name", argument) }
+        var value = self.keep(core.string_bytes("1"))
+        if name < text.count { value = self.keep(text[name + 1..<text.count]) }
+        self.options.macros.append(CMacro(name: self.keep(text[0..<name]), value: value, undefine: undefine))
+        return .ok(())
+    }
+
+    mutating func value(_ argument: ReadSpan<u8>) -> Result<(), Diagnostic> {
+        let wanted = self.awaiting
+        self.awaiting = .nothing
+        switch wanted {
+        case .output:
+            if self.options.has_output { return self.fail("output file given twice", argument) }
+            self.options.output = self.keep(argument)
+            self.options.has_output = true
+        case .include: self.options.include_directories.append(self.keep(argument))
+        case .system: self.options.system_directories.append(self.keep(argument))
+        case .target: return self.target(argument, argument)
+        case .forced_include: self.options.forced_includes.append(self.keep(argument))
+        case .dependency_file:
+            self.options.dependency_file = self.keep(argument)
+            self.options.has_dependency_file = true
+        case .dependency_target: self.options.dependency_targets.append(self.keep(argument))
+        case .quoted_target:
+            let first = u32(self.options.text.count())
+            for byte in argument {
+                if byte == b'$' { self.options.text.append(b'$') }
+                if byte == b' ' || byte == b'#' || byte == 9 { self.options.text.append(92) }
+                self.options.text.append(byte)
+            }
+            self.options.dependency_targets.append(OptionText(first: first, count: u32(self.options.text.count()) - first))
+        case .link_value: self.options.link_inputs.append(self.keep(argument))
+        case .language:
+            if core.bytes_equal(argument, core.string_bytes("c")) { self.language = 1 }
+            else if core.bytes_equal(argument, core.string_bytes("assembler-with-cpp")) { self.language = 2 }
+            else if core.bytes_equal(argument, core.string_bytes("assembler")) { self.language = 3 }
+            else if core.bytes_equal(argument, core.string_bytes("none")) { self.language = 0 }
+            else { return self.fail("only the languages 'c', 'assembler-with-cpp' and 'assembler' can be compiled", argument) }
+        case .library, .library_directory:
+            let first = u32(self.options.text.count())
+            self.options.text.append(b'-')
+            if wanted == .library { self.options.text.append(b'l') } else { self.options.text.append(b'L') }
+            for byte in argument { self.options.text.append(byte) }
+            self.options.link_inputs.append(OptionText(first: first, count: u32(argument.count) + 2))
+            if wanted == .library { self.options.link_files += 1 }
+        case .sysroot:
+            self.options.sysroot = self.keep(argument)
+            self.options.has_sysroot = true
+        case .define: return self.macro(argument, false, argument)
+        case .undefine: return self.macro(argument, true, argument)
+        case .parameter: return self.parameter(argument, argument)
+        case .nothing: return .ok(())
+        }
+        return .ok(())
+    }
+    public mutating func feed(_ argument: ReadSpan<u8>) -> Result<(), Diagnostic> {
+        if self.awaiting != .nothing {
+            if argument.count == 0 { return self.fail("option value is empty", argument) }
+            return self.value(argument)
+        }
+        if argument.count == 0 { return self.fail("empty argument", argument) }
+        if self.only_inputs || argument[0] != b'-' {
+            var kind = input_kind(argument)
+            if self.language != 0 { kind = self.language - 1 }
+            if kind == 4 { return self.fail("only C and assembly sources can be compiled", argument) }
+            else if kind == 3 { self.options.link_inputs.append(self.keep(argument)); self.options.link_files += 1 }
+            else { self.options.inputs.append(self.keep(argument)); self.options.input_kinds.append(kind) }
+            return .ok(())
+        }
+        if argument.count == 1 {
+            if self.language == 0 { return self.fail("source from standard input needs -x to say its language", argument) }
+            self.options.inputs.append(self.keep(argument))
+            self.options.input_kinds.append(self.language - 1)
+            return .ok(())
+        }
+        if core.bytes_equal(argument, core.string_bytes("-P")) { return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("-C")) { self.options.keep_comments = true; return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("--")) { self.only_inputs = true; return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("-c")) { return self.choose(.object, argument) }
+        if core.bytes_equal(argument, core.string_bytes("-S")) { return self.choose(.assembly, argument) }
+        if core.bytes_equal(argument, core.string_bytes("-E")) { return self.choose(.preprocess, argument) }
+        if core.bytes_equal(argument, core.string_bytes("--check")) { return self.choose(.check, argument) }
+        if core.bytes_equal(argument, core.string_bytes("--emit-mir")) { return self.choose(.emit_mir, argument) }
+        if core.bytes_equal(argument, core.string_bytes("--dump-tokens")) { return self.choose(.dump_tokens, argument) }
+        if core.bytes_equal(argument, core.string_bytes("--dump-ast")) { return self.choose(.dump_ast, argument) }
+        if core.bytes_equal(argument, core.string_bytes("--version")) || core.bytes_equal(argument, core.string_bytes("-dumpversion")) ||
+            core.bytes_equal(argument, core.string_bytes("-dumpmachine")) {
+            self.options.question = 1
+            if argument[1] == b'd' { self.options.question = 2 }
+            if argument[argument.count - 1] == b'e' { self.options.question = 3 }
+            return .ok(())
+        }
+        if core.bytes_equal(argument, core.string_bytes("-O0")) { self.options.optimization = 0; return .ok(()) }
+        if argument[1] == b'O' {
+            let levels: [StaticString; 7] = ["-O", "-O1", "-O2", "-O3", "-Os", "-Oz", "-Og"]
+            for level in levels {
+                if core.bytes_equal(argument, core.string_bytes(level)) { self.options.optimization = 2; return .ok(()) }
+            }
+            return self.fail("unknown optimization level", argument)
+        }
+        if core.bytes_equal(argument, core.string_bytes("-g")) || core.bytes_equal(argument, core.string_bytes("-g1")) ||
+            core.bytes_equal(argument, core.string_bytes("-g2")) || core.bytes_equal(argument, core.string_bytes("-g3")) ||
+            core.bytes_equal(argument, core.string_bytes("-gdwarf-4")) || core.bytes_equal(argument, core.string_bytes("-gdwarf-5")) ||
+            core.bytes_equal(argument, core.string_bytes("-gdwarf")) {
+            self.options.debug = true
+            return .ok(())
+        }
+        if core.bytes_equal(argument, core.string_bytes("-g0")) { self.options.debug = false; return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("-w")) { self.options.warnings.silent = true; return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("--param")) { self.awaiting = .parameter; return .ok(()) }
+        let parameter_at = prefixed(argument, "--param=")
+        if parameter_at > 0 { return self.parameter(argument[parameter_at..<argument.count], argument) }
+        if argument[1] == b'f' && !core.bytes_equal(argument, core.string_bytes("-framework")) { return self.feature(argument) }
+        if argument[1] == b'm' && argument.count > 2 {
+            let name = argument[2..<argument.count]
+            let always: [StaticString; 5] = ["abi=lp64", "little-endian", "cmodel=small", "march=armv8-a", "no-outline-atomics"]
+            if core.bytes_equal(name, core.string_bytes("cmodel=small")) { self.options.code.tiny = false }
+            for known in always {
+                if core.bytes_equal(name, core.string_bytes(known)) { return .ok(()) }
+            }
+            let protection_at = prefixed(name, "branch-protection=")
+            if protection_at > 0 { return self.branch_protection(name[protection_at..<name.count], argument) }
+            let signing_at = prefixed(name, "sign-return-address=")
+            if signing_at > 0 {
+                let kind = name[signing_at..<name.count]
+                self.options.code.sign_with_b_key = false
+                if core.bytes_equal(kind, core.string_bytes("none")) { self.options.code.sign_return = 0; return .ok(()) }
+                if core.bytes_equal(kind, core.string_bytes("non-leaf")) { self.options.code.sign_return = 1; return .ok(()) }
+                if core.bytes_equal(kind, core.string_bytes("all")) { self.options.code.sign_return = 2; return .ok(()) }
+                return self.fail("-msign-return-address= takes none, non-leaf or all", argument)
+            }
+            if core.bytes_equal(name, core.string_bytes("stack-protector-guard=sysreg")) {
+                if self.options.code.guard_register == 0 { self.options.code.guard_register = 1 }
+                self.options.guard_sysreg = true
+                return .ok(())
+            }
+            if core.bytes_equal(name, core.string_bytes("stack-protector-guard=global")) { self.options.guard_sysreg = false; return .ok(()) }
+            let register_at = prefixed(name, "stack-protector-guard-reg=")
+            if register_at > 0 {
+                let wanted = name[register_at..<name.count]
+                var number: u8 = 0
+                for register in stack_guard_registers() {
+                    number += 1
+                    if core.bytes_equal(wanted, core.string_bytes(register)) { self.options.code.guard_register = number; return .ok(()) }
+                }
+                return self.fail("the stack guard's register is sp_el0, tpidr_el0, tpidr_el1, tpidr_el2 or tpidrro_el0", argument)
+            }
+            let offset_at = prefixed(name, "stack-protector-guard-offset=")
+            if offset_at > 0 {
+                guard case .some(let value) = option_number(name[offset_at..<name.count], 1048576) else { return self.fail("the stack guard's offset is a number of bytes", argument) }
+                self.options.code.guard_offset = i64(value)
+                return .ok(())
+            }
+            if core.bytes_equal(name, core.string_bytes("cmodel=tiny")) { self.options.code.tiny = true; return .ok(()) }
+            if core.bytes_equal(name, core.string_bytes("cpu=generic")) { self.options.code.cpu = .generic; return .ok(()) }
+            if core.bytes_equal(name, core.string_bytes("cpu=cortex-a53")) { self.options.code.cpu = .cortex_a53; return .ok(()) }
+            if core.bytes_equal(name, core.string_bytes("fpu=neon")) { self.options.code.explicit_neon = true; return .ok(()) }
+            if core.bytes_equal(name, core.string_bytes("general-regs-only")) { self.options.code.general_registers_only = true; return .ok(()) }
+            if core.bytes_equal(name, core.string_bytes("strict-align")) { self.options.code.strict_alignment = true; return .ok(()) }
+            if core.bytes_equal(name, core.string_bytes("no-strict-align")) { self.options.code.strict_alignment = false; return .ok(()) }
+            return self.fail("unknown option", argument)
+        }
+        if argument[1] == b'M' { return self.dependency(argument) }
+        if argument.count > 4 && core.bytes_equal(argument[0..<4], core.string_bytes("-Wp,")) {
+            var comma = 4
+            while comma < argument.count && argument[comma] != b',' { comma += 1 }
+            let asked = argument[4..<comma]
+            if comma == argument.count && core.bytes_equal(asked, core.string_bytes("-w")) {
+                self.options.silence_preprocessor = true
+                return .ok(())
+            }
+            if comma + 1 < argument.count && (core.bytes_equal(asked, core.string_bytes("-MD")) || core.bytes_equal(asked, core.string_bytes("-MMD"))) {
+                self.options.dependencies = 1
+                if asked.count == 4 { self.options.dependencies = 2 }
+                self.options.dependency_file = self.keep(argument[comma + 1..<argument.count])
+                self.options.has_dependency_file = true
+                return .ok(())
+            }
+            return self.fail("unknown option", argument)
+        }
+        if argument.count > 4 && core.bytes_equal(argument[0..<4], core.string_bytes("-Wl,")) {
+            self.options.link_inputs.append(self.keep(argument))
+            return .ok(())
+        }
+        if argument.count > 4 && core.bytes_equal(argument[0..<4], core.string_bytes("-Wa,")) {
+            let asked = argument[4..<argument.count]
+            if core.bytes_equal(asked, core.string_bytes("--fatal-warnings")) { self.options.code.fatal_assembler_warnings = true; return .ok(()) }
+            if asked.count > 7 && core.bytes_equal(asked[0..<7], core.string_bytes("-march=")) {
+                if !assembler_arch_valid(asked[7..<asked.count]) { return self.fail("the assembler's architecture is armv8-a, armv8.N-a, armv9-a or armv9.N-a, perhaps with +extensions", argument) }
+                self.options.assembler_arch = self.keep(asked[7..<asked.count])
+                self.options.has_assembler_arch = true
+                return .ok(())
+            }
+            if core.bytes_equal(asked, core.string_bytes("--no-fatal-warnings")) { self.options.code.fatal_assembler_warnings = false; return .ok(()) }
+            if core.bytes_equal(asked, core.string_bytes("--noexecstack")) { return .ok(()) }
+            return self.fail("unknown option", argument)
+        }
+        if core.bytes_equal(argument, core.string_bytes("-pedantic")) { _ = self.options.warnings.apply(core.string_bytes("pedantic")); return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("-pedantic-errors")) { _ = self.options.warnings.apply(core.string_bytes("error=pedantic")); return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("-pipe")) { return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("-include")) { self.awaiting = .forced_include; return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("-target")) || core.bytes_equal(argument, core.string_bytes("--target")) { self.awaiting = .target; return .ok(()) }
+        if argument.count > 9 && core.bytes_equal(argument[0..<9], core.string_bytes("--target=")) { return self.target(argument[9..<argument.count], argument) }
+        if argument.count > 10 && core.bytes_equal(argument[0..<10], core.string_bytes("--backend=")) {
+            let name = argument[10..<argument.count]
+            if core.bytes_equal(name, core.string_bytes("llvm")) { self.options.backend = .llvm; return .ok(()) }
+            if core.bytes_equal(name, core.string_bytes("osu")) { self.options.backend = .osu; return .ok(()) }
+            return self.fail("the backends are 'llvm' and 'osu'", argument)
+        }
+        if core.bytes_equal(argument, core.string_bytes("--sysroot")) { self.awaiting = .sysroot; return .ok(()) }
+        if argument.count > 10 && core.bytes_equal(argument[0..<10], core.string_bytes("--sysroot=")) {
+            self.options.sysroot = self.keep(argument[10..<argument.count])
+            self.options.has_sysroot = true
+            return .ok(())
+        }
+        if core.bytes_equal(argument, core.string_bytes("-x")) { self.awaiting = .language; return .ok(()) }
+        if argument.count > 17 && core.bytes_equal(argument[0..<17], core.string_bytes("-print-file-name=")) {
+            self.options.question = 4
+            self.options.asked_file = self.keep(argument[17..<argument.count])
+            return .ok(())
+        }
+        if core.bytes_equal(argument, core.string_bytes("-xc")) { self.language = 1; return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("-pthread")) {
+            self.options.threads = true
+            self.options.link_inputs.append(self.keep(argument))
+            return .ok(())
+        }
+        let linking: [StaticString; 9] = ["-shared", "-dynamiclib", "-bundle", "-rdynamic", "-nostdlib", "-nostartfiles", "-nodefaultlibs", "-static", "-s"]
+        for known in linking {
+            if core.bytes_equal(argument, core.string_bytes(known)) { self.options.link_inputs.append(self.keep(argument)); return .ok(()) }
+        }
+        if argument.count > 2 && argument[1] == b'F' {
+            self.options.link_inputs.append(self.keep(argument))
+            return .ok(())
+        }
+        let valued: [StaticString; 9] = ["-Xlinker", "-F", "-weak_framework", "-framework", "-install_name", "-rpath", "-compatibility_version", "-current_version", "-undefined"]
+        for known in valued {
+            if core.bytes_equal(argument, core.string_bytes(known)) {
+                self.options.link_inputs.append(self.keep(argument))
+                self.awaiting = .link_value
+                return .ok(())
+            }
+        }
+        if argument[1] == b'W' {
+            if core.bytes_equal(argument, core.string_bytes("-Wno-unknown-warning-option")) { self.options.quiet_unknown = true; return .ok(()) }
+            if core.bytes_equal(argument, core.string_bytes("-Wunknown-warning-option")) { self.options.quiet_unknown = false; return .ok(()) }
+            if !self.options.warnings.apply(argument[2..<argument.count]) { self.options.unknown_warnings.append(self.keep(argument)) }
+            return .ok(())
+        }
+        if argument.count >= 5 && core.bytes_equal(argument[0..<5], core.string_bytes("-std=")) {
+            return self.standard(argument[5..<argument.count], argument)
+        }
+        if core.bytes_equal(argument, core.string_bytes("-undef")) { self.options.no_predefined_macros = true; return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("-nostdinc")) { self.options.no_standard_includes = true; return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("-isystem")) { self.awaiting = .system; return .ok(()) }
+        if core.bytes_equal(argument, core.string_bytes("-isysroot")) { self.awaiting = .sysroot; return .ok(()) }
+        var wanted = Awaiting.nothing
+        if argument[1] == b'o' { wanted = .output }
+        else if argument[1] == b'I' { wanted = .include }
+        else if argument[1] == b'D' { wanted = .define }
+        else if argument[1] == b'U' { wanted = .undefine }
+        else if argument[1] == b'l' { wanted = .library }
+        else if argument[1] == b'L' { wanted = .library_directory }
+        else { return self.fail("unknown option", argument) }
+        self.awaiting = wanted
+        if argument.count == 2 { return .ok(()) }
+        return self.value(argument[2..<argument.count])
+    }
+
+    mutating func target(_ name: ReadSpan<u8>, _ argument: ReadSpan<u8>) -> Result<(), Diagnostic> {
+        let apple: [StaticString; 5] = ["aarch64-apple-darwin", "arm64-apple-darwin", "arm64-apple-macos", "arm64-apple-macosx", "aarch64-apple-macos"]
+        for known in apple {
+            let prefix = core.string_bytes(known)
+            if name.count >= prefix.count && core.bytes_equal(name[0..<prefix.count], prefix) { self.options.target = .macos_arm64; self.options.target_given = true; return .ok(()) }
+        }
+        let linux: [StaticString; 4] = ["aarch64-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-pc-linux-gnu", "arm64-linux-gnu"]
+        for known in linux {
+            if core.bytes_equal(name, core.string_bytes(known)) { self.options.target = .linux_arm64; self.options.target_given = true; return .ok(()) }
+        }
+        return self.fail("unknown or unsupported target", argument)
+    }
+
+    mutating func feature(_ argument: ReadSpan<u8>) -> Result<(), Diagnostic> {
+        let name = argument[2..<argument.count]
+        let always: [StaticString; 14] = ["no-common", "no-strict-aliasing", "strict-aliasing", "no-exceptions", "no-lto", "no-stack-check", "conserve-stack",
+            "no-conserve-stack", "verbose-asm", "no-var-tracking", "no-var-tracking-assignments", "no-stack-clash-protection", "no-allow-store-data-races",
+            "allow-store-data-races"]
+        for known in always {
+            if core.bytes_equal(name, core.string_bytes(known)) { return .ok(()) }
+        }
+        let use_linker = core.string_bytes("use-ld=")
+        if name.count > use_linker.count && core.bytes_equal(name[0..<use_linker.count], use_linker) {
+            let chosen = name[use_linker.count..<name.count]
+            if core.bytes_equal(chosen, core.string_bytes("hld")) { self.options.linker = 1; return .ok(()) }
+            if core.bytes_equal(chosen, core.string_bytes("lld")) { self.options.linker = 2; return .ok(()) }
+            return self.fail("the linkers hlcc can use are -fuse-ld=hld and -fuse-ld=lld", argument)
+        }
+        if core.bytes_equal(name, core.string_bytes("PIC")) || core.bytes_equal(name, core.string_bytes("PIE")) {
+            self.options.code.position_independent = 2
+            self.options.code.executable_only = name[2] == b'E'
+            self.options.pic_given = name[2] == b'C'
+            self.options.no_pie = false
+            return .ok(())
+        }
+        if core.bytes_equal(name, core.string_bytes("pic")) || core.bytes_equal(name, core.string_bytes("pie")) {
+            self.options.code.position_independent = 1
+            self.options.code.executable_only = name[2] == b'e'
+            self.options.pic_given = name[2] == b'c'
+            self.options.no_pie = false
+            return .ok(())
+        }
+        if core.bytes_equal(name, core.string_bytes("no-pic")) || core.bytes_equal(name, core.string_bytes("no-PIC")) ||
+            core.bytes_equal(name, core.string_bytes("no-pie")) || core.bytes_equal(name, core.string_bytes("no-PIE")) {
+            if name[4] == b'i' || name[4] == b'I' {
+                if name[5] == b'e' || name[5] == b'E' { self.options.code.executable_only = false; self.options.no_pie = true; return .ok(()) }
+            }
+            self.options.code.position_independent = 0
+            self.options.code.executable_only = false
+            self.options.pic_given = false
+            return .ok(())
+        }
+        if core.bytes_equal(name, core.string_bytes("syntax-only")) { return self.choose(.check, argument) }
+        if core.bytes_equal(name, core.string_bytes("fixed-x18")) { self.options.code.reserved_platform_register = true; return .ok(()) }
+        let entry_at = prefixed(name, "patchable-function-entry=")
+        if entry_at > 0 {
+            var comma = entry_at
+            while comma < name.count && name[comma] != b',' { comma += 1 }
+            guard case .some(let total) = option_number(name[entry_at..<comma], 64) else { return self.fail("-fpatchable-function-entry= takes N or N,M, at most 64", argument) }
+            var before: u64 = 0
+            if comma < name.count {
+                guard case .some(let value) = option_number(name[comma + 1..<name.count], 64) else { return self.fail("-fpatchable-function-entry= takes N or N,M, at most 64", argument) }
+                before = value
+            }
+            if before > total { return self.fail("-fpatchable-function-entry=N,M needs M no larger than N", argument) }
+            self.options.code.patchable_entry = u32(total)
+            self.options.code.patchable_prefix = u32(before)
+            return .ok(())
+        }
+        let alignment_at = prefixed(name, "min-function-alignment=")
+        if alignment_at > 0 {
+            guard case .some(let bytes) = option_number(name[alignment_at..<name.count], 65536) else { return self.fail("function alignment must be a power of two up to 65536", argument) }
+            if bytes == 0 || bytes & (bytes - 1) != 0 { return self.fail("function alignment must be a power of two up to 65536", argument) }
+            self.options.code.function_alignment = core.max(self.options.code.function_alignment, u32(bytes))
+            return .ok(())
+        }
+        let clear_at = prefixed(name, "zero-call-used-regs=")
+        if clear_at > 0 {
+            var number: u8 = 0
+            for kind in zero_call_used_kinds() {
+                number += 1
+                if core.bytes_equal(name[clear_at..<name.count], core.string_bytes(kind)) {
+                    self.options.code.zero_call_used = number
+                    if number == 1 { self.options.code.zero_call_used = 0 }
+                    return .ok(())
+                }
+            }
+            return self.fail("unknown kind of -fzero-call-used-regs=", argument)
+        }
+        let fill_at = prefixed(name, "trivial-auto-var-init=")
+        if fill_at > 0 {
+            let kind = name[fill_at..<name.count]
+            if core.bytes_equal(kind, core.string_bytes("uninitialized")) { self.options.auto_var_init = 0; return .ok(()) }
+            if core.bytes_equal(kind, core.string_bytes("zero")) { self.options.auto_var_init = 1; return .ok(()) }
+            if core.bytes_equal(kind, core.string_bytes("pattern")) { self.options.auto_var_init = 2; return .ok(()) }
+            return self.fail("-ftrivial-auto-var-init= takes uninitialized, zero or pattern", argument)
+        }
+        let sanitize_at = prefixed(name, "sanitize=")
+        let unsanitize_at = prefixed(name, "no-sanitize=")
+        if sanitize_at > 0 || unsanitize_at > 0 {
+            let on = sanitize_at > 0
+            var list = name[core.max(sanitize_at, unsanitize_at)..<name.count]
+            while list.count != 0 {
+                var end = 0
+                while end < list.count && list[end] != b',' { end += 1 }
+                let kind = list[0..<end]
+                var bit: u8 = 0
+                if core.bytes_equal(kind, core.string_bytes("kernel-address")) { bit = sanitize_address }
+                else if core.bytes_equal(kind, core.string_bytes("kernel-hwaddress")) { bit = sanitize_hwaddress }
+                else if core.bytes_equal(kind, core.string_bytes("thread")) { bit = sanitize_thread }
+                else if core.bytes_equal(kind, core.string_bytes("shadow-call-stack")) { self.options.code.shadow_call_stack = on }
+                else if !on && (core.bytes_equal(kind, core.string_bytes("all")) || core.bytes_equal(kind, core.string_bytes("undefined"))) {
+                    if kind.count == 3 {
+                        bit = sanitize_address | sanitize_hwaddress | sanitize_thread
+                        self.options.code.shadow_call_stack = false
+                    }
+                    self.options.checks = 0
+                } else if check_named(kind) != 0 {
+                    if on { self.options.checks = self.options.checks | check_named(kind) }
+                    else { self.options.checks = self.options.checks & (check_all ^ check_named(kind)) }
+                } else if on && core.bytes_equal(kind, core.string_bytes("undefined")) {
+                    return self.fail("-fsanitize=undefined has checks hlcc lacks; hlcc has shift, integer-divide-by-zero, unreachable, bool, enum, bounds and bounds-strict", argument)
+                } else { return self.fail("hlcc's sanitizers are kernel-address, kernel-hwaddress, thread, shadow-call-stack, and of undefined behaviour shift, shift-exponent, shift-base, integer-divide-by-zero, unreachable, bool, enum, bounds, array-bounds and bounds-strict", argument) }
+                if on { self.options.code.sanitize = self.options.code.sanitize | bit }
+                else { self.options.code.sanitize = self.options.code.sanitize & (sanitize_all ^ bit) }
+                if end == list.count { break }
+                list = list[end + 1..<list.count]
+            }
+            if self.options.code.sanitize & sanitize_address != 0 && self.options.code.sanitize & sanitize_hwaddress != 0 {
+                return self.fail("-fsanitize=kernel-address and kernel-hwaddress cannot be combined", argument)
+            }
+            return .ok(())
+        }
+        let coverage_at = prefixed(name, "sanitize-coverage=")
+        let uncovered_at = prefixed(name, "no-sanitize-coverage=")
+        if coverage_at > 0 || uncovered_at > 0 {
+            let on = coverage_at > 0
+            var list = name[core.max(coverage_at, uncovered_at)..<name.count]
+            while list.count != 0 {
+                var end = 0
+                while end < list.count && list[end] != b',' { end += 1 }
+                let kind = list[0..<end]
+                var bit: u8 = 0
+                if core.bytes_equal(kind, core.string_bytes("trace-pc")) { bit = sanitize_coverage }
+                else if core.bytes_equal(kind, core.string_bytes("trace-cmp")) { bit = sanitize_comparisons }
+                else { return self.fail("-fsanitize-coverage= takes trace-pc and trace-cmp", argument) }
+                if on { self.options.code.sanitize = self.options.code.sanitize | bit }
+                else { self.options.code.sanitize = self.options.code.sanitize & (sanitize_all ^ bit) }
+                if end == list.count { break }
+                list = list[end + 1..<list.count]
+            }
+            return .ok(())
+        }
+        let offset_at = prefixed(name, "asan-shadow-offset=")
+        if offset_at > 0 {
+            guard case .some(let offset) = option_integer(name[offset_at..<name.count]) else { return self.fail("-fasan-shadow-offset= takes a number", argument) }
+            self.options.code.sanitizer_parameters.given = self.options.code.sanitizer_parameters.given | (u32(1) << u32(13))
+            self.options.code.sanitizer_parameters.values[13] = offset
+            return .ok(())
+        }
+        if core.bytes_equal(name, core.string_bytes("strict-flex-arrays")) { self.options.strict_flex_arrays = 3; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("no-strict-flex-arrays")) { self.options.strict_flex_arrays = 0; return .ok(()) }
+        let flex_at = prefixed(name, "strict-flex-arrays=")
+        if flex_at > 0 {
+            if name.count != flex_at + 1 || name[flex_at] < b'0' || name[flex_at] > b'3' { return self.fail("-fstrict-flex-arrays= takes 0, 1, 2 or 3", argument) }
+            self.options.strict_flex_arrays = name[flex_at] - b'0'
+            return .ok(())
+        }
+        let padding_at = prefixed(name, "zero-init-padding-bits=")
+        if padding_at > 0 {
+            let level = name[padding_at..<name.count]
+            if core.bytes_equal(level, core.string_bytes("all")) || core.bytes_equal(level, core.string_bytes("unions")) ||
+                core.bytes_equal(level, core.string_bytes("standard")) { return .ok(()) }
+            return self.fail("-fzero-init-padding-bits= takes all, unions or standard", argument)
+        }
+        let map_at = prefixed(name, "macro-prefix-map=")
+        if map_at > 0 {
+            var split = map_at
+            while split < name.count && name[split] != b'=' { split += 1 }
+            if split == name.count { return self.fail("-fmacro-prefix-map= takes OLD=NEW", argument) }
+            self.options.macro_prefix_maps.append(self.keep(name[map_at..<split]))
+            self.options.macro_prefix_maps.append(self.keep(name[split + 1..<name.count]))
+            return .ok(())
+        }
+        if core.bytes_equal(name, core.string_bytes("emit-struct-debug-baseonly")) { self.options.struct_debug_base_only = true; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("emit-struct-debug-detailed")) { self.options.struct_debug_base_only = false; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("short-wchar")) { self.options.short_wchar = true; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("no-short-wchar")) { self.options.short_wchar = false; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("integrated-as")) { return .ok(()) }
+        if name.count > 13 && core.bytes_equal(name[0..<13], core.string_bytes("gnuc-version=")) {
+            var part = 0
+            var digits = 0
+            var parts: [u32; 3] = [0, 0, 0]
+            for byte in name[13..<name.count] {
+                if byte == b'.' && digits != 0 && part < 2 { part += 1; digits = 0; continue }
+                if byte < b'0' || byte > b'9' || digits == 4 { return self.fail("a GCC version is up to three numbers with dots between", argument) }
+                parts[part] = parts[part] * 10 + u32(byte - b'0')
+                digits += 1
+            }
+            if digits == 0 { return self.fail("a GCC version is up to three numbers with dots between", argument) }
+            self.options.gnuc = parts
+            self.options.gnuc_given = true
+            return .ok(())
+        }
+        if core.bytes_equal(name, core.string_bytes("wrapv")) || core.bytes_equal(name, core.string_bytes("no-strict-overflow")) { self.options.wrap_signed = true; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("fp-contract=on")) { self.options.fp_contract = true; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("fp-contract=off")) { self.options.fp_contract = false; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("no-wrapv")) || core.bytes_equal(name, core.string_bytes("strict-overflow")) { self.options.wrap_signed = false; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("signed-char")) || core.bytes_equal(name, core.string_bytes("no-unsigned-char")) { self.options.char_sign = 1; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("unsigned-char")) || core.bytes_equal(name, core.string_bytes("no-signed-char")) { self.options.char_sign = 2; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("omit-frame-pointer")) { self.options.code.frame_pointers = .none; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("no-omit-frame-pointer")) { self.options.code.frame_pointers = .all; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("asynchronous-unwind-tables")) || core.bytes_equal(name, core.string_bytes("unwind-tables")) { self.options.code.unwind_tables = true; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("no-asynchronous-unwind-tables")) || core.bytes_equal(name, core.string_bytes("no-unwind-tables")) { self.options.code.unwind_tables = false; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("no-stack-protector")) { self.options.code.stack_protector = 0; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("stack-protector")) { self.options.code.stack_protector = 1; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("stack-protector-strong")) { self.options.code.stack_protector = 2; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("stack-protector-all")) { self.options.code.stack_protector = 3; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("function-sections")) { self.options.code.function_sections = true; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("no-function-sections")) { self.options.code.function_sections = false; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("data-sections")) { self.options.code.data_sections = true; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("no-data-sections")) { self.options.code.data_sections = false; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("no-delete-null-pointer-checks")) { self.options.code.null_valid = true; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("delete-null-pointer-checks")) { self.options.code.null_valid = false; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("no-optimize-sibling-calls")) { self.options.code.no_tail_calls = true; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("optimize-sibling-calls")) { self.options.code.no_tail_calls = false; return .ok(()) }
+        if name.count > 16 && core.bytes_equal(name[0..<16], core.string_bytes("align-functions=")) {
+            var bytes: u32 = 0
+            for byte in name[16..<name.count] {
+                if byte < b'0' || byte > b'9' || bytes > 6553 { return self.fail("function alignment must be a power of two up to 65536", argument) }
+                bytes = bytes * 10 + u32(byte - b'0')
+            }
+            if bytes == 0 || bytes & (bytes - 1) != 0 { return self.fail("function alignment must be a power of two up to 65536", argument) }
+            self.options.code.function_alignment = bytes
+            return .ok(())
+        }
+        if name.count > 11 && core.bytes_equal(name[0..<11], core.string_bytes("no-builtin-")) {
+            self.options.plain_names.append(self.keep(name[11..<name.count]))
+            return .ok(())
+        }
+        if core.bytes_equal(name, core.string_bytes("no-builtin")) { self.options.code.no_builtins = true; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("builtin")) { self.options.code.no_builtins = self.options.freestanding; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("freestanding")) { self.options.freestanding = true; self.options.code.no_builtins = true; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("hosted")) { self.options.freestanding = false; self.options.code.no_builtins = false; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("visibility=default")) { self.options.visibility = 0; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("visibility=hidden")) { self.options.visibility = 1; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("visibility=protected")) { self.options.visibility = 2; return .ok(()) }
+        return self.fail("unknown option", argument)
+    }
+
+    mutating func dependency(_ argument: ReadSpan<u8>) -> Result<(), Diagnostic> {
+        let name = argument[2..<argument.count]
+        if name.count == 0 || core.bytes_equal(name, core.string_bytes("M")) {
+            self.options.dependencies = u8(1 + name.count)
+            self.options.dependencies_only = true
+            return self.choose(.preprocess, argument)
+        }
+        if core.bytes_equal(name, core.string_bytes("D")) { self.options.dependencies = 1; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("MD")) { self.options.dependencies = 2; return .ok(()) }
+        if core.bytes_equal(name, core.string_bytes("P")) { self.options.phony_dependencies = true; return .ok(()) }
+        var wanted = Awaiting.nothing
+        if name[0] == b'F' { wanted = .dependency_file }
+        else if name[0] == b'T' { wanted = .dependency_target }
+        else if name[0] == b'Q' { wanted = .quoted_target }
+        else { return self.fail("unknown option", argument) }
+        self.awaiting = wanted
+        if name.count == 1 { return .ok(()) }
+        return self.value(name[1..<name.count])
+    }
+
+    mutating func parameter(_ text: ReadSpan<u8>, _ argument: ReadSpan<u8>) -> Result<(), Diagnostic> {
+        var equals = 0
+        while equals < text.count && text[equals] != b'=' { equals += 1 }
+        if equals == text.count { return self.fail("--param takes NAME=VALUE", argument) }
+        let names = sanitizer_parameter_names()
+        for index in 0..<sanitizer_parameter_count - 1 {
+            if !core.bytes_equal(text[0..<equals], core.string_bytes(names[index])) { continue }
+            guard case .some(let value) = option_integer(text[equals + 1..<text.count]) else { return self.fail("--param takes NAME=VALUE with a number", argument) }
+            let address = index == 9
+            if index == 0 && value > 2147483647 { return self.fail("asan-instrumentation-with-call-threshold is at most 2147483647", argument) }
+            if index != 0 && !address && value > 1 { return self.fail("this parameter is 0 or 1", argument) }
+            self.options.code.sanitizer_parameters.given = self.options.code.sanitizer_parameters.given | (u32(1) << u32(index))
+            self.options.code.sanitizer_parameters.values[index] = value
+            return .ok(())
+        }
+        return self.fail("hlcc has no such parameter; it has the sanitizers' asan-, hwasan- and tsan- ones", argument)
+    }
+    mutating func branch_protection(_ spec: ReadSpan<u8>, _ argument: ReadSpan<u8>) -> Result<(), Diagnostic> {
+        var targets = false
+        var sign: u8 = 0
+        var b_key = false
+        if core.bytes_equal(spec, core.string_bytes("none")) {
+        } else if core.bytes_equal(spec, core.string_bytes("standard")) {
+            targets = true
+            sign = 1
+        } else {
+            var start = 0
+            var previous: u8 = 0
+            while start < spec.count {
+                var end = start
+                while end < spec.count && spec[end] != b'+' { end += 1 }
+                let part = spec[start..<end]
+                if core.bytes_equal(part, core.string_bytes("bti")) { targets = true; previous = 1 }
+                else if core.bytes_equal(part, core.string_bytes("pac-ret")) { sign = 1; previous = 2 }
+                else if core.bytes_equal(part, core.string_bytes("leaf")) && sign != 0 && previous >= 2 { sign = 2; previous = 3 }
+                else if core.bytes_equal(part, core.string_bytes("b-key")) && sign != 0 && previous >= 2 { b_key = true; previous = 3 }
+                else { return self.fail("-mbranch-protection= takes none, standard, or bti and pac-ret[+leaf][+b-key] joined by '+'", argument) }
+                start = end + 1
+            }
+        }
+        self.options.code.branch_targets = targets
+        self.options.code.sign_return = sign
+        self.options.code.sign_with_b_key = b_key
+        return .ok(())
+    }
+
+    mutating func standard(_ spelled: ReadSpan<u8>, _ argument: ReadSpan<u8>) -> Result<(), Diagnostic> {
+        var name = spelled
+        var plain: [u8; 3] = [99, 0, 0]
+        if spelled.count == 5 && core.bytes_equal(spelled[0..<3], core.string_bytes("gnu")) {
+            plain[1] = spelled[3]
+            plain[2] = spelled[4]
+            name = plain[0..<3]
+        }
+        self.options.gnu = name.count != spelled.count
+        if core.bytes_equal(name, core.string_bytes("c89")) || core.bytes_equal(name, core.string_bytes("c90")) { self.options.standard = .c89 }
+        else if core.bytes_equal(name, core.string_bytes("c99")) { self.options.standard = .c99 }
+        else if core.bytes_equal(name, core.string_bytes("c11")) { self.options.standard = .c11 }
+        else if core.bytes_equal(name, core.string_bytes("c17")) || core.bytes_equal(name, core.string_bytes("c18")) { self.options.standard = .c17 }
+        else if core.bytes_equal(name, core.string_bytes("c23")) { self.options.standard = .c23 }
+        else { return self.fail("unknown or unsupported language standard", argument) }
+        return .ok(())
+    }
+
+    public mutating func finish() -> Result<(), Diagnostic> {
+        let nothing: [u8; 0] = []
+        if self.awaiting != .nothing {
+            return .err(self.failure("the last option needs a value", nothing[0..<0]))
+        }
+        if self.options.question != 0 { return .ok(()) }
+        if self.options.code.explicit_neon && self.options.code.general_registers_only {
+            return .err(self.failure("-mfpu=neon conflicts with -mgeneral-regs-only", nothing[0..<0]))
+        }
+        if self.options.keep_comments && self.options.action != .preprocess { return .err(self.failure("-C keeps comments in preprocessed text, and needs -E", nothing[0..<0])) }
+        if self.options.inputs.count() == 0 && (self.options.link_inputs.count() == 0 || self.options.action != .executable) {
+            return .err(self.failure("no input file", nothing[0..<0]))
+        }
+        if self.options.action != .executable && self.options.link_files != 0 {
+            var unused = self.options.link_inputs[0]
+            for given in self.options.link_inputs.span() {
+                let bytes = self.options.bytes(given)
+                if bytes[0] != b'-' || bytes[1] == b'l' { unused = given; break }
+            }
+            self.offending = unused
+            return .err(Diagnostic(code: .invalid_option, message: "a linker input is given but nothing is linked"))
+        }
+        if (self.options.has_dependency_file || self.options.dependency_targets.count() != 0 || self.options.phony_dependencies) && self.options.dependencies == 0 {
+            return .err(self.failure("-MF, -MT, -MQ and -MP need one of -M, -MM, -MD and -MMD", nothing[0..<0]))
+        }
+        if self.options.has_dependency_file && self.options.inputs.count() > 1 {
+            return .err(self.failure("one dependency file was named for several inputs", nothing[0..<0]))
+        }
+        if self.options.has_output && self.options.inputs.count() > 1 && self.options.action != .executable {
+            return .err(self.failure("one output file was named for several inputs", nothing[0..<0]))
+        }
+        return .ok(())
+    }
+    mutating func failure(_ message: StaticString, _ argument: ReadSpan<u8>) -> Diagnostic {
+        self.offending = self.keep(argument)
+        return Diagnostic(code: .invalid_option, message: message)
+    }
+
+    public func offending_bytes() -> ReadSpan<u8> from self { return self.options.bytes(self.offending) }
+}
+
+func prefixed(_ text: ReadSpan<u8>, _ prefix: StaticString) -> Int {
+    let wanted = core.string_bytes(prefix)
+    if text.count <= wanted.count || !core.bytes_equal(text[0..<wanted.count], wanted) { return -1 }
+    return wanted.count
+}
+
+func option_integer(_ text: ReadSpan<u8>) -> Optional<u64> {
+    if text.count > 2 && text[0] == b'0' && (text[1] == b'x' || text[1] == b'X') {
+        if text.count > 18 { return .none }
+        var value: u64 = 0
+        for byte in text[2..<text.count] {
+            var digit: u64 = 0
+            if byte >= b'0' && byte <= b'9' { digit = u64(byte - b'0') }
+            else if byte >= b'a' && byte <= b'f' { digit = u64(byte - b'a') + 10 }
+            else if byte >= b'A' && byte <= b'F' { digit = u64(byte - b'A') + 10 }
+            else { return .none }
+            value = (value << u64(4)) | digit
+        }
+        return .some(value)
+    }
+    if text.count > 19 { return .none }
+    return option_number(text, 9999999999999999999)
+}
+
+func option_number(_ text: ReadSpan<u8>, _ limit: u64) -> Optional<u64> {
+    if text.count == 0 || text.count > 19 { return .none }
+    var value: u64 = 0
+    for byte in text {
+        if byte < b'0' || byte > b'9' { return .none }
+        value = value * 10 + u64(byte - b'0')
+    }
+    if value > limit { return .none }
+    return .some(value)
+}
+
+func assembler_arch_valid(_ name: ReadSpan<u8>) -> Bool {
+    if name.count < 7 || !core.bytes_equal(name[0..<5], core.string_bytes("armv8")) && !core.bytes_equal(name[0..<5], core.string_bytes("armv9")) { return false }
+    var at = 5
+    if name[at] == b'.' {
+        at += 1
+        if at >= name.count || name[at] < b'1' || name[at] > b'9' { return false }
+        at += 1
+    }
+    if at + 2 > name.count || name[at] != b'-' || name[at + 1] != b'a' { return false }
+    at += 2
+    while at < name.count {
+        if name[at] != b'+' || at + 1 >= name.count { return false }
+        at += 1
+        while at < name.count && name[at] != b'+' {
+            if !((name[at] >= b'a' && name[at] <= b'z') || (name[at] >= b'0' && name[at] <= b'9')) { return false }
+            at += 1
+        }
+    }
+    return true
+}
+
+func input_kind(_ name: ReadSpan<u8>) -> u8 {
+    var dot = -1
+    for index in 0..<name.count {
+        if name[index] == b'/' { dot = -1 }
+        if name[index] == b'.' { dot = index }
+    }
+    if dot < 0 { return 0 }
+    let ending = name[dot + 1..<name.count]
+    let ours: [StaticString; 3] = ["c", "i", "h"]
+    for known in ours {
+        if core.bytes_equal(ending, core.string_bytes(known)) { return 0 }
+    }
+    if core.bytes_equal(ending, core.string_bytes("S")) || core.bytes_equal(ending, core.string_bytes("sx")) { return 1 }
+    if core.bytes_equal(ending, core.string_bytes("s")) { return 2 }
+    let foreign: [StaticString; 11] = ["cc", "cpp", "cxx", "C", "c++", "m", "mm", "rs", "f", "f90", "go"]
+    for known in foreign {
+        if core.bytes_equal(ending, core.string_bytes(known)) { return 4 }
+    }
+    return 3
+}
+public func c_option_parser() -> COptionParser {
+    return COptionParser(options: COptions(warnings: warning_defaults(), unknown_warnings: core.buffer<OptionText>(capacity: 2),
+        inputs: core.buffer<OptionText>(capacity: 4), input_kinds: core.buffer<u8>(capacity: 4), link_inputs: core.buffer<OptionText>(capacity: 4),
+        include_directories: core.buffer<OptionText>(capacity: 4), system_directories: core.buffer<OptionText>(capacity: 2), macros: core.buffer<CMacro>(capacity: 4),
+        forced_includes: core.buffer<OptionText>(capacity: 2), macro_prefix_maps: core.buffer<OptionText>(capacity: 2), dependency_targets: core.buffer<OptionText>(capacity: 2), plain_names: core.buffer<OptionText>(capacity: 2),
+        text: core.buffer<u8>(capacity: 256)))
+}

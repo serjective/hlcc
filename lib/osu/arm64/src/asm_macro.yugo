@@ -1,0 +1,421 @@
+import core
+import hlcc_core
+import osu_core
+
+struct AsmParameter {
+    let name_first: u32
+    let name_count: u32
+    var default_first: u32 = 0
+    var default_count: u32 = 0
+    var has_default: Bool = false
+    var required: Bool = false
+    var rest: Bool = false
+}
+struct AsmMacro {
+    let name_first: u32
+    let name_count: u32
+    let body_first: u32
+    let body_end: u32
+    let parameters_first: u32
+    let parameters_count: u32
+    var gone: Bool = false
+    var line: i64 = 1
+}
+
+struct AsmInput {
+    var at: u32
+    let end: u32
+    let from_macro: Bool = false
+    var line: i64 = 1
+    let branches: u32 = 0
+}
+
+struct AsmPiece {
+    var first: Int = 0
+    var count: Int = 0
+}
+const branch_read: u8 = 0
+const branch_waiting: u8 = 1
+const branch_over: u8 = 2
+const expansion_limit: Int = 0x0400_0000
+func space_byte(_ byte: u8) -> Bool { return byte == 32 || byte == 9 || byte == 13 }
+func operator_byte(_ byte: u8) -> Bool {
+    return byte == b'+' || byte == b'-' || byte == b'*' || byte == b'/' || byte == b'|' || byte == b'&' || byte == b'^' || byte == b'<' || byte == b'>' ||
+        byte == b'=' || byte == b'~' || byte == b'!' || byte == b'%'
+}
+
+func first_word(_ text: borrowing core.Buffer<u8>, _ at: Int, _ stop: Int) -> AsmPiece {
+    var first = at
+    while first < stop && space_byte(text[first]) { first += 1 }
+    var count = 0
+    while first + count < stop && is_name_byte(text[first + count]) { count += 1 }
+    return AsmPiece(first: first, count: count)
+}
+func piece_is(_ text: borrowing core.Buffer<u8>, _ piece: AsmPiece, _ wanted: StaticString) -> Bool {
+    let word = core.string_bytes(wanted)
+    if word.count != piece.count { return false }
+    for index in 0..<piece.count { if text[piece.first + index] != word[index] { return false } }
+    return true
+}
+func pieces_equal(_ text: borrowing core.Buffer<u8>, _ a: AsmPiece, _ b: AsmPiece) -> Bool {
+    if a.count != b.count { return false }
+    for index in 0..<a.count { if text[a.first + index] != text[b.first + index] { return false } }
+    return true
+}
+
+func next_argument(_ text: borrowing core.Buffer<u8>, _ at: inout Int, _ stop: Int, whole: Bool) -> AsmPiece {
+    while at < stop && space_byte(text[at]) { at += 1 }
+    let first = at
+    var depth = 0
+    var quoted = false
+    while at < stop {
+        let byte = text[at]
+        if byte == 34 { quoted = !quoted }
+        if !quoted && !whole {
+            if byte == b'(' || byte == b'[' { depth += 1 }
+            if byte == b')' || byte == b']' { depth -= 1 }
+            if depth == 0 && byte == b',' { break }
+            if depth == 0 && space_byte(byte) {
+                var after = at
+                while after < stop && space_byte(text[after]) { after += 1 }
+                if after >= stop || text[after] == b',' { at = after; break }
+                if !operator_byte(text[after]) && at > first && !operator_byte(text[at - 1]) { break }
+            }
+        }
+        at += 1
+    }
+    var end = at
+    while end > first && space_byte(text[end - 1]) { end -= 1 }
+    var piece = AsmPiece(first: first, count: end - first)
+    if piece.count >= 2 && text[first] == 34 && text[end - 1] == 34 { piece = AsmPiece(first: first + 1, count: piece.count - 2) }
+    while at < stop && space_byte(text[at]) { at += 1 }
+    if at < stop && text[at] == b',' { at += 1 }
+    return piece
+}
+extension AsmFile {
+    func skipping() -> Bool { return self.branches.count() != 0 && self.branches[self.branches.count() - 1] != branch_read }
+    func macro_named(_ piece: AsmPiece) -> Int {
+        var found = -1
+        for index in 0..<self.macros.count() {
+            let macro = self.macros[index]
+            if !macro.gone && pieces_equal(self.asm.cursor.text, AsmPiece(first: Int(macro.name_first), count: Int(macro.name_count)), piece) { found = index }
+        }
+        return found
+    }
+
+    mutating func capture(_ closing: StaticString) -> Optional<AsmPiece> {
+        let top = self.inputs.count() - 1
+        var at = Int(self.inputs[top].at)
+        let end = Int(self.inputs[top].end)
+        let first = at
+        var depth = 1
+        while at < end {
+            let stop = self.asm.statement_end(at, end)
+            let word = first_word(self.asm.cursor.text, at, stop)
+            let macro = piece_is(self.asm.cursor.text, word, ".macro")
+            let repeat = piece_is(self.asm.cursor.text, word, ".rept") || piece_is(self.asm.cursor.text, word, ".rep") || piece_is(self.asm.cursor.text, word, ".irp") || piece_is(self.asm.cursor.text, word, ".irpc")
+            let closes_macro = piece_is(self.asm.cursor.text, word, ".endm") || piece_is(self.asm.cursor.text, word, ".endmacro")
+            let closes_repeat = piece_is(self.asm.cursor.text, word, ".endr")
+            if piece_is(self.asm.cursor.text, AsmPiece(first: word.first, count: word.count), closing) || (closes_macro && core.string_bytes(closing).count == 5 && core.string_bytes(closing)[4] == b'm') {
+                depth -= 1
+            } else if (macro && core.string_bytes(closing)[4] == b'm') || (repeat && core.string_bytes(closing)[4] == b'r') { depth += 1 }
+            if stop < end && self.asm.cursor.text[stop] == 10 { self.inputs[top].line += 1 }
+            if depth == 0 {
+                self.inputs[top].at = u32(core.min(stop + 1, end))
+                return .some(AsmPiece(first: first, count: at - first))
+            }
+            _ = closes_repeat
+            at = stop + 1
+        }
+        return .none
+    }
+
+    mutating func substitute(_ body: AsmPiece, _ names: borrowing core.Buffer<AsmPiece>, _ values: borrowing core.Buffer<AsmPiece>) {
+        var at = body.first
+        let end = body.first + body.count
+        while at < end {
+            let byte = self.asm.cursor.text[at]
+            if byte != 92 || at + 1 >= end { self.asm.cursor.text.append(byte); at += 1; continue }
+            if self.asm.cursor.text[at + 1] == b'(' && at + 2 < end && self.asm.cursor.text[at + 2] == b')' { at += 3; continue }
+            if self.asm.cursor.text[at + 1] == b'@' {
+                var digits = core.buffer<u8>(capacity: 12)
+                put_number(&digits, u64(self.counter))
+                for digit in digits.span() { self.asm.cursor.text.append(digit) }
+                at += 2
+                continue
+            }
+            var best = -1
+            var best_count = 0
+            for index in 0..<names.count() {
+                let name = names[index]
+                if name.count <= best_count || at + 1 + name.count > end { continue }
+                var same = true
+                for offset in 0..<name.count { if self.asm.cursor.text[at + 1 + offset] != self.asm.cursor.text[name.first + offset] { same = false } }
+                if same { best = index; best_count = name.count }
+            }
+            if best < 0 { self.asm.cursor.text.append(byte); at += 1; continue }
+            let value = values[best]
+            for offset in 0..<value.count { let copied = self.asm.cursor.text[value.first + offset]; self.asm.cursor.text.append(copied) }
+            at += 1 + best_count
+        }
+        self.asm.cursor.text.append(10)
+    }
+}
+extension DebugCompiler {
+    mutating func file_condition(_ file: inout AsmFile) -> Result<Bool, hlcc_core.Diagnostic> {
+        let value = self.file_value(&file, 0)
+        file.asm.cursor.spaces()
+        if !value.ok || value.base != 0 || file.asm.cursor.more() { return .err(self.file_problem("Osu's assembler cannot work out what an .if asks (line {#} of the assembly text)")) }
+        return .ok(value.value != 0)
+    }
+
+    mutating func file_asks(_ file: inout AsmFile, _ word: AsmPiece) -> Result<Bool, hlcc_core.Diagnostic> {
+        let stop = file.asm.cursor.end
+        if piece_is(file.asm.cursor.text, word, ".if") || piece_is(file.asm.cursor.text, word, ".elseif") { return self.file_condition(&file) }
+        if piece_is(file.asm.cursor.text, word, ".ifeq") || piece_is(file.asm.cursor.text, word, ".ifne") {
+            guard case .some(let value) = self.file_number(&file) else { return .err(self.file_problem("Osu's assembler cannot work out what an .if asks (line {#} of the assembly text)")) }
+            return .ok((value == 0) == piece_is(file.asm.cursor.text, word, ".ifeq"))
+        }
+        if piece_is(file.asm.cursor.text, word, ".ifdef") || piece_is(file.asm.cursor.text, word, ".ifndef") {
+            let name = first_word(file.asm.cursor.text, file.asm.cursor.at, stop)
+            var known = false
+            if case .some(_) = file.asm.cursor.constant(name.first, name.count) { known = true }
+            for label in file.asm.labels.span() {
+                if pieces_equal(file.asm.cursor.text, AsmPiece(first: Int(label.name_first), count: Int(label.name_count)), name) { known = true }
+            }
+            return .ok(known == piece_is(file.asm.cursor.text, word, ".ifdef"))
+        }
+        if piece_is(file.asm.cursor.text, word, ".ifb") || piece_is(file.asm.cursor.text, word, ".ifnb") {
+            var at = file.asm.cursor.at
+            while at < stop && space_byte(file.asm.cursor.text[at]) { at += 1 }
+            return .ok((at >= stop) == piece_is(file.asm.cursor.text, word, ".ifb"))
+        }
+        var at = file.asm.cursor.at
+        let left = next_argument(file.asm.cursor.text, &at, stop, whole: false)
+        let right = next_argument(file.asm.cursor.text, &at, stop, whole: true)
+        return .ok(pieces_equal(file.asm.cursor.text, left, right) == piece_is(file.asm.cursor.text, word, ".ifc"))
+    }
+
+    mutating func file_define(_ file: inout AsmFile, _ stop: Int) -> Result<(), hlcc_core.Diagnostic> {
+        var at = file.asm.cursor.at
+        let name = first_word(file.asm.cursor.text, at, stop)
+        if name.count == 0 { return .err(self.file_problem("Osu's assembler needs a macro's name (line {#} of the assembly text)")) }
+        at = name.first + name.count
+        let parameters_first = file.parameters.count()
+        while true {
+            while at < stop && (space_byte(file.asm.cursor.text[at]) || file.asm.cursor.text[at] == b',') { at += 1 }
+            if at >= stop { break }
+            let parameter = first_word(file.asm.cursor.text, at, stop)
+            if parameter.count == 0 { return .err(self.file_problem("Osu's assembler does not understand a macro's parameters (line {#} of the assembly text)")) }
+            at = parameter.first + parameter.count
+            var made = AsmParameter(name_first: u32(parameter.first), name_count: u32(parameter.count))
+            if at < stop && file.asm.cursor.text[at] == b':' {
+                let kind = first_word(file.asm.cursor.text, at + 1, stop)
+                if piece_is(file.asm.cursor.text, kind, "req") { made.required = true } else if piece_is(file.asm.cursor.text, kind, "vararg") { made.rest = true }
+                else { return .err(self.file_problem("Osu's assembler does not understand a macro's parameters (line {#} of the assembly text)")) }
+                at = kind.first + kind.count
+            }
+            var ahead = at
+            while ahead < stop && space_byte(file.asm.cursor.text[ahead]) { ahead += 1 }
+            if ahead < stop && file.asm.cursor.text[ahead] == b'=' { at = ahead }
+            if at < stop && file.asm.cursor.text[at] == b'=' {
+                at += 1
+                let value = next_argument(file.asm.cursor.text, &at, stop, whole: false)
+                made.default_first = u32(value.first)
+                made.default_count = u32(value.count)
+                made.has_default = true
+            }
+            file.parameters.append(made)
+        }
+        let body_line = file.inputs[file.inputs.count() - 1].line
+        guard case .some(let body) = file.capture(".endm") else { return .err(self.file_problem("Osu's assembler found a .macro without its .endm (line {#} of the assembly text)")) }
+        file.macros.append(AsmMacro(name_first: u32(name.first), name_count: u32(name.count), body_first: u32(body.first), body_end: u32(body.first + body.count),
+            parameters_first: u32(parameters_first), parameters_count: u32(file.parameters.count() - parameters_first), line: body_line))
+        file.asm.macro_names.append(AsmConstant(name_first: u32(name.first), name_count: u32(name.count), value: i64(file.macros.count() - 1)))
+        return .ok(())
+    }
+
+    mutating func file_expand(_ file: inout AsmFile, _ index: Int, _ stop: Int) -> Result<(), hlcc_core.Diagnostic> {
+        let macro = file.macros[index]
+        let count = Int(macro.parameters_count)
+        var names = core.buffer<AsmPiece>(capacity: count)
+        var values = core.buffer<AsmPiece>(capacity: count)
+        var given = core.buffer_repeating<Bool>(false, count: count)
+        for position in 0..<count {
+            let parameter = file.parameters[Int(macro.parameters_first) + position]
+            names.append(AsmPiece(first: Int(parameter.name_first), count: Int(parameter.name_count)))
+            values.append(AsmPiece(first: Int(parameter.default_first), count: Int(parameter.default_count)))
+        }
+        var at = file.asm.cursor.at
+        var position = 0
+        while true {
+            while at < stop && space_byte(file.asm.cursor.text[at]) { at += 1 }
+            if at >= stop { break }
+            let key = first_word(file.asm.cursor.text, at, stop)
+            var named = -1
+            var sign = key.first + key.count
+            while sign < stop && space_byte(file.asm.cursor.text[sign]) { sign += 1 }
+            if key.count != 0 && sign < stop && file.asm.cursor.text[sign] == b'=' && !(sign + 1 < stop && file.asm.cursor.text[sign + 1] == b'=') {
+                for candidate in 0..<count { if pieces_equal(file.asm.cursor.text, names[candidate], key) { named = candidate } }
+            }
+            if named >= 0 { at = sign + 1; position = named }
+            if position >= count { return .err(self.file_problem("Osu's assembler found more arguments than a macro takes (line {#} of the assembly text)")) }
+            let rest = file.parameters[Int(macro.parameters_first) + position].rest
+            values[position] = next_argument(file.asm.cursor.text, &at, stop, whole: rest)
+            if file.alternate && values[position].count >= 2 && file.asm.cursor.text[values[position].first] == b'%' {
+                let was_at = file.asm.cursor.at
+                let was_end = file.asm.cursor.end
+                file.asm.cursor.at = values[position].first + 1
+                file.asm.cursor.end = values[position].first + values[position].count
+                let value = self.file_value(&file, 0)
+                file.asm.cursor.spaces()
+                let whole = value.ok && value.base == 0 && !file.asm.cursor.more()
+                file.asm.cursor.at = was_at
+                file.asm.cursor.end = was_end
+                if !whole { return .err(self.file_problem("Osu's assembler cannot work out a macro's argument written as a number (line {#} of the assembly text)")) }
+                let written = file.asm.cursor.text.count()
+                var rest_of = u64(truncating: value.value)
+                if value.value < 0 { file.asm.cursor.text.append(b'-'); rest_of = 0 &- rest_of }
+                var digits: [u8; 20] = [0; 20]
+                var digit_count = 0
+                while digit_count == 0 || rest_of != 0 { digits[digit_count] = u8(48 + rest_of % 10); rest_of = rest_of / 10; digit_count += 1 }
+                for turn in 0..<digit_count { file.asm.cursor.text.append(digits[digit_count - 1 - turn]) }
+                values[position] = AsmPiece(first: written, count: file.asm.cursor.text.count() - written)
+                file.asm.cursor.text.append(10)
+            }
+            given[position] = true
+            position += 1
+        }
+        for candidate in 0..<count {
+            if file.parameters[Int(macro.parameters_first) + candidate].required && !given[candidate] {
+                return .err(self.file_problem("Osu's assembler found a macro used without an argument it requires (line {#} of the assembly text)"))
+            }
+        }
+        if file.inputs.count() >= 200 || file.asm.cursor.text.count() > expansion_limit { return .err(self.file_problem("Osu's assembler stopped a macro that makes too much text (line {#} of the assembly text)")) }
+        let first = file.asm.cursor.text.count()
+        file.counter += 1
+        file.substitute(AsmPiece(first: Int(macro.body_first), count: Int(macro.body_end - macro.body_first)), names, values)
+        file.inputs.append(AsmInput(at: u32(first), end: u32(file.asm.cursor.text.count()), from_macro: true, line: macro.line, branches: u32(file.branches.count())))
+        return .ok(())
+    }
+
+    mutating func file_repeat(_ file: inout AsmFile, _ word: AsmPiece, _ stop: Int) -> Result<(), hlcc_core.Diagnostic> {
+        var at = file.asm.cursor.at
+        var turns: i64 = 0
+        var name = AsmPiece()
+        let counted = piece_is(file.asm.cursor.text, word, ".rept") || piece_is(file.asm.cursor.text, word, ".rep")
+        if counted {
+            guard case .some(let given) = self.file_number(&file) else { return .err(self.file_problem("Osu's assembler needs how many times to repeat (line {#} of the assembly text)")) }
+            turns = given
+        } else {
+            name = first_word(file.asm.cursor.text, at, stop)
+            at = name.first + name.count
+            while at < stop && (space_byte(file.asm.cursor.text[at]) || file.asm.cursor.text[at] == b',') { at += 1 }
+        }
+        let body_line = file.inputs[file.inputs.count() - 1].line
+        guard case .some(let body) = file.capture(".endr") else { return .err(self.file_problem("Osu's assembler found a repetition without its .endr (line {#} of the assembly text)")) }
+        if turns < 0 || turns > 0x10_0000 || file.inputs.count() >= 200 { return .err(self.file_problem("Osu's assembler does not repeat that many times (line {#} of the assembly text)")) }
+        let first = file.asm.cursor.text.count()
+        var names = core.buffer<AsmPiece>(capacity: 1)
+        var values = core.buffer<AsmPiece>(capacity: 1)
+        if counted {
+            for _ in 0..<turns {
+                if file.asm.cursor.text.count() > expansion_limit { return .err(self.file_problem("Osu's assembler stopped a repetition that makes too much text (line {#} of the assembly text)")) }
+                file.substitute(body, names, values)
+            }
+        } else {
+            names.append(name)
+            values.append(AsmPiece())
+            let each = piece_is(file.asm.cursor.text, word, ".irpc")
+            while at < stop {
+                if file.asm.cursor.text.count() > expansion_limit { return .err(self.file_problem("Osu's assembler stopped a repetition that makes too much text (line {#} of the assembly text)")) }
+                if each {
+                    if space_byte(file.asm.cursor.text[at]) { at += 1; continue }
+                    values[0] = AsmPiece(first: at, count: 1)
+                    at += 1
+                } else { values[0] = next_argument(file.asm.cursor.text, &at, stop, whole: false) }
+                file.substitute(body, names, values)
+            }
+        }
+        file.inputs.append(AsmInput(at: u32(first), end: u32(file.asm.cursor.text.count()), line: body_line))
+        return .ok(())
+    }
+
+    mutating func file_statement(_ file: inout AsmFile, _ made: inout [u32; 11], _ at: Int, _ stop: Int) -> Result<(), hlcc_core.Diagnostic> {
+        let limit = file.asm.comment_start(at, stop)
+        let word = first_word(file.asm.cursor.text, at, limit)
+        if word.count >= 1 && word.first + word.count < limit && file.asm.cursor.text[word.first + word.count] == b':' {
+            let next = first_word(file.asm.cursor.text, word.first + word.count + 1, limit)
+            let makers: [StaticString; 17] = [".if", ".ifdef", ".ifndef", ".ifc", ".ifnc", ".ifb", ".ifnb", ".ifeq", ".ifne", ".else", ".elseif", ".endif", ".macro", ".rept", ".rep", ".irp", ".irpc"]
+            for name in makers {
+                if !piece_is(file.asm.cursor.text, next, name) { continue }
+                if !file.skipping() && !file.asm.statement(&self.code, at, word.first + word.count + 1) { return .err(self.file_problem(file.asm.problem)) }
+                return self.file_statement(&file, &made, next.first, stop)
+            }
+        }
+        file.asm.cursor.at = word.first + word.count
+        file.asm.cursor.end = limit
+        if word.count >= 3 && file.asm.cursor.text[word.first] == b'.' {
+            let ifs: [StaticString; 9] = [".if", ".ifdef", ".ifndef", ".ifc", ".ifnc", ".ifb", ".ifnb", ".ifeq", ".ifne"]
+            for name in ifs {
+                if !piece_is(file.asm.cursor.text, word, name) { continue }
+                if file.skipping() { file.branches.append(branch_over); return .ok(()) }
+                if self.file_asks(&file, word)? { file.branches.append(branch_read) } else { file.branches.append(branch_waiting) }
+                return .ok(())
+            }
+            if piece_is(file.asm.cursor.text, word, ".else") || piece_is(file.asm.cursor.text, word, ".elseif") || piece_is(file.asm.cursor.text, word, ".endif") {
+                if file.branches.count() == 0 { return .err(self.file_problem("Osu's assembler found the end of an .if that was not begun (line {#} of the assembly text)")) }
+                let top = file.branches.count() - 1
+                if piece_is(file.asm.cursor.text, word, ".endif") { _ = file.branches.pop(); return .ok(()) }
+                if file.branches[top] == branch_read { file.branches[top] = branch_over }
+                else if file.branches[top] == branch_waiting {
+                    var taken = true
+                    if piece_is(file.asm.cursor.text, word, ".elseif") { taken = self.file_asks(&file, word)? }
+                    if taken { file.branches[top] = branch_read }
+                }
+                return .ok(())
+            }
+        }
+        if file.skipping() { return .ok(()) }
+        if word.count >= 4 && file.asm.cursor.text[word.first] == b'.' {
+            if piece_is(file.asm.cursor.text, word, ".macro") { return self.file_define(&file, limit) }
+            if piece_is(file.asm.cursor.text, word, ".rept") || piece_is(file.asm.cursor.text, word, ".rep") || piece_is(file.asm.cursor.text, word, ".irp") || piece_is(file.asm.cursor.text, word, ".irpc") {
+                return self.file_repeat(&file, word, limit)
+            }
+            if piece_is(file.asm.cursor.text, word, ".altmacro") { file.alternate = true; return .ok(()) }
+            if piece_is(file.asm.cursor.text, word, ".noaltmacro") { file.alternate = false; return .ok(()) }
+            if piece_is(file.asm.cursor.text, word, ".endm") || piece_is(file.asm.cursor.text, word, ".endr") || piece_is(file.asm.cursor.text, word, ".endmacro") {
+                return .err(self.file_problem("Osu's assembler found the end of a macro or repetition that was not begun (line {#} of the assembly text)"))
+            }
+            if piece_is(file.asm.cursor.text, word, ".exitm") {
+                while file.inputs.count() > 1 {
+                    let left = file.inputs[file.inputs.count() - 1]
+                    _ = file.inputs.pop()
+                    if left.from_macro {
+                        while file.branches.count() > Int(left.branches) { _ = file.branches.pop() }
+                        break
+                    }
+                }
+                return .ok(())
+            }
+            if piece_is(file.asm.cursor.text, word, ".purgem") {
+                let index = file.macro_named(first_word(file.asm.cursor.text, file.asm.cursor.at, limit))
+                if index >= 0 { file.macros[index].gone = true; file.asm.macro_names[index] = AsmConstant(name_first: 0, name_count: 0, value: 0) }
+                return .ok(())
+            }
+        }
+        if !file.asm.statement(&self.code, at, stop) { return .err(self.file_problem(file.asm.problem)) }
+        if file.asm.left_over {
+            let named = AsmPiece(first: Int(file.asm.left_word.name_first), count: Int(file.asm.left_word.name_count))
+            let index = file.macro_named(named)
+            if index >= 0 && file.asm.cursor.text[named.first] != b'.' { return self.file_expand(&file, index, limit) }
+            self.file_directive(&file, &made)?
+        }
+        if file.asm.aligned > 1 {
+            let section = Int(self.text.index) - 1
+            if u64(self.object.sections[section].alignment) < file.asm.aligned { self.object.sections[section].alignment = u32(file.asm.aligned) }
+            file.asm.aligned = 1
+        }
+        return .ok(())
+    }
+}

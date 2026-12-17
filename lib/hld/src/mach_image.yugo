@@ -1,0 +1,224 @@
+import core
+import digest
+import raw
+import system
+import sync
+
+struct MachEdit {
+    var fix: Int = 0
+    var bind: Int = 0
+    var exports: Int = 0
+    var functions: Int = 0
+    var dic: Int = 0
+    var dic_size: Int = 0
+    var sym: Int = 0
+    var locals: Int = 0
+    var defs: Int = 0
+    var imports: Int = 0
+    var indirect: Int = 0
+    var strings: Int = 0
+    var strings_size: Int = 0
+    var signature: Int = 0
+    var size: Int = 0
+    var uuid: Int = 0
+    var weak_defs: Bool = false
+    var weak_refs: Bool = false
+}
+func mach_empty_edit() -> MachEdit { return MachEdit() }
+func mach_pad(_ b: inout core.Buffer<u8>, _ alignment: Int) {
+    while b.count() % alignment != 0 { b.append(0) }
+}
+func mach_space(_ b: inout core.Buffer<u8>, _ count: Int) -> Int {
+    let p = b.count()
+    for _ in 0..<count { b.append(0) }
+    return p
+}
+func mach_u32(_ b: inout core.Buffer<u8>, _ value: Int) {
+    let p = mach_space(&b, 4)
+    put32(&b, p, u64(truncating: value))
+}
+func mach_var(_ b: inout core.Buffer<u8>, _ value: Int) {
+    var v = u64(truncating: value)
+    while v > 0x7f { b.append(u8(v & 0x7f) | 0x80); v = v >> 7 }
+    b.append(u8(v))
+}
+struct MachCommands {
+    var bytes: core.Buffer<u8>
+    var count: Int = 0
+    mutating func cmd(_ kind: u32, _ size: Int) -> Int {
+        self.count += 1
+        let p = mach_space(&self.bytes, mach_up(size, 8))
+        put32(&self.bytes, p, u64(kind)); put32(&self.bytes, p + 4, u64(mach_up(size, 8)))
+        return p
+    }
+    mutating func word(_ p: Int, _ value: Int) { put32(&self.bytes, p, u64(truncating: value)) }
+    mutating func wide(_ p: Int, _ value: Int) { put64(&self.bytes, p, u64(truncating: value)) }
+    mutating func range(_ cmd: u32, _ pos: Int, _ size: Int) {
+        let p = self.cmd(cmd, 16)
+        self.word(p + 8, pos); self.word(p + 12, size)
+    }
+    mutating func dylib(_ kind: u32, _ name: InputBytes, _ current: u32, _ compat: u32) {
+        let p = self.cmd(kind, 25 + name.count)
+        self.word(p + 8, 24); self.word(p + 12, 2)
+        self.word(p + 16, Int(current)); self.word(p + 20, Int(compat))
+        put_bytes(&self.bytes, p + 24, name.span())
+    }
+}
+func mach_segment(_ n: Int) -> StaticString {
+    if n == 0 { return "__PAGEZERO" }
+    if n == 1 { return "__TEXT" }
+    if n == 2 { return "__DATA_CONST" }
+    if n == 3 { return "__DATA" }
+    return "__LINKEDIT"
+}
+extension MachLink {
+    func segment_count(_ seg: Int) -> Int {
+        var count = 0
+        for out in self.outputs.span() { if out.segment == seg { count += 1 } }
+        return count
+    }
+    func segment_index(_ seg: Int) -> Int {
+        var index = if self.plan.dylib { 0 } else { 1 }
+        for k in 1..<seg { if self.segment_count(k) != 0 { index += 1 } }
+        return index
+    }
+    func commands(_ image: ImageBytes, _ e: MachEdit) -> Int {
+        var c = MachCommands(bytes: core.buffer_zeroed<u8>(count: 32))
+        var header_flags = 0x85
+        if !self.plan.dylib { header_flags = header_flags | 0x200000 }
+        if self.thread_vars { header_flags = header_flags | 0x800000 }
+        if e.weak_defs { header_flags = header_flags | 0x8000 }
+        if e.weak_refs { header_flags = header_flags | 0x10000 }
+        c.word(0, 0xfeedfacf); c.word(4, 0x100000c); c.word(12, if self.plan.dylib { 6 } else { 2 })
+        c.word(24, header_flags)
+        for seg in 0..<5 {
+            if seg == 0 && self.plan.dylib { continue }
+            let n = self.segment_count(seg)
+            if seg > 0 && seg < 4 && n == 0 { continue }
+            let p = c.cmd(0x19, 72 + 80 * n)
+            let name = core.string_bytes(mach_segment(seg))
+            put_bytes(&c.bytes, p + 8, name)
+            if seg == 0 { c.wide(p + 32, self.pagezero); continue }
+            let start = self.boundaries[seg]
+            let file_start = if seg == 4 { self.linkedit } else { start }
+            let limit = if seg == 4 { core.max(e.size, file_start) } else { self.boundaries[seg + 1] }
+            let file_end = if seg == 3 { self.linkedit } else { limit }
+            let prot = if seg == 1 { 5 } else { if seg == 4 { 1 } else { 3 } }
+            c.wide(p + 24, start + self.pagezero); c.wide(p + 32, mach_up(limit - file_start, 16384))
+            c.wide(p + 40, file_start); c.wide(p + 48, file_end - file_start)
+            c.word(p + 56, prot); c.word(p + 60, prot); c.word(p + 64, n)
+            if seg == 2 { c.word(p + 68, 16) }
+            var s = p + 72
+            for rank in 0..<5 {
+                for i in 0..<self.outputs.count() {
+                    let out = self.outputs[i]
+                    if out.segment != seg || mach_rank(out) != rank { continue }
+                    put_bytes(&c.bytes, s, out.name.span()); put_bytes(&c.bytes, s + 16, name)
+                    c.wide(s + 32, self.pagezero + out.start); c.wide(s + 40, out.size)
+                    if !mach_zero(out.flags) { c.word(s + 48, out.start) }
+                    c.word(s + 52, core.trailing_zeros(u64(out.alignment))); c.word(s + 64, Int(out.flags))
+                    if i == self.stub_sec { c.word(s + 72, 12) }
+                    if i == self.got_sec { c.word(s + 68, self.stubs.count()) }
+                    s += 80
+                }
+            }
+        }
+        if self.plan.chains {
+            c.range(0x80000034, e.fix, e.exports - e.fix)
+            c.range(0x80000033, e.exports, e.functions - e.exports)
+        } else {
+            let info = c.cmd(0x80000022, 48)
+            c.word(info + 8, e.fix); c.word(info + 12, e.bind - e.fix)
+            c.word(info + 16, e.bind); c.word(info + 20, e.exports - e.bind)
+            c.word(info + 40, e.exports); c.word(info + 44, e.functions - e.exports)
+        }
+        let st = c.cmd(2, 24)
+        c.word(st + 8, e.sym); c.word(st + 12, e.locals + e.defs + e.imports)
+        c.word(st + 16, e.strings); c.word(st + 20, e.strings_size)
+        let ds = c.cmd(11, 80)
+        c.word(ds + 12, e.locals); c.word(ds + 16, e.locals); c.word(ds + 20, e.defs)
+        c.word(ds + 24, e.locals + e.defs); c.word(ds + 28, e.imports)
+        c.word(ds + 56, e.indirect); c.word(ds + 60, self.stubs.count() + self.got.count())
+        if !self.plan.dylib {
+            let dy = c.cmd(14, 32)
+            c.word(dy + 8, 12); put_bytes(&c.bytes, dy + 12, core.string_bytes("/usr/lib/dyld"))
+            let main = c.cmd(0x80000028, 24)
+            if image.count > 0 { c.wide(main + 8, self.targets[self.entry].address - self.pagezero) }
+        } else { c.dylib(13, self.plan.install, self.plan.current, self.plan.compat) }
+        let version = c.cmd(0x32, 24)
+        c.word(version + 8, 1); c.word(version + 12, Int(self.plan.minimum)); c.word(version + 16, Int(self.plan.sdk))
+        for i in 0..<self.libs.count() {
+            c.dylib(if self.libs[i].weak { 0x80000018 } else { 12 }, self.libs[i].name, self.libs[i].current, self.libs[i].compat)
+        }
+        for path in self.plan.rpaths.span() {
+            let rp = c.cmd(0x8000001c, 13 + path.count)
+            c.word(rp + 8, 12); put_bytes(&c.bytes, rp + 12, path.span())
+        }
+        c.range(0x26, e.functions, e.dic - e.functions)
+        c.range(0x29, e.dic, e.dic_size)
+        c.range(0x1d, e.signature, e.size - e.signature)
+        _ = c.cmd(0x1b, 24)
+        c.word(16, c.count); c.word(20, c.bytes.count() - 32)
+        if image.count > 0 { image.put_bytes(0, c.bytes.span()) }
+        return c.bytes.count()
+    }
+    func identifier() -> InputBytes { return mach_leaf(if self.plan.dylib { self.plan.install } else { self.plan.output }) }
+    func signature_size(_ signed: Int) -> Int {
+        return 24 + mach_up(89 + self.identifier().count, 16) + ((signed + 4095) / 4096) * 32
+    }
+    func sign(_ image: ImageBytes, _ e: MachEdit, _ pool: borrowing Pool,
+        _ output: borrowing Mutex<system.File>, _ body_start: Int, _ body_end: Int) -> Result<(), Problem> {
+        let limit = e.signature
+        let pages = (limit + 4095) / 4096
+        let ident = self.identifier()
+        let cd = limit + 24
+        let hashes = e.size - pages * 32
+        mach_big(image, limit, 0xfade0cc0); mach_big(image, limit + 4, u32(e.size - limit))
+        mach_big(image, limit + 8, 1); mach_big(image, limit + 16, 24)
+        mach_big(image, cd, 0xfade0c02); mach_big(image, cd + 4, u32(e.size - cd))
+        mach_big(image, cd + 8, 0x20400); mach_big(image, cd + 12, 0x20002)
+        mach_big(image, cd + 16, u32(hashes - cd)); mach_big(image, cd + 20, 88)
+        mach_big(image, cd + 28, u32(pages)); mach_big(image, cd + 32, u32(limit))
+        mach_big(image, cd + 36, 0x2002000c)
+        mach_big(image, cd + 76, u32(self.boundaries[2]))
+        if !self.plan.dylib { mach_big(image, cd + 84, 1) }
+        image.put_bytes(cd + 88, ident.span())
+        // Hash the unsigned image in independent blocks. The last header command
+        // is LC_UUID. Only its page needs a second pass after filling its value.
+        let failed = sync.atomic<u32>(0)
+        let write_failed = sync.atomic<u32>(0)
+        let hash = { [out = image, base = hashes, stop = limit, bad = borrow failed, io_error = borrow write_failed,
+            writer = borrow output, first = body_start, last = body_end] (a: Int, end: Int, worker: Int) -> () in
+            for i in a..<end {
+                if !mach_hash(out, i, stop, base) { bad.pointee.store(1, ordering: .relaxed) }
+            }
+            if a == 0 && first < last && !mach_write(writer.pointee, out.span(), first, last) {
+                io_error.pointee.store(1, ordering: .relaxed)
+            }
+            return ()
+        }
+        each(pool, count: pages, grain: 16, hash)
+        if write_failed.load(ordering: .relaxed) != 0 { return .err(malformed("cannot write Mach-O output")) }
+        if failed.load(ordering: .relaxed) != 0 { return .err(unsupported("SHA-256 failed")) }
+        let uuid = self.header - 16
+        let bytes = image.span()
+        guard case .ok(let value) = digest.sha256(bytes[hashes..<e.size]) else { return .err(unsupported("UUID digest failed")) }
+        for i in 0..<16 { image.put(uuid + i, value[i]) }
+        image.put(uuid + 6, (value[6] & 0x0f) | 0x40)
+        image.put(uuid + 8, (value[8] & 0x3f) | 0x80)
+        for i in (uuid / 4096)..<((uuid + 15) / 4096 + 1) {
+            if !mach_hash(image, i, limit, hashes) { return .err(unsupported("SHA-256 failed")) }
+        }
+        return .ok(())
+    }
+}
+func mach_big(_ image: ImageBytes, _ p: Int, _ v: u32) {
+    for i in 0..<4 { image.put(p + i, u8(truncating: v >> u32((3 - i) * 8))) }
+}
+func mach_hash(_ image: ImageBytes, _ i: Int, _ limit: Int, _ hashes: Int) -> Bool {
+    let p = i * 4096
+    let bytes = image.span()
+    guard case .ok(let sum) = digest.sha256(bytes[p..<core.min(p + 4096, limit)]) else { return false }
+    for k in 0..<32 { image.put(hashes + i * 32 + k, sum[k]) }
+    return true
+}

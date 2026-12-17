@@ -1,0 +1,877 @@
+import core
+import hlcc_core
+
+extension Lowering {
+    func bits(_ ty: QualType, _ unit: borrowing Collect) -> u32 { return u32(self.layout(ty, unit).size) * 8 }
+
+    mutating func integer(_ value: hlcc_core.ValueId, _ from: QualType, _ to: QualType, _ loc: u32, _ unit: borrowing Collect,
+        _ module: borrowing hlcc_core.Module, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        if unit.types.kind(to) == .boolean && unit.types.kind(from) != .boolean { return self.boolean(value, from, loc, unit, module, &body) }
+        let have = self.bits(from, unit)
+        let want = self.bits(to, unit)
+        if have == want { return value }
+        let ty = self.mir(to, loc, unit, module)
+        if want < have { return body.truncate(ty, value) }
+        return body.extend(ty, value, signed: unit.types.is_signed(from) && unit.types.kind(from) != .boolean)
+    }
+
+    mutating func boolean(_ value: hlcc_core.ValueId, _ from: QualType, _ loc: u32, _ unit: borrowing Collect,
+        _ module: borrowing hlcc_core.Module, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let zero = body.constant(self.mir(from, loc, unit, module), 0)
+        var nonzero = hlcc_core.ValueId()
+        if unit.types.is_floating(from) { nonzero = body.float_compare(.not_equal, value, zero) }
+        else { nonzero = body.compare(.not_equal, value, zero, signed: false) }
+        return body.extend(self.i8, nonzero, signed: false)
+    }
+
+    mutating func cast(_ value: hlcc_core.ValueId, _ from: QualType, _ to: QualType, _ loc: u32, _ unit: borrowing Collect,
+        _ module: borrowing hlcc_core.Module, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let real_from = unit.types.is_floating(from)
+        let real_to = unit.types.is_floating(to)
+        if unit.types.kind(to) == .boolean && unit.types.kind(from) != .boolean { return self.boolean(value, from, loc, unit, module, &body) }
+        if !real_from && !real_to { return self.integer(value, from, to, loc, unit, module, &body) }
+        let ty = self.mir(to, loc, unit, module)
+        if real_from && real_to {
+            if self.bits(from, unit) == self.bits(to, unit) { return value }
+            return body.convert(.float_convert, ty, value)
+        }
+        if real_to { return body.convert(.integer_to_float, ty, value, signed: unit.types.is_signed(from) && unit.types.kind(from) != .boolean) }
+        return body.convert(.float_to_integer, ty, value, signed: unit.types.is_signed(to))
+    }
+
+    mutating func truth(_ expression: ExprId, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        if unit.types.is_integer(unit.type_of(expression)) {
+            if case .some(let known) = unit.controlling_constant(expression) {
+                self.ensure_open(&body)
+                if known != 0 { return body.constant(self.i1, 1) }
+                return body.constant(self.i1, 0)
+            }
+        }
+        let value = self.value(expression, unit, &module, &body)
+        return self.truth_of(value, expression, unit, module, &body)
+    }
+
+    mutating func truth_of(_ value: hlcc_core.ValueId, _ expression: ExprId, _ unit: borrowing Collect, _ module: borrowing hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let ty = unit.type_of(expression)
+        let zero = body.constant(self.mir(ty, unit.ast.exprs[Int(expression.index) - 1].loc, unit, module), 0)
+        if unit.types.is_floating(ty) { return body.float_compare(.not_equal, value, zero) }
+        return body.compare(.not_equal, value, zero, signed: false)
+    }
+
+    mutating func address(_ expression: ExprId, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let row = unit.ast.exprs[Int(expression.index) - 1]
+        self.ensure_open(&body)
+        if self.computes_vector(row, unit) { return self.vector_operation(expression, unit, &module, &body) }
+        switch row.kind {
+        case .declaration:
+            if self.slots[Int(row.a)] != 0 { return hlcc_core.ValueId(index: self.slots[Int(row.a)]) }
+            if self.globals[Int(row.a)] != 0 { return body.global_address(hlcc_core.GlobalId(index: self.globals[Int(row.a)])) }
+            if self.functions[Int(row.a)] != 0 { return body.function_address(hlcc_core.FunctionId(index: self.functions[Int(row.a)])) }
+            let named = unit.ast.decls[Int(row.a) - 1]
+            if named.kind == .variable && named.storage == .register && named.label != 0 && named.flags & decl_file_scope != 0 {
+                self.unsupported("a register variable outside a function can be read, and writing it is not supported yet", row.loc)
+                return body.constant(self.pointer, 0)
+            }
+            self.unsupported("this declaration has no storage here", row.loc)
+            return body.constant(self.pointer, 0)
+        case .string: return body.global_address(hlcc_core.GlobalId(index: self.strings[Int(row.a)]))
+        case .dereference:
+            if self.checking & hlcc_core.check_bounds != 0 {
+                if case .some(let place) = self.checked_subscript(ExprId(index: row.a), false, unit, &module, &body) { return place }
+            }
+            return self.value(ExprId(index: row.a), unit, &module, &body)
+        case .member:
+            let base = self.address(ExprId(index: row.a), unit, &module, &body)
+            if row.b == 0 { return base }
+            return body.offset(base, body.constant(self.i64, i64(row.b)))
+        case .statement: return self.statement_value(row, true, unit, &module, &body)
+        case .compound_literal:
+            if self.globals[Int(row.a)] != 0 { return body.global_address(hlcc_core.GlobalId(index: self.globals[Int(row.a)])) }
+            self.initialize(row.a, unit, &module, &body)
+            self.ensure_open(&body)
+            return hlcc_core.ValueId(index: self.slots[Int(row.a)])
+        case .bit_field:
+            let base = self.address(ExprId(index: row.a), unit, &module, &body)
+            return self.at(base, u64(unit.ast.pool[Int(row.b)]), &body)
+        case .convert:
+            if row.conversion == .load || row.conversion == .reinterpret { return self.address(ExprId(index: row.a), unit, &module, &body) }
+            self.unsupported("this expression has no address", row.loc)
+            return body.constant(self.pointer, 0)
+        case .call: return self.call(expression, unit, &module, &body)
+        case .assign:
+            _ = self.assignment(row, unit, &module, &body)
+            return self.address(ExprId(index: row.a), unit, &module, &body)
+        case .comma:
+            self.discard(ExprId(index: row.a), unit, &module, &body)
+            return self.address(ExprId(index: row.b), unit, &module, &body)
+        case .conditional: return self.conditional(row, unit, &module, &body)
+        case .va_arg:
+            if module.target.platform != .macos_arm64 { return self.next_argument(row, self.temps[Int(expression.index)], unit, &module, &body) }
+            guard case .ok(let abi) = unit.types.abi_type(row.ty) else {
+                self.unsupported("va_arg of this type is not lowered yet", row.loc)
+                return body.constant(self.pointer, 0)
+            }
+            if abi.alignment > 8 {
+                self.unsupported("va_arg of this struct or union is not lowered yet", row.loc)
+                return body.constant(self.pointer, 0)
+            }
+            let list = self.address(ExprId(index: row.a), unit, &module, &body)
+            self.ensure_open(&body)
+            let current = body.load(self.pointer, list, alignment: 8)
+            if abi.size > 16 && abi.float_members == 0 {
+                body.store(body.offset(current, body.constant(self.i64, 8)), list, alignment: 8)
+                return body.load(self.pointer, current, alignment: 8)
+            }
+            body.store(body.offset(current, body.constant(self.i64, i64((abi.size + 7) / 8 * 8))), list, alignment: 8)
+            return current
+        default:
+            self.unsupported("this expression has no address", row.loc)
+            return body.constant(self.pointer, 0)
+        }
+    }
+    // MIR immediates carry one word. Materialize the two unsigned halves
+    // separately so the low half's sign bit cannot change the high half.
+    func wide_constant(_ value: WideInteger, _ made: hlcc_core.TypeId, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let low = body.extend(made, body.constant(self.i64, i64(truncating: value.low)), signed: false)
+        if value.high == 0 { return low }
+        let high = body.extend(made, body.constant(self.i64, i64(truncating: value.high)), signed: false)
+        let shifted = body.binary(.shift_left, made, high, body.constant(made, 64))
+        return body.binary(.bit_or, made, shifted, low)
+    }
+
+    mutating func value(_ expression: ExprId, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        if expression.index == 0 { return hlcc_core.ValueId() }
+        let row = unit.ast.exprs[Int(expression.index) - 1]
+        let raw = self.expression_value(expression, row, unit, &module, &body)
+        return self.precise_value(raw, row.ty, row.loc, unit, module, &body)
+    }
+
+    mutating func precise_value(_ value: hlcc_core.ValueId, _ ty: QualType, _ loc: u32, _ unit: borrowing Collect,
+        _ module: borrowing hlcc_core.Module, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let precision = unit.types.bit_precision(ty)
+        if precision == 0 || value.index == 0 { return value }
+        let made = self.mir(ty, loc, unit, module)
+        return self.field_of(value, ty, 0, precision, false, made, unit, &body)
+    }
+    mutating func expression_value(_ expression: ExprId, _ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        self.ensure_open(&body)
+        if body.traced && row.loc != 0 && row.kind != .convert { body.here = hlcc_core.Place(line: row.loc, scope: self.scope) }
+        if self.computes_vector(row, unit) || (row.kind == .convert && row.conversion == .reinterpret) {
+            _ = self.address(expression, unit, &module, &body)
+            return hlcc_core.ValueId()
+        }
+        switch row.kind {
+        case .integer: return body.constant(self.mir(row.ty, row.loc, unit, module), i64(truncating: u64(row.a) | (u64(row.b) << 32)))
+        case .wide_integer:
+            return self.wide_constant(unit.wide_bits(row.a), self.mir(row.ty, row.loc, unit, module), &body)
+        case .floating:
+            let real = core.f64_from_bits(u64(row.a) | (u64(row.b) << 32))
+            return body.constant(self.mir(row.ty, row.loc, unit, module), unit.float_bits(real, row.ty))
+        case .convert:
+            if row.conversion == .floating_to_integer {
+                if unit.types.is_wide(row.ty) {
+                    if case .some(let wide) = unit.wide_value(expression) {
+                        return self.wide_constant(wide, self.mir(row.ty, row.loc, unit, module), &body)
+                    }
+                } else if case .some(let known) = unit.constant_value(expression) {
+                    self.ensure_open(&body)
+                    return body.constant(self.mir(row.ty, row.loc, unit, module), i64(truncating: known))
+                }
+            }
+            return self.converted(row, unit, &module, &body)
+        case .member:
+            let place = self.address(expression, unit, &module, &body)
+            if !unit.types.is_scalar(row.ty) { return place }
+            return body.load(self.mir(row.ty, row.loc, unit, module), place, alignment: 1)
+        case .string, .declaration, .dereference:
+            return self.address(expression, unit, &module, &body)
+        case .address_of:
+            if self.checking & hlcc_core.check_bounds != 0 && unit.ast.exprs[Int(row.a) - 1].kind == .dereference {
+                let inner = unit.ast.exprs[Int(row.a) - 1]
+                if case .some(let place) = self.checked_subscript(ExprId(index: inner.a), true, unit, &module, &body) { return place }
+            }
+            return self.address(ExprId(index: row.a), unit, &module, &body)
+        case .negate, .bit_not:
+            let operand = self.value(ExprId(index: row.a), unit, &module, &body)
+            let ty = self.mir(row.ty, row.loc, unit, module)
+            if row.kind == .bit_not { return body.binary(.bit_xor, ty, operand, body.constant(ty, -1)) }
+            if unit.types.is_floating(row.ty) { return body.float_negate(ty, operand) }
+            let signed = unit.types.is_signed(row.ty)
+            var overflow = hlcc_core.Overflow.wrapping
+            if signed && !self.wrapping { overflow = .undefined }
+            return body.binary(.subtract, ty, body.constant(ty, 0), operand, overflow: overflow, signed: signed)
+        case .logical_not:
+            let nonzero = self.truth(ExprId(index: row.a), unit, &module, &body)
+            let zero = body.constant(self.i1, 0)
+            return body.extend(self.i32, body.compare(.equal, nonzero, zero, signed: false), signed: false)
+        case .logical_and, .logical_or: return self.short_circuit(row, unit, &module, &body)
+        case .conditional: return self.conditional(row, unit, &module, &body)
+        case .comma:
+            self.discard(ExprId(index: row.a), unit, &module, &body)
+            return self.value(ExprId(index: row.b), unit, &module, &body)
+        case .less, .less_equal, .greater, .greater_equal, .equal, .not_equal: return self.comparison(row, unit, &module, &body)
+        case .pointer_add, .pointer_subtract, .pointer_difference: return self.pointer_arithmetic(row, unit, &module, &body)
+        case .assign: return self.assignment(row, unit, &module, &body)
+        case .pre_increment, .pre_decrement, .post_increment, .post_decrement: return self.step(row, unit, &module, &body)
+        case .call: return self.call(expression, unit, &module, &body)
+        case .statement: return self.statement_value(row, false, unit, &module, &body)
+        case .compound_literal:
+            _ = self.address(expression, unit, &module, &body)
+            return hlcc_core.ValueId()
+        case .overflow: return self.checked(row, unit, &module, &body)
+        case .atomic: return self.atomic(row, unit, &module, &body)
+        case .frame_address:
+            self.ensure_open(&body)
+            if row.a == 0 { return body.frame_address(level: row.b) }
+            return body.return_address(level: row.b)
+        case .held: return hlcc_core.ValueId(index: self.temps[Int(row.a)])
+        case .label_address: return body.integer_to_pointer(body.constant(self.i64, i64(row.a) + 1))
+        case .allocate:
+            let size = self.value(ExprId(index: row.a), unit, &module, &body)
+            self.ensure_open(&body)
+            return body.stack_allocate(size, alignment: 16)
+        case .barrier:
+            body.barrier()
+            return hlcc_core.ValueId()
+        case .unreachable:
+            if self.checking & hlcc_core.check_unreachable != 0 { self.check_unreachable(row.loc, &module, &body) }
+            body.unreachable()
+            self.open = false
+            return hlcc_core.ValueId()
+        case .is_constant:
+            let tested = self.value(ExprId(index: row.a), unit, &module, &body)
+            self.ensure_open(&body)
+            return body.extend(self.i32, body.is_constant(tested), signed: false)
+        case .bits:
+            let operand = self.value(ExprId(index: row.a), unit, &module, &body)
+            self.ensure_open(&body)
+            return self.bit_operation(row.b, operand, unit.type_of(ExprId(index: row.a)), unit, module, &body)
+        case .va_start, .va_copy:
+            if module.target.platform != .macos_arm64 {
+                if row.kind == .va_copy {
+                    let from = self.address(ExprId(index: row.b), unit, &module, &body)
+                    let to = self.address(ExprId(index: row.a), unit, &module, &body)
+                    self.ensure_open(&body)
+                    body.copy(to, from, body.constant(self.i64, 32), alignment: 8)
+                    return hlcc_core.ValueId()
+                }
+                let list = self.address(ExprId(index: row.a), unit, &module, &body)
+                self.ensure_open(&body)
+                body.argument_record(list)
+                return hlcc_core.ValueId()
+            }
+            var source = hlcc_core.ValueId(index: self.variable_area)
+            if row.kind == .va_copy { source = self.value(ExprId(index: row.b), unit, &module, &body) }
+            let list = self.address(ExprId(index: row.a), unit, &module, &body)
+            self.ensure_open(&body)
+            body.store(source, list, alignment: 8)
+            return hlcc_core.ValueId()
+        case .va_arg:
+            // Darwin variable arguments occupy whole eight-byte slots.
+            // A 128-bit integer starts on a 16-byte boundary and takes two.
+            if !unit.types.is_scalar(row.ty) { return self.address(expression, unit, &module, &body) }
+            if module.target.platform != .macos_arm64 {
+                let place = self.next_argument(row, 0, unit, &module, &body)
+                return body.load(self.mir(row.ty, row.loc, unit, module), place, alignment: self.layout(row.ty, unit).alignment)
+            }
+            let list = self.address(ExprId(index: row.a), unit, &module, &body)
+            self.ensure_open(&body)
+            var current = body.load(self.pointer, list, alignment: 8)
+            var step: i64 = 8
+            if unit.types.is_wide(row.ty) {
+                current = self.align_argument(current, &body)
+                step = 16
+            }
+            body.store(body.offset(current, body.constant(self.i64, step)), list, alignment: 8)
+            return body.load(self.mir(row.ty, row.loc, unit, module), current, alignment: core.min(self.layout(row.ty, unit).alignment, u32(step)))
+        case .add, .subtract, .multiply, .divide, .remainder, .shift_left, .shift_right, .bit_and, .bit_xor, .bit_or:
+            if self.contracts && (row.kind == .add || row.kind == .subtract) && unit.types.is_floating(row.ty) {
+                let contracted = self.contracted(row, unit, &module, &body)
+                if contracted.index != 0 { return contracted }
+            }
+            let left = self.value(ExprId(index: row.a), unit, &module, &body)
+            let right = self.value(ExprId(index: row.b), unit, &module, &body)
+            if row.kind == .shift_left || row.kind == .shift_right {
+                return self.shift(row.kind, row.ty, left, unit.type_of(ExprId(index: row.b)), right, row.loc, unit, &module, &body)
+            }
+            return self.operation(row.kind, row.ty, left, right, row.loc, unit, &module, &body)
+        default: return self.compound(row, unit, &module, &body)
+        }
+    }
+
+    mutating func contracted(_ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let made = self.mir(row.ty, row.loc, unit, module)
+        if made != hlcc_core.mir_f32 && made != hlcc_core.mir_f64 { return hlcc_core.ValueId() }
+        let first = unit.ast.exprs[Int(row.a) - 1]
+        let second = unit.ast.exprs[Int(row.b) - 1]
+        if first.kind == .multiply && first.ty.unqualified() == row.ty.unqualified() {
+            let x = self.value(ExprId(index: first.a), unit, &module, &body)
+            let y = self.value(ExprId(index: first.b), unit, &module, &body)
+            var z = self.value(ExprId(index: row.b), unit, &module, &body)
+            if row.kind == .subtract { z = body.float_negate(made, z) }
+            return body.fused(made, x, y, z)
+        }
+        if second.kind == .multiply && second.ty.unqualified() == row.ty.unqualified() {
+            let z = self.value(ExprId(index: row.a), unit, &module, &body)
+            var x = self.value(ExprId(index: second.a), unit, &module, &body)
+            let y = self.value(ExprId(index: second.b), unit, &module, &body)
+            if row.kind == .subtract { x = body.float_negate(made, x) }
+            return body.fused(made, x, y, z)
+        }
+        return hlcc_core.ValueId()
+    }
+
+    mutating func shift(_ kind: ExprKind, _ ty: QualType, _ left: hlcc_core.ValueId, _ count_type: QualType,
+        _ right: hlcc_core.ValueId, _ loc: u32, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let made = self.mir(ty, loc, unit, module)
+        var amount = self.integer(right, count_type, ty, loc, unit, module, &body)
+        if self.checking & (hlcc_core.check_shift_exponent | hlcc_core.check_shift_base) != 0 {
+            self.check_shift(kind, ty, made, left, count_type, right, amount, loc, unit, &module, &body)
+            // If the handler returns, keep the MIR shift within its storage
+            // width. Every valid C count is unchanged by this mask.
+            if self.checking & hlcc_core.check_shift_exponent != 0 {
+                amount = body.binary(.bit_and, made, amount, body.constant(made, i64(self.bits(ty, unit) - 1)))
+            }
+        }
+        if kind == .shift_left { return body.binary(.shift_left, made, left, amount) }
+        return body.binary(.shift_right, made, left, amount, signed: unit.types.is_signed(ty))
+    }
+
+    mutating func operation(_ kind: ExprKind, _ ty: QualType, _ left: hlcc_core.ValueId, _ right: hlcc_core.ValueId,
+        _ loc: u32, _ unit: borrowing Collect, _ module: inout hlcc_core.Module, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let made = self.mir(ty, loc, unit, module)
+        if unit.types.is_floating(ty) {
+            switch kind {
+            case .add: return body.float_binary(.float_add, made, left, right)
+            case .subtract: return body.float_binary(.float_subtract, made, left, right)
+            case .multiply: return body.float_binary(.float_multiply, made, left, right)
+            default: return body.float_binary(.float_divide, made, left, right)
+            }
+        }
+        let signed = unit.types.is_signed(ty)
+        if (kind == .divide || kind == .remainder) && self.checking & hlcc_core.check_divide_by_zero != 0 {
+            self.check_divide(ty, made, left, right, loc, unit, &module, &body)
+        }
+        var overflow = hlcc_core.Overflow.wrapping
+        if signed && !self.wrapping { overflow = .undefined }
+        switch kind {
+        case .add: return body.binary(.add, made, left, right, overflow: overflow, signed: signed)
+        case .subtract: return body.binary(.subtract, made, left, right, overflow: overflow, signed: signed)
+        case .multiply: return body.binary(.multiply, made, left, right, overflow: overflow, signed: signed)
+        case .divide: return body.binary(.divide, made, left, right, signed: signed)
+        case .remainder: return body.binary(.remainder, made, left, right, signed: signed)
+        case .bit_and: return body.binary(.bit_and, made, left, right)
+        case .bit_xor: return body.binary(.bit_xor, made, left, right)
+        default: return body.binary(.bit_or, made, left, right)
+        }
+    }
+    mutating func converted(_ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let operand = ExprId(index: row.a)
+        let from = unit.type_of(operand)
+        switch row.conversion {
+        case .load:
+            if !unit.types.is_scalar(row.ty) {
+                _ = self.address(operand, unit, &module, &body)
+                return hlcc_core.ValueId()
+            }
+            let read = unit.ast.exprs[Int(operand.index) - 1]
+            if read.kind == .declaration && self.slots[Int(read.a)] == 0 && self.globals[Int(read.a)] == 0 {
+                let named = unit.ast.decls[Int(read.a) - 1]
+                if named.kind == .variable && named.storage == .register && named.label != 0 && named.flags & decl_file_scope != 0 {
+                    if self.bits(row.ty, unit) != 64 { self.unsupported("a register variable outside a function must be 64 bits wide", row.loc) }
+                    self.ensure_open(&body)
+                    let held = body.register_read(body.keep_text(self.label_text(named.label, unit)))
+                    if unit.types.kind(row.ty) == .pointer { return body.integer_to_pointer(held) }
+                    return held
+                }
+            }
+            let place = self.address(operand, unit, &module, &body)
+            self.ensure_open(&body)
+            let loaded = self.read_object(operand, place, unit, module, &body)
+            if self.checking & hlcc_core.check_bool != 0 && unit.types.kind(read.ty) == .boolean && read.kind != .bit_field {
+                self.check_bool(loaded, read.ty, row.loc, unit, &module, &body)
+            }
+            return loaded
+        case .array_to_pointer, .function_to_pointer: return self.address(operand, unit, &module, &body)
+        case .integer: return self.integer(self.value(operand, unit, &module, &body), from, row.ty, row.loc, unit, module, &body)
+        case .to_boolean: return body.extend(self.i8, self.truth(operand, unit, &module, &body), signed: false)
+        case .pointer: return self.value(operand, unit, &module, &body)
+        case .pointer_to_integer:
+            let whole = body.pointer_to_integer(self.value(operand, unit, &module, &body))
+            return self.integer(whole, unit.types.unsigned_long(), row.ty, row.loc, unit, module, &body)
+        case .integer_to_pointer:
+            let source = self.value(operand, unit, &module, &body)
+            return body.integer_to_pointer(self.integer(source, from, unit.types.long(), row.loc, unit, module, &body))
+        case .to_void:
+            _ = self.value(operand, unit, &module, &body)
+            return hlcc_core.ValueId()
+        default:
+            return self.cast(self.value(operand, unit, &module, &body), from, row.ty, row.loc, unit, module, &body)
+        }
+    }
+    mutating func comparison(_ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let left = self.value(ExprId(index: row.a), unit, &module, &body)
+        let right = self.value(ExprId(index: row.b), unit, &module, &body)
+        let ty = unit.type_of(ExprId(index: row.a))
+        let signed = unit.types.is_signed(ty) && unit.types.kind(ty) != .pointer
+        var predicate = hlcc_core.Predicate.equal
+        switch row.kind {
+        case .not_equal: predicate = .not_equal
+        case .less: predicate = .less
+        case .less_equal: predicate = .less_equal
+        case .greater: predicate = .greater
+        case .greater_equal: predicate = .greater_equal
+        default: predicate = .equal
+        }
+        if unit.types.is_floating(ty) { return body.extend(self.i32, body.float_compare(predicate, left, right), signed: false) }
+        return body.extend(self.i32, body.compare(predicate, left, right, signed: signed), signed: false)
+    }
+
+    mutating func short_circuit(_ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let types: [hlcc_core.TypeId; 1] = [self.i32]
+        let more = body.block()
+        let done = body.block_taking(types[0..<1])
+        let left = self.truth(ExprId(index: row.a), unit, &module, &body)
+        var decided: i64 = 0
+        if row.kind == .logical_or { decided = 1 }
+        let early: [hlcc_core.ValueId; 1] = [body.constant(self.i32, decided)]
+        let none: [hlcc_core.ValueId; 0] = []
+        if row.kind == .logical_and { body.branch_with(left, more, none[0..<0], done, early[0..<1]) }
+        else { body.branch_with(left, done, early[0..<1], more, none[0..<0]) }
+        self.begin(more, &body)
+        let right = self.truth(ExprId(index: row.b), unit, &module, &body)
+        self.ensure_open(&body)
+        let late: [hlcc_core.ValueId; 1] = [body.extend(self.i32, right, signed: false)]
+        body.jump_with(done, late[0..<1])
+        self.begin(done, &body)
+        return body.parameter(done, 0)
+    }
+    mutating func conditional(_ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let has_value = unit.types.kind(row.ty) != .void
+        let by_address = has_value && !unit.types.is_scalar(row.ty)
+        var types = core.buffer<hlcc_core.TypeId>(capacity: 1)
+        if by_address { types.append(self.pointer) }
+        else if has_value { types.append(self.mir(row.ty, row.loc, unit, module)) }
+        let first = body.block()
+        let second = body.block()
+        let done = body.block_taking(types.span())
+        var middle = unit.ast.exprs[Int(unit.ast.pool[Int(row.b)]) - 1]
+        while middle.kind == .convert && middle.a != 0 { middle = unit.ast.exprs[Int(middle.a) - 1] }
+        var test = hlcc_core.ValueId()
+        if middle.kind == .held && middle.a == row.a {
+            let kept = self.value(ExprId(index: row.a), unit, &module, &body)
+            self.ensure_open(&body)
+            self.temps[Int(row.a)] = kept.index
+            test = self.truth_of(kept, ExprId(index: row.a), unit, module, &body)
+        } else { test = self.truth(ExprId(index: row.a), unit, &module, &body) }
+        self.branch(test, first, second, &body)
+        for side in 0..<2 {
+            if side == 0 { self.begin(first, &body) } else { self.begin(second, &body) }
+            var chosen = hlcc_core.ValueId()
+            if by_address { chosen = self.address(ExprId(index: unit.ast.pool[Int(row.b) + side]), unit, &module, &body) }
+            else { chosen = self.value(ExprId(index: unit.ast.pool[Int(row.b) + side]), unit, &module, &body) }
+            self.ensure_open(&body)
+            let passed: [hlcc_core.ValueId; 1] = [chosen]
+            if has_value { body.jump_with(done, passed[0..<1]) } else { body.jump(done) }
+        }
+        self.begin(done, &body)
+        if has_value { return body.parameter(done, 0) }
+        return hlcc_core.ValueId()
+    }
+
+    mutating func size_value(_ ty: QualType, _ loc: u32, _ unit: borrowing Collect, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        self.ensure_open(&body)
+        if case .ok(let layout) = unit.types.layout(ty) { return body.constant(self.i64, i64(layout.size)) }
+        var count = body.constant(self.i64, i64(unit.types.array_count(ty)))
+        if unit.types.kind(ty) == .variable_array {
+            let hidden = Int(unit.types.length_declaration(ty))
+            if self.slots[hidden] == 0 {
+                self.unsupported("the length of this variable length array is not available here", loc)
+                return body.constant(self.i64, 1)
+            }
+            count = body.load(self.i64, hlcc_core.ValueId(index: self.slots[hidden]), alignment: 8)
+        } else if !unit.types.is_variably_sized(ty) {
+            self.unsupported("an object of this type has no size", loc)
+            return body.constant(self.i64, 1)
+        }
+        return body.binary(.multiply, self.i64, count, self.size_value(unit.types.element(ty), loc, unit, &body), overflow: .wrapping)
+    }
+
+    mutating func stride(_ pointer: QualType, _ loc: u32, _ unit: borrowing Collect, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let pointee = unit.types.pointee(pointer)
+        if unit.types.is_variably_sized(pointee) { return self.size_value(pointee, loc, unit, &body) }
+        return body.constant(self.i64, i64(core.max(self.layout(pointee, unit).size, 1)))
+    }
+    mutating func pointer_arithmetic(_ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let left = self.value(ExprId(index: row.a), unit, &module, &body)
+        let right = self.value(ExprId(index: row.b), unit, &module, &body)
+        let size = self.stride(unit.type_of(ExprId(index: row.a)), row.loc, unit, &body)
+        if row.kind == .pointer_difference {
+            let distance = body.binary(.subtract, self.i64, body.pointer_to_integer(left), body.pointer_to_integer(right), overflow: .wrapping)
+            return body.binary(.divide, self.i64, distance, size, signed: true)
+        }
+        var bytes = body.binary(.multiply, self.i64, right, size, overflow: .wrapping)
+        if row.kind == .pointer_subtract { bytes = body.binary(.subtract, self.i64, body.constant(self.i64, 0), bytes, overflow: .wrapping) }
+        return body.offset(left, bytes)
+    }
+    mutating func assignment(_ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let target = ExprId(index: row.a)
+        let ty = unit.type_of(target)
+        let size = self.layout(ty, unit)
+        let place = self.address(target, unit, &module, &body)
+        if !unit.types.is_scalar(ty) {
+            let source = self.address(ExprId(index: row.b), unit, &module, &body)
+            body.copy(place, source, body.constant(self.i64, i64(size.size)), alignment: self.access(ty, unit))
+            return hlcc_core.ValueId()
+        }
+        let value = self.value(ExprId(index: row.b), unit, &module, &body)
+        self.ensure_open(&body)
+        return self.write_object(target, place, value, unit, module, &body)
+    }
+
+    mutating func step(_ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let target = ExprId(index: row.a)
+        let ty = unit.type_of(target)
+        let place = self.address(target, unit, &module, &body)
+        var old = self.read_object(target, place, unit, module, &body)
+        let again = self.atomic_begin(target, &old, unit, module, &body)
+        let up = row.kind == .pre_increment || row.kind == .post_increment
+        var new = old
+        if unit.types.kind(ty) == .pointer {
+            var bytes = self.stride(ty, row.loc, unit, &body)
+            if !up { bytes = body.binary(.subtract, self.i64, body.constant(self.i64, 0), bytes, overflow: .wrapping) }
+            new = body.offset(old, bytes)
+        } else {
+            let wide = unit.types.promote(ty)
+            let widened = self.integer(old, ty, wide, row.loc, unit, module, &body)
+            var kind = ExprKind.add
+            if !up { kind = .subtract }
+            var one: i64 = 1
+            if unit.types.is_floating(wide) { one = unit.float_bits(1.0, wide) }
+            let moved = self.operation(kind, wide, widened, body.constant(self.mir(wide, row.loc, unit, module), one), row.loc, unit, &module, &body)
+            new = self.integer(moved, wide, ty, row.loc, unit, module, &body)
+        }
+        new = self.precise_value(new, ty, row.loc, unit, module, &body)
+        if again.index != 0 { self.atomic_finish(target, place, old, new, again, unit, module, &body) }
+        else { new = self.write_object(target, place, new, unit, module, &body) }
+        if row.kind == .pre_increment || row.kind == .pre_decrement { return new }
+        return old
+    }
+
+    mutating func compound(_ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let target = ExprId(index: row.a)
+        let ty = unit.type_of(target)
+        let place = self.address(target, unit, &module, &body)
+        let product = unit.ast.exprs[Int(row.b) - 1]
+        let product_type = self.mir(unit.type_of(ExprId(index: row.b)), row.loc, unit, module)
+        let contract = self.contracts && (row.kind == .compound_add || row.kind == .compound_subtract) && product.kind == .multiply &&
+            unit.types.kind(ty) != .pointer && unit.types.is_floating(unit.type_of(ExprId(index: row.b))) &&
+            (product_type == hlcc_core.mir_f32 || product_type == hlcc_core.mir_f64)
+        var right = hlcc_core.ValueId()
+        var product_left = hlcc_core.ValueId()
+        var product_right = hlcc_core.ValueId()
+        if contract {
+            product_left = self.value(ExprId(index: product.a), unit, &module, &body)
+            product_right = self.value(ExprId(index: product.b), unit, &module, &body)
+        } else { right = self.value(ExprId(index: row.b), unit, &module, &body) }
+        self.ensure_open(&body)
+        var old = self.read_object(target, place, unit, module, &body)
+        let again = self.atomic_begin(target, &old, unit, module, &body)
+        var new = old
+        if unit.types.kind(ty) == .pointer {
+            var bytes = body.binary(.multiply, self.i64, right, self.stride(ty, row.loc, unit, &body), overflow: .wrapping)
+            if row.kind == .compound_subtract { bytes = body.binary(.subtract, self.i64, body.constant(self.i64, 0), bytes, overflow: .wrapping) }
+            new = body.offset(old, bytes)
+        } else if row.kind == .compound_shift_left || row.kind == .compound_shift_right {
+            var promoted = unit.types.promote(ty)
+            if unit.field_promotes_to_int(target) { promoted = unit.types.int() }
+            let left = self.cast(old, ty, promoted, row.loc, unit, module, &body)
+            var shift_kind = ExprKind.shift_left
+            if row.kind == .compound_shift_right { shift_kind = .shift_right }
+            let shifted = self.shift(shift_kind, promoted, left, product.ty, right, row.loc, unit, &module, &body)
+            new = self.cast(shifted, promoted, ty, row.loc, unit, module, &body)
+        } else {
+            var plain = ExprKind.add
+            switch row.kind {
+            case .compound_subtract: plain = .subtract
+            case .compound_multiply: plain = .multiply
+            case .compound_divide: plain = .divide
+            case .compound_remainder: plain = .remainder
+            case .compound_and: plain = .bit_and
+            case .compound_xor: plain = .bit_xor
+            case .compound_or: plain = .bit_or
+            default: plain = .add
+            }
+            let common = product.ty
+            let left = self.cast(old, ty, common, row.loc, unit, module, &body)
+            if contract {
+                if plain == .subtract { product_left = body.float_negate(product_type, product_left) }
+                new = self.cast(body.fused(product_type, product_left, product_right, left), common, ty, row.loc, unit, module, &body)
+            } else {
+                new = self.cast(self.operation(plain, common, left, right, row.loc, unit, &module, &body), common, ty, row.loc, unit, module, &body)
+            }
+        }
+        new = self.precise_value(new, ty, row.loc, unit, module, &body)
+        if again.index != 0 { self.atomic_finish(target, place, old, new, again, unit, module, &body) }
+        else { new = self.write_object(target, place, new, unit, module, &body) }
+        return new
+    }
+
+    mutating func read_object(_ target: ExprId, _ place: hlcc_core.ValueId, _ unit: borrowing Collect,
+        _ module: borrowing hlcc_core.Module, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let row = unit.ast.exprs[Int(target.index) - 1]
+        let made = self.mir(row.ty, row.loc, unit, module)
+        if row.ty.is_atomic() && row.kind != .bit_field {
+            return body.load(made, place, alignment: self.atomic_alignment(row.ty, row.loc, unit), volatile: row.ty.is_volatile(), atomic: .sequential)
+        }
+        if row.kind == .bit_field && unit.ast.pool[Int(row.b) + 3] != 0 {
+            return self.read_exact(place, row.ty, unit.ast.pool[Int(row.b) + 1], unit.ast.pool[Int(row.b) + 2], made, unit, &body)
+        }
+        let whole = body.load(made, place, alignment: self.access(row.ty, unit), volatile: row.ty.is_volatile())
+        if row.kind != .bit_field { return self.precise_value(whole, row.ty, row.loc, unit, module, &body) }
+        return self.field_of(whole, row.ty, unit.ast.pool[Int(row.b) + 1], unit.ast.pool[Int(row.b) + 2], true, made, unit, &body)
+    }
+
+    mutating func store_scalar(_ value: hlcc_core.ValueId, _ place: hlcc_core.ValueId, _ ty: QualType,
+        _ loc: u32, _ unit: borrowing Collect, _ body: inout hlcc_core.MirFunction) {
+        if ty.is_atomic() {
+            body.store(value, place, alignment: self.atomic_alignment(ty, loc, unit), volatile: ty.is_volatile(), atomic: .sequential)
+        } else { body.store(value, place, alignment: self.access(ty, unit), volatile: ty.is_volatile()) }
+    }
+
+    mutating func write_object(_ target: ExprId, _ place: hlcc_core.ValueId, _ value: hlcc_core.ValueId, _ unit: borrowing Collect,
+        _ module: borrowing hlcc_core.Module, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let row = unit.ast.exprs[Int(target.index) - 1]
+        if row.kind != .bit_field {
+            self.store_scalar(value, place, row.ty, row.loc, unit, &body)
+            return value
+        }
+        return self.store_bits(place, row.ty, row.loc, unit.ast.pool[Int(row.b) + 1], unit.ast.pool[Int(row.b) + 2],
+            unit.ast.pool[Int(row.b) + 3] != 0, value, unit, module, &body)
+    }
+
+    mutating func field_of(_ whole: hlcc_core.ValueId, _ ty: QualType, _ offset: u32, _ width: u32, _ placed: Bool,
+        _ made: hlcc_core.TypeId, _ unit: borrowing Collect, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let bits = self.bits(ty, unit)
+        if width >= bits { return whole }
+        var up = bits - width
+        if placed { up = bits - offset - width }
+        var left = whole
+        if up != 0 { left = body.binary(.shift_left, made, whole, body.constant(made, i64(up))) }
+        return body.binary(.shift_right, made, left, body.constant(made, i64(bits - width)),
+            signed: unit.types.is_signed(ty) && unit.types.kind(ty) != .boolean)
+    }
+
+    mutating func store_bits(_ place: hlcc_core.ValueId, _ ty: QualType, _ loc: u32, _ offset: u32, _ width: u32,
+        _ exact: Bool, _ value: hlcc_core.ValueId, _ unit: borrowing Collect, _ module: borrowing hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let made = self.mir(ty, loc, unit, module)
+        if exact {
+            self.store_exact(place, ty, offset, width, value, made, unit, &body)
+            return self.field_of(value, ty, 0, width, false, made, unit, &body)
+        }
+        let bits = self.bits(ty, unit)
+        let field = WideInteger().inverted().right(u64(128 - width), false).left(u64(offset))
+        var mask = hlcc_core.ValueId()
+        var inverse = hlcc_core.ValueId()
+        if bits == 128 {
+            mask = self.wide_constant(field, made, &body)
+            inverse = self.wide_constant(field.inverted(), made, &body)
+        } else {
+            mask = body.constant(made, i64(truncating: field.low))
+            inverse = body.constant(made, i64(truncating: integer_in_width(~field.low, u64(bits), false)))
+        }
+        let whole = body.load(made, place, alignment: self.access(ty, unit), volatile: ty.is_volatile())
+        let kept = body.binary(.bit_and, made, whole, inverse)
+        var moved = value
+        if offset != 0 { moved = body.binary(.shift_left, made, value, body.constant(made, i64(offset))) }
+        moved = body.binary(.bit_and, made, moved, mask)
+        body.store(body.binary(.bit_or, made, kept, moved), place, alignment: self.access(ty, unit), volatile: ty.is_volatile())
+        return self.field_of(value, ty, 0, width, false, made, unit, &body)
+    }
+
+    func piece_size(_ at: u32, _ count: u32, _ widest: u32) -> u32 {
+        var size: u32 = 8
+        while size > 1 && (size > count - at || size > widest) { size = size / 2 }
+        return size
+    }
+    func bytes_type(_ bytes: u32) -> hlcc_core.TypeId {
+        if bytes == 8 { return self.i64 }
+        if bytes == 4 { return self.i32 }
+        if bytes == 2 { return hlcc_core.mir_i16 }
+        return self.i8
+    }
+
+    mutating func read_exact(_ place: hlcc_core.ValueId, _ ty: QualType, _ offset: u32, _ width: u32,
+        _ made: hlcc_core.TypeId, _ unit: borrowing Collect, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let bits = self.bits(ty, unit)
+        let count = (offset + width + 7) / 8
+        var whole = body.constant(made, 0)
+        var at: u32 = 0
+        while at < count {
+            let size = self.piece_size(at, count, bits / 8)
+            var piece = body.load(self.bytes_type(size), self.at(place, u64(at), &body), alignment: 1, volatile: ty.is_volatile())
+            if size * 8 < bits { piece = body.extend(made, piece, signed: false) }
+            if at == 0 && offset != 0 { piece = body.binary(.shift_right, made, piece, body.constant(made, i64(offset)), signed: false) }
+            if at != 0 { piece = body.binary(.shift_left, made, piece, body.constant(made, i64(at * 8 - offset))) }
+            whole = body.binary(.bit_or, made, whole, piece)
+            at += size
+        }
+        return self.field_of(whole, ty, 0, width, false, made, unit, &body)
+    }
+
+    mutating func store_exact(_ place: hlcc_core.ValueId, _ ty: QualType, _ offset: u32, _ width: u32,
+        _ value: hlcc_core.ValueId, _ made: hlcc_core.TypeId, _ unit: borrowing Collect, _ body: inout hlcc_core.MirFunction) {
+        let bits = self.bits(ty, unit)
+        let count = (offset + width + 7) / 8
+        var at: u32 = 0
+        while at < count {
+            let size = self.piece_size(at, count, bits / 8)
+            let piece = self.bytes_type(size)
+            var low: u32 = 0
+            if at == 0 { low = offset }
+            let high = core.min(size * 8, offset + width - at * 8)
+            var ones: u64 = 0xffff_ffff_ffff_ffff
+            if high - low < 64 { ones = (1 << u64(high - low)) - 1 }
+            let mask = ones << u64(low)
+            var all: u64 = 0xffff_ffff_ffff_ffff
+            if size < 8 { all = (1 << u64(size * 8)) - 1 }
+            var moved = value
+            if at == 0 && offset != 0 { moved = body.binary(.shift_left, made, value, body.constant(made, i64(offset))) }
+            if at != 0 { moved = body.binary(.shift_right, made, value, body.constant(made, i64(at * 8 - offset)), signed: false) }
+            if size * 8 < bits { moved = body.truncate(piece, moved) }
+            let place_of = self.at(place, u64(at), &body)
+            if mask != all || ty.is_volatile() {
+                let kept = body.binary(.bit_and, piece, body.load(piece, place_of, alignment: 1, volatile: ty.is_volatile()),
+                    body.constant(piece, i64(truncating: ~mask & all)))
+                moved = body.binary(.bit_or, piece, kept, body.binary(.bit_and, piece, moved, body.constant(piece, i64(truncating: mask))))
+            }
+            body.store(moved, place_of, alignment: 1, volatile: ty.is_volatile())
+            at += size
+        }
+    }
+
+    mutating func count_ones(_ value: hlcc_core.ValueId, _ made: hlcc_core.TypeId, _ bits: u32,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        var all: u64 = 0xffff_ffff_ffff_ffff
+        if bits < 64 { all = (1 << u64(bits)) - 1 }
+        let fives = body.constant(made, i64(truncating: 0x5555_5555_5555_5555 & all))
+        let threes = body.constant(made, i64(truncating: 0x3333_3333_3333_3333 & all))
+        let nibbles = body.constant(made, i64(truncating: 0x0f0f_0f0f_0f0f_0f0f & all))
+        let ones = body.constant(made, i64(truncating: 0x0101_0101_0101_0101 & all))
+        let pairs = body.binary(.subtract, made, value, body.binary(.bit_and, made,
+            body.binary(.shift_right, made, value, body.constant(made, 1), signed: false), fives), overflow: .wrapping)
+        let fours = body.binary(.add, made, body.binary(.bit_and, made, pairs, threes), body.binary(.bit_and, made,
+            body.binary(.shift_right, made, pairs, body.constant(made, 2), signed: false), threes), overflow: .wrapping)
+        let bytes = body.binary(.bit_and, made, body.binary(.add, made, fours,
+            body.binary(.shift_right, made, fours, body.constant(made, 4), signed: false), overflow: .wrapping), nibbles)
+        return body.binary(.shift_right, made, body.binary(.multiply, made, bytes, ones, overflow: .wrapping),
+            body.constant(made, i64(bits - 8)), signed: false)
+    }
+
+    mutating func bit_operation(_ code: u32, _ value: hlcc_core.ValueId, _ ty: QualType, _ unit: borrowing Collect,
+        _ module: borrowing hlcc_core.Module, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let bits = self.bits(ty, unit)
+        let made = self.mir(ty, 0, unit, module)
+        if code == 1 { return body.bits_of(.byte_swap, made, value) }
+        var counted = value
+        if code == 2 { counted = body.bits_of(.leading_zeros, made, value) }
+        else if code == 3 { counted = body.bits_of(.trailing_zeros, made, value) }
+        else if code == 4 { counted = self.count_ones(value, made, bits, &body) }
+        else {
+            let place = body.binary(.add, made, body.bits_of(.trailing_zeros, made, value), body.constant(made, 1), overflow: .wrapping)
+            let some = body.extend(made, body.compare(.not_equal, value, body.constant(made, 0), signed: false), signed: false)
+            counted = body.binary(.multiply, made, place, some, overflow: .wrapping)
+        }
+        if bits == 32 { return counted }
+        return body.truncate(self.i32, counted)
+    }
+}
+extension Lowering {
+    func align_argument(_ address: hlcc_core.ValueId, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let end = body.binary(.add, self.i64, body.pointer_to_integer(address), body.constant(self.i64, 15), overflow: .wrapping)
+        return body.integer_to_pointer(body.binary(.bit_and, self.i64, end, body.constant(self.i64, -16)))
+    }
+
+    mutating func next_argument(_ row: ExprRow, _ gathered: u32, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        guard case .ok(let abi) = unit.types.abi_type(row.ty) else {
+            self.unsupported("va_arg of this type is not lowered yet", row.loc)
+            return body.constant(self.pointer, 0)
+        }
+        let floating = abi.kind == .float || abi.float_members != 0
+        let pair = unit.types.is_wide(row.ty)
+        if (abi.float_members != 0 && gathered == 0) || (abi.alignment > 8 && !floating && !pair) {
+            self.unsupported("va_arg of this struct or union is not lowered yet", row.loc)
+            return body.constant(self.pointer, 0)
+        }
+        let indirect = abi.kind == .aggregate && abi.size > 16 && abi.float_members == 0
+        var size = i64((abi.size + 7) / 8 * 8)
+        if indirect { size = 8 }
+        let list = self.address(ExprId(index: row.a), unit, &module, &body)
+        self.ensure_open(&body)
+        var offset_place = body.offset(list, body.constant(self.i64, 24))
+        var top_place = body.offset(list, body.constant(self.i64, 8))
+        var taken = size
+        if floating {
+            offset_place = body.offset(list, body.constant(self.i64, 28))
+            top_place = body.offset(list, body.constant(self.i64, 16))
+            taken = 16
+            if abi.float_members != 0 { taken = 16 * i64(abi.float_members) }
+        }
+        let types: [hlcc_core.TypeId; 1] = [self.pointer]
+        let unread = body.block()
+        let saved = body.block()
+        let stacked = body.block()
+        let done = body.block_taking(types[0..<1])
+        var offset = body.load(self.i32, offset_place, alignment: 4)
+        self.branch(body.compare(.less, offset, body.constant(self.i32, 0), signed: true), unread, stacked, &body)
+        self.begin(unread, &body)
+        if pair {
+            let end = body.binary(.add, self.i32, offset, body.constant(self.i32, 15), overflow: .wrapping)
+            offset = body.binary(.bit_and, self.i32, end, body.constant(self.i32, -16))
+        }
+        let after = body.binary(.add, self.i32, offset, body.constant(self.i32, taken), overflow: .wrapping)
+        body.store(after, offset_place, alignment: 4)
+        self.branch(body.compare(.less_equal, after, body.constant(self.i32, 0), signed: true), saved, stacked, &body)
+        self.begin(saved, &body)
+        let top = body.load(self.pointer, top_place, alignment: 8)
+        var found = body.offset(top, body.extend(self.i64, offset, signed: true))
+        if abi.float_members != 0 {
+            let member = self.float_type(abi.float_bits, module)
+            let width = i64(abi.float_bits / 8)
+            let whole = hlcc_core.ValueId(index: gathered)
+            for index in 0..<Int(abi.float_members) {
+                let piece = body.load(member, body.offset(found, body.constant(self.i64, i64(index) * 16)), alignment: 1)
+                body.store(piece, body.offset(whole, body.constant(self.i64, i64(index) * width)), alignment: 1)
+            }
+            found = whole
+        }
+        let from_register: [hlcc_core.ValueId; 1] = [found]
+        body.jump_with(done, from_register[0..<1])
+        self.begin(stacked, &body)
+        var stack = body.load(self.pointer, list, alignment: 8)
+        if pair || abi.alignment > 8 { stack = self.align_argument(stack, &body) }
+        body.store(body.offset(stack, body.constant(self.i64, size)), list, alignment: 8)
+        let from_stack: [hlcc_core.ValueId; 1] = [stack]
+        body.jump_with(done, from_stack[0..<1])
+        self.begin(done, &body)
+        let place = body.parameter(done, 0)
+        if indirect { return body.load(self.pointer, place, alignment: 8) }
+        return place
+    }
+}

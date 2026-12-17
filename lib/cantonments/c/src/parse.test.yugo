@@ -1,0 +1,597 @@
+import core
+import test
+import text
+import hlcc_core
+
+struct Parsed {
+    var context: hlcc_core.Compilation
+    var unit: Parser
+    var errors: Int
+}
+
+func parsed(_ source: StaticString, _ standard: hlcc_core.Standard = .c17, _ platform: hlcc_core.Platform = .macos_arm64) -> Parsed {
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: platform))
+    var bytes = core.buffer<u8>(capacity: 256)
+    for byte in core.string_bytes(source) { bytes.append(byte) }
+    let length = bytes.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("accra.c")), consume bytes))
+    let dialect = Dialect(standard: standard)
+    var engine = preprocessor(dialect)
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    let table = test.expect_ok(keywords(&context.symbols))
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    assert(engine.run(context.sources, &context.symbols, &context.diagnostics) == .finished)
+    let tokens = parse_tokens(engine, context.sources, context.symbols, table)
+    var unit = parser(consume tokens, dialect, hlcc_core.Target(platform: platform))
+    unit.translation_unit(context.symbols)
+    report_problems(unit, engine.locations, &context.diagnostics)
+    let errors = context.diagnostics.error_count()
+    return Parsed(context: consume context, unit: consume unit, errors: errors)
+}
+
+func meaning(_ result: borrowing Parsed, _ name: StaticString) -> core.Buffer<u8> {
+    var words = core.buffer<u8>(capacity: 64)
+    let found = result.unit.collect.scopes.lookup(.ordinary, result.context.symbols.find(core.string_bytes(name)))
+    if found.index == 0 {
+        append_literal(&words, "nothing")
+        return consume words
+    }
+    let binding = result.unit.collect.scopes.binding(found)
+    switch binding.kind {
+    case .variable: append_literal(&words, "variable: ")
+    case .function: append_literal(&words, "function: ")
+    case .typedef: append_literal(&words, "typedef: ")
+    case .tag: append_literal(&words, "tag: ")
+    case .enumerator:
+        append_literal(&words, "enumerator: ")
+        let value = Int(truncating: result.unit.collect.enumerators[Int(binding.payload)])
+        if value < 0 { words.append(45); append_decimal(&words, 0 - value) } else { append_decimal(&words, value) }
+        return consume words
+    }
+    append_type(result.unit.collect.types, binding.ty, result.context.symbols, &words)
+    return consume words
+}
+
+func declares(_ source: StaticString, _ name: StaticString, _ expected: StaticString, _ standard: hlcc_core.Standard = .c17) -> Bool {
+    let result = parsed(source, standard)
+    let words = meaning(result, name)
+    if result.errors != 0 || !core.bytes_equal(words.span(), core.string_bytes(expected)) {
+        if case .ok(let view) = text.validate(words.span()) { print(view) }
+        print(result.errors)
+        return false
+    }
+    return true
+}
+func parse_errors(_ source: StaticString, _ standard: hlcc_core.Standard = .c17) -> Int { return parsed(source, standard).errors }
+
+@test func kumasi_basic_type_keywords() {
+    assert(declares("int a;", "a", "variable: int") && declares("unsigned b;", "b", "variable: unsigned int"))
+    assert(declares("long unsigned int long c;", "c", "variable: unsigned long long"))
+    assert(declares("signed char d; char e; unsigned char f;", "d", "variable: signed char"))
+    assert(declares("short int g; long h; long double i; float j; _Bool k;", "i", "variable: long double"))
+    assert(declares("const volatile int l;", "l", "variable: const volatile int") && declares("int const m;", "m", "variable: const int"))
+    assert(declares("extern void *n;", "n", "variable: pointer to void"))
+    assert(declares("int *p, q, r[3];", "q", "variable: int") && declares("int *p, q, r[3];", "r", "variable: array[3] of int"))
+    assert(parse_errors("long char a;") == 1 && parse_errors("unsigned float a;") == 1 && parse_errors("int int a;") == 1)
+    assert(parse_errors("short long a;") == 1 && parse_errors("signed unsigned a;") == 1 && parse_errors("long long long a;") == 1)
+    assert(parse_errors("static extern int a;") == 1 && parse_errors("x;") == 1 && parse_errors("int;") == 0)
+    assert(parse_errors("long long a;", .c89) == 1 && declares("static a;", "a", "variable: int", .c89) && parse_errors("static a;") == 1)
+}
+@test func bursa_declarators_read_inside_out() {
+    assert(declares("int *a;", "a", "variable: pointer to int"))
+    assert(declares("int **const *a;", "a", "variable: pointer to const pointer to pointer to int"))
+    assert(declares("int a[2][3];", "a", "variable: array[2] of array[3] of int"))
+    assert(declares("int *a[3];", "a", "variable: array[3] of pointer to int"))
+    assert(declares("int (*a)[3];", "a", "variable: pointer to array[3] of int"))
+    assert(declares("int f(int, char *);", "f", "function: function(int, pointer to char) returning int"))
+    assert(declares("int (*f)(void);", "f", "variable: pointer to function() returning int"))
+    assert(declares("int *(*f[3])(long);", "f", "variable: array[3] of pointer to function(long) returning pointer to int"))
+    assert(declares("void (*signal(int, void (*)(int)))(int);", "signal",
+        "function: function(int, pointer to function(int) returning void) returning pointer to function(int) returning void"))
+    assert(declares("char *(*(*a[2])(void))[5];", "a",
+        "variable: array[2] of pointer to function() returning pointer to array[5] of pointer to char"))
+    assert(declares("int printf(const char *, ...);", "printf", "function: function(pointer to const char, ...) returning int"))
+    assert(declares("int ((a));", "a", "variable: int") && declares("extern int a[];", "a", "variable: array[] of int"))
+    assert(declares("void f(int a[10], int g(void), const int c);", "f",
+        "function: function(pointer to int, pointer to function() returning int, int) returning void"))
+    assert(declares("int f();", "f", "function: function(unspecified) returning int"))
+    assert(declares("int f();", "f", "function: function() returning int", .c23))
+    assert(parse_errors("int f(void)[3];") == 1 && parse_errors("int a[3](void);") == 1 && parse_errors("int f(void)(void);") == 1)
+    assert(parse_errors("void a[3];") == 1 && parse_errors("int a[0];") == 0 && parse_errors("int a[-1];") == 1)
+    assert(parse_errors("int f(void a);") == 1 && parse_errors("int *;") == 1 && parse_errors("int a b;") == 1)
+}
+@test func tema_typedef_names_are_types() {
+    assert(declares("typedef int Age; Age kofi;", "kofi", "variable: int") && declares("typedef int Age;", "Age", "typedef: int"))
+    assert(declares("typedef char *Text; const Text a;", "a", "variable: const pointer to char"))
+    assert(declares("typedef int Row[3]; Row grid[2];", "grid", "variable: array[2] of array[3] of int"))
+    assert(declares("typedef int (*Handler)(int); Handler table[4];", "table", "variable: array[4] of pointer to function(int) returning int"))
+    assert(declares("typedef int T; int f(T);", "f", "function: function(int) returning int"))
+    assert(declares("typedef int T; int f(T x);", "f", "function: function(int) returning int"))
+    assert(declares("typedef int T; int g(int (T));", "g", "function: function(pointer to function(int) returning int) returning int"))
+    assert(parse_errors("typedef int T; typedef int T;") == 0 && parse_errors("typedef int T; typedef long T;") == 1)
+    assert(parse_errors("typedef int T; int T;") == 1 && parse_errors("int T; typedef int T;") == 1)
+    assert(parse_errors("typedef int T; unsigned T x;") == 2)
+}
+@test func tamale_struct_union_and_enum() {
+    assert(declares("struct point { int x, y; } origin;", "origin", "variable: struct point"))
+    assert(declares("struct point { int x; }; struct point *p;", "p", "variable: pointer to struct point"))
+    assert(declares("union value { int i; char c[8]; }; union value v;", "v", "variable: union value"))
+    assert(declares("struct { int x; } anonymous;", "anonymous", "variable: struct"))
+    assert(declares("struct node *head; struct node { struct node *next; int value; };", "head", "variable: pointer to struct node"))
+    assert(declares("struct a; struct b { struct a *other; }; struct a { struct b inner; } x;", "x", "variable: struct a"))
+    let layout = parsed("struct mixed { char c; int i; char d; long l; } m;")
+    let found = layout.unit.collect.scopes.lookup(.ordinary, layout.context.symbols.find(core.string_bytes("m")))
+    assert(test.expect_ok(layout.unit.collect.types.layout(layout.unit.collect.scopes.binding(found).ty)) == hlcc_core.Layout(size: 24, alignment: 8))
+    let colours = "enum colour { red, green = 5, blue, last = -1, after } c;"
+    assert(declares(colours, "c", "variable: enum colour") && declares(colours, "red", "enumerator: 0"))
+    assert(declares(colours, "green", "enumerator: 5") && declares(colours, "blue", "enumerator: 6"))
+    assert(declares(colours, "last", "enumerator: -1") && declares(colours, "after", "enumerator: 0"))
+    assert(declares("enum { A = 3, B = A, C }; int x[C];", "x", "variable: array[4] of int"))
+    assert(parse_errors("struct s { int x; }; struct s { int y; };") == 1 && parse_errors("struct s { int x; int x; };") == 1)
+    assert(parse_errors("struct s { struct s inner; };") == 1 && parse_errors("struct s x;") == 1)
+    assert(parse_errors("struct s { int x; }; union s y;") == 1 && parse_errors("enum e x;") == 1)
+    assert(parse_errors("enum e { A, A };") == 1 && parse_errors("enum e { A = 2147483648 };") == 0)
+    assert(parse_errors("struct s { int x : 3; };") == 0 && parse_errors("struct;") == 1)
+}
+@test func ankara_redeclarations() {
+    assert(parse_errors("extern int a; extern int a; int a;") == 0 && parse_errors("int f(void); int f(void);") == 0)
+    assert(parse_errors("int a; long a;") == 1 && parse_errors("int f(void); int f(int);") == 1 && parse_errors("int a; int a(void);") == 1)
+    assert(declares("extern int a[]; int a[4];", "a", "variable: array[4] of int"))
+    assert(declares("int f(); int f(int);", "f", "function: function(int) returning int"))
+    assert(parse_errors("extern int a[3]; int a[4];") == 1)
+    assert(parse_errors("_Complex double a;") == 1 && parse_errors("_Atomic int a; _Atomic(long) b; int *_Atomic c;") == 0 && parse_errors("int a[2] = { 1, 2 };") == 0 && parse_errors("struct s { int x : 1; };") == 0)
+}
+let test_globals: StaticString = "int a, b; unsigned u; long l; char c; int *p; int arr[4]; struct point { int x, y; } s, *ps; int f(int, long); void g(void); enum { red, green }; const int k;\n"
+
+func body_of(_ statements: StaticString, _ standard: hlcc_core.Standard = .c17) -> core.Buffer<u8> {
+    var source = core.buffer<u8>(capacity: 512)
+    for byte in core.string_bytes(test_globals) { source.append(byte) }
+    for byte in core.string_bytes("int main(void) { ") { source.append(byte) }
+    for byte in core.string_bytes(statements) { source.append(byte) }
+    for byte in core.string_bytes(" }\n") { source.append(byte) }
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    let length = source.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("accra.c")), consume source))
+    let dialect = Dialect(standard: standard)
+    var engine = preprocessor(dialect)
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    let table = test.expect_ok(keywords(&context.symbols))
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    _ = engine.run(context.sources, &context.symbols, &context.diagnostics)
+    let tokens = parse_tokens(engine, context.sources, context.symbols, table)
+    var unit = parser(consume tokens, dialect, hlcc_core.Target(platform: .macos_arm64))
+    unit.translation_unit(context.symbols)
+    report_problems(unit, engine.locations, &context.diagnostics)
+    var words = core.buffer<u8>(capacity: 256)
+    if context.diagnostics.has_errors() {
+        append_literal(&words, "errors: ")
+        append_decimal(&words, context.diagnostics.error_count())
+        return consume words
+    }
+    let found = unit.collect.scopes.lookup(.ordinary, context.symbols.find(core.string_bytes("main")))
+    let declared = unit.collect.ast.decls[Int(unit.collect.scopes.binding(found).payload) - 1]
+    append_stmt(unit.collect, StmtId(index: declared.a), context.symbols, &words)
+    return consume words
+}
+func collects<const N: Int>(_ cases: [StaticString; N]) -> Bool {
+    var index = 0
+    var passed = true
+    while index + 1 < N {
+        let words = body_of(cases[index])
+        if !core.bytes_equal(words.span(), core.string_bytes(cases[index + 1])) {
+            print(cases[index])
+            if case .ok(let view) = text.validate(words.span()) { print(view) }
+            passed = false
+        }
+        index += 2
+    }
+    return passed
+}
+@test func drina_arithmetic_conversions_are_explicit() {
+    assert(collects([
+        "a + b;", "{ (+ (load a) (load b)) }",
+        "c + 1;", "{ (+ (to int (load c)) 1) }",
+        "a + u;", "{ (+ (to unsigned int (load a)) (load u)) }",
+        "l * a;", "{ (* (load l) (to long (load a))) }",
+        "c < u;", "{ (< (to unsigned int (load c)) (load u)) }",
+        "a << c; u >> l;", "{ (<< (load a) (to int (load c))) (>> (load u) (load l)) }",
+        "-c; ~u; !p; +c;", "{ (neg (to int (load c))) (~ (load u)) (! (load p)) (to int (load c)) }",
+        "a && p || !b;", "{ (|| (&& (load a) (load p)) (! (load b))) }",
+        "a, l;", "{ (, (load a) (load l)) }",
+        "a = b + c * 2 - 1;", "{ (= a (- (+ (load b) (* (to int (load c)) 2)) 1)) }",
+        "a ? b : l;", "{ (? (load a) (to long (load b)) (load l)) }",
+        "red + green;", "{ (+ 0 1) }"]))
+}
+@test func ohrid_constants_have_the_type_that_holds_them() {
+    assert(collects([
+        "67; 2147483647; 2147483648; 4294967296;", "{ 67 2147483647 2147483648:long 4294967296:long }",
+        "0x7fffffff; 0x80000000; 0xffffffff; 0x100000000;", "{ 2147483647 2147483648:unsigned int 4294967295:unsigned int 4294967296:long }",
+        "1u; 1L; 1ul; 1ll; 1ULL; 4294967296u;", "{ 1:unsigned int 1:long 1:unsigned long 1:long long 1:unsigned long long 4294967296:unsigned long }",
+        "18446744073709551615u; 0xffffffffffffffff;", "{ 18446744073709551615:unsigned long 18446744073709551615:unsigned long }",
+        "'a'; '\\n'; '\\0';", "{ 97 10 0 }",
+        "\"ko\" \"fi\"; \"a\\tb\";", "{ \"kofi\" \"a\tb\" }",
+        "sizeof(int); sizeof arr; sizeof(struct point); sizeof a + 1; sizeof \"kofi\";",
+        "{ 4:unsigned long 16:unsigned long 8:unsigned long (+ 4:unsigned long (to unsigned long 1)) 5:unsigned long }"]))
+}
+@test func mostar_pointers_arrays_and_members() {
+    assert(collects([
+        "p + a; a + p; p - 1;", "{ (p+ (load p) (to long (load a))) (p+ (load p) (to long (load a))) (p- (load p) (to long 1)) }",
+        "p - p; p < p; p == 0; 0 != p;", "{ (p-p (load p) (load p)) (< (load p) (load p)) (== (load p) (to pointer to int 0)) (!= (to pointer to int 0) (load p)) }",
+        "arr[1]; a[arr]; p[b];", "{ (* (p+ (decay arr) (to long 1))) (* (p+ (decay arr) (to long (load a)))) (* (p+ (load p) (to long (load b)))) }",
+        "*p = 1; p = &a; p = arr; p = &arr[2];", "{ (= (* (load p)) 1) (= p (& a)) (= p (decay arr)) (= p (p+ (decay arr) (to long 2))) }",
+        "p = 0; p = (int *)l; l = (long)p; (void)a;", "{ (= p (to pointer to int 0)) (= p (to pointer to int (load l))) (= l (to long (load p))) (to void (load a)) }",
+        "s.y = ps->x; ps->y++; (&s)->x;", "{ (= (. s 4) (load (. (* (load ps)) 0))) (post++ (. (* (load ps)) 4)) (. (* (& s)) 0) }",
+        "f(c, a); g(); (*f)(1, 2); (&f)(1, 2);",
+        "{ (call (decay f) (to int (load c)) (to long (load a))) (call (decay g)) (call (decay (* (decay f))) 1 (to long 2)) (call (& f) 1 (to long 2)) }",
+        "a++; --a; c += 1; a += l; p += 2; a <<= 1; u %= 3;",
+        "{ (post++ a) (--pre a) (+= c 1) (+= a (load l)) (+= p (to long 2)) (<<= a 1) (%= u (to unsigned int 3)) }",
+        "a ? p : 0; a ? 0 : p; (char)a; (unsigned char)300;",
+        "{ (? (load a) (load p) (to pointer to int 0)) (? (load a) (to pointer to int 0) (load p)) (to char (load a)) (to unsigned char 300) }"]))
+}
+@test func izmir_statements_and_scopes() {
+    assert(collects([
+        "if (a) b = 1; else { b = 2; }", "{ (if (load a) (= b 1) { (= b 2) }) }",
+        "while (a < 10) a++; do a--; while (a);", "{ (while (< (load a) 10) (post++ a)) (do (load a) (post-- a)) }",
+        "for (int i = 0; i < 4; i++) { if (i == 2) continue; if (i == 3) break; }",
+        "{ (for { (var i 0) } (< (load i) 4) (post++ i) { (if (== (load i) 2) continue) (if (== (load i) 3) break) }) }",
+        "for (;;) break; for (a = 0; ; ) break;", "{ (for <none> <none> <none> break) (for (= a 0) <none> <none> break) }",
+        "int x = 5, *q = &x; long y = x; char z = 300; return x;",
+        "{ (var x 5) (var q (& x)) (var y (to long (load x))) (var z (to char 300)) (return (load x)) }",
+        "long a = 1; { char a = 2; a + 1; } a + 1; return 0;",
+        "{ (var a (to long 1)) { (var a (to char 2)) (+ (to int (load a)) 1) } (+ (load a) (to long 1)) (return 0) }",
+        "const char *t = \"x\"; ; return (char)t[0];", "{ (var t (to pointer to const char (decay \"x\"))) ; (return (to int (load (* (p+ (load t) (to long 0)))))) }",
+        "return l;", "{ (return (to int (load l))) }"]))
+}
+@test func trabzon_collect_rejects_what_c_forbids() {
+    let bodies: [StaticString; 27] = ["missing = 1;", "k = 1;", "arr = p;", "1 = a;", "p + p;",
+        "a - p;", "s + 1;", "a.x;", "s.z;", "ps.x;", "*a;", "&1;", "f(1);", "f(1, 2, 3);", "a(1);", "g() + 1;", "a % p;",
+        "p < ps;", "a ? p : ps;", "break;", "return;", "int x; int x;", "1.5 % 2;", "s = a;", "a = s;", "(struct point)a;", "&a++;"]
+    for body in bodies {
+        let words = body_of(body)
+        if !core.bytes_equal(words.span(), core.string_bytes("errors: 1")) {
+            print(body)
+            if case .ok(let view) = text.validate(words.span()) { print(view) }
+        }
+        assert(core.bytes_equal(words.span(), core.string_bytes("errors: 1")))
+    }
+    let late = body_of("a = 1; int x; return x;", .c89)
+    assert(core.bytes_equal(late.span(), core.string_bytes("errors: 1")))
+}
+@test func konya_constant_expressions_and_initializers() {
+    let source = "enum { A = 1 << 4, B = A | 3, C = -1 ? 5 : 6, D = (unsigned char)300, E = 10 / 3, F = -7 % 4, G = !0 + (2 > 1), H = sizeof(long) * 2, I = 0 && 1 / 0, J = (char)200, K = 1 ? 2 : 1 / 0 }; int x[H];"
+    assert(declares(source, "A", "enumerator: 16") && declares(source, "B", "enumerator: 19") && declares(source, "C", "enumerator: 5"))
+    assert(declares(source, "D", "enumerator: 44") && declares(source, "E", "enumerator: 3") && declares(source, "F", "enumerator: -3"))
+    assert(declares(source, "G", "enumerator: 2") && declares(source, "H", "enumerator: 16") && declares(source, "I", "enumerator: 0"))
+    assert(declares(source, "J", "enumerator: -56") && declares(source, "K", "enumerator: 2") && declares(source, "x", "variable: array[16] of int"))
+    assert(parse_errors("int n; int x[n];") == 1 && parse_errors("enum { A = 1 / 0 };") == 1 && parse_errors("int x[1 << 64];") == 1)
+    assert(parse_errors("int a = 2 + 3; long b = sizeof(int); int *q = 0; const char *t = \"kofi\"; char c = 'x';") == 0)
+    assert(parse_errors("int a; int b = a;") == 1 && parse_errors("int f(void); int b = f();") == 1 && parse_errors("int a = 1; int a = 2;") == 1)
+    assert(parse_errors("void f(void) { int a = 1; int b = a; static int c = 3; }") == 0 && parse_errors("void f(int a) { static int c = a; }") == 1)
+    assert(parse_errors("int f(int a, int b) { return a + b; } int g(void) { return f(1, 2); }") == 0)
+    assert(parse_errors("int f(void) { return 0; } int f(void) { return 1; }") == 1 && parse_errors("int f(int) { return 0; }") == 1)
+    assert(parse_errors("int f(int a, int a);") == 1 && parse_errors("int f(int a, int (*g)(int a));") == 0)
+    assert(parse_errors("int f(int a, int a) { return 0; }") == 1 && parse_errors("void f(void) { return 1; }") == 1)
+    assert(declares("int f(int a) { return a; }", "a", "nothing") && declares("int f(int a) { return a; }", "f", "function: function(int) returning int"))
+}
+@test func edirne_switch_goto_and_labels() {
+    assert(collects([
+        "switch (c) { case 1: a = 1; break; case 'a': case -1: a = 2; default: a = 3; }",
+        "{ (switch (to int (load c)) { (case 1 (= a 1)) break (case 97 (case -1 (= a 2))) (default (= a 3)) }) }",
+        "switch (u) { case -1: break; }", "{ (switch (load u) { (case 4294967295 break) }) }",
+        "again: a++; if (a < 3) goto again; goto done; done: ;",
+        "{ (label 0 (post++ a)) (if (< (load a) 3) (goto 0)) (goto 1) (label 1 ;) }",
+        "while (a) { switch (b) { case 0: continue; default: break; } }",
+        "{ (while (load a) { (switch (load b) { (case 0 continue) (default break) }) }) }"]))
+    let bodies: [StaticString; 10] = ["case 1: ;", "default: ;", "switch (a) { case 1: ; case 1: ; }", "switch (a) { default: ; default: ; }",
+        "switch (p) { }", "switch (a) { case b: ; }", "goto nowhere;", "here: ; here: ;", "switch (a) { continue; }",
+        "switch (c) { case 256: ; case 0x100: ; }"]
+    for body in bodies {
+        let words = body_of(body)
+        if !core.bytes_equal(words.span(), core.string_bytes("errors: 1")) { print(body) }
+        assert(core.bytes_equal(words.span(), core.string_bytes("errors: 1")))
+    }
+    assert(core.bytes_equal(body_of("goto end; end: }  int other(void) { return 0;").span(), core.string_bytes("errors: 1")))
+    assert(core.bytes_equal(body_of("goto end; end:", .c23).span(), core.string_bytes("{ (goto 0) (label 0 ;) }")))
+}
+@test func gaziantep_initializers_become_entries() {
+    assert(collects([
+        "int v[3] = { 1, 2 }; struct point q = { 3, 4 }; struct point r = q;",
+        "{ (var v [0:1 4:2]) (var q [0:3 4:4]) (var r [0:(load q)]) }",
+        "int v[] = { 1, [3] = 4, 5 }; return sizeof v;", "{ (var v [0:1 12:4 16:5]) (return (to int 20:unsigned long)) }",
+        "struct point q = { .y = 1, .x = 2 }; struct point w[2] = { { 1 }, 2, 3 }; struct point z[2] = { [1].y = c };",
+        "{ (var q [4:1 0:2]) (var w [0:1 8:2 12:3]) (var z [12:(to int (load c))]) }",
+        "char t[] = \"ama\"; char e[2] = \"ab\"; char g[8] = { \"hi\" }; char h[] = { 'a', 'b' }; return sizeof t + sizeof h;",
+        "{ (var t [0:\"ama\"]) (var e [0:\"ab\"]) (var g [0:\"hi\"]) (var h [0:(to char 97) 1:(to char 98)]) (return (to int (+ 4:unsigned long 2:unsigned long))) }",
+        "struct { int a[2]; struct point b; int c; } n = { 1, 2, 3, 4, 5 }, m = { { 1 }, { .y = 2 }, 3 }, o = { .b.y = 7, 8, .a[1] = 9 };",
+        "{ (var n [0:1 4:2 8:3 12:4 16:5]) (var m [0:1 12:2 16:3]) (var o [12:7 16:8 4:9]) }",
+        "union { char c; long l; } un = { 1 }, ul = { .l = 2 }; int one = { 5 }; int m2[2][2] = { 1, 2, 3 }; int m3[2][2] = { { 1 }, { 2 } };",
+        "{ (var un [0:(to char 1)]) (var ul [0:(to long 2)]) (var one 5) (var m2 [0:1 4:2 8:3]) (var m3 [0:1 8:2]) }"]))
+    let bodies: [StaticString; 8] = ["int v[2] = { 1, 2, 3 };", "struct point q = { 1, 2, 3 };", "int v[2] = 5;", "char t[2] = \"abc\";",
+        "struct point q = { .z = 1 };", "int v[2] = { [2] = 1 };", "struct point q = { [0] = 1 };", "static int *w = &a + b;"]
+    for body in bodies {
+        let words = body_of(body)
+        if !core.bytes_equal(words.span(), core.string_bytes("errors: 1")) { print(body) }
+        assert(core.bytes_equal(words.span(), core.string_bytes("errors: 1")))
+    }
+    assert(parse_errors("int a; int *p = &a; int v[4]; int *q = v + 2; int *r = &v[3]; struct s { int x, y; } t; int *u = &t.y; int f(void); int (*g)(void) = f; char *n[] = { \"a\", \"b\", 0 };") == 0)
+    assert(parse_errors("void f(void) { int a; static int *p = &a; }") == 1 && parse_errors("int a; int b[2] = { 1, a };") == 1)
+    assert(declares("int v[] = { 1, 2, 3 };", "v", "variable: array[3] of int") && declares("char s[] = \"kofi\";", "s", "variable: array[5] of char"))
+}
+@test func samsun_floating_constants_and_conversions() {
+    assert(collects([
+        "1.5; 2.f; .25F; 1e2; 0x1.8p1; 3.0L; 1e-1f;",
+        "{ f0x3ff8000000000000 f0x4000000000000000:float f0x3fd0000000000000:float f0x4059000000000000 f0x4008000000000000 f0x4008000000000000:long double f0x3fb99999a0000000:float }",
+        "double d = a; float g = 1; d + a; g * d; d < g; a = d; -g; !d; d ? a : g;",
+        "{ (var d (to double (load a))) (var g (to float 1)) (+ (load d) (to double (load a))) (* (to double (load g)) (load d)) (< (load d) (to double (load g))) (= a (to int (load d))) (neg (load g)) (! (load d)) (? (load d) (to float (load a)) (load g)) }"]))
+    let bodies: [StaticString; 5] = ["double d = 1.0; d % 2;", "double d = 1.0; ~d;", "double d = 1.0; d << 1;", "double d = 1.0; p + d;", "1.5e;"]
+    for body in bodies {
+        let words = body_of(body)
+        if !core.bytes_equal(words.span(), core.string_bytes("errors: 1")) { print(body) }
+        assert(core.bytes_equal(words.span(), core.string_bytes("errors: 1")))
+    }
+    assert(parse_errors("double a = 1.5; float b = -2; double c = 1.0 / 3 + 2 * 0.5f; double v[] = { 1, 2.5, -0.0 }; int n = (int)2.9; enum { E = (int)3.99 };") == 0)
+    assert(parse_errors("double a = 1.5; double b = a;") == 1 && parse_errors("int v[2.0];") == 1)
+    assert(declares("enum { E = (int)3.99 };", "E", "enumerator: 3") && declares("enum { E = (int)-3.99 };", "E", "enumerator: -3"))
+}
+@test func keta_alignment_on_block_declarations() {
+    assert(parse_errors("void f(void) { __attribute__((aligned(3))) unsigned char a[7]; }") == 1)
+    assert(parse_errors("void f(void) { __attribute__((aligned(16))) __attribute__((unused)) char a[7]; _Static_assert(__alignof__(a) == 16, \"\"); }") == 0)
+    assert(parse_errors("void f(void) { _Alignas(16) int x; static char y __attribute__((aligned(8))); _Static_assert(__alignof__(x) == 16 && __alignof__(y) == 8, \"\"); }") == 0)
+}
+@test func bolgatanga_gnu_spellings_attributes_and_labels() {
+    assert(parse_errors("__inline__ static int f(__const char *__restrict s, __signed char c) { return s[0] + c; } __extension__ typedef long long wide;") == 0)
+    assert(parse_errors("int printf(const char *, ...) __attribute__((__format__(__printf__, 1, 2))); void stop(void) __attribute__((noreturn, cold)); __attribute__((deprecated(\"use other\"))) int old(void);") == 0)
+    assert(parse_errors("struct __attribute__((unused)) s { int x __attribute__((deprecated)); } __attribute__((unused)); enum e { A __attribute__((unavailable)) = 1, B } __attribute__((flag_enum)); int *__attribute__((nonnull)) p;") == 0)
+    assert(parse_errors("int f(int a __attribute__((unused)), int (*g)(void) __attribute__((noescape))) { switch (a) { case 1: a++; __attribute__((fallthrough)); default: break; } return __extension__ a; }") == 0)
+    assert(parse_errors("int fopen2(const char *) __asm(\"_\" \"fopen2\"); extern int counter __asm__(\"_counter\") __attribute__((unused));") == 0)
+    assert(parse_errors("int x __attribute__((aligned(16)));") == 0 && parse_errors("struct s { int a; }; typedef struct s wide __attribute__((aligned(16))); _Static_assert(_Alignof(wide) == 16 && sizeof(wide) == 4, \"\"); void take(struct s *p); void f(wide *w) { take(w); }") == 0)
+    assert(parse_errors("struct s; typedef struct s wide __attribute__((aligned(16)));") == 1)
+    let wide = "struct __attribute__((aligned(8))) a { char c; }; struct b { char c[5]; } __attribute__((__aligned__(4))); struct c { int x; } __attribute__((aligned)); enum { A = sizeof(struct a), B = sizeof(struct b), C = sizeof(struct c), D = sizeof(__uint128_t), E = sizeof(struct { char c; __int128_t w; }) };"
+    assert(declares(wide, "A", "enumerator: 8") && declares(wide, "B", "enumerator: 8") && declares(wide, "C", "enumerator: 16"))
+    assert(declares(wide, "D", "enumerator: 16") && declares(wide, "E", "enumerator: 32"))
+    assert(parse_errors("struct s { int x; } __attribute__((aligned(3)));") == 1 && parse_errors("__uint128_t a, b; unsigned __int128 c; __int128 d; void f(void) { a = a + b * c - (unsigned __int128)d; }") == 0)
+    assert(parse_errors("long __int128 x;") == 1 && parse_errors("unsigned __int128_t x;") >= 1)
+    assert(parse_errors("_Float16 half(_Float16); float f(float x) { _Float16 h = x; return h + 1; }") == 0)
+    assert(declares("_Float16 h;", "h", "variable: _Float16"))
+    assert(parse_errors("typedef long wide __attribute__((aligned(8))); int x __attribute__((aligned(4)));") == 0)
+    let fixed = "typedef enum flags : unsigned long { NONE = 0u, HIGH = 1ul << 40, NEXT } flags; enum small : unsigned char { S = 255 }; enum { W = sizeof(HIGH), X = sizeof(enum small), Y = sizeof(flags) };"
+    assert(declares(fixed, "HIGH", "enumerator: 1099511627776") && declares(fixed, "NEXT", "enumerator: 1099511627777"))
+    assert(declares(fixed, "W", "enumerator: 8") && declares(fixed, "X", "enumerator: 1") && declares(fixed, "Y", "enumerator: 8"))
+    assert(parse_errors("enum small : unsigned char { S = 256 };") == 1 && parse_errors("enum bad : float { B };") == 1)
+    assert(parse_errors("_Static_assert(sizeof(int) == 4, \"int is four bytes\"); struct s { char c; _Static_assert(1, \"inside\"); int x; }; void f(void) { _Static_assert(sizeof(struct s) == 8, \"padded\"); }") == 0)
+    assert(parse_errors("_Static_assert(sizeof(int) == 8, \"no\");") == 1 && parse_errors("int n; _Static_assert(n, \"not constant\");") == 1)
+    let more = "struct s { char c; long l; int tail[]; }; struct z { int n; char rest[0]; }; struct __attribute__((packed)) p { char c; long l; short s; }; struct q { char c; int i; } __attribute__((packed, aligned(2))); enum wide { LOW = -1, TOP = 0x80000000 }; enum huge { H = 1l << 40 }; enum { O = (int)((char *)&((struct s *)0)->l - (char *)0), P = (unsigned long)&((struct p *)0)->s, S = sizeof(struct s), Z = sizeof(struct z), SP = sizeof(struct p), SQ = sizeof(struct q), W = sizeof(enum wide), HU = sizeof(enum huge), T = sizeof(TOP) };"
+    assert(declares(more, "O", "enumerator: 8") && declares(more, "P", "enumerator: 9") && declares(more, "S", "enumerator: 16") && declares(more, "Z", "enumerator: 4"))
+    assert(declares(more, "SP", "enumerator: 11") && declares(more, "SQ", "enumerator: 6") && declares(more, "W", "enumerator: 8") && declares(more, "HU", "enumerator: 8"))
+    assert(declares(more, "TOP", "enumerator: 2147483648") && declares(more, "T", "enumerator: 8"))
+    assert(parse_errors("struct s { char c; int x __attribute__((packed)); char d; }; _Static_assert(sizeof(struct s) == 6 && __builtin_offsetof(struct s, x) == 1, \"\");") == 0)
+    assert(parse_errors("enum e { A, B = 255 } __attribute__((packed)); enum n { M = -1, N = 127 } __attribute__((packed)); enum w { W = 256 } __attribute__((packed)); _Static_assert(sizeof(enum e) == 1 && sizeof(enum n) == 1 && sizeof(enum w) == 2, \"\");") == 0)
+    assert(parse_errors("int f(void) __attribute__((weak));") == 0 && parse_errors("int f(void) __attribute__((made_up_name));") == 1)
+    assert(parse_errors("int f(void) __asm(7);") >= 1 && parse_errors("void f(void) { int x __asm(\"_y\"); }") == 1)
+}
+@test func sunyani_bit_fields_are_laid_out_and_typed() {
+    let sizes = "struct a { unsigned x : 3, y : 5; char c; }; struct b { char c; int f : 20; int g : 20; }; struct c { char a : 4; int : 0; char b : 4; }; struct d { long w : 40; int i : 30; }; union u { int a : 3; char c; }; struct e { unsigned char f : 3; unsigned : 9; short s; }; struct g { char c; long : 0; char d; }; struct h { short s : 9; char c; int i : 7; }; struct i { char c; unsigned : 3; }; struct j { unsigned char a : 7, b : 7; }; struct k { int a : 31; char c; int b : 2; }; enum { G = sizeof(struct g), H = sizeof(struct h), I = sizeof(struct i), J = sizeof(struct j), K = sizeof(struct k), A = sizeof(struct a), B = sizeof(struct b), C = sizeof(struct c), D = sizeof(struct d), U = sizeof(union u), E = sizeof(struct e) };"
+    assert(declares(sizes, "A", "enumerator: 4") && declares(sizes, "B", "enumerator: 8") && declares(sizes, "C", "enumerator: 5"))
+    assert(declares(sizes, "G", "enumerator: 9") && declares(sizes, "H", "enumerator: 4") && declares(sizes, "I", "enumerator: 2"))
+    assert(declares(sizes, "J", "enumerator: 2") && declares(sizes, "K", "enumerator: 8"))
+    assert(declares(sizes, "D", "enumerator: 16") && declares(sizes, "U", "enumerator: 4") && declares(sizes, "E", "enumerator: 4"))
+    assert(collects([
+        "struct { unsigned x : 3, y : 5; int z : 7; long w : 40; } v = { 1, 2, .w = 3 }; v.x = v.y + 1; v.z++; v.w += v.x; return v.x < -1;",
+        "{ (var v [0.0/3:(to unsigned int 1) 0.3/5:(to unsigned int 2) 0.15/40:(to long 3)]) (= (bits v 0:0:3) (to unsigned int (+ (to int (load (bits v 0:3:5))) 1))) (post++ (bits v 0:8:7)) (+= (bits v 0:15:40) (to long (to int (load (bits v 0:0:3))))) (return (< (to int (load (bits v 0:0:3))) (neg 1))) }"]))
+    let bodies: [StaticString; 5] = ["struct { int x : 3; } v; &v.x;", "struct s { int x : 33; };", "struct s { double x : 3; };", "struct s { int x : 0; };", "struct s { int x : -1; };"]
+    for body in bodies {
+        let words = body_of(body)
+        if !core.bytes_equal(words.span(), core.string_bytes("errors: 1")) { print(body) }
+        assert(core.bytes_equal(words.span(), core.string_bytes("errors: 1")))
+    }
+}
+
+@test func tema_c23_objects_and_constants() {
+    assert(parse_errors("constexpr auto k = 67; static_assert(k == 67); int a[k];", .c23) == 0)
+    assert(parse_errors("struct A { alignas(16) int x; }; constexpr struct A a = {67}; static_assert(a.x == 67 && alignof(struct A) == 16);", .c23) == 0)
+    assert(parse_errors("constexpr int *p = nullptr; static_assert(p == nullptr); bool b = true;", .c23) == 0)
+    assert(parse_errors("int f(void) { int true = 67; return true; }", .c17) == 0)
+    assert(parse_errors("int f(void) { auto int n = 67; return n; }", .c17) == 0)
+    assert(parse_errors("int *p = nullptr;", .c17) != 0)
+    assert(parse_errors("int n = nullptr;", .c23) != 0)
+    assert(parse_errors("int f(void) { return nullptr + 1; }", .c23) != 0)
+    assert(parse_errors("typeof(nullptr) p = 1;", .c23) != 0)
+    assert(parse_errors("constexpr int k;", .c23) != 0)
+    assert(parse_errors("constexpr unsigned k = -1;", .c23) != 0)
+    assert(parse_errors("constexpr unsigned char k = 323;", .c23) != 0)
+    assert(parse_errors("constexpr float k = 16777217;", .c23) != 0)
+    assert(parse_errors("int i; constexpr int *p = &i;", .c23) != 0)
+    assert(parse_errors("int f(int i) { constexpr int k = i; return k; }", .c23) != 0)
+    assert(parse_errors("int f(void) { constexpr int k = 67; return ++k; }", .c23) != 0)
+    assert(parse_errors("auto a = 1, b = 2;", .c23) != 0)
+    assert(parse_errors("auto x;", .c23) != 0)
+    assert(parse_errors("alignas(3) int n;", .c23) != 0)
+    assert(parse_errors("alignas(1) int n;", .c23) != 0)
+}
+
+@test func cape_coast_bit_precise_types_and_attributes() {
+    assert(parse_errors("typedef unsigned _BitInt(9) U; static_assert((U)511 + (U)2 == 1); static_assert(sizeof(U) == 2);", .c23) == 0)
+    assert(parse_errors("static_assert(_Generic(67wb, _BitInt(8): 1)); static_assert(_Generic(67UWB, unsigned _BitInt(7): 1));", .c23) == 0)
+    assert(parse_errors("unsigned _BitInt(1) flag; _BitInt(64) n;", .c23) == 0)
+    assert(parse_errors("_BitInt(1) n;", .c23) != 0)
+    assert(parse_errors("unsigned _BitInt(0) n;", .c23) != 0)
+    assert(parse_errors("_BitInt(65) n; static_assert(sizeof(n) == 16 && alignof(_BitInt(128)) == 16);", .c23) == 0)
+    assert(parse_errors("_BitInt(129) n;", .c23) != 0)
+    assert(parse_errors("static_assert(_Generic(0xffffffffffffffffwb, _BitInt(65): 1)); static_assert(_Generic(0x10000000000000000uwb, unsigned _BitInt(65): 1));", .c23) == 0)
+    assert(parse_errors("typedef unsigned _BitInt(65) U; constexpr U hi = (U)1 << 64; static_assert(hi + hi == 0 && ~hi == 0xffffffffffffffffULL);", .c23) == 0)
+    assert(parse_errors("typedef _BitInt(65) I; constexpr I hi = (I)1 << 64;", .c23) != 0)
+    assert(parse_errors("typedef _BitInt(100) I; constexpr I x = (I)0x1p99;", .c23) != 0)
+    assert(parse_errors("int _BitInt(8) n;", .c23) != 0)
+    assert(parse_errors("struct S { unsigned _BitInt(5) x:6; };", .c23) != 0)
+    assert(parse_errors("int x = 12wB;", .c23) != 0)
+    assert(parse_errors("int x = 12wb;", .c17) != 0)
+    assert(parse_errors("[[nodiscard]] int f(void); int x [[maybe_unused]];", .c23) == 0)
+    assert(parse_errors("[[nodiscard]] int x;", .c23) != 0)
+    assert(parse_errors("void f(void) { [[fallthrough]]; }", .c23) != 0)
+    assert(parse_errors("[[unknown]] int x;", .c23) != 0)
+    assert(parse_errors("[[maybe_unused]] int x;", .c17) != 0)
+}
+
+@test func kumasi_c23_attribute_positions_and_control_flow() {
+    assert(parse_errors("struct [[nodiscard]] S { int n [[maybe_unused]]; }; enum [[maybe_unused]] E { a [[deprecated]], b };", .c23) == 0)
+    assert(parse_errors("[[deprecated]] typedef int Old; void f(void) { [[maybe_unused]] last: }", .c23) == 0)
+    assert(parse_errors("void f(int i) { switch (i) { case 0: { ++i; [[fallthrough]]; } default: break; } }", .c23) == 0)
+    assert(parse_errors("void f(int i) { switch (i) { case 0: while(i) { [[fallthrough]]; } default: break; } }", .c23) != 0)
+    assert(parse_errors("void f(int i) { switch (i) { case 0: switch(i) { default: [[fallthrough]]; } default: break; } }", .c23) != 0)
+    assert(parse_errors("void f(int i) { switch (i) { case 0: [[maybe_unused,fallthrough]]; default: break; } }", .c23) != 0)
+    assert(parse_errors("void f(void) { [[deprecated]] end: return; }", .c23) != 0)
+    assert(parse_errors("void f(void); [[noreturn]] void f(void);", .c23) != 0)
+    assert(parse_errors("[[noreturn]] void f(void); void f(void) { for (;;) {} }", .c23) == 0)
+    assert(parse_errors("int f(void) [[nodiscard]];", .c23) != 0)
+    assert(parse_errors("typedef int Bad [[nodiscard]];", .c23) != 0)
+    assert(parse_errors("enum E { bad [[noreturn]] };", .c23) != 0)
+    assert(parse_errors("struct S { [[nodiscard]] int bad; };", .c23) != 0)
+    assert(parse_errors("struct [[noreturn]] S { int bad; };", .c23) != 0)
+    assert(parse_errors("int f(int [[unsequenced]]);", .c23) != 0)
+    assert(parse_errors("int f(void) [[reproducible(1)]];", .c23) != 0)
+    assert(parse_errors("int a[3] [[unsequenced]];", .c23) != 0)
+    assert(parse_errors("[[maybe_unused]] struct S { int n; };", .c23) != 0)
+}
+@test func tema_c23_function_result_qualifiers() {
+    assert(parse_errors("const int f(void); int f(void);", .c17) != 0)
+    assert(parse_errors("const int f(void); int f(void);", .c23) == 0)
+    assert(parse_errors("int *const f(void); int *f(void);", .c23) == 0)
+    assert(parse_errors("const int *f(void); int *f(void);", .c23) != 0)
+    assert(parse_errors("_Atomic(int) f(void); int f(void);", .c23) == 0)
+    assert(parse_errors("int f(const int *); int f(int *);", .c23) != 0)
+    assert(parse_errors("const int (*p)(void); static_assert(_Generic(p, int (*)(void): 1, default: 0));", .c23) == 0)
+}
+@test func accra_c23_function_type_attributes() {
+    let result = parsed("typedef int F(int); F [[reproducible]] f; int f(int) [[unsequenced]]; int (*p)(int) [[unsequenced]]; int plain(int);", .c23)
+    assert(result.errors == 0)
+    let f = result.unit.collect.scopes.lookup(.ordinary, result.context.symbols.find(core.string_bytes("f")))
+    let p = result.unit.collect.scopes.lookup(.ordinary, result.context.symbols.find(core.string_bytes("p")))
+    let plain = result.unit.collect.scopes.lookup(.ordinary, result.context.symbols.find(core.string_bytes("plain")))
+    let function = result.unit.collect.scopes.binding(f).ty
+    let pointer = result.unit.collect.scopes.binding(p).ty
+    let other = result.unit.collect.scopes.binding(plain).ty
+    assert(result.unit.collect.types.properties(function) == (attribute_reproducible | attribute_unsequenced))
+    assert(result.unit.collect.types.properties(pointer) == attribute_unsequenced)
+    assert(result.unit.collect.types.properties(other) == 0)
+    assert(result.unit.collect.types.compatible(function, other))
+    assert(result.unit.collect.types.compatible(result.unit.collect.types.pointee(pointer), function))
+}
+
+@test func izmir_c23_identifier_classes_and_spelling() {
+    assert(parse_errors("int İzmir; int f(void) { return \\u0130zmir; }", .c23) == 0)
+    assert(parse_errors("int \\U000003B1; int f(void) { return α; }", .c23) == 0)
+    assert(parse_errors("int \\u0301a;", .c23) != 0)
+    assert(parse_errors("int e\\u0301;", .c23) != 0)
+    assert(parse_errors("int a\\u0024;", .c23) != 0)
+    assert(parse_errors("int a\\U00110000;", .c23) != 0)
+    assert(parse_errors("int \\uD800;", .c23) != 0)
+    assert(parse_errors("int \\u038;", .c23) != 0)
+}
+
+@test func sunyani_tag_definitions_and_enum_ranges() {
+    assert(parse_errors("enum T : unsigned char; static_assert(sizeof(enum T) == 1); enum T : unsigned char { K = 67 };", .c23) == 0)
+    assert(parse_errors("enum T : int { A = -1, B }; enum T : int { A = -1, B = 0 }; static_assert(B == 0);", .c23) == 0)
+    assert(parse_errors("struct A { int x; struct A *p; }; struct A { int x; struct A *p; };", .c23) == 0)
+    assert(parse_errors("union A { int x; float y; }; union A { int x; float y; };", .c23) == 0)
+    assert(parse_errors("struct A { int x; }; struct A { int x; };", .c17) != 0)
+    assert(parse_errors("struct A { int x; }; struct A { unsigned x; };", .c23) != 0)
+    assert(parse_errors("struct A { int x:5; }; struct A { int x:7; };", .c23) != 0)
+    assert(parse_errors("enum E : int; enum E : unsigned { K };", .c23) != 0)
+    assert(parse_errors("enum E : int; enum E { K };", .c23) != 0)
+    assert(parse_errors("enum E { K }; enum E { K = 2 };", .c23) != 0)
+    assert(parse_errors("enum E : unsigned char { A = 255, B };", .c23) != 0)
+    assert(parse_errors("enum E : unsigned long { A = -1 };", .c23) != 0)
+    assert(parse_errors("enum E : unsigned long { A = ~0UL, B };", .c23) != 0)
+    assert(parse_errors("enum E : long { A = 9223372036854775807L, B };", .c23) != 0)
+    assert(parse_errors("enum E : long { A = ~0UL };", .c23) != 0)
+    assert(parse_errors("enum E : _BitInt(8) { A };", .c23) != 0)
+}
+
+@test func tamale_c23_subobject_constants() {
+    assert(parse_errors("struct S { int a, b; double d; void *p; }; constexpr struct S v = {67}; static_assert(v.b == 0 && v.p == nullptr && v.d == 0.0);", .c23) == 0)
+    assert(parse_errors("struct S { unsigned a:4,b:4,c:3; }; constexpr struct S v={1,2}; static_assert(v.a == 1 && v.b == 2 && v.c == 0);", .c23) == 0)
+    assert(parse_errors("struct S { unsigned a:4; }; constexpr struct S v = {16};", .c23) != 0)
+    assert(parse_errors("constexpr bool b = nullptr; static_assert(!b);", .c23) == 0)
+    assert(parse_errors("int f(int n){ int *p = (int[n]){}; return p[0]; }", .c23) != 0)
+    assert(parse_errors("int f(){for ([[maybe_unused]] int i = 0; i < 67; i++) {} return 0;}", .c23) == 0)
+}
+
+@test func keta_c23_union_constant_members() {
+    assert(parse_errors("union U {int a,b;}; constexpr union U u={.b=67}; static_assert(u.b==67);", .c23) == 0)
+    assert(parse_errors("union U {int a,b;}; constexpr union U u={.b=67}; static_assert(u.a==67);", .c23) != 0)
+    assert(parse_errors("union U {int a,b;}; constexpr union U u={}; static_assert(u.a==0);", .c23) == 0)
+    assert(parse_errors("union U {int a,b;}; constexpr union U u={}; constexpr int x=u.b;", .c23) != 0)
+    assert(parse_errors("union U {int a,b;}; constexpr union U u={.b=67}; int f(){return u.a;}", .c23) == 0)
+    assert(parse_errors("union U {int a,b;}; static_assert((constexpr union U){.b=67}.b == 67);", .c23) == 0)
+    assert(parse_errors("union U {int a,b;}; static_assert((constexpr union U){.b=67}.a == 67);", .c23) != 0)
+    assert(parse_errors("union U {int a,b;}; struct T {int n; union U u;}; constexpr struct T t={.u.b=67}; constexpr union U y=t.u; static_assert(y.b==67);", .c23) == 0)
+    assert(parse_errors("union U {int a,b;}; struct T {int n; union U u;}; constexpr struct T t={.u.b=67}; constexpr union U y=t.u; static_assert(y.a==67);", .c23) != 0)
+    assert(parse_errors("struct T {int n; union {int a,b;};}; constexpr struct T v={.b=67}; static_assert(v.a==67);", .c23) != 0)
+    assert(parse_errors("struct S {int x,y;}; union U {struct S a,b;}; constexpr union U v={.a.x=67,.b.y=23}; static_assert(v.b.x==0 && v.b.y==23);", .c23) == 0)
+    assert(parse_errors("union U {unsigned a:7,b:7;}; constexpr union U u={.b=67}; static_assert(u.a==67);", .c23) != 0)
+    assert(parse_errors("union U {void *a,*b;}; constexpr union U u={.b=nullptr}; static_assert(u.a==nullptr);", .c23) != 0)
+    assert(parse_errors("union U {double a,b;}; constexpr union U u={.b=1.5}; static_assert(u.a==1.5);", .c23) != 0)
+}
+
+@test func takoradi_c23_constant_arithmetic_limits() {
+    assert(parse_errors("constexpr int x = 2147483647 + 1;", .c23) != 0)
+    assert(parse_errors("constexpr int x = (-2147483647 - 1) - 1;", .c23) != 0)
+    assert(parse_errors("constexpr long x = 9223372036854775807L + 1;", .c23) != 0)
+    assert(parse_errors("constexpr long x = -(-9223372036854775807L - 1);", .c23) != 0)
+    assert(parse_errors("constexpr long x = 4294967296L * 4294967296L;", .c23) != 0)
+    assert(parse_errors("constexpr int x = (-2147483647-1) / -1;", .c23) != 0)
+    assert(parse_errors("constexpr int x = (-2147483647-1) % -1;", .c23) != 0)
+    assert(parse_errors("constexpr int x = 1 << 31;", .c23) != 0)
+    assert(parse_errors("constexpr int x = -1 << 1;", .c23) != 0)
+    assert(parse_errors("typedef _BitInt(9) I; constexpr I x = (I)255 + (I)1;", .c23) != 0)
+    assert(parse_errors("typedef _BitInt(9) I; constexpr I x = -(I)-256;", .c23) != 0)
+    assert(parse_errors("typedef _BitInt(9) I; constexpr I x = (I)-128 * (I)2; static_assert(x == -256);", .c23) == 0)
+    assert(parse_errors("static_assert((0 && 2147483647 + 1) == 0); static_assert((1 ? 1 : 1/0));", .c23) == 0)
+    assert(parse_errors("static_assert((unsigned)-1 + 1 == 0); static_assert(1U << 31 == 2147483648U);", .c23) == 0)
+}
+
+@test func ho_c23_enumerator_types_and_successors() {
+    assert(parse_errors("enum E { A = 18446744073709551614ULL, B }; static_assert(B > 0 && B + 1 == 0);", .c23) == 0)
+    assert(parse_errors("enum E { A = 2147483647, B, C = sizeof(B) }; static_assert(C == 8 && B == 2147483648U);", .c23) == 0)
+    assert(parse_errors("enum E { A = 4294967295U, B, C = sizeof(B) }; static_assert(C == 8 && B == 4294967296UL);", .c23) == 0)
+    assert(parse_errors("enum E { A = 2147483648LL, B = sizeof(A) }; static_assert(B == 8 && sizeof(A) == 4);", .c23) == 0)
+    assert(parse_errors("enum E { A = -1, B = 18446744073709551615ULL };", .c23) != 0)
+    assert(parse_errors("enum E { A = 18446744073709551615ULL, B };", .c23) != 0)
+    assert(parse_errors("enum E { A = 18446744073709551615ULL, B = 67 }; static_assert(B == 67 && sizeof(B) == 8);", .c23) == 0)
+}
+
+@test func volta_c23_reinitialization_and_character_values() {
+    assert(parse_errors("union U {int x,y;}; struct A {union U u; int n;}; struct S {struct A a;}; constexpr struct S s={.a.u.y=3,.a={.n=67}}; static_assert(s.a.u.x==0 && s.a.n==67);", .c23) == 0)
+    assert(parse_errors("union U {int x,y;}; constexpr union U a={.y=1,.y={}}; static_assert(a.y==0);", .c23) == 0)
+    assert(parse_errors("constexpr unsigned char x[] = u8\"\\xff\";", .c23) == 0)
+    assert(parse_errors("constexpr signed char x[] = u8\"a\\0\\xff\";", .c23) != 0)
+    assert(parse_errors("constexpr unsigned char x[] = \"\\xff\";", .c23) != 0)
+    assert(parsed("constexpr unsigned char x[] = \"\\xff\";", .c23, .linux_arm64).errors == 0)
+    assert(parse_errors("unsigned char x[] = \"\\xff\";", .c23) == 0)
+}
+
+@test func tema_c23_wide_constants() {
+    assert(parse_errors("typedef unsigned __int128 U; constexpr U high = (U)1 << 100; static_assert(high); static_assert(high >> 100 == 1); static_assert(__builtin_choose_expr(high, 67, 0) == 67);", .c23) == 0)
+    assert(parse_errors("constexpr __int128 x = -67; static_assert((x >> 64) == -1 && x * 2 / -2 == 67);", .c23) == 0)
+    assert(parse_errors("constexpr __int128 x = (__int128)1 << 127;", .c23) != 0)
+    assert(parse_errors("constexpr unsigned long x = (unsigned __int128)1 << 64;", .c23) != 0)
+    assert(parse_errors("constexpr double x = ((__int128)1 << 100) + 1;", .c23) != 0)
+    assert(parse_errors("constexpr __int128 x = (__int128)0x1p127;", .c23) != 0)
+}
+
+@test func tema_c23_floating_initializers() {
+    assert(parse_errors("constexpr float n = __builtin_nanf(\"0x7fc00000\"); static_assert(n != n);", .c23) == 0)
+    assert(parse_errors("float n = __builtin_nansf(\"0x400000\");", .c23) != 0)
+    assert(parse_errors("constexpr float n = __builtin_nansf(\"\"); constexpr float copy = -n;", .c23) == 0)
+    assert(parse_errors("constexpr double d = __builtin_nanf(\"\"); static_assert(d != d);", .c23) == 0)
+    assert(parse_errors("constexpr double d = __builtin_nansf(\"\");", .c23) != 0)
+    assert(parse_errors("constexpr double d = __builtin_nansl(\"\");", .c23) != 0)
+    assert(parse_errors("constexpr float f = __builtin_nansf(\"bad\");", .c23) != 0)
+    assert(parse_errors("constexpr unsigned long long a = (unsigned long long)0x1p63; static_assert(a == 1ULL << 63);", .c23) == 0)
+    assert(parse_errors("constexpr long long x = (long long)-0x1.0000000000001p63;", .c23) != 0)
+    assert(parse_errors("constexpr unsigned u = (unsigned)-0x1p63;", .c23) != 0)
+    assert(parse_errors("constexpr unsigned char c = (unsigned char)255.999; static_assert(c == 255);", .c23) == 0)
+    assert(parse_errors("constexpr unsigned char c = (unsigned char)256.0;", .c23) != 0)
+}

@@ -1,0 +1,62 @@
+import core
+import hlcc_core
+import text
+import unicode
+
+func xid_run(_ table: ReadSpan<u8>, _ index: Int) -> u32 {
+    let at = index * 4
+    return u32(table[at]) | (u32(table[at + 1]) << 8) | (u32(table[at + 2]) << 16) | (u32(table[at + 3]) << 24)
+}
+func xid(_ point: u32, first: Bool) -> Bool {
+    if point == 95 { return true }
+    let table = core.static_bytes(#embed_bytes("unicode/xid.bin"))
+    var low = 0
+    var high = table.count / 4
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if xid_run(table, mid) >> 2 <= point { low = mid } else { high = mid }
+    }
+    let flags = xid_run(table, low)
+    if first { return flags & 1 != 0 }
+    return flags & 2 != 0
+}
+
+func identifier_symbol(_ raw: ReadSpan<u8>, _ symbols: inout hlcc_core.Interner) -> Result<hlcc_core.SymbolId, hlcc_core.Diagnostic> {
+    let invalid = hlcc_core.Diagnostic(code: .invalid_token, message: "invalid character in a C23 identifier")
+    if case .err(_) = text.validate(raw) { return .err(invalid) }
+    var bytes = core.buffer<u8>(capacity: raw.count)
+    var units = core.buffer<u32>(capacity: 4)
+    var at = 0
+    while at < raw.count {
+        let start = at
+        var point: u32 = 0
+        if raw[at] == 92 {
+            if at + 1 >= raw.count || (raw[at + 1] != 117 && raw[at + 1] != 85) { return .err(invalid) }
+            var digits = 4
+            if raw[at + 1] == 85 { digits = 8 }
+            at += 2
+            if at + digits > raw.count { return .err(invalid) }
+            for _ in 0..<digits {
+                let digit = digit_value(raw[at])
+                if digit >= 16 { return .err(invalid) }
+                point = (point << 4) | digit
+                at += 1
+            }
+            units.clear()
+            if point < 160 || !append_scalar(point, 1, &units) { return .err(invalid) }
+            for byte in units.span() { bytes.append(u8(byte)) }
+        } else {
+            point = utf8_scalar(raw, &at, raw.count)
+            for index in start..<at { bytes.append(raw[index]) }
+        }
+        if !xid(point, first: start == 0) { return .err(invalid) }
+    }
+    guard case .ok(let view) = text.validate(bytes.span()) else { return .err(invalid) }
+    guard case .ok(let normal) = unicode.normalize(view, form: .nfc, max_bytes: raw.count * 4, allocator: core.system_allocator()) else {
+        return .err(hlcc_core.Diagnostic(code: .source_limit, message: "cannot check identifier normalization"))
+    }
+    if !core.bytes_equal(text.bytes(normal.view()), bytes.span()) {
+        return .err(hlcc_core.Diagnostic(code: .invalid_token, message: "C23 identifiers must be in Unicode normalization form C"))
+    }
+    return symbols.intern(bytes.span())
+}

@@ -1,0 +1,50 @@
+import core
+import raw
+
+// The caller keeps the backing storage alive and unchanged until the link finishes,
+// including for borrowed archive members.
+public struct InputBytes {
+    let base: *u8
+    let count: Int
+    @verify
+    public func span() -> ReadSpan<u8> from self
+        requires 0 <= self.count && raw_readable(self.base, 0, self.count)
+        ensures snapshot(result) == raw_bytes(self.base, 0, self.count)
+    {
+        unsafe { return raw.anchored_read_span<u8, InputBytes>(self.base, anchor: self, count: self.count) }
+    }
+
+    @verify
+    func part(_ offset: Int, _ count: Int) -> InputBytes
+        requires 0 <= self.count && raw_readable(self.base, 0, self.count)
+        requires 0 <= offset && 0 <= count && offset <= self.count - count
+        ensures result.count == count
+        ensures raw_derived(result.base, self.base, offset)
+        ensures raw_readable(result.base, 0, count)
+        ensures raw_bytes(result.base, 0, count) == raw_bytes(self.base, offset, count)
+    {
+        if offset < 0 || count < 0 || offset > self.count - count { core.panic("part of an input lies outside it") }
+        unsafe { return InputBytes(base: raw.offset_const(self.base, by: offset), count: count) }
+    }
+    @verify
+    func prefix(_ count: Int) -> InputBytes
+        requires 0 <= self.count && raw_readable(self.base, 0, self.count)
+        requires 0 <= count && count <= self.count
+        ensures result.count == count
+        ensures raw_derived(result.base, self.base, 0)
+        ensures raw_readable(result.base, 0, count)
+        ensures raw_bytes(result.base, 0, count) == raw_bytes(self.base, 0, count)
+    { return self.part(0, count) }
+}
+
+unsafe extension InputBytes: Send {}
+unsafe extension InputBytes: Sync {}
+@verify
+public unsafe func input_bytes(_ base: *u8, count: Int) -> InputBytes
+    requires 0 <= count && raw_readable(base, 0, count)
+    ensures result.count == count && raw_derived(result.base, base, 0)
+    ensures raw_readable(result.base, 0, count)
+    ensures raw_bytes(result.base, 0, count) == raw_bytes(base, 0, count)
+{
+    return InputBytes(base: base, count: count)
+}

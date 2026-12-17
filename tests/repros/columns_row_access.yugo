@@ -1,0 +1,91 @@
+import core
+import io
+import system
+import text
+func number(_ data: borrowing core.Array<core.Array<u8>>, _ index: Int) -> Int {
+    guard case .ok(let view) = text.validate(data[index].span()) else { return -1 }
+    guard case .ok(let value) = text.parse_integer<Int>(view) else { return -1 }
+    return value
+}
+
+struct Row: core.Columnar {
+    let kind: u32
+    let flags: u32
+    var type_id: u32
+    let file: u32
+    let begin: u32
+    let end: u32
+    let immediate: i64
+}
+func make_row(_ i: Int) -> Row {
+    return Row(kind: u32(i % 7), flags: u32(i % 4), type_id: u32(i % 11),
+        file: u32(i % 19), begin: u32(i * 4), end: u32(i * 4 + 3), immediate: i64(i % 67))
+}
+@inline(.never)
+func aos_pass(_ rows: inout core.Buffer<Row>, _ broad: Bool, _ phase: u32) -> u64 {
+    var sum: u64 = 0
+    for row in inout rows {
+        if broad {
+            sum = sum &+ u64(row.pointee.flags) &+ u64(row.pointee.file) &+ u64(row.pointee.begin) &+ u64(row.pointee.end) &+ u64(row.pointee.immediate)
+        }
+        sum = sum &+ u64(row.pointee.type_id)
+        row.pointee.type_id = row.pointee.kind + phase
+    }
+    return sum
+}
+@inline(.never)
+func column_pass(_ rows: inout core.Columns<Row>, _ broad: Bool, _ phase: u32) -> u64 {
+    var sum: u64 = 0
+    for row in inout rows {
+        if broad {
+            sum = sum &+ u64(row.flags) &+ u64(row.file) &+ u64(row.begin) &+ u64(row.end) &+ u64(row.immediate)
+        }
+        sum = sum &+ u64(row.type_id)
+        row.type_id = row.kind + phase
+    }
+    return sum
+}
+@inline(.never)
+func view_pass(_ view: core.ColumnsWrite<Row>, _ broad: Bool, _ phase: u32) -> u64 {
+    var sum: u64 = 0
+    extent n of (view.kind, view.flags, view.file, view.begin,
+                 view.end, view.immediate, inout view.type_id) {
+        for i in n.indices() {
+            if broad {
+                sum = sum &+ u64(view.flags[i]) &+ u64(view.file[i]) &+ u64(view.begin[i]) &+ u64(view.end[i]) &+ u64(view.immediate[i])
+            }
+            sum = sum &+ u64(view.type_id[i])
+            view.type_id[i] = view.kind[i] + phase
+        }
+    }
+    return sum
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else { return 2 }
+    if args.count() != 5 { return 2 }
+    let mode = number(args, 1)
+    let count = number(args, 2)
+    let rounds = number(args, 3)
+    let broad_number = number(args, 4)
+    if mode < 0 || mode > 2 || count < 0 || count > 2000000 ||
+       rounds < 1 || rounds > 10000 || broad_number < 0 || broad_number > 1 { return 2 }
+    let broad = broad_number == 1
+    var sum: u64 = 0
+    if mode == 0 {
+        var rows = core.buffer<Row>(capacity: count)
+        for i in 0..<count { rows.append(make_row(i)) }
+        for pass in 0..<rounds { sum = sum &+ aos_pass(&rows, broad, u32(pass % 67)) }
+    } else {
+        var rows = core.columns<Row>(capacity: count)
+        for i in 0..<count { rows.append(make_row(i)) }
+        for pass in 0..<rounds {
+            if mode == 1 { sum = sum &+ column_pass(&rows, broad, u32(pass % 67)) }
+            else {
+                let view = rows.mutable_columns()
+                sum = sum &+ view_pass(consume view, broad, u32(pass % 67))
+            }
+        }
+    }
+    print(sum)
+    return 0
+}

@@ -1,0 +1,622 @@
+import core
+import hlcc_core
+
+extension Collect {
+    func in_type(_ bits: u64, _ ty: QualType) -> u64 {
+        var width: u64 = 64
+        if case .ok(let layout) = self.types.layout(ty) { width = layout.size * 8 }
+        if self.types.bit_precision(ty) != 0 { width = u64(self.types.bit_precision(ty)) }
+        if self.types.kind(ty) == .boolean { if bits != 0 { return 1 } else { return 0 } }
+        return integer_in_width(bits, width, self.types.is_signed(ty))
+    }
+    func integer_condition(_ expression: ExprId) -> Optional<u64> {
+        if self.types.is_wide(self.type_of(expression)) {
+            guard case .some(let value) = self.wide_value(expression) else { return .none }
+            if value.zero() { return .some(0) }
+            return .some(1)
+        }
+        return self.constant_value(expression)
+    }
+    func controlling_constant(_ expression: ExprId) -> Optional<u64> {
+        if self.types.is_floating(self.type_of(expression)) {
+            guard case .some(let value) = self.float_constant(expression) else { return .none }
+            if value != 0.0 { return .some(1) }
+            return .some(0)
+        }
+        if self.types.kind(self.type_of(expression)) == .nullptr {
+            if case .some(_) = self.address_constant(expression) { return .some(0) }
+            return .none
+        }
+        return self.integer_condition(expression)
+    }
+
+    public func constant_value(_ expression: ExprId) -> Optional<u64> {
+        if expression.index == 0 { return .none }
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        if !self.types.is_integer(row.ty) { return .none }
+        if self.types.is_wide(row.ty) {
+            // Consumers with a single word must never see a truncated
+            // array bound, enumerator or case label.
+            guard case .some(let value) = self.wide_value(expression) else { return .none }
+            if wide_word(value.low, self.types.is_signed(row.ty)) != value { return .none }
+            return .some(value.low)
+        }
+        switch row.kind {
+        case .integer: return .some(self.in_type(u64(row.a) | (u64(row.b) << 32), row.ty))
+        case .convert:
+            if row.conversion == .floating_to_integer {
+                guard case .some(let real) = self.float_constant(ExprId(index: row.a)) else { return .none }
+                guard case .some(let whole) = truncated_integer(real, self.types.is_signed(row.ty)) else { return .none }
+                if self.in_type(whole, row.ty) != whole { return .none }
+                return .some(whole)
+            }
+            if row.conversion == .pointer_to_integer {
+                guard case .some(let address) = self.address_constant(ExprId(index: row.a)) else { return .none }
+                if address.base != .absolute { return .none }
+                return .some(self.in_type(u64(truncating: address.offset), row.ty))
+            }
+            if row.conversion == .load {
+                guard case .some(let written) = self.literal_value(ExprId(index: row.a)) else { return .none }
+                if written.index == 0 { return .some(0) }
+                return self.constant_value(written)
+            }
+            if row.conversion == .to_boolean {
+                guard case .some(let value) = self.controlling_constant(ExprId(index: row.a)) else { return .none }
+                return .some(self.in_type(value, row.ty))
+            }
+            if row.conversion != .integer { return .none }
+            if self.types.is_wide(self.type_of(ExprId(index: row.a))) {
+                guard case .some(let value) = self.wide_value(ExprId(index: row.a)) else { return .none }
+                return .some(self.in_type(value.low, row.ty))
+            }
+            guard case .some(let value) = self.constant_value(ExprId(index: row.a)) else { return .none }
+            return .some(self.in_type(value, row.ty))
+        case .negate, .bit_not, .logical_not:
+            guard case .some(let value) = self.controlling_constant(ExprId(index: row.a)) else { return .none }
+            if row.kind == .negate {
+                let negative = self.in_type(0 &- value, row.ty)
+                if self.dialect.plain_keywords() && self.types.is_signed(row.ty) && value != 0 && negative == value { return .none }
+                return .some(negative)
+            }
+            if row.kind == .bit_not { return .some(self.in_type(~value, row.ty)) }
+            if value == 0 { return .some(1) } else { return .some(0) }
+        case .conditional:
+            guard case .some(let test) = self.controlling_constant(ExprId(index: row.a)) else { return .none }
+            var chosen = self.ast.pool[Int(row.b) + 1]
+            if test != 0 { chosen = self.ast.pool[Int(row.b)] }
+            guard case .some(let value) = self.constant_value(ExprId(index: chosen)) else { return .none }
+            return .some(self.in_type(value, row.ty))
+        case .pointer_difference:
+            guard case .some(let first) = self.address_constant(ExprId(index: row.a)) else { return .none }
+            guard case .some(let second) = self.address_constant(ExprId(index: row.b)) else { return .none }
+            if first.base != second.base || first.index != second.index { return .none }
+            var stride: i64 = 1
+            if case .ok(let layout) = self.types.layout(self.types.pointee(self.type_of(ExprId(index: row.a)))) {
+                stride = i64(core.max(layout.size, 1))
+            }
+            return .some(u64(truncating: (first.offset &- second.offset) / stride))
+        case .held: return self.constant_value(ExprId(index: row.a))
+        case .bits:
+            guard case .some(let given) = self.constant_value(ExprId(index: row.a)) else { return .none }
+            var width: u64 = 64
+            if case .ok(let layout) = self.types.layout(self.type_of(ExprId(index: row.a))) { width = layout.size * 8 }
+            if width > 64 { return .none }
+            var value = given
+            if width < 64 { value = given & ((1 << width) - 1) }
+            var ones: u64 = 0
+            var lowest: u64 = width
+            var highest: u64 = width
+            for bit in 0..<Int(width) {
+                if (value >> u64(bit)) & 1 == 0 { continue }
+                ones += 1
+                if lowest == width { lowest = u64(bit) }
+                highest = u64(bit)
+            }
+            switch row.b {
+            case 1:
+                var reversed: u64 = 0
+                for byte in 0..<Int(width / 8) { reversed = (reversed << 8) | ((value >> u64(byte * 8)) & 0xff) }
+                return .some(reversed)
+            case 2:
+                if value == 0 { return .none }
+                return .some(width - 1 - highest)
+            case 3:
+                if value == 0 { return .none }
+                return .some(lowest)
+            case 4: return .some(ones)
+            default:
+                if value == 0 { return .some(0) }
+                return .some(lowest + 1)
+            }
+        case .logical_and, .logical_or:
+            guard case .some(let left) = self.controlling_constant(ExprId(index: row.a)) else { return .none }
+            if row.kind == .logical_and && left == 0 { return .some(0) }
+            if row.kind == .logical_or && left != 0 { return .some(1) }
+            guard case .some(let right) = self.controlling_constant(ExprId(index: row.b)) else { return .none }
+            if right != 0 { return .some(1) } else { return .some(0) }
+        case .add, .subtract, .multiply, .divide, .remainder, .shift_left, .shift_right, .bit_and, .bit_xor, .bit_or,
+            .less, .less_equal, .greater, .greater_equal, .equal, .not_equal:
+            if (row.kind == .equal || row.kind == .not_equal) && (self.types.kind(self.type_of(ExprId(index: row.a))) == .pointer || self.types.kind(self.type_of(ExprId(index: row.a))) == .nullptr) {
+                guard case .some(let first) = self.address_constant(ExprId(index: row.a)) else { return .none }
+                guard case .some(let second) = self.address_constant(ExprId(index: row.b)) else { return .none }
+                var same = false
+                if first.base == second.base && (first.base == .absolute || first.index == second.index) { same = first.offset == second.offset }
+                else if first.base == .absolute && first.offset == 0 { if self.may_be_missing(second) { return .none } }
+                else if second.base == .absolute && second.offset == 0 { if self.may_be_missing(first) { return .none } }
+                else { return .none }
+                if same == (row.kind == .equal) { return .some(1) }
+                return .some(0)
+            }
+            if (row.kind == .less || row.kind == .less_equal || row.kind == .greater || row.kind == .greater_equal) &&
+                self.types.kind(self.type_of(ExprId(index: row.a))) == .pointer {
+                guard case .some(let first) = self.address_constant(ExprId(index: row.a)) else { return .none }
+                guard case .some(let second) = self.address_constant(ExprId(index: row.b)) else { return .none }
+                if first.base != second.base || (first.base != .absolute && first.index != second.index) { return .none }
+                var left = first.offset
+                var right = second.offset
+                if first.base == .absolute {
+                    left = left ^ (-9223372036854775807 - 1)
+                    right = right ^ (-9223372036854775807 - 1)
+                }
+                var holds = false
+                switch row.kind {
+                case .less: holds = left < right
+                case .less_equal: holds = left <= right
+                case .greater: holds = left > right
+                default: holds = left >= right
+                }
+                if holds { return .some(1) }
+                return .some(0)
+            }
+            if self.types.is_floating(self.type_of(ExprId(index: row.a))) {
+                guard case .some(let left) = self.float_constant(ExprId(index: row.a)) else { return .none }
+                guard case .some(let right) = self.float_constant(ExprId(index: row.b)) else { return .none }
+                var holds = false
+                switch row.kind {
+                case .equal: holds = left == right
+                case .not_equal: holds = left != right
+                case .less: holds = left < right
+                case .less_equal: holds = left <= right
+                case .greater: holds = left > right
+                case .greater_equal: holds = left >= right
+                default: return .none
+                }
+                if holds { return .some(1) }
+                return .some(0)
+            }
+            if self.types.is_wide(self.type_of(ExprId(index: row.a))) { return self.wide_comparison(row) }
+            guard case .some(let left) = self.constant_value(ExprId(index: row.a)) else { return .none }
+            guard case .some(let right) = self.constant_value(ExprId(index: row.b)) else { return .none }
+            return self.constant_binary(row.kind, left, right, self.type_of(ExprId(index: row.a)), row.ty)
+        default: return .none
+        }
+    }
+
+    func may_be_missing(_ address: AddressConstant) -> Bool {
+        if address.base == .string || address.index == 0 { return false }
+        return self.ast.decls[Int(address.index) - 1].weak
+    }
+
+    func constant_binary(_ kind: ExprKind, _ left: u64, _ right: u64, _ operand: QualType, _ result: QualType) -> Optional<u64> {
+        let signed = self.types.is_signed(operand)
+        var width: u64 = 64
+        if case .ok(let layout) = self.types.layout(operand) { width = layout.size * 8 }
+        if self.types.bit_precision(operand) != 0 { width = u64(self.types.bit_precision(operand)) }
+        // fold_binary gives the low 64 bits for arithmetic. In a C23
+        // constant expression the exact signed result must fit the
+        // operand type, including the declared precision of a _BitInt.
+        if signed && self.dialect.plain_keywords() && !signed_constant_fits(kind, left, right, width) { return .none }
+        guard case .some(let value) = fold_binary(kind, left, right, signed, width) else { return .none }
+        return .some(self.in_type(value, result))
+    }
+}
+
+func signed_constant_fits(_ kind: ExprKind, _ left: u64, _ right: u64, _ width: u64) -> Bool {
+    if width == 0 || width > 64 { return false }
+    let sign = u64(1) << (width - 1)
+    let high = sign - 1
+    let low = 0 &- sign
+    switch kind {
+    case .add:
+        if right >> 63 == 0 { return i64(truncating: left) <= i64(truncating: high &- right) }
+        return i64(truncating: left) >= i64(truncating: low &- right)
+    case .subtract:
+        if right >> 63 == 0 { return i64(truncating: left) >= i64(truncating: low &+ right) }
+        return i64(truncating: left) <= i64(truncating: high &+ right)
+    case .multiply:
+        if right == 0 { return true }
+        var a = left
+        var b = right
+        var limit = high
+        if (a ^ b) >> 63 != 0 { limit = sign }
+        if a >> 63 != 0 { a = 0 &- a }
+        if b >> 63 != 0 { b = 0 &- b }
+        return a <= limit / b
+    case .divide, .remainder: return left != low || right != ~u64(0)
+    case .shift_left: return right < width && left <= (high >> right)
+    default: return true
+    }
+}
+
+struct ConstantPart {
+    let owner: DeclId
+    let offset: u64
+}
+
+public enum AddressBase: u8, core.Equatable { case absolute; case string; case object; case function }
+
+public struct AddressConstant {
+    public let base: AddressBase = .absolute
+    public let index: u32 = 0
+    public let offset: i64 = 0
+}
+extension Collect {
+    public func repeatable(_ expression: ExprId) -> Bool {
+        if expression.index == 0 { return true }
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        switch row.kind {
+        case .integer, .wide_integer, .floating, .string, .declaration, .label_address: return true
+        case .convert, .negate, .bit_not, .logical_not, .address_of, .dereference, .member:
+            return self.repeatable(ExprId(index: row.a))
+        case .add, .subtract, .multiply, .divide, .remainder, .shift_left, .shift_right, .bit_and, .bit_xor, .bit_or,
+            .less, .less_equal, .greater, .greater_equal, .equal, .not_equal:
+            return self.repeatable(ExprId(index: row.a)) && self.repeatable(ExprId(index: row.b))
+        default: return false
+        }
+    }
+    public func is_constant(_ expression: ExprId) -> Bool {
+        if self.types.is_wide(self.type_of(expression)) {
+            if case .some(_) = self.wide_value(expression) { return true }
+            return false
+        }
+        if case .some(_) = self.address_constant(expression) { return true }
+        return false
+    }
+
+    public func address_constant(_ expression: ExprId) -> Optional<AddressConstant> {
+        if expression.index == 0 { return .none }
+        if case .some(let value) = self.constant_value(expression) { return .some(AddressConstant(offset: i64(truncating: value))) }
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        if self.types.is_floating(row.ty) {
+            guard case .some(let real) = self.float_constant(expression) else { return .none }
+            return .some(AddressConstant(offset: self.float_bits(real, row.ty)))
+        }
+        switch row.kind {
+        case .integer:
+            if self.types.kind(row.ty) == .pointer || self.types.kind(row.ty) == .nullptr { return .some(AddressConstant()) }
+            return .none
+        case .convert:
+            switch row.conversion {
+            case .array_to_pointer, .function_to_pointer: return self.object_address(ExprId(index: row.a))
+            case .load:
+                guard case .some(let written) = self.literal_value(ExprId(index: row.a)) else { return .none }
+                if written.index == 0 { return .some(AddressConstant()) }
+                return self.address_constant(written)
+            case .pointer, .integer_to_pointer: return self.address_constant(ExprId(index: row.a))
+            case .pointer_to_integer, .integer:
+                guard case .ok(let wide) = self.types.layout(row.ty) else { return .none }
+                guard case .ok(let from) = self.types.layout(self.type_of(ExprId(index: row.a))) else { return .none }
+                if wide.size != 8 || from.size != 8 { return .none }
+                return self.address_constant(ExprId(index: row.a))
+            default: return .none
+            }
+        case .add, .subtract:
+            guard case .ok(let wide) = self.types.layout(row.ty) else { return .none }
+            if wide.size != 8 || !self.types.is_integer(row.ty) { return .none }
+            guard case .some(let left) = self.address_constant(ExprId(index: row.a)) else { return .none }
+            guard case .some(let right) = self.address_constant(ExprId(index: row.b)) else { return .none }
+            // A failed integer fold cannot be retried as wrapping
+            // address arithmetic on two ordinary numbers.
+            if self.dialect.plain_keywords() && left.base == .absolute && right.base == .absolute { return .none }
+            if right.base == .absolute {
+                var moved = right.offset
+                if row.kind == .subtract { moved = 0 &- moved }
+                return .some(AddressConstant(base: left.base, index: left.index, offset: left.offset &+ moved))
+            }
+            if row.kind == .add && left.base == .absolute {
+                return .some(AddressConstant(base: right.base, index: right.index, offset: right.offset &+ left.offset))
+            }
+            return .none
+        case .conditional:
+            guard case .some(let test) = self.controlling_constant(ExprId(index: row.a)) else { return .none }
+            if test != 0 { return self.address_constant(ExprId(index: self.ast.pool[Int(row.b)])) }
+            return self.address_constant(ExprId(index: self.ast.pool[Int(row.b) + 1]))
+        case .address_of: return self.object_address(ExprId(index: row.a))
+        // A label's address is its number plus one: a constant, so that
+        // tables of them can be static.
+        case .label_address: return .some(AddressConstant(offset: i64(row.a) + 1))
+        case .pointer_add, .pointer_subtract:
+            guard case .some(let base) = self.address_constant(ExprId(index: row.a)) else { return .none }
+            guard case .some(let count) = self.constant_value(ExprId(index: row.b)) else { return .none }
+            var stride: i64 = 1
+            let moved_over = self.types.pointee(self.type_of(ExprId(index: row.a)))
+            if case .ok(let layout) = self.types.layout(moved_over) { stride = i64(core.max(layout.size, 1)) }
+            else if !self.counts_as_byte(moved_over) { return .none }
+            var bytes = i64(truncating: count) &* stride
+            if row.kind == .pointer_subtract { bytes = 0 &- bytes }
+            return .some(AddressConstant(base: base.base, index: base.index, offset: base.offset &+ bytes))
+        default: return .none
+        }
+    }
+
+    func constant_part(_ expression: ExprId) -> Optional<ConstantPart> {
+        if expression.index == 0 { return .none }
+        var row = self.ast.expr_row(expression)
+        if row.kind == .convert && row.conversion == .load { row = self.ast.expr_row(ExprId(index: row.a)) }
+        var offset: u64 = 0
+        while row.kind == .member || row.kind == .bit_field {
+            if row.flags & expr_inactive != 0 { return .none }
+            if row.kind == .bit_field { offset += u64(self.ast.pool[Int(row.b)]) }
+            else { offset += u64(row.b) }
+            row = self.ast.expr_row(ExprId(index: row.a))
+        }
+        if row.kind != .declaration && row.kind != .compound_literal { return .none }
+        let owner = DeclId(index: row.a)
+        let object = self.ast.decl_row(owner)
+        if !object.constant || object.flags & decl_aggregate == 0 { return .none }
+        return .some(ConstantPart(owner: owner, offset: offset))
+    }
+
+    func selected_field(_ ty: QualType, _ part: ConstantPart) -> Int {
+        let list = self.ast.decl_row(part.owner).b
+        if list == 0 { return 0 }
+        let first = Int(list)
+        var end = first + Int(self.ast.pool[first - 1])
+        while end > first {
+            end -= 3
+            if u64(self.ast.pool[end]) == part.offset && self.ast.pool[end + 1] == ty.index() {
+                return Int(self.ast.pool[end + 2])
+            }
+        }
+        return 0
+    }
+    // Look through anonymous struct and union members just as find_field
+    // does. Each union on the path must have selected the requested member.
+    func active_member(_ ty: QualType, _ name: hlcc_core.SymbolId, _ part: ConstantPart, _ depth: Int) -> Bool {
+        if depth >= 128 { return false }
+        let union = self.types.is_union(ty)
+        for index in 0..<self.types.field_count(ty) {
+            let member = self.types.field(ty, index)
+            if member.name == name { return !union || self.selected_field(ty, part) == index }
+            if member.name.index != 0 { continue }
+            if case .some(_) = self.types.find_field(member.ty, name) {
+                if union && self.selected_field(ty, part) != index { return false }
+                let inner = ConstantPart(owner: part.owner, offset: part.offset + member.offset)
+                return self.active_member(member.ty, name, inner, depth + 1)
+            }
+        }
+        return false
+    }
+    // A scalar initializer or a field of a constexpr aggregate. A present
+    // but empty ID denotes implicit zero initialization. No value means
+    // the expression cannot be folded by this rule.
+    func literal_value(_ expression: ExprId) -> Optional<ExprId> {
+        if expression.index == 0 { return .none }
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        if row.kind == .member || row.kind == .bit_field {
+            guard case .some(let part) = self.constant_part(expression) else { return .none }
+            let offset = part.offset
+            let object = self.ast.decl_row(part.owner)
+            var bits: u32 = 0
+            if row.kind == .bit_field {
+                let at = Int(row.b)
+                bits = entry_bit_field | (self.ast.pool[at + 1] << 8) | self.ast.pool[at + 2]
+            }
+            var end = Int(object.a) + 1 + Int(self.ast.pool[Int(object.a)])
+            while end > Int(object.a) + 1 {
+                end -= 3
+                if u64(self.ast.pool[end]) == offset {
+                    let size = self.ast.pool[end + 2]
+                    if size & entry_bit_field != 0 {
+                        if (size & ~entry_exact_bits) != bits { continue }
+                    } else if bits != 0 { continue }
+                    let item = ExprId(index: self.ast.pool[end + 1])
+                    if self.type_of(item).unqualified() == row.ty.unqualified() { return .some(item) }
+                    return .none
+                }
+            }
+            return .some(ExprId())
+        }
+        if row.kind != .compound_literal && row.kind != .declaration { return .none }
+        let made = self.ast.decls[Int(row.a) - 1]
+        if row.kind == .declaration && !made.constant { return .none }
+        if made.flags & decl_defined == 0 || made.flags & decl_aggregate != 0 || made.a == 0 { return .none }
+        return .some(ExprId(index: made.a))
+    }
+
+    func object_address(_ expression: ExprId) -> Optional<AddressConstant> {
+        if expression.index == 0 { return .none }
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        switch row.kind {
+        case .string: return .some(AddressConstant(base: .string, index: row.a))
+        case .compound_literal:
+            let object = self.ast.decls[Int(row.a) - 1]
+            if object.storage != .local || object.flags & decl_thread_local != 0 { return .none }
+            return .some(AddressConstant(base: .object, index: row.a))
+        case .declaration:
+            let declared = self.ast.decls[Int(row.a) - 1]
+            if declared.kind == .function { return .some(AddressConstant(base: .function, index: row.a)) }
+            if declared.kind != .variable { return .none }
+            if declared.flags & decl_thread_local != 0 { return .none }
+            if declared.flags & decl_file_scope == 0 && declared.storage != .local && declared.storage != .external { return .none }
+            return .some(AddressConstant(base: .object, index: row.a))
+        case .member:
+            guard case .some(let base) = self.object_address(ExprId(index: row.a)) else { return .none }
+            return .some(AddressConstant(base: base.base, index: base.index, offset: base.offset &+ i64(row.b)))
+        case .dereference: return self.address_constant(ExprId(index: row.a))
+        default: return .none
+        }
+    }
+}
+
+func truncated_integer(_ value: f64, _ signed: Bool) -> Optional<u64> {
+    let bits = core.bit_pattern(value)
+    let top = Int((bits >> 52) & 0x7ff) - 1023
+    if top < 0 { return .some(0) }
+    if top > 63 { return .none }
+    var magnitude = (bits & 0x000fffffffffffff) | 0x0010000000000000
+    if top < 52 { magnitude = magnitude >> u64(52 - top) }
+    else { magnitude = magnitude << u64(top - 52) }
+    if bits >> 63 != 0 {
+        if !signed || magnitude > u64(1) << 63 { return .none }
+        return .some(0 &- magnitude)
+    }
+    if signed && top == 63 { return .none }
+    return .some(magnitude)
+}
+func signaling_nan(_ bits: u64) -> Bool {
+    return bits & 0x7ff8000000000000 == 0x7ff0000000000000 && bits & 0x0007ffffffffffff != 0
+}
+extension Collect {
+    public func float_bits(_ value: f64, _ ty: QualType) -> i64 {
+        if self.types.kind(ty) == .float16 { return i64(hlcc_core.binary16_bits(value)) }
+        let bits = core.bit_pattern(value)
+        if self.types.kind(ty) == .float {
+            if bits & 0x7ff0000000000000 == 0x7ff0000000000000 {
+                return i64(((bits >> 32) & 0x80000000) | 0x7f800000 | ((bits >> 29) & 0x7fffff))
+            }
+            return i64(core.bit_pattern32(f32(value)))
+        }
+        return i64(truncating: bits)
+    }
+
+    public func float_constant(_ expression: ExprId) -> Optional<f64> {
+        if expression.index == 0 { return .none }
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        if !self.types.is_floating(row.ty) { return .none }
+        let single = self.types.kind(row.ty) == .float
+        var result: f64 = 0.0
+        switch row.kind {
+        case .floating: return .some(core.f64_from_bits(u64(row.a) | (u64(row.b) << 32)))
+        case .conditional:
+            guard case .some(let test) = self.controlling_constant(ExprId(index: row.a)) else { return .none }
+            var chosen = self.ast.pool[Int(row.b) + 1]
+            if test != 0 { chosen = self.ast.pool[Int(row.b)] }
+            return self.float_constant(ExprId(index: chosen))
+        case .negate:
+            guard case .some(let value) = self.float_constant(ExprId(index: row.a)) else { return .none }
+            return .some(core.f64_from_bits(core.bit_pattern(value) ^ (u64(1) << 63)))
+        case .convert:
+            if row.conversion == .load {
+                guard case .some(let written) = self.literal_value(ExprId(index: row.a)) else { return .none }
+                if written.index == 0 { return .some(0.0) }
+                return self.float_constant(written)
+            }
+            if row.conversion == .floating {
+                guard case .some(let value) = self.float_constant(ExprId(index: row.a)) else { return .none }
+                result = value
+            } else if row.conversion == .integer_to_floating {
+                let from = self.type_of(ExprId(index: row.a))
+                if self.types.is_wide(from) {
+                    guard case .some(let wide) = self.wide_value(ExprId(index: row.a)) else { return .none }
+                    result = rounded_wide(wide, self.types.is_signed(from), single)
+                } else {
+                    guard case .some(let value) = self.constant_value(ExprId(index: row.a)) else { return .none }
+                    // A 64-bit integer can round twice on its way through binary64.
+                    if self.types.is_signed(from) && value >> 63 != 0 {
+                        result = -rounded_binary(0 &- value, 0, false, single)
+                    } else { result = rounded_binary(value, 0, false, single) }
+                }
+            } else { return .none }
+        case .add, .subtract, .multiply, .divide:
+            guard case .some(let left) = self.float_constant(ExprId(index: row.a)) else { return .none }
+            guard case .some(let right) = self.float_constant(ExprId(index: row.b)) else { return .none }
+            if row.kind == .add { result = left + right }
+            else if row.kind == .subtract { result = left - right }
+            else if row.kind == .multiply { result = left * right }
+            else { result = left / right }
+        default: return .none
+        }
+        if self.types.kind(row.ty) == .float16 { result = hlcc_core.binary16_value(hlcc_core.binary16_bits(result)) }
+        if single { result = f64(f32(result)) }
+        return .some(result)
+    }
+}
+
+extension Collect {
+    func constant_object_type(_ ty: QualType, _ budget: inout Int, depth: Int = 0) -> Bool {
+        if budget == 0 || depth >= 128 { return false }
+        budget -= 1
+        if ty.is_volatile() || ty.is_atomic() || ty.is_restrict() { return false }
+        switch self.types.kind(ty) {
+        case .array, .unsized_array: return self.constant_object_type(self.types.element(ty), &budget, depth: depth + 1)
+        case .record:
+            for index in 0..<self.types.field_count(ty) {
+                if !self.constant_object_type(self.types.field(ty, index).ty, &budget, depth: depth + 1) { return false }
+            }
+            return true
+        case .pointer:
+            var target = self.types.pointee(ty)
+            while self.types.kind(target) == .pointer { target = self.types.pointee(target) }
+            return !self.types.is_variably_sized(target)
+        default: return self.types.is_scalar(ty)
+        }
+    }
+
+    func exact_conversion(_ source: ExprId, _ converted: ExprId) -> Bool {
+        let from = self.type_of(source)
+        let to = self.type_of(converted)
+        if self.types.is_integer(to) {
+            if self.types.kind(to) == .boolean && self.types.kind(from) == .nullptr {
+                if case .some(let value) = self.controlling_constant(source) { return value == 0 }
+                return false
+            }
+            if self.types.is_wide(from) || self.types.is_wide(to) {
+                guard case .some(let before) = self.wide_value(source) else { return false }
+                guard case .some(let after) = self.wide_value(converted) else { return false }
+                return before == after && (!before.negative() || self.types.is_signed(from) == self.types.is_signed(to))
+            }
+            guard case .some(let before) = self.constant_value(source) else { return false }
+            guard case .some(let after) = self.constant_value(converted) else { return false }
+            return before == after && (before >> 63 == 0 || self.types.is_signed(from) == self.types.is_signed(to))
+        }
+        if self.types.is_floating(to) {
+            guard case .some(let result) = self.float_constant(converted) else { return false }
+            if self.types.is_integer(from) {
+                if self.types.is_wide(from) {
+                    let signed = self.types.is_signed(from)
+                    guard case .some(let before) = self.wide_value(source) else { return false }
+                    guard case .some(let after) = truncated_wide(result, signed) else { return false }
+                    return before == after
+                }
+                guard case .some(let bits) = self.constant_value(source) else { return false }
+                var value = bits
+                if self.types.is_signed(from) && bits >> 63 != 0 { value = 0 &- bits }
+                var precision: u64 = 53
+                if self.types.kind(to) == .float16 {
+                    if value > 65504 { return false }
+                    precision = 11
+                } else if self.types.kind(to) == .float { precision = 24 }
+                while value != 0 && value & 1 == 0 { value = value >> 1 }
+                return value >> precision == 0
+            }
+            guard case .some(let given) = self.float_constant(source) else { return false }
+            if signaling_nan(core.bit_pattern(given)) { return self.types.compatible(from.unqualified(), to.unqualified()) }
+            return result == given || (result != result && given != given)
+        }
+        return true
+    }
+    // Keep storage and address identity. Fold once per definition so a
+    // sequence of named constants never re-evaluates a tree of dependencies.
+    mutating func checked_constant(_ expression: ExprId, _ loc: u32) -> ExprId {
+        let ty = self.type_of(expression)
+        if self.types.is_wide(ty) {
+            if case .some(let value) = self.wide_value(expression) { return self.wide_literal(value, ty, loc) }
+        } else if self.types.is_integer(ty) {
+            if case .some(let value) = self.constant_value(expression) { return self.integer(value, ty, loc) }
+        } else if self.types.is_floating(ty) {
+            if case .some(let value) = self.float_constant(expression) {
+                let bits = core.bit_pattern(value)
+                return self.node(.floating, ty, loc, u32(truncating: bits), u32(truncating: bits >> 32))
+            }
+        } else if self.types.kind(ty) == .pointer || self.types.kind(ty) == .nullptr {
+            if case .some(let address) = self.address_constant(expression) {
+                if address.base == .absolute && address.offset == 0 { return self.integer(0, ty, loc) }
+            }
+            self.fail("a constexpr pointer must be null", loc)
+            return expression
+        }
+        self.unsupported("cannot evaluate this constexpr initializer exactly", loc)
+        return expression
+    }
+}

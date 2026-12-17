@@ -1,0 +1,54 @@
+import core
+
+func float_lanes(_ operand: AsmOperand) -> Bool { return whole(operand) && (operand.size == 2 || operand.size == 3) }
+func double_bit(_ operand: AsmOperand) -> u32 {
+    if operand.size == 3 { return 0x0040_0000 }
+    return 0
+}
+func asm_lanes(_ m: ReadSpan<u8>, _ o: [AsmOperand; 5], _ count: Int) -> AsmEncoded {
+    if count == 3 && whole(o[0]) && whole(o[1]) && whole(o[2]) && same_shape(o[0], o[1]) && same_shape(o[0], o[2]) {
+        let three = full_bit(o[0]) | three_of(o)
+        let size = u32(o[0].size) << 22
+        if is_word(m, "mul") && o[0].size < 3 { return encoded(0x0e20_9c00 | size | three) }
+        if is_word(m, "sshl") { return encoded(0x0e20_4400 | size | three) }
+        if is_word(m, "ushl") { return encoded(0x2e20_4400 | size | three) }
+        if is_word(m, "addp") { return encoded(0x0e20_bc00 | size | three) }
+        if !float_lanes(o[0]) { return AsmEncoded() }
+        let names: [StaticString; 8] = ["fadd", "fsub", "fmul", "fdiv", "fmla", "fcmeq", "fcmge", "fcmgt"]
+        let words: [u32; 8] = [0x0e20_d400, 0x0ea0_d400, 0x2e20_dc00, 0x2e20_fc00, 0x0e20_cc00, 0x0e20_e400, 0x2e20_e400, 0x2ea0_e400]
+        for index in 0..<8 { if is_word(m, names[index]) { return encoded(words[index] | double_bit(o[0]) | three) } }
+        return AsmEncoded()
+    }
+    if count == 2 && whole(o[0]) && whole(o[1]) && same_shape(o[0], o[1]) {
+        let two = full_bit(o[0]) | two_of(o)
+        if is_word(m, "neg") { return encoded(0x2e20_b800 | (u32(o[0].size) << 22) | two) }
+        if !float_lanes(o[0]) { return AsmEncoded() }
+        let names: [StaticString; 7] = ["fneg", "fabs", "fsqrt", "scvtf", "ucvtf", "fcvtzs", "fcvtzu"]
+        let words: [u32; 7] = [0x2ea0_f800, 0x0ea0_f800, 0x2ea1_f800, 0x0e21_d800, 0x2e21_d800, 0x0ea1_b800, 0x2ea1_b800]
+        for index in 0..<7 { if is_word(m, names[index]) { return encoded(words[index] | double_bit(o[0]) | two) } }
+        return AsmEncoded()
+    }
+    if count == 2 && is_word(m, "xtn") && whole(o[0]) && whole(o[1]) && o[0].lanes == o[1].lanes && o[1].size == o[0].size + 1 && full_bit(o[1]) != 0 {
+        return encoded(0x0e21_2800 | (u32(o[0].size) << 22) | two_of(o))
+    }
+    let widens = whole(o[0]) && whole(o[1]) && o[0].lanes == o[1].lanes && o[0].size == o[1].size + 1 && full_bit(o[0]) != 0
+    if count == 3 && widens && immediate(o[2]) && (is_word(m, "sshll") || is_word(m, "ushll")) {
+        let bits = i64(8) << i64(o[1].size)
+        if o[2].value < 0 || o[2].value >= bits { return AsmEncoded() }
+        var word: u32 = 0x0f00_a400
+        if m[0] == b'u' { word = 0x2f00_a400 }
+        return encoded(word | (u32(bits + o[2].value) << 16) | two_of(o))
+    }
+    if count == 2 && widens && (is_word(m, "sxtl") || is_word(m, "uxtl")) {
+        var word: u32 = 0x0f00_a400
+        if m[0] == b'u' { word = 0x2f00_a400 }
+        return encoded(word | ((u32(8) << u32(o[1].size)) << 16) | two_of(o))
+    }
+    if count == 2 && is_word(m, "dup") && whole(o[0]) && one_lane(o[1]) && o[0].size == o[1].size {
+        return encoded(0x0e00_0400 | full_bit(o[0]) | (lane_bits(o[1]) << 16) | two_of(o))
+    }
+    if count == 2 && is_word(m, "addp") && o[0].kind == operand_float && o[0].size == 3 && whole(o[1]) && o[1].size == 3 && o[1].lanes == 2 {
+        return encoded(0x5ef1_b800 | two_of(o))
+    }
+    return AsmEncoded()
+}

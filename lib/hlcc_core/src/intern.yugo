@@ -1,0 +1,86 @@
+import core
+
+public struct SymbolId: core.Equatable, core.Format { public let index: u32 = 0 }
+struct SymbolEntry {
+    let offset: u32
+    let length: u32
+    let hash: u32
+}
+
+public func symbol_hash(_ bytes: ReadSpan<u8>) -> u32 {
+    var state: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in bytes { state = (state ^ u64(byte)) &* 0x0000_0100_0000_01b3 }
+    return u32(truncating: state ^ (state >> 32))
+}
+public struct Interner {
+    var blob: core.Buffer<u8>
+    var entries: core.Buffer<SymbolEntry>
+    var slots: core.Buffer<u32>
+    let byte_limit: Int
+    public func count() -> Int { return self.entries.count() }
+    public func byte_count() -> Int { return self.blob.count() }
+    public func bytes(_ id: SymbolId) -> ReadSpan<u8> from self {
+        let all = self.blob.span()
+        if id.index == 0 || Int(id.index) > self.entries.count() { return all[0..<0] }
+        let entry = self.entries[Int(id.index) - 1]
+        return all[Int(entry.offset)..<Int(entry.offset) + Int(entry.length)]
+    }
+    public func find(_ bytes: ReadSpan<u8>) -> SymbolId {
+        return SymbolId(index: self.probe(bytes, symbol_hash(bytes)).symbol)
+    }
+    public mutating func intern(_ bytes: ReadSpan<u8>) -> Result<SymbolId, Diagnostic> {
+        return self.intern_hashed(bytes, symbol_hash(bytes))
+    }
+    // The hash must be symbol_hash(bytes). It is not re-derived here; passing any
+    // other value makes equal bytes receive different identities.
+    public mutating func intern_hashed(_ bytes: ReadSpan<u8>, _ hash: u32) -> Result<SymbolId, Diagnostic> {
+        let found = self.probe(bytes, hash)
+        if found.symbol != 0 { return .ok(SymbolId(index: found.symbol)) }
+        if self.entries.count() >= 0xffff_fffe || bytes.count > self.byte_limit - self.blob.count() {
+            return .err(Diagnostic(code: .symbol_limit, message: "symbol table byte or identity budget exceeded"))
+        }
+        let offset = u32(self.blob.count())
+        for byte in bytes { self.blob.append(byte) }
+        self.entries.append(SymbolEntry(offset: offset, length: u32(bytes.count), hash: hash))
+        let number = u32(self.entries.count())
+        self.slots[found.slot] = number
+        if self.entries.count() * 2 > self.slots.count() { self.grow() }
+        return .ok(SymbolId(index: number))
+    }
+    func probe(_ bytes: ReadSpan<u8>, _ hash: u32) -> Probe {
+        let mask = self.slots.count() - 1
+        var slot = Int(hash) & mask
+        let all = self.blob.span()
+        while true {
+            let number = self.slots[slot]
+            if number == 0 { return Probe(symbol: 0, slot: slot) }
+            let entry = self.entries[Int(number) - 1]
+            if entry.hash == hash && Int(entry.length) == bytes.count &&
+                core.bytes_equal(all[Int(entry.offset)..<Int(entry.offset) + Int(entry.length)], bytes) {
+                return Probe(symbol: number, slot: slot)
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    mutating func grow() {
+        let size = self.slots.count() * 2
+        var next = core.buffer_repeating<u32>(0, count: size)
+        let mask = size - 1
+        var number: u32 = 0
+        for entry in self.entries.span() {
+            number += 1
+            var slot = Int(entry.hash) & mask
+            while next[slot] != 0 { slot = (slot + 1) & mask }
+            next[slot] = number
+        }
+        self.slots = consume next
+    }
+}
+struct Probe {
+    let symbol: u32
+    let slot: Int
+}
+public func interner(byte_limit: Int = 268435456) -> Interner {
+    return Interner(blob: core.buffer<u8>(capacity: 4096), entries: core.buffer<SymbolEntry>(capacity: 256),
+        slots: core.buffer_repeating<u32>(0, count: 512), byte_limit: core.min(core.max(byte_limit, 0), 0xffff_ffff))
+}

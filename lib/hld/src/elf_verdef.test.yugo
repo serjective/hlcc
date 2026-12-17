@@ -1,0 +1,120 @@
+import core
+import test
+
+func sofia_malformed(_ dso: borrowing core.Buffer<u8>, _ message: StaticString) {
+    let error = test.expect_err(read_shared(dso.span(), limits: LinkLimits()))
+    assert(error.code == .malformed_input && error.number == 5)
+    assert(core.bytes_equal(core.string_bytes(error.message), named(message)))
+}
+
+@test func sofia_a_definition_cannot_take_its_name_from_another_header() {
+    let ama = shared_library(no_names())
+    let table = test.expect_ok(read_shared(ama.span(), limits: LinkLimits()))
+    let second = Int(table.sections[5].offset) + 28
+    for offset in [0, 19, 21, 28] {
+        var dso = shared_library(no_names())
+        patch(&dso, second + 12, u64(offset), 4)
+        sofia_malformed(dso, "version definition lies outside its section")
+    }
+}
+
+@test func sofia_the_chain_must_agree_with_both_counts() {
+    let ama = shared_library(no_names())
+    let table = test.expect_ok(read_shared(ama.span(), limits: LinkLimits()))
+    let first = Int(table.sections[5].offset)
+    var dso = shared_library(no_names())
+    patch_header(&dso, 5, 44, 2, 4)
+    sofia_malformed(dso, "version definitions continue past their count")
+    for next in [1, 19, 27, 67] {
+        dso = shared_library(no_names())
+        patch(&dso, first + 16, u64(next), 4)
+        sofia_malformed(dso, "version definition lies outside its section")
+    }
+    for count in [0, 2, 0xffff] {
+        dso = shared_library(no_names())
+        patch(&dso, first + 6, u64(count), 2)
+        sofia_malformed(dso, "invalid version definition auxiliary chain")
+    }
+    dso = shared_library(no_names())
+    patch(&dso, first + 24, 8, 4)
+    sofia_malformed(dso, "invalid version definition auxiliary chain")
+    dso = shared_library(no_names())
+    patch(&dso, first + 4, 0x8000, 2)
+    sofia_malformed(dso, "version index is out of range")
+}
+
+@test func sofia_padded_auxiliaries_must_stay_disjoint_and_in_range() {
+    var row = core.buffer_zeroed<u8>(count: 44)
+    patch(&row, 0, 1, 2)
+    patch(&row, 4, 67, 2)
+    patch(&row, 6, 2, 2)
+    patch(&row, 12, 24, 4)
+    patch(&row, 24, 1, 4)
+    patch(&row, 28, 12, 4)
+    patch(&row, 36, 5, 4)
+    let text = core.static_bytes(b"xx\0V_2\0V_1\0")
+    var names = core.buffer<u64>(capacity: 0)
+    assert(read_definitions(row.span(), 1, text, 2, 9, &names) == .accepted)
+    assert(names.count() == 68 && names[67] == version_pair(3, 3))
+    assert(core.bytes_equal(named_text(text, names[67]), named("V_2")))
+    for i in 0..<67 { assert(names[i] == 0) }
+    for next in [0, 1, 7, 13, 0xffff_ffff] {
+        patch(&row, 28, u64(next), 4)
+        assert(read_definitions(row.span(), 1, text, 2, 9, &names) == .bad_auxiliaries)
+    }
+    patch(&row, 28, 12, 4)
+    patch(&row, 40, 8, 4)
+    assert(read_definitions(row.span(), 1, text, 2, 9, &names) == .bad_auxiliaries)
+    patch(&row, 40, 0, 4)
+    let section = row.span()
+    for length in 0..<44 {
+        let cut = section[0..<length]
+        assert(read_definitions(cut, 1, text, 2, 9, &names) != .accepted)
+    }
+    assert(read_definitions(row.span(), 1, text, 2, 4, &names) == .bad_name)
+    assert(names[67] == version_pair(3, 3))
+}
+
+@test func sofia_sparse_and_repeated_indexes_keep_the_last_definition() {
+    let ama = shared_library(no_names())
+    let table = test.expect_ok(read_shared(ama.span(), limits: LinkLimits()))
+    let first = Int(table.sections[5].offset)
+    var dso = shared_library(no_names())
+    patch(&dso, first + 4, 0x7fff, 2)
+    patch(&dso, first + 56 + 4, 2, 2)
+    let library = test.expect_ok(read_shared(dso.span(), limits: LinkLimits()))
+    assert(library.version_names.count() == 0x8000)
+    assert(library.version_names[1] == 0 && library.version_names[3] == 0)
+    assert(library.version_names[0x7ffe] == 0)
+    assert(core.bytes_equal(named_text(dso.span(), library.version_names[0x7fff]), named("libama.so.1")))
+    assert(core.bytes_equal(named_text(dso.span(), library.version_names[2]), named("AMA_2")))
+    assert(find_versioned_symbol(0, dso.span(), library, named("esi"), named("AMA_2")) == 2)
+    assert(find_versioned_symbol(0, dso.span(), library, named("esi"), named("AMA_1")) == no_version)
+}
+
+@test func sofia_zero_definitions_require_an_empty_section() {
+    var dso = shared_library(no_names())
+    patch_header(&dso, 5, 44, 0, 4)
+    sofia_malformed(dso, "version definitions continue past their count")
+    patch_header(&dso, 5, 32, 0, 8)
+    let library = test.expect_ok(read_shared(dso.span(), limits: LinkLimits()))
+    assert(library.version_names.count() == 0)
+}
+
+@test func sofia_a_version_name_ends_at_the_first_nul_in_its_own_table() {
+    var row = core.buffer_zeroed<u8>(count: 28)
+    patch(&row, 0, 1, 2)
+    patch(&row, 4, 2, 2)
+    patch(&row, 6, 1, 2)
+    patch(&row, 12, 20, 4)
+    patch(&row, 20, 1, 4)
+    let section = row.span()
+    let text = core.static_bytes(b"xx\0AMA\0_2\0")
+    var names = core.buffer<u64>(capacity: 0)
+    assert(store_version(&names, 67, version_pair(7, 2)))
+    assert(read_definitions(section, 1, text, 2, 8, &names) == .accepted)
+    assert(names.count() == 68 && names[2] == version_pair(3, 3))
+    assert(names[67] == version_pair(7, 2))
+    assert(read_definitions(section, 1, text, 2, 4, &names) == .bad_name)
+    assert(read_definitions(section, 1, text, 2, 1, &names) == .bad_name)
+}

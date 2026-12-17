@@ -1,0 +1,77 @@
+// An arm64 branch has a signed 26-bit displacement in instructions. Insert
+// an island immediately after the calling input section. The second layout
+// accounts for growth including alignment, and may reveal further far calls.
+import core
+extension MachLink {
+    mutating func islands(_ pool: borrowing Pool) -> Result<(), Problem> {
+        var end = 0
+        for section in self.outputs.span() {
+            if section.segment == 1 && section.flags & 0x80000400 != 0 { end = core.max(end, section.start + section.size) }
+        }
+        if end < 0x0800_0000 { return .ok(()) }
+        for _ in 0..<8 {
+            var batches = core.buffer<core.Buffer<Int>>(capacity: (self.rels.count() + 4095) / 4096)
+            for _ in 0..<((self.rels.count() + 4095) / 4096) { batches.append(core.buffer<Int>(capacity: 0)) }
+            let slots = slots_of(&batches)
+            let find = { [link = borrow self, out = slots] (a: Int, end: Int, w: Int) -> () in
+                for batch in a..<end {
+                    var far = core.buffer<Int>(capacity: 0)
+                    for i in (batch * 4096)..<core.min((batch + 1) * 4096, link.pointee.rels.count()) {
+                        let r = link.pointee.rels[i]
+                        if r.width == 0 || r.kind != 2 || r.island() != 0 { continue }
+                        let from = link.pointee.objects[r.file()].sections[r.section()]
+                        let t = link.pointee.targets[r.id()]
+                        var to = t.address
+                        if t.file == -1 { to = link.pointee.pagezero + link.pointee.outputs[link.pointee.stub_sec].start + t.stub * 12 }
+                        let place = link.pointee.absolute(from) + Int(r.place)
+                        if !signed_fits(i64((to &+ r.add()) &- place), 28) { far.append(i) }
+                    }
+                    out.put(batch, consume far)
+                }
+                return ()
+            }
+            each(pool, count: batches.count(), grain: 1, find)
+            var changed = false
+            for batch in 0..<batches.count() {
+                for i in batches[batch].span() {
+                    let r = self.rels[i]
+                    let from = self.objects[r.file()].sections[r.section()]
+                    if from.output != 0 { return .err(Problem(code: .relocation_range, message: "branch in non-text section", number: i64(from.output), input: self.files[r.file()].origin)) }
+                    let offset = mach_up(from.output_size(), 4) + from.extra
+                    if offset > 0xffffffff { return .err(mach_range(offset)) }
+                    self.rels[i].secondary = u32(offset)
+                    self.objects[r.file()].sections[r.section()].extra += 12
+                    changed = true
+                }
+            }
+            if !changed { return .ok(()) }
+            var cursor = 0
+            for f in 0..<self.objects.count() {
+                if !self.files[f].live { continue }
+                for s in 0..<self.objects[f].sections.count() {
+                    let sec = self.objects[f].sections[s]
+                    if sec.output != 0 { continue }
+                    cursor = mach_up(cursor, sec.align)
+                    self.objects[f].sections[s].at = cursor
+                    cursor += sec.output_size()
+                    if sec.extra > 0 { cursor = mach_up(cursor, 4) + sec.extra }
+                }
+            }
+            self.outputs[0].size = cursor
+            for id in 1..<self.targets.count() {
+                let t = self.targets[id]
+                if t.file >= 0 && self.objects[t.file].symbols[t.number].common() {
+                    for i in 0..<self.outputs.count() {
+                        if self.outputs[i].number == t.section {
+                            self.targets[id].address -= self.pagezero + self.outputs[i].start
+                            self.targets[id].section = i
+                            break
+                        }
+                    }
+                }
+            }
+            self.layout(pool)?
+        }
+        return .err(unsupported("arm64 branch islands did not converge"))
+    }
+}

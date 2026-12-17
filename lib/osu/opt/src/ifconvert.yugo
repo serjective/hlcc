@@ -1,0 +1,195 @@
+import core
+import hlcc_core
+
+const choice_side: Int = 2
+const choice_values: Int = 2
+const choice_rounds: Int = 3
+
+func harmless(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ made: hlcc_core.Instruction) -> Bool {
+    if made.overflow == .checked || made.volatile || made.atomic != .none { return false }
+    switch made.opcode {
+    case .constant, .add, .subtract, .multiply, .bit_and, .bit_or, .bit_xor, .compare, .extend, .truncate, .offset, .pointer_to_integer, .integer_to_pointer,
+         .float_add, .float_subtract, .float_multiply, .float_negate, .float_compare, .float_convert, .integer_to_float, .select, .float_fused,
+         .byte_swap, .leading_zeros, .trailing_zeros, .global_address, .function_address:
+        return true
+    case .shift_left, .shift_right:
+        guard case .some(let by) = plain_constant(f, made.b) else { return false }
+        return by >= 0 && by < i64(module.types.bits(made.ty, module.target))
+    default: return false
+    }
+}
+
+func side_block(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ block: Int) -> Bool {
+    let old = f.blocks[block]
+    if f.parameter_count(old) != 0 || old.count == 0 { return false }
+    if f.instructions[last_of(old)].opcode != .jump { return false }
+    var work = 0
+    for index in Int(old.first)..<last_of(old) {
+        let made = f.instructions[index]
+        if !harmless(f, module, made) { return false }
+        if made.opcode != .constant && made.opcode != .global_address && made.opcode != .function_address { work += 1 }
+    }
+    return work <= choice_side
+}
+
+func choosable(_ module: borrowing hlcc_core.Module, _ ty: hlcc_core.TypeId) -> Bool {
+    if !module.types.is_value(ty) { return false }
+    if module.types.is_vector(ty) { return false }
+    let bits = module.types.bits(ty, module.target)
+    return bits != 0 && bits <= 64
+}
+
+func if_converted(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Optional<hlcc_core.MirFunction> {
+    let count = f.instructions.count()
+    let blocks = f.blocks.count()
+    if blocks < 3 { return .none }
+    let shape = shape_of(f)
+    var first_side = core.buffer_repeating<u32>(no_block, count: blocks)
+    var second_side = core.buffer_repeating<u32>(no_block, count: blocks)
+    var joins = core.buffer_repeating<u32>(no_block, count: blocks)
+    var used = core.buffer_repeating<Bool>(false, count: blocks)
+    var is_side = core.buffer_repeating<Bool>(false, count: blocks)
+    var any = false
+    for at in 0..<shape.order.count() {
+        let block = Int(shape.order[at])
+        if used[block] { continue }
+        let leaves = f.instructions[last_of(f.blocks[block])]
+        if leaves.opcode != .branch { continue }
+        guard case .some(let taken) = f.edge(Int(leaves.b)) else { continue }
+        guard case .some(let other) = f.edge(taken.first + taken.count) else { continue }
+        let yes = Int(taken.target) - 1
+        let no = Int(other.target) - 1
+        if yes == block || no == block || yes < 0 || no < 0 || yes >= blocks || no >= blocks { continue }
+        var yes_side = no_block
+        var no_side = no_block
+        var join = no_block
+        let yes_fits = yes != no && !used[yes] && shape.incoming[yes] == 1 && taken.count == 0 && side_block(f, module, yes)
+        let no_fits = yes != no && !used[no] && shape.incoming[no] == 1 && other.count == 0 && side_block(f, module, no)
+        var yes_to = no_block
+        var no_to = no_block
+        if yes_fits { yes_to = f.instructions[last_of(f.blocks[yes])].a - 1 }
+        if no_fits { no_to = f.instructions[last_of(f.blocks[no])].a - 1 }
+        if yes == no { join = u32(yes) }
+        else if yes_fits && no_fits && yes_to == no_to { yes_side = u32(yes); no_side = u32(no); join = yes_to }
+        else if yes_fits && Int(yes_to) == no { yes_side = u32(yes); join = u32(no) }
+        else if no_fits && Int(no_to) == yes { no_side = u32(no); join = u32(yes) }
+        else { continue }
+        if Int(join) == block || Int(join) >= blocks { continue }
+        let parameters = f.parameter_count(f.blocks[Int(join)])
+        var differ = 0
+        var fits = true
+        var yes_first = taken.first
+        var yes_count = taken.count
+        var no_first = other.first
+        var no_count = other.count
+        if yes_side != no_block { if case .some(let list) = f.list(Int(f.instructions[last_of(f.blocks[yes])].b)) { yes_first = list.first; yes_count = list.count } else { fits = false } }
+        if no_side != no_block { if case .some(let list) = f.list(Int(f.instructions[last_of(f.blocks[no])].b)) { no_first = list.first; no_count = list.count } else { fits = false } }
+        if !fits || yes_count != parameters || no_count != parameters { continue }
+        for position in 0..<parameters {
+            if f.pool[yes_first + position] == f.pool[no_first + position] { continue }
+            differ += 1
+            if !choosable(module, f.instructions[Int(f.blocks[Int(join)].first) + position].ty) { fits = false }
+        }
+        if !fits || differ > choice_values { continue }
+        used[block] = true
+        if yes_side != no_block { used[Int(yes_side)] = true; is_side[Int(yes_side)] = true }
+        if no_side != no_block { used[Int(no_side)] = true; is_side[Int(no_side)] = true }
+        first_side[block] = yes_side
+        second_side[block] = no_side
+        joins[block] = join
+        any = true
+    }
+    if !any { return .none }
+    var out = hlcc_core.shell_of(f)
+    for word in f.pool.span() { out.pool.append(word) }
+    var types = core.buffer<hlcc_core.TypeId>(capacity: 8)
+    var names_of_blocks = core.buffer<u32>(capacity: blocks + 1)
+    names_of_blocks.append(0)
+    for block in 0..<blocks {
+        types.clear()
+        let old = f.blocks[block]
+        for at in Int(old.first)..<Int(old.first) + f.parameter_count(old) { types.append(f.instructions[at].ty) }
+        names_of_blocks.append(out.block_taking(types.span()).index)
+    }
+    var names = core.buffer_repeating<u32>(0, count: count + 1)
+    var written = core.buffer_repeating<Bool>(false, count: blocks)
+    var sequence = core.buffer<u32>(capacity: blocks)
+    for at in 0..<shape.order.count() { sequence.append(shape.order[at]); written[Int(shape.order[at])] = true }
+    let standing = standing_order(f)
+    for at in 0..<standing.count() { if !written[Int(standing[at])] { sequence.append(standing[at]) } }
+    for turn in 0..<sequence.count() {
+        let block = Int(sequence[turn])
+        let old = f.blocks[block]
+        let began = out.instructions.count()
+        let end = Int(old.first) + Int(old.count)
+        if is_side[block] {
+            _ = put_made(&out, hlcc_core.Instruction(opcode: .unreachable), hlcc_core.Place())
+            out.blocks[block].first = u32(began)
+            out.blocks[block].count = 1
+            out.blocks[block].begun = true
+            continue
+        }
+        for at in Int(old.first)..<end {
+            var place = hlcc_core.Place()
+            if f.traced && at < f.places.count() { place = f.places[at] }
+            if joins[block] == no_block || at != end - 1 {
+                carry(&out, f, at, names, names_of_blocks, 0, place)
+                names[at + 1] = u32(out.instructions.count())
+                continue
+            }
+            let leaves = f.instructions[at]
+            let join = Int(joins[block])
+            var lists: [Int; 2] = [0, 0]
+            if case .some(let taken) = f.edge(Int(leaves.b)) {
+                lists[0] = taken.first
+                if case .some(let other) = f.edge(taken.first + taken.count) { lists[1] = other.first }
+            }
+            for way in 0..<2 {
+                var side = first_side[block]
+                if way == 1 { side = second_side[block] }
+                if side == no_block { continue }
+                let from = f.blocks[Int(side)]
+                for index in Int(from.first)..<last_of(from) {
+                    carry(&out, f, index, names, names_of_blocks, 0, place)
+                    let made = f.instructions[index]
+                    if made.overflow == .undefined && (made.opcode == .add || made.opcode == .subtract || made.opcode == .multiply) {
+                        let last = out.instructions.count() - 1
+                        let carried = out.instructions[last]
+                        out.instructions[last] = hlcc_core.Instruction(opcode: carried.opcode, overflow: .wrapping, predicate: carried.predicate, signed: carried.signed,
+                            volatile: carried.volatile, atomic: carried.atomic, ty: carried.ty, a: carried.a, b: carried.b, span: carried.span)
+                    }
+                    names[index + 1] = u32(out.instructions.count())
+                }
+                if case .some(let list) = f.list(Int(f.instructions[last_of(from)].b)) { lists[way] = list.first }
+            }
+            let parameters = f.parameter_count(f.blocks[join])
+            var handed = core.buffer<u32>(capacity: parameters)
+            for position in 0..<parameters {
+                let yes = f.pool[lists[0] + position]
+                let no = f.pool[lists[1] + position]
+                if yes == no { handed.append(names[Int(yes)]); continue }
+                let ty = f.instructions[Int(f.blocks[join].first) + position].ty
+                let pair = u32(out.pool.count())
+                out.pool.append(names[Int(yes)])
+                out.pool.append(names[Int(no)])
+                handed.append(put_made(&out, hlcc_core.Instruction(opcode: .select, ty: ty, a: names[Int(leaves.a)], b: pair, span: leaves.span), place))
+            }
+            let list = u32(out.pool.count())
+            out.pool.append(u32(parameters))
+            for position in 0..<parameters { out.pool.append(handed[position]) }
+            _ = put_made(&out, hlcc_core.Instruction(opcode: .jump, a: names_of_blocks[join + 1], b: list, span: leaves.span), place)
+            names[at + 1] = u32(out.instructions.count())
+        }
+        out.blocks[block].first = u32(began)
+        out.blocks[block].count = u32(out.instructions.count() - began)
+        out.blocks[block].begun = true
+    }
+    for position in 0..<out.variables.count() {
+        let variable = out.variables[position]
+        var storage = variable.storage.index
+        if storage != 0 && Int(storage) <= count { storage = names[Int(storage)] }
+        out.variables[position] = hlcc_core.DebugVariable(name: variable.name, ty: variable.ty, place: variable.place,
+            storage: hlcc_core.ValueId(index: storage), argument: variable.argument, scope: variable.scope)
+    }
+    return .some(consume out)
+}

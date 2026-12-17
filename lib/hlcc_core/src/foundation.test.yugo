@@ -1,0 +1,86 @@
+import core
+import test
+import text
+
+@test func belgrade_source_locations_and_ownership() {
+    var context = compilation(Target(platform: .macos_arm64))
+    let bytes: core.Buffer<u8> = [b'a', 13, 10, b'b', 10, b'c', 13]
+    let name = test.expect_ok(text.string("belgrade.c"))
+    let id = test.expect_ok(context.add_source(consume name, consume bytes))
+    let file = context.sources.at(0)
+    assert(id.index == 1 && context.metrics.source_bytes == 7)
+    assert(test.expect_some(file.pointee.locate(3)) == Location(line: 2, byte_column: 1))
+    assert(test.expect_some(file.pointee.locate(7)) == Location(line: 4, byte_column: 1))
+    test.expect_none(file.pointee.locate(-1))
+    test.expect_none(file.pointee.locate(8))
+    assert(file.pointee.contains(Span(file: id, begin: 3, end: 4)))
+    assert(!file.pointee.contains(Span(file: FileId(index: 2), begin: 3, end: 4)))
+}
+@test func nis_source_limits_do_not_publish_partial_state() {
+    var context = compilation(Target(platform: .linux_arm64), limits: Limits(source_bytes: 1))
+    let bytes: core.Buffer<u8> = [1, 2]
+    let name = test.expect_ok(text.string("nis.c"))
+    assert(test.expect_err(context.add_source(consume name, consume bytes)).code == .source_limit)
+    assert(context.sources.count() == 0 && context.metrics.source_bytes == 0)
+}
+@test func kotor_source_limit_is_compilation_wide() {
+    var context = compilation(Target(platform: .linux_arm64), limits: Limits(source_bytes: 1))
+    let first: core.Buffer<u8> = [67]
+    _ = test.expect_ok(context.add_source(test.expect_ok(text.string("kotor.c")), consume first))
+    let second: core.Buffer<u8> = [67]
+    assert(test.expect_err(context.add_source(test.expect_ok(text.string("kotor.cpp")), consume second)).code == .source_limit)
+    assert(context.sources.count() == 1 && context.metrics.source_bytes == 1 && context.metrics.files == 1)
+}
+@test func izmir_diagnostics_are_bounded() {
+    var output = diagnostics(limit: 1)
+    output.report(Diagnostic(code: .invalid_operand, message: "first"))
+    output.report(Diagnostic(code: .invalid_mir, message: "second"))
+    assert(output.entries.count() == 1 && output.suppressed == 1 && output.has_errors())
+    var none = diagnostics(limit: 0)
+    none.report(Diagnostic(code: .unsupported, message: "bounded"))
+    assert(none.has_errors() && none.entries.count() == 0)
+}
+@test func kumasi_empty_source_has_an_eof_location() {
+    var context = compilation(Target(platform: .macos_arm64), limits: Limits(source_bytes: 0))
+    let bytes = core.buffer<u8>(capacity: 0)
+    let name = test.expect_ok(text.string("kumasi.c"))
+    let id = test.expect_ok(context.add_source(consume name, consume bytes))
+    let file = context.sources.at(0)
+    assert(test.expect_some(file.pointee.locate(0)) == Location(line: 1, byte_column: 1))
+    assert(file.pointee.contains(Span(file: id)))
+    assert(context.metrics.source_bytes == 0 && context.metrics.files == 1)
+}
+@test func skopje_targets_and_layouts() {
+    let target = test.expect_ok(parse_target(text.literal("aarch64-unknown-linux-gnu")))
+    assert(target.pointer_bits() == 64 && target.little_endian())
+    assert(test.expect_err(parse_target(text.literal("x86_64-windows"))).code == .invalid_target)
+    assert(test.expect_ok(integer_layout(32)) == Layout(size: 4, alignment: 4))
+    assert(test.expect_err(integer_layout(24)).code == .unsupported)
+}
+@test func izmir_diagnostics_render_locations_arguments_and_notes() {
+    var context = compilation(Target(platform: .macos_arm64), limits: Limits(diagnostics: 2))
+    let bytes: core.Buffer<u8> = [b'i', b'n', b't', 10, b'k', b'o', b'f', b'i', b';', 10]
+    let file = test.expect_ok(context.add_source(test.expect_ok(text.string("izmir.c")), consume bytes))
+    let kofi = test.expect_ok(context.symbols.intern(core.string_bytes("kofi")))
+    context.diagnostics.report(Diagnostic(code: .unsupported, message: "unknown type name '{}' ({#} candidates)",
+        span: Span(file: file, begin: 4, end: 8), subject: kofi, number: -67))
+    context.diagnostics.note("'{}' was written here", span: Span(file: file, begin: 0, end: 3), subject: kofi)
+    context.diagnostics.note("no location for this one")
+    context.diagnostics.note_text(core.string_bytes("literal {} {#}\nİzmir"))
+    let binary: [u8; 3] = [0, 27, 255]
+    context.diagnostics.note_text(binary[0..<3])
+    context.diagnostics.report(Diagnostic(code: .invalid_option, message: "plain warning", severity: .warning))
+    context.diagnostics.report(Diagnostic(code: .invalid_mir, message: "second"))
+    context.diagnostics.report(Diagnostic(code: .invalid_mir, message: "third"))
+    context.diagnostics.note("note of a dropped diagnostic")
+    context.diagnostics.note_text(core.string_bytes("also dropped"))
+    assert(context.diagnostics.has_errors() && context.diagnostics.error_count() == 3)
+    assert(context.diagnostics.entries.count() == 3 && context.diagnostics.suppressed == 1 && context.diagnostics.notes.count() == 4)
+    var output = core.buffer<u8>(capacity: 256)
+    render(context.diagnostics, context.sources, context.symbols, &output)
+    let expected = "izmir.c:2:1: error[H0300]: unknown type name 'kofi' (-67 candidates)\nizmir.c:1:1: note: 'kofi' was written here\nnote: no location for this one\nnote: literal {} {#}\\x0aİzmir\nnote: \\x00\\x1b\\xff\nwarning[H0302]: plain warning\nerror[H0100]: second\n1 further diagnostics not shown\n"
+    assert(core.bytes_equal(output.span(), core.string_bytes(expected)))
+    var mild = diagnostics()
+    mild.report(Diagnostic(code: .unsupported, message: "only a warning", severity: .warning))
+    assert(!mild.has_errors() && mild.entries.count() == 1)
+}

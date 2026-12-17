@@ -1,0 +1,600 @@
+import core
+
+let gdb_no_symbol: u32 = 0xffff_ffff
+
+struct GdbUnit {
+    let section: u32
+    let offset: u64
+    let length: u64
+}
+
+struct GdbRange {
+    let unit: u32
+    let start_symbol: u32
+    let start_addend: u64
+    let end_symbol: u32
+    let end_addend: u64
+    let has_length: Bool
+}
+struct GdbName {
+    let at: u32
+    let length: u32
+    let unit: u32
+    let attributes: u8
+}
+
+struct GdbFile {
+    var units: core.Buffer<GdbUnit>
+    var ranges: core.Buffer<GdbRange>
+    var names: core.Buffer<GdbName>
+}
+func gdb_file() -> GdbFile {
+    return GdbFile(units: core.buffer<GdbUnit>(capacity: 0), ranges: core.buffer<GdbRange>(capacity: 0), names: core.buffer<GdbName>(capacity: 0))
+}
+
+struct GdbArea {
+    let file: u32
+    let unit: u32
+    let start_symbol: u32
+    let start_addend: u64
+    let end_symbol: u32
+    let end_addend: u64
+    let has_length: Bool
+}
+struct GdbOrder {
+    let offset: u64
+    let file: u32
+    let unit: u32
+}
+struct GdbIndexPlan {
+    var bytes: core.Buffer<u8>
+    var areas: core.Buffer<GdbArea>
+    var area_at: Int = 0
+    var section: u32 = 0
+    var base: u64 = 0
+}
+func gdb_index_plan() -> GdbIndexPlan { return GdbIndexPlan(bytes: core.buffer<u8>(capacity: 0), areas: core.buffer<GdbArea>(capacity: 0)) }
+
+func uleb_at(_ bytes: ReadSpan<u8>, _ at: inout Int) -> u64 {
+    var value: u64 = 0
+    var shift: u64 = 0
+    while at < bytes.count {
+        let byte = bytes[at]
+        at += 1
+        if shift < 64 { value = value | (u64(byte & 0x7f) << shift) }
+        shift += 7
+        if byte & 0x80 == 0 { break }
+    }
+    return value
+}
+
+func read_wide(_ bytes: ReadSpan<u8>, _ at: Int, _ width: Int) -> u64 {
+    if at < 0 || width > 8 || at + width > bytes.count { return 0 }
+    var value: u64 = 0
+    for k in 0..<width { value = value | (u64(bytes[at + k]) << u64(k * 8)) }
+    return value
+}
+
+func dwarf_form_size(_ form: u64, _ bytes: ReadSpan<u8>, _ at: Int, address_size: Int, offset_size: Int, version: Int) -> Int {
+    var end = at
+    if form == 0x01 { return address_size }
+    if form == 0x03 { return 2 + Int(read_wide(bytes, at, 2)) }
+    if form == 0x04 { return 4 + Int(read_wide(bytes, at, 4)) }
+    if form == 0x0a { return 1 + Int(read_wide(bytes, at, 1)) }
+    if form == 0x0b || form == 0x0c || form == 0x11 || form == 0x25 || form == 0x29 { return 1 }
+    if form == 0x05 || form == 0x12 || form == 0x26 || form == 0x2a { return 2 }
+    if form == 0x27 || form == 0x2b { return 3 }
+    if form == 0x06 || form == 0x13 || form == 0x1c || form == 0x28 || form == 0x2c { return 4 }
+    if form == 0x07 || form == 0x14 || form == 0x20 || form == 0x24 { return 8 }
+    if form == 0x1e { return 16 }
+    if form == 0x19 || form == 0x21 { return 0 }
+    if form == 0x08 {
+        while end < bytes.count && bytes[end] != 0 { end += 1 }
+        return end - at + 1
+    }
+    if form == 0x09 || form == 0x18 {
+        let length = uleb_at(bytes, &end)
+        if length > u64(bytes.count) { return -1 }
+        return end - at + Int(length)
+    }
+    if form == 0x0d || form == 0x0f || form == 0x15 || form == 0x1a || form == 0x1b || form == 0x22 || form == 0x23 || form == 0x1f01 || form == 0x1f02 {
+        _ = uleb_at(bytes, &end)
+        return end - at
+    }
+    if form == 0x0e || form == 0x17 || form == 0x1d || form == 0x1f || form == 0x1f20 || form == 0x1f21 { return offset_size }
+    if form == 0x10 {
+        if version <= 2 { return address_size }
+        return offset_size
+    }
+    return -1
+}
+
+func gdb_hash(_ name: ReadSpan<u8>) -> u32 {
+    var hash: u32 = 0
+    for byte in name {
+        var c = u32(byte)
+        if c >= 65 && c <= 90 { c += 32 }
+        hash = hash &* 67 &+ c &- 113
+    }
+    return hash
+}
+
+struct RelocationTable {
+    let at: Int
+    let count: Int
+    let sorted: Bool
+}
+
+extension Link {
+    func gdb_relocations(_ f: Int, _ section: Int) -> RelocationTable {
+        let row = self.files[f].object.sections[section]
+        if row.relocations == 0 || self.files[f].object.sections[Int(row.relocations)].kind != section_rela { return RelocationTable(at: 0, count: 0, sorted: true) }
+        let bytes = self.files[f].bytes.span()
+        let table = self.files[f].object.sections[Int(row.relocations)]
+        let count = Int(table.size) / elf_rela_size
+        var sorted = true
+        var last: u64 = 0
+        for k in 0..<count {
+            let offset = le64(bytes, Int(table.offset) + k * elf_rela_size)
+            if offset < last { sorted = false; break }
+            last = offset
+        }
+        return RelocationTable(at: Int(table.offset), count: count, sorted: sorted)
+    }
+
+    func gdb_value(_ f: Int, _ content: ReadSpan<u8>, _ table: RelocationTable, _ offset: Int, _ width: Int) -> (u32, u64) {
+        let bytes = self.files[f].bytes.span()
+        var found = -1
+        if table.sorted {
+            var low = 0
+            var high = table.count
+            while low < high {
+                let middle = (low + high) / 2
+                if le64(bytes, table.at + middle * elf_rela_size) < u64(offset) { low = middle + 1 } else { high = middle }
+            }
+            if low < table.count && le64(bytes, table.at + low * elf_rela_size) == u64(offset) { found = low }
+        } else {
+            for k in 0..<table.count { if le64(bytes, table.at + k * elf_rela_size) == u64(offset) { found = k; break } }
+        }
+        if found < 0 { return (gdb_no_symbol, read_wide(content, offset, width)) }
+        let symbol = le64(bytes, table.at + found * elf_rela_size + 8) >> 32
+        if symbol >= u64(self.files[f].object.symbol_count) { return (gdb_no_symbol, 0) }
+        return (u32(symbol), le64(bytes, table.at + found * elf_rela_size + 16))
+    }
+
+    func gdb_place(_ f: Int, _ symbol: u32, _ value: u64, name: StaticString) -> (Int, Int) {
+        let bytes = self.files[f].bytes.span()
+        if symbol != gdb_no_symbol {
+            let section = self.files[f].object.symbol_section(bytes, Int(symbol))
+            if section == section_index_undefined || section >= section_index_reserved || Int(section) >= self.files[f].object.sections.count() { return (0, 0) }
+            let own = le64(bytes, Int(self.files[f].object.symbols) + Int(symbol) * elf_symbol_size + 8)
+            let offset = own &+ value
+            if offset > self.files[f].object.sections[Int(section)].size { return (0, 0) }
+            return (Int(section), Int(offset))
+        }
+        for s in 1..<self.files[f].object.sections.count() {
+            if self.files[f].object.sections[s].kind != section_progbits { continue }
+            if !core.bytes_equal(self.files[f].object.section_name(bytes, s), core.string_bytes(name)) { continue }
+            if value > self.files[f].object.sections[s].size { return (0, 0) }
+            return (s, Int(value))
+        }
+        return (0, 0)
+    }
+    func gdb_content(_ f: Int, _ section: Int) -> ReadSpan<u8> from self {
+        let row = self.files[f].object.sections[section]
+        let bytes = self.files[f].bytes.span()
+        return bytes[Int(row.offset)..<Int(row.offset) + Int(row.size)]
+    }
+
+    func gdb_note_range(_ f: Int, _ found: inout GdbFile, unit: Int, _ start_symbol: u32, _ start_addend: u64, _ end_symbol: u32, _ end_addend: u64, has_length: Bool) {
+        if start_symbol == gdb_no_symbol || self.defined_in_dropped(f, Int(start_symbol)) { return }
+        if has_length && end_addend == 0 { return }
+        if !has_length && (end_symbol == gdb_no_symbol || (end_symbol == start_symbol && end_addend == start_addend)) { return }
+        found.ranges.append(GdbRange(unit: u32(unit), start_symbol: start_symbol, start_addend: start_addend, end_symbol: end_symbol, end_addend: end_addend,
+            has_length: has_length))
+    }
+
+    func gdb_indexed_address(_ f: Int, _ section: Int, _ relocations: RelocationTable, _ base: Int, _ index: u64) -> (u32, u64) {
+        if section == 0 || index > 0x1000_0000 { return (gdb_no_symbol, 0) }
+        let content = self.gdb_content(f, section)
+        let at = base + Int(index) * 8
+        if at + 8 > content.count { return (gdb_no_symbol, 0) }
+        return self.gdb_value(f, content, relocations, at, 8)
+    }
+
+    func gdb_unit_ranges(_ f: Int, _ found: inout GdbFile, unit: Int, section: Int, _ table: RelocationTable, start: Int, end: Int,
+                         version: Int, offset_size: Int, abbreviations_at: Int) {
+        let info = self.gdb_content(f, section)
+        let (abbreviation_symbol, abbreviation_value) = self.gdb_value(f, info, table, abbreviations_at, offset_size)
+        let (abbreviation_section, abbreviation_offset) = self.gdb_place(f, abbreviation_symbol, abbreviation_value, name: ".debug_abbrev")
+        if abbreviation_section == 0 { return }
+        let abbreviations = self.gdb_content(f, abbreviation_section)
+        var at = start
+        let code = uleb_at(info, &at)
+        if code == 0 { return }
+        var q = abbreviation_offset
+        var declared = false
+        while q < abbreviations.count {
+            let candidate = uleb_at(abbreviations, &q)
+            if candidate == 0 { break }
+            _ = uleb_at(abbreviations, &q)
+            q += 1
+            if candidate == code { declared = true; break }
+            while q < abbreviations.count {
+                let name = uleb_at(abbreviations, &q)
+                let form = uleb_at(abbreviations, &q)
+                if form == 0x21 { _ = uleb_at(abbreviations, &q) }
+                if name == 0 && form == 0 { break }
+            }
+        }
+        if !declared { return }
+        var low_symbol = gdb_no_symbol
+        var low_value: u64 = 0
+        var low_indexed = false
+        var low_given = false
+        var high_symbol = gdb_no_symbol
+        var high_value: u64 = 0
+        var high_kind = 0   // 1 an address, 2 a length, 3 an address by number
+        var ranges_symbol = gdb_no_symbol
+        var ranges_value: u64 = 0
+        var ranges_kind = 0   // 1 an offset into the range lists, 2 a list by number
+        var address_base_symbol = gdb_no_symbol
+        var address_base: u64 = 8
+        var address_base_given = false
+        var lists_base_symbol = gdb_no_symbol
+        var lists_base: u64 = 0
+        var lists_base_given = false
+        while q < abbreviations.count && at <= end {
+            let name = uleb_at(abbreviations, &q)
+            var form = uleb_at(abbreviations, &q)
+            if form == 0x21 { _ = uleb_at(abbreviations, &q) }
+            if name == 0 && form == 0 { break }
+            if form == 0x16 { form = uleb_at(info, &at) }
+            let size = dwarf_form_size(form, info, at, address_size: 8, offset_size: offset_size, version: version)
+            if size < 0 || at + size > end { return }
+            let by_number = form == 0x1b || (form >= 0x29 && form <= 0x2c) || form == 0x1f01
+            var number: u64 = 0
+            if by_number || form == 0x23 || form == 0x0f {
+                var p = at
+                if form >= 0x29 && form <= 0x2c { number = read_wide(info, at, size) } else { number = uleb_at(info, &p) }
+            }
+            if name == 0x11 {
+                low_given = true
+                if by_number { low_indexed = true; low_value = number } else if form == 0x01 { (low_symbol, low_value) = self.gdb_value(f, info, table, at, 8) }
+            } else if name == 0x12 {
+                if by_number { high_kind = 3; high_value = number }
+                else if form == 0x01 { high_kind = 1; (high_symbol, high_value) = self.gdb_value(f, info, table, at, 8) }
+                else if form == 0x0f { high_kind = 2; high_value = number }
+                else if form == 0x0b || form == 0x05 || form == 0x06 || form == 0x07 { high_kind = 2; high_value = read_wide(info, at, size) }
+            } else if name == 0x55 {
+                if form == 0x23 { ranges_kind = 2; ranges_value = number }
+                else if form == 0x17 || form == 0x06 || form == 0x07 { ranges_kind = 1; (ranges_symbol, ranges_value) = self.gdb_value(f, info, table, at, size) }
+            } else if name == 0x73 || name == 0x2133 {
+                address_base_given = true
+                (address_base_symbol, address_base) = self.gdb_value(f, info, table, at, size)
+            } else if name == 0x74 {
+                lists_base_given = true
+                (lists_base_symbol, lists_base) = self.gdb_value(f, info, table, at, size)
+            }
+            at += size
+        }
+        var addresses = 0
+        var addresses_at = 0
+        if address_base_given || low_indexed || high_kind == 3 || ranges_kind != 0 {
+            (addresses, addresses_at) = self.gdb_place(f, address_base_symbol, address_base, name: ".debug_addr")
+        }
+        var address_relocations = RelocationTable(at: 0, count: 0, sorted: true)
+        if addresses != 0 && (low_indexed || high_kind == 3 || ranges_kind != 0) { address_relocations = self.gdb_relocations(f, addresses) }
+        if low_indexed { (low_symbol, low_value) = self.gdb_indexed_address(f, addresses, address_relocations, addresses_at, low_value) }
+        if high_kind == 3 {
+            (high_symbol, high_value) = self.gdb_indexed_address(f, addresses, address_relocations, addresses_at, high_value)
+            high_kind = 1
+        }
+        if ranges_kind == 0 {
+            if low_given && high_kind == 2 { self.gdb_note_range(f, &found, unit: unit, low_symbol, low_value, gdb_no_symbol, high_value, has_length: true) }
+            if low_given && high_kind == 1 { self.gdb_note_range(f, &found, unit: unit, low_symbol, low_value, high_symbol, high_value, has_length: false) }
+            return
+        }
+        var base_symbol = low_symbol
+        var base_value = low_value
+        if version < 5 {
+            let (lists, list_at) = self.gdb_place(f, ranges_symbol, ranges_value, name: ".debug_ranges")
+            if lists == 0 { return }
+            let content = self.gdb_content(f, lists)
+            let relocations = self.gdb_relocations(f, lists)
+            var p = list_at
+            while p + 16 <= content.count {
+                let (begin_symbol, begin_value) = self.gdb_value(f, content, relocations, p, 8)
+                let (end_symbol, end_value) = self.gdb_value(f, content, relocations, p + 8, 8)
+                p += 16
+                if begin_symbol == gdb_no_symbol && end_symbol == gdb_no_symbol && begin_value == 0 && end_value == 0 { break }
+                if begin_symbol == gdb_no_symbol && begin_value == 0xffff_ffff_ffff_ffff {
+                    base_symbol = end_symbol
+                    base_value = end_value
+                } else if begin_symbol != gdb_no_symbol {
+                    self.gdb_note_range(f, &found, unit: unit, begin_symbol, begin_value, end_symbol, end_value, has_length: false)
+                } else if end_value > begin_value {
+                    self.gdb_note_range(f, &found, unit: unit, base_symbol, base_value &+ begin_value, gdb_no_symbol, end_value - begin_value, has_length: true)
+                }
+            }
+            return
+        }
+        var lists = 0
+        var list_at = 0
+        if ranges_kind == 1 { (lists, list_at) = self.gdb_place(f, ranges_symbol, ranges_value, name: ".debug_rnglists") } else {
+            if !lists_base_given { lists_base = u64(offset_size) * 3 }
+            var table_at = 0
+            (lists, table_at) = self.gdb_place(f, lists_base_symbol, lists_base, name: ".debug_rnglists")
+            if lists == 0 || ranges_value > 0x1000_0000 { return }
+            let content = self.gdb_content(f, lists)
+            let entry = table_at + Int(ranges_value) * offset_size
+            if entry + offset_size > content.count { return }
+            list_at = table_at + Int(read_wide(content, entry, offset_size))
+        }
+        if lists == 0 { return }
+        let content = self.gdb_content(f, lists)
+        let relocations = self.gdb_relocations(f, lists)
+        var p = list_at
+        while p < content.count {
+            let kind = content[p]
+            p += 1
+            if kind == 0 { break }
+            if kind == 1 {
+                (base_symbol, base_value) = self.gdb_indexed_address(f, addresses, address_relocations, addresses_at, uleb_at(content, &p))
+            } else if kind == 2 {
+                let (begin_symbol, begin_value) = self.gdb_indexed_address(f, addresses, address_relocations, addresses_at, uleb_at(content, &p))
+                let (end_symbol, end_value) = self.gdb_indexed_address(f, addresses, address_relocations, addresses_at, uleb_at(content, &p))
+                self.gdb_note_range(f, &found, unit: unit, begin_symbol, begin_value, end_symbol, end_value, has_length: false)
+            } else if kind == 3 {
+                let (begin_symbol, begin_value) = self.gdb_indexed_address(f, addresses, address_relocations, addresses_at, uleb_at(content, &p))
+                self.gdb_note_range(f, &found, unit: unit, begin_symbol, begin_value, gdb_no_symbol, uleb_at(content, &p), has_length: true)
+            } else if kind == 4 {
+                let begin = uleb_at(content, &p)
+                let finish = uleb_at(content, &p)
+                if finish > begin { self.gdb_note_range(f, &found, unit: unit, base_symbol, base_value &+ begin, gdb_no_symbol, finish - begin, has_length: true) }
+            } else if kind == 5 {
+                (base_symbol, base_value) = self.gdb_value(f, content, relocations, p, 8)
+                p += 8
+            } else if kind == 6 {
+                let (begin_symbol, begin_value) = self.gdb_value(f, content, relocations, p, 8)
+                let (end_symbol, end_value) = self.gdb_value(f, content, relocations, p + 8, 8)
+                p += 16
+                self.gdb_note_range(f, &found, unit: unit, begin_symbol, begin_value, end_symbol, end_value, has_length: false)
+            } else if kind == 7 {
+                let (begin_symbol, begin_value) = self.gdb_value(f, content, relocations, p, 8)
+                p += 8
+                self.gdb_note_range(f, &found, unit: unit, begin_symbol, begin_value, gdb_no_symbol, uleb_at(content, &p), has_length: true)
+            } else { break }
+        }
+    }
+
+    func gdb_scan(_ f: Int) -> GdbFile {
+        var found = gdb_file()
+        if !self.files[f].live || self.files[f].shared { return consume found }
+        let bytes = self.files[f].bytes.span()
+        let count = self.files[f].object.sections.count()
+        for s in 1..<count {
+            if s >= self.files[f].places.count() || self.files[f].places[s].section == 0 { continue }
+            if self.files[f].object.sections[s].kind != section_progbits { continue }
+            if !core.bytes_equal(self.files[f].object.section_name(bytes, s), core.string_bytes(".debug_info")) { continue }
+            let info = self.gdb_content(f, s)
+            let table = self.gdb_relocations(f, s)
+            var at = 0
+            while at + 11 <= info.count {
+                var length = u64(le32(info, at))
+                var offset_size = 4
+                var header = at + 4
+                if length == 0xffff_ffff {
+                    if at + 23 > info.count { break }
+                    length = le64(info, at + 4)
+                    offset_size = 8
+                    header = at + 12
+                }
+                if length < 7 || length > u64(info.count - header) { break }
+                let end = header + Int(length)
+                let version = Int(le16(info, header))
+                var kind: u8 = 1
+                var address_size = 0
+                var abbreviations_at = header + 2
+                var entry = header + 2 + offset_size + 1
+                if version >= 5 {
+                    kind = info[header + 2]
+                    address_size = Int(info[header + 3])
+                    abbreviations_at = header + 4
+                    entry = header + 4 + offset_size
+                    if kind == 4 || kind == 5 { entry += 8 }
+                } else { address_size = Int(info[header + 2 + offset_size]) }
+                if kind != 2 && kind != 6 {
+                    found.units.append(GdbUnit(section: u32(s), offset: u64(at), length: u64(end - at)))
+                    if version >= 2 && version <= 5 && address_size == 8 && entry < end {
+                        self.gdb_unit_ranges(f, &found, unit: found.units.count() - 1, section: s, table, start: entry, end: end, version: version,
+                            offset_size: offset_size, abbreviations_at: abbreviations_at)
+                    }
+                }
+                at = end
+            }
+        }
+        if found.units.count() == 0 { return consume found }
+        var guess = 0
+        for s in 1..<count {
+            if self.files[f].object.sections[s].kind != section_progbits { continue }
+            if self.discarded.count() != 0 && self.discarded[self.files[f].sections_at + s] != 0 { continue }
+            let name = self.files[f].object.section_name(bytes, s)
+            if !core.bytes_equal(name, core.string_bytes(".debug_gnu_pubnames")) && !core.bytes_equal(name, core.string_bytes(".debug_gnu_pubtypes")) { continue }
+            let content = self.gdb_content(f, s)
+            let table = self.gdb_relocations(f, s)
+            let begin = Int(self.files[f].object.sections[s].offset)
+            var at = 0
+            while at + 14 <= content.count {
+                var length = u64(le32(content, at))
+                var offset_size = 4
+                var header = at + 4
+                if length == 0xffff_ffff {
+                    if at + 12 > content.count { break }
+                    length = le64(content, at + 4)
+                    offset_size = 8
+                    header = at + 12
+                }
+                if length < u64(2 + 2 * offset_size) || length > u64(content.count - header) { break }
+                let end = header + Int(length)
+                let (unit_symbol, unit_value) = self.gdb_value(f, content, table, header + 2, offset_size)
+                let (unit_section, unit_offset) = self.gdb_place(f, unit_symbol, unit_value, name: ".debug_info")
+                var unit = -1
+                for step in 0..<found.units.count() {
+                    let k = (guess + step) % found.units.count()
+                    if Int(found.units[k].section) == unit_section && found.units[k].offset == u64(unit_offset) { unit = k; break }
+                }
+                var p = header + 2 + 2 * offset_size
+                while unit >= 0 && p + offset_size + 1 < end {
+                    if read_wide(content, p, offset_size) == 0 { break }
+                    let attributes = content[p + offset_size]
+                    let start = p + offset_size + 1
+                    var finish = start
+                    while finish < end && content[finish] != 0 { finish += 1 }
+                    if finish >= end { break }
+                    found.names.append(GdbName(at: u32(begin + start), length: u32(finish - start), unit: u32(unit), attributes: attributes))
+                    p = finish + 1
+                }
+                if unit >= 0 { guess = unit + 1 }
+                at = end
+            }
+        }
+        return consume found
+    }
+
+    mutating func plan_gdb_index(_ workers: borrowing Pool) {
+        let files = self.files.count()
+        var scans = core.buffer<GdbFile>(capacity: files)
+        for _ in 0..<files { scans.append(gdb_file()) }
+        let results = slots_of(&scans)
+        let scan = { [link = borrow self, to = results] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { to.put(f, link.pointee.gdb_scan(f)) }
+            return ()
+        }
+        each(workers, count: files, grain: 4, scan)
+        var order = core.buffer<GdbOrder>(capacity: 64)
+        var first_unit = core.buffer<u32>(capacity: files + 1)
+        var total_units = 0
+        var total_names = 0
+        for f in 0..<files {
+            first_unit.append(u32(total_units))
+            total_units += scans[f].units.count()
+            total_names += scans[f].names.count()
+            for u in 0..<scans[f].units.count() {
+                let unit = scans[f].units[u]
+                order.append(GdbOrder(offset: self.files[f].places[Int(unit.section)].offset + unit.offset, file: u32(f), unit: u32(u)))
+            }
+        }
+        if order.count() == 0 { return }
+        if order.count() >= 0x100_0000 {
+            self.problems.append(Problem(code: .input_limit, message: "--gdb-index: more compilation units than the index numbers (16,777,215)"))
+            return
+        }
+        var earlier = { [] (a: borrowing GdbOrder, b: borrowing GdbOrder) -> Bool in return a.offset < b.offset }
+        core.sort(order.mutable_span(), &earlier)
+        var number_of = core.buffer_zeroed<u32>(count: total_units)
+        for i in 0..<order.count() { number_of[Int(first_unit[Int(order[i].file)]) + Int(order[i].unit)] = u32(i) }
+        var areas = core.buffer<GdbArea>(capacity: 64)
+        for f in 0..<files {
+            for r in 0..<scans[f].ranges.count() {
+                let range = scans[f].ranges[r]
+                areas.append(GdbArea(file: u32(f), unit: number_of[Int(first_unit[f]) + Int(range.unit)], start_symbol: range.start_symbol,
+                    start_addend: range.start_addend, end_symbol: range.end_symbol, end_addend: range.end_addend, has_length: range.has_length))
+            }
+        }
+        var table = symbol_table()
+        if !table.reserve(total_names + 1) {
+            self.problems.append(Problem(code: .input_limit, message: "--gdb-index: too many names"))
+            return
+        }
+        var uses = core.buffer<u64>(capacity: total_names)
+        for f in 0..<files {
+            for n in 0..<scans[f].names.count() {
+                let name = scans[f].names[n]
+                let id = table.intern(file: u32(f), at: name.at, length: name.length, worker: -1, self.files)
+                let value = (u32(name.attributes) << 24) | number_of[Int(first_unit[f]) + Int(name.unit)]
+                uses.append((u64(id.index) << 32) | u64(value))
+            }
+        }
+        var smaller = { [] (a: borrowing u64, b: borrowing u64) -> Bool in return a < b }
+        core.sort(uses.mutable_span(), &smaller)
+        var pool = core.buffer<u8>(capacity: uses.count() * 8 + 64)
+        var name_ids = core.buffer<u32>(capacity: 64)
+        var vector_at = core.buffer<u32>(capacity: 64)
+        var i = 0
+        while i < uses.count() {
+            var end = i
+            var distinct = 0
+            while end < uses.count() && uses[end] >> 32 == uses[i] >> 32 {
+                if end == i || uses[end] != uses[end - 1] { distinct += 1 }
+                end += 1
+            }
+            name_ids.append(u32(truncating: uses[i] >> 32))
+            vector_at.append(u32(pool.count()))
+            for k in 0..<4 { pool.append(u8(truncating: u32(distinct) >> u32(k * 8))) }
+            for j in i..<end {
+                if j != i && uses[j] == uses[j - 1] { continue }
+                for k in 0..<4 { pool.append(u8(truncating: uses[j] >> u64(k * 8))) }
+            }
+            i = end
+        }
+        var name_at = core.buffer<u32>(capacity: name_ids.count())
+        for n in 0..<name_ids.count() {
+            name_at.append(u32(pool.count()))
+            for byte in table.name_of(SymId(index: name_ids[n]), self.files) { pool.append(byte) }
+            pool.append(0)
+        }
+        var slots = 0
+        if name_ids.count() != 0 {
+            slots = 1024
+            while slots < name_ids.count() * 4 / 3 { slots = slots * 2 }
+        }
+        let cu_list = 24
+        let area_at = cu_list + order.count() * 16
+        let symbols_at = area_at + areas.count() * 20
+        let pool_at = symbols_at + slots * 8
+        var bytes = core.buffer_zeroed<u8>(count: pool_at + pool.count())
+        let header: [u32; 6] = [7, u32(cu_list), u32(area_at), u32(area_at), u32(symbols_at), u32(pool_at)]
+        for word in 0..<6 { for k in 0..<4 { bytes[word * 4 + k] = u8(truncating: header[word] >> u32(k * 8)) } }
+        for c in 0..<order.count() {
+            let unit = scans[Int(order[c].file)].units[Int(order[c].unit)]
+            for k in 0..<8 {
+                bytes[cu_list + c * 16 + k] = u8(truncating: order[c].offset >> u64(k * 8))
+                bytes[cu_list + c * 16 + 8 + k] = u8(truncating: unit.length >> u64(k * 8))
+            }
+        }
+        for n in 0..<name_ids.count() {
+            let hash = gdb_hash(table.name_of(SymId(index: name_ids[n]), self.files))
+            let mask = u32(slots - 1)
+            var slot = hash & mask
+            let step = ((hash &* 17) & mask) | 1
+            while le32(bytes.span(), symbols_at + Int(slot) * 8) != 0 || le32(bytes.span(), symbols_at + Int(slot) * 8 + 4) != 0 { slot = (slot &+ step) & mask }
+            for k in 0..<4 {
+                bytes[symbols_at + Int(slot) * 8 + k] = u8(truncating: name_at[n] >> u32(k * 8))
+                bytes[symbols_at + Int(slot) * 8 + 4 + k] = u8(truncating: vector_at[n] >> u32(k * 8))
+            }
+        }
+        for k in 0..<pool.count() { bytes[pool_at + k] = pool[k] }
+        let size = u64(bytes.count())
+        self.gdb.bytes = consume bytes
+        self.gdb.areas = consume areas
+        self.gdb.area_at = area_at
+        (self.gdb.section, self.gdb.base) = self.reserve(".gdb_index", kind: section_progbits, flags: 0, size: size, alignment: 1)
+    }
+
+    func write_gdb_index(_ image: ImageBytes) {
+        if self.gdb.section == 0 { return }
+        let at = Int(self.outputs[Int(self.gdb.section) - 1].offset + self.gdb.base)
+        image.put_bytes(at, self.gdb.bytes.span())
+        for k in 0..<self.gdb.areas.count() {
+            let area = self.gdb.areas[k]
+            let low = self.symbol_address(Int(area.file), Int(area.start_symbol)) &+ area.start_addend
+            var high = low &+ area.end_addend
+            if !area.has_length { high = self.symbol_address(Int(area.file), Int(area.end_symbol)) &+ area.end_addend }
+            let entry = at + self.gdb.area_at + k * 20
+            image.put64(entry, low)
+            image.put64(entry + 8, high)
+            image.put32(entry + 16, area.unit)
+        }
+    }
+}

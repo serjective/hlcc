@@ -1,0 +1,93 @@
+import core
+import raw
+import hlcc_core
+
+// LLVM's sanitizer options are process-wide. Setting one twice terminates the process, so
+// configure them once before emitting any modules.
+public func configure_sanitizers(_ code: hlcc_core.CodeOptions) {
+    if code.sanitize == 0 { return }
+    var text = core.buffer<u8>(capacity: 1024)
+    var starts = core.buffer<u32>(capacity: 24)
+    argument(&text, &starts, "hlcc")
+    if code.sanitize & hlcc_core.sanitize_address != 0 { argument(&text, &starts, "-asan-recover=1") }
+    if code.sanitize & (hlcc_core.sanitize_coverage | hlcc_core.sanitize_comparisons) != 0 { argument(&text, &starts, "-sanitizer-coverage-level=3") }
+    if code.sanitize & hlcc_core.sanitize_coverage != 0 { argument(&text, &starts, "-sanitizer-coverage-trace-pc") }
+    if code.sanitize & hlcc_core.sanitize_comparisons != 0 { argument(&text, &starts, "-sanitizer-coverage-trace-compares") }
+    let names = llvm_parameter_names()
+    let parameters = code.sanitizer_parameters
+    for index in 0..<hlcc_core.sanitizer_parameter_count {
+        if parameters.given & (u32(1) << u32(index)) == 0 { continue }
+        starts.append(u32(text.count()))
+        text.append(b'-')
+        for byte in core.string_bytes(names[index]) { text.append(byte) }
+        text.append(b'=')
+        decimal(&text, parameters.values[index])
+        text.append(0)
+        if index == 4 && code.sanitize & hlcc_core.sanitize_hwaddress != 0 {
+            starts.append(u32(text.count()))
+            for byte in core.string_bytes("-hwasan-kernel-mem-intrinsic-prefix=") { text.append(byte) }
+            decimal(&text, parameters.values[index])
+            text.append(0)
+        }
+    }
+    unsafe {
+        var pointers = core.buffer<*u8>(capacity: starts.count())
+        for start in starts.span() { pointers.append(raw.as_const<u8>(&text[Int(start)])) }
+        LLVMParseCommandLineOptions(i32(pointers.count()), raw.as_const<*u8>(&pointers[0]), literal("hlcc\0"))
+    }
+}
+
+func llvm_parameter_names() -> [StaticString; 14] {
+    return ["asan-instrumentation-with-call-threshold", "asan-stack", "asan-instrument-dynamic-allocas", "asan-globals",
+        "asan-kernel-mem-intrinsic-prefix", "hwasan-instrument-stack", "hwasan-instrument-with-calls", "hwasan-use-short-granules",
+        "hwasan-inline-all-checks", "hwasan-mapping-offset", "tsan-distinguish-volatile", "tsan-compound-read-before-write",
+        "tsan-instrument-func-entry-exit", "asan-mapping-offset"]
+}
+func argument(_ text: inout core.Buffer<u8>, _ starts: inout core.Buffer<u32>, _ value: StaticString) {
+    starts.append(u32(text.count()))
+    for byte in core.string_bytes(value) { text.append(byte) }
+    text.append(0)
+}
+func decimal(_ text: inout core.Buffer<u8>, _ value: u64) {
+    var digits: [u8; 20] = [0; 20]
+    var count = 0
+    var rest = value
+    while true {
+        digits[count] = b'0' + u8(rest % 10)
+        count += 1
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    while count > 0 { count -= 1; text.append(digits[count]) }
+}
+
+func sanitizer_passes(_ pipeline: inout core.Buffer<u8>, _ sanitize: u8) {
+    if sanitize & (hlcc_core.sanitize_coverage | hlcc_core.sanitize_comparisons) != 0 { pass(&pipeline, "sancov-module") }
+    if sanitize & hlcc_core.sanitize_thread != 0 { pass(&pipeline, "tsan-module,function(tsan)") }
+    if sanitize & hlcc_core.sanitize_address != 0 { pass(&pipeline, "asan<kernel>") }
+    if sanitize & hlcc_core.sanitize_hwaddress != 0 { pass(&pipeline, "hwasan<kernel;recover>") }
+}
+func pass(_ pipeline: inout core.Buffer<u8>, _ name: StaticString) {
+    if pipeline.count() != 0 { pipeline.append(b',') }
+    for byte in core.string_bytes(name) { pipeline.append(byte) }
+}
+
+unsafe func sanitizer_attributes(_ session: Session, _ function: Handle, _ sanitize: u8, _ unsanitized: u8, _ bare: Bool) {
+    if sanitize == 0 { return }
+    if bare || unsanitized == hlcc_core.sanitize_all {
+        enum_attribute(session, function, "disable_sanitizer_instrumentation")
+        return
+    }
+    let wanted = sanitize & (hlcc_core.sanitize_all ^ unsanitized)
+    if wanted & hlcc_core.sanitize_address != 0 { enum_attribute(session, function, "sanitize_address") }
+    if wanted & hlcc_core.sanitize_hwaddress != 0 { enum_attribute(session, function, "sanitize_hwaddress") }
+    if wanted & hlcc_core.sanitize_thread != 0 { enum_attribute(session, function, "sanitize_thread") }
+    if sanitize & (hlcc_core.sanitize_coverage | hlcc_core.sanitize_comparisons) != 0 && unsanitized & hlcc_core.sanitize_coverage != 0 {
+        enum_attribute(session, function, "nosanitize_coverage")
+    }
+}
+unsafe func enum_attribute(_ session: Session, _ function: Handle, _ name: StaticString) {
+    let bytes = core.string_bytes(name)
+    let kind = LLVMGetEnumAttributeKindForName(&bytes[0], UInt(bytes.count))
+    LLVMAddAttributeAtIndex(function, 0xffff_ffff, LLVMCreateEnumAttribute(session.context, kind, 0))
+}

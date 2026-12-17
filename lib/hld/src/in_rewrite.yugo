@@ -1,0 +1,217 @@
+import core
+
+func is_constructor_section(_ name: ReadSpan<u8>) -> Bool {
+    if name.count < 6 || name[0] != 46 || name[2] != 116 || name[3] != 111 || name[4] != 114 || name[5] != 115 { return false }
+    if name[1] != 99 && name[1] != 100 { return false }
+    return name.count == 6 || name[6] == 46
+}
+
+func is_old_compressed_name(_ name: ReadSpan<u8>) -> Bool {
+    return name.count > 7 && core.bytes_equal(name[0..<7], core.string_bytes(".zdebug"))
+}
+func put_le32(_ image: inout core.Buffer<u8>, _ at: Int, _ value: u32) {
+    for k in 0..<4 { image[at + k] = u8(truncating: value >> u32(k * 8)) }
+}
+func put_le64(_ image: inout core.Buffer<u8>, _ at: Int, _ value: u64) {
+    for k in 0..<8 { image[at + k] = u8(truncating: value >> u64(k * 8)) }
+}
+
+func expands(_ bytes: ReadSpan<u8>, _ object: borrowing ObjectFile, _ number: Int, debug: Bool) -> Bool {
+    let row = object.sections[number]
+    if row.kind == section_nobits { return false }
+    let name = object.section_name(bytes, number)
+    let flagged = row.flags & flag_compressed != 0
+    let old_form = !flagged && row.kind == section_progbits && is_old_compressed_name(name)
+    if !flagged && !old_form { return false }
+    if !debug && row.flags & flag_alloc == 0 && (starts_with(name, ".debug") || starts_with(name, ".zdebug")) { return false }
+    if flagged { return row.size >= 24 }
+    if row.size < 12 || row.offset > u64(bytes.count) || u64(bytes.count) - row.offset < 4 { return false }
+    return core.bytes_equal(bytes[Int(row.offset)..<Int(row.offset) + 4], core.string_bytes("ZLIB"))
+}
+
+func rewritten_image(_ bytes: ReadSpan<u8>, _ object: borrowing ObjectFile, constructors: Bool, debug: Bool, failure: inout StaticString,
+                     failed_section: inout Int) -> Optional<core.Buffer<u8>> {
+    if !object.rewrite || bytes.count < 64 { return .none }
+    let table = Int(le64(bytes, 40))
+    let count = Int(le16(bytes, 60))
+    let names_number = Int(le16(bytes, 62))
+    if count == 0 || count != object.sections.count() || names_number == 0xffff || names_number >= count { return .none }
+    let names_header = table + names_number * elf_section_size
+    let names_offset = Int(le64(bytes, names_header + 24))
+    let names_size = Int(le64(bytes, names_header + 32))
+    var room = bytes.count + names_size * 2 + count * 24 + 64
+    for number in 1..<count {
+        let row = object.sections[number]
+        if row.flags & flag_compressed != 0 && row.kind != section_nobits && row.size >= 24 {
+            let plain = le64(bytes, Int(row.offset) + 8)
+            let alignment = le64(bytes, Int(row.offset) + 16)
+            if plain <= 0x1_0000_0000 && alignment <= 0x1_0000 { room += Int(plain) + Int(alignment) }
+        } else if row.size >= 12 && row.kind == section_progbits && is_old_compressed_name(object.section_name(bytes, number)) {
+            var plain: u64 = 0
+            for k in 0..<8 { plain = (plain << 8) | u64(bytes[Int(row.offset) + 4 + k]) }
+            if plain <= 0x1_0000_0000 { room += Int(plain) + 0x1_0000 }
+        }
+    }
+    var image = core.buffer_zeroed<u8>(count: room)
+    // Skip the compressed bytes. Rewritten headers point at the expanded data, so those
+    // pages can stay untouched.
+    var left_out = core.buffer<u64>(capacity: 16)
+    for number in 1..<count {
+        if !expands(bytes, object, number, debug: debug) { continue }
+        let row = object.sections[number]
+        if row.offset > u64(bytes.count) || row.size > u64(bytes.count) - row.offset { continue }
+        let begin = row.offset
+        let end = begin + row.size
+        var alone = begin >= 64 && (end <= u64(table) || begin >= u64(table + count * elf_section_size))
+        for other in 1..<count {
+            if !alone { break }
+            let there = object.sections[other]
+            if other == number || there.kind == section_nobits || there.size == 0 { continue }
+            if there.offset < end && there.offset + there.size > begin { alone = false }
+        }
+        if !alone { continue }
+        left_out.append(begin)
+        left_out.append(end)
+        var k = left_out.count() - 2
+        while k >= 2 && left_out[k - 2] > left_out[k] {
+            for side in 0..<2 {
+                let moved = left_out[k + side]
+                left_out[k + side] = left_out[k - 2 + side]
+                left_out[k - 2 + side] = moved
+            }
+            k -= 2
+        }
+    }
+    var copied = 0
+    var range = 0
+    while range <= left_out.count() {
+        var stop = bytes.count
+        if range < left_out.count() { stop = Int(left_out[range]) }
+        if stop > copied && !core.copy_bytes(image.mutable_span(), from: bytes[copied..<stop], at: copied) { failure = "no memory for an input's image"; return .none }
+        if range < left_out.count() { copied = Int(left_out[range + 1]) }
+        range += 2
+    }
+    var used = bytes.count
+    var names = core.buffer<u8>(capacity: names_size + 64)
+    for k in 0..<names_size { names.append(bytes[names_offset + k]) }
+    var changed = false
+    for number in 1..<count {
+        let row = object.sections[number]
+        let name = object.section_name(bytes, number)
+        if !constructors || row.kind != section_progbits || !is_constructor_section(name) || row.size % 8 != 0 { continue }
+        var priority = -1
+        if name.count > 7 {
+            var value = 0
+            var valid = name.count - 7 <= 5
+            for k in 7..<name.count {
+                if name[k] < 48 || name[k] > 57 { valid = false; break }
+                value = value * 10 + Int(name[k] - 48)
+            }
+            if !valid || value > 65535 { continue }
+            priority = 65535 - value
+        } else if name.count == 7 { continue }
+        var mirrored = true
+        for other in 1..<count {
+            let relocations = object.sections[other]
+            if relocations.kind != section_rela || Int(relocations.info) != number { continue }
+            var at = Int(relocations.offset)
+            let end = at + Int(relocations.size)
+            while at + elf_rela_size <= end {
+                let offset = le64(bytes, at)
+                if offset % 8 != 0 || offset + 8 > row.size { mirrored = false }
+                at += elf_rela_size
+            }
+        }
+        if !mirrored { continue }
+        let entries = Int(row.size) / 8
+        for e in 0..<entries {
+            for k in 0..<8 { image[Int(row.offset) + e * 8 + k] = bytes[Int(row.offset) + (entries - 1 - e) * 8 + k] }
+        }
+        for other in 1..<count {
+            let relocations = object.sections[other]
+            if relocations.kind != section_rela || Int(relocations.info) != number { continue }
+            var at = Int(relocations.offset)
+            let end = at + Int(relocations.size)
+            while at + elf_rela_size <= end {
+                put_le64(&image, at, row.size - 8 - le64(bytes, at))
+                at += elf_rela_size
+            }
+        }
+        let header = table + number * elf_section_size
+        var kind = section_init_array
+        var family: StaticString = ".init_array"
+        if name[1] == 100 { kind = section_fini_array; family = ".fini_array" }
+        put_le32(&image, header + 4, kind)
+        put_le32(&image, header, u32(names.count()))
+        for byte in core.string_bytes(family) { names.append(byte) }
+        if priority >= 0 {
+            names.append(46)
+            var digits = core.buffer<u8>(capacity: 5)
+            var rest = priority
+            if rest == 0 { digits.append(48) }
+            while rest != 0 { digits.append(u8(48 + rest % 10)); rest = rest / 10 }
+            var d = digits.count()
+            while d > 0 { d -= 1; names.append(digits[d]) }
+        }
+        names.append(0)
+        changed = true
+    }
+    for number in 1..<count {
+        let row = object.sections[number]
+        if row.kind == section_nobits { continue }
+        let name = object.section_name(bytes, number)
+        let flagged = row.flags & flag_compressed != 0
+        let old_form = !flagged && row.kind == section_progbits && is_old_compressed_name(name)
+        if !flagged && !old_form { continue }
+        if !debug && row.flags & flag_alloc == 0 && (starts_with(name, ".debug") || starts_with(name, ".zdebug")) { continue }
+        let header = table + number * elf_section_size
+        let begin = Int(row.offset)
+        let end = begin + Int(row.size)
+        var kind: u32 = 1
+        var plain: u64 = 0
+        var alignment = row.alignment
+        var stream = bytes[begin..<end]
+        if flagged {
+            if row.size < 24 { failure = "compressed section is shorter than its header"; failed_section = number; return .none }
+            kind = le32(bytes, begin)
+            plain = le64(bytes, begin + 8)
+            alignment = le64(bytes, begin + 16)
+            stream = bytes[begin + 24..<end]
+        } else {
+            put_le32(&image, header, u32(names.count()))
+            for byte in core.string_bytes(".debug") { names.append(byte) }
+            for k in 7..<name.count { names.append(name[k]) }
+            names.append(0)
+            changed = true
+            if row.size < 12 || !core.bytes_equal(bytes[begin..<begin + 4], core.string_bytes("ZLIB")) { continue }
+            for k in 0..<8 { plain = (plain << 8) | u64(bytes[begin + 4 + k]) }
+            stream = bytes[begin + 12..<end]
+        }
+        if alignment == 0 { alignment = 1 }
+        if alignment & (alignment - 1) != 0 || alignment > 0x1_0000 || plain > 0x1_0000_0000 {
+            failure = "compressed section's size or alignment cannot be"
+            failed_section = number
+            return .none
+        }
+        if kind != 1 && kind != 2 { failure = "section compressed in a way hld does not know (neither zlib's nor zstd's)"; failed_section = number; return .none }
+        used = Int(align_up(u64(used), alignment))
+        let at = used
+        var wrong: StaticString = ""
+        if kind == 1 { wrong = zlib_inflate(stream, into: &image, at: at, size: Int(plain)) } else { wrong = zstd_expand(stream, into: &image, at: at, size: Int(plain)) }
+        if core.string_bytes(wrong).count != 0 { failure = wrong; failed_section = number; return .none }
+        used += Int(plain)
+        put_le64(&image, header + 8, row.flags & ~flag_compressed)
+        put_le64(&image, header + 24, u64(at))
+        put_le64(&image, header + 32, plain)
+        put_le64(&image, header + 48, alignment)
+        changed = true
+    }
+    if !changed { return .none }
+    let new_names = used
+    if !core.copy_bytes(image.mutable_span(), from: names.span(), at: used) { failure = "no room for an input's section names"; return .none }
+    used += names.count()
+    put_le64(&image, names_header + 24, u64(new_names))
+    put_le64(&image, names_header + 32, u64(names.count()))
+    image.truncate(count: used)
+    return .some(consume image)
+}

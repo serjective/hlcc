@@ -1,0 +1,252 @@
+import core
+import io
+import raw
+import system
+import text
+
+// These views refer only to static literals or the argument arrays, which
+// remain frozen until the linker has returned.
+unsafe func mach_view(_ b: ReadSpan<u8>) -> InputBytes {
+    if b.count == 0 { return mach_nil() }
+    let base: *u8 = &b[0]
+    return input_bytes(base, count: b.count)
+}
+func mach_text(_ s: StaticString) -> InputBytes {
+    unsafe { return mach_view(core.string_bytes(s)) }
+}
+func mach_add(_ out: inout core.Buffer<u8>, _ b: ReadSpan<u8>) {
+    if !core.try_append_bytes(&out, b) { core.panic("cannot allocate Mach-O bytes") }
+}
+func mach_path(_ base: ReadSpan<u8>, _ part: StaticString) -> core.Buffer<u8> {
+    var out = cli_copy(base)
+    mach_add(&out, core.string_bytes(part))
+    return consume out
+}
+func mach_leaf(_ name: InputBytes) -> InputBytes {
+    let b = name.span()
+    var i = b.count
+    while i > 0 && b[i - 1] != 47 { i -= 1 }
+    return name.part(i, b.count - i)
+}
+func mach_version(_ b: ReadSpan<u8>) -> u32 {
+    var part: u32 = 0
+    var count = 0
+    var version: u32 = 0
+    var digits = 0
+    for i in 0..<(b.count + 1) {
+        if i == b.count || b[i] == 46 {
+            if digits == 0 || count == 3 || (count != 0 && part > 255) { return 0xffffffff }
+            version = (version << 8) | part
+            count += 1; digits = 0; part = 0
+        } else {
+            if b[i] < 48 || b[i] > 57 { return 0xffffffff }
+            part = part * 10 + u32(b[i] - 48)
+            if part > 65535 { return 0xffffffff }
+            digits += 1
+        }
+    }
+    return version << u32((3 - count) * 8)
+}
+struct MachRequest {
+    let name: InputBytes
+    let library: Bool = false
+    let framework: Bool = false
+    let force: Bool = false
+    let weak: Bool = false
+}
+struct MachLinkPlan {
+    var inputs: core.Buffer<MachRequest>
+    var search: core.Buffer<InputBytes>
+    var frameworks: core.Buffer<InputBytes>
+    var rpaths: core.Buffer<InputBytes>
+    var forced: core.Buffer<InputBytes>
+    var export_lists: core.Buffer<InputBytes>
+    var exports: core.Buffer<InputBytes>
+    var root: InputBytes
+    var output: InputBytes
+    var entry: InputBytes
+    var install: InputBytes
+    var minimum: u32 = 0xe0000
+    var sdk: u32 = 0
+    var current: u32 = 0
+    var compat: u32 = 0
+    var dylib: Bool = false
+    var dead: Bool = false
+    var all_load: Bool = false
+    var export_all: Bool = false
+    var threads: Int = 0
+    var timed: Bool = false
+    var chains: Bool = true
+    var remove_debug: Bool = false
+}
+func mach_options(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Result<MachLinkPlan, PlanError> {
+    var plan = MachLinkPlan(inputs: core.buffer<MachRequest>(capacity: 16), search: core.buffer<InputBytes>(capacity: 4),
+        frameworks: core.buffer<InputBytes>(capacity: 4), rpaths: core.buffer<InputBytes>(capacity: 4),
+        forced: core.buffer<InputBytes>(capacity: 4), export_lists: core.buffer<InputBytes>(capacity: 0),
+        exports: core.buffer<InputBytes>(capacity: 0), root: mach_nil(), output: mach_text("a.out"),
+        entry: mach_text("_main"), install: mach_nil())
+    var identity: u32 = 0
+    var have_identity = false
+    var i = first
+    while i < args.count() {
+        let at = u32(i)
+        var arg = mach_nil()
+        unsafe { arg = mach_view(args[i].span()) }
+        let b = arg.span()
+        i += 1
+        if b.count == 0 { return .err(PlanError(message: "empty argument", argument: at)) }
+        if b[0] != 45 { plan.inputs.append(MachRequest(name: arg)); continue }
+        if option_is(b, "-dylib") { plan.dylib = true; continue }
+        if option_is(b, "-dead_strip") { plan.dead = true; continue }
+        if option_is(b, "-all_load") { plan.all_load = true; continue }
+        if option_is(b, "-export_dynamic") { plan.export_all = true; continue }
+        if option_is(b, "-S") { plan.remove_debug = true; continue }
+        if option_is(b, "-fixup_chains") { plan.chains = true; continue }
+        if option_is(b, "-no_fixup_chains") { plan.chains = false; continue }
+        if option_is(b, "--time-phases") { plan.timed = true; continue }
+        if option_is(b, "--no-threads") { plan.threads = 1; continue }
+        if option_is(b, "--threads") { plan.threads = 0; continue }
+        if starts_with(b, "--threads=") {
+            if case .some(let n) = option_number(b[10..<b.count]) {
+                if n > 0 && n <= 256 { plan.threads = Int(n); continue }
+            }
+            return .err(PlanError(message: "expected 1 to 256 threads", argument: at))
+        }
+        if option_is(b, "-dynamic") || option_is(b, "-pie") || option_is(b, "-adhoc_codesign") ||
+            option_is(b, "-no_deduplicate") || option_is(b, "-demangle") ||
+            option_is(b, "-O0") || option_is(b, "-O1") || option_is(b, "-O2") || option_is(b, "-O3") { continue }
+        var value = mach_nil()
+        let joined = b.count > 2 && (b[1] == 76 || b[1] == 70 || (b[1] == 108 && !option_is(b, "-lto_library")))
+        if joined { value = arg.part(2, b.count - 2) }
+        else if i < args.count() {
+            unsafe { value = mach_view(args[i].span()) }
+            i += 1
+        }
+        let bad = PlanError(message: "missing or invalid option value", argument: at)
+        if option_is(b, "-install_name") || option_is(b, "-current_version") || option_is(b, "-compatibility_version") ||
+            option_is(b, "-dylib_install_name") || option_is(b, "-dylib_current_version") || option_is(b, "-dylib_compatibility_version") {
+            identity = at; have_identity = true
+        }
+        if joined || option_is(b, "-L") || option_is(b, "-F") || option_is(b, "-l") {
+            if b[1] == 76 { plan.search.append(value) }
+            else if b[1] == 70 { plan.frameworks.append(value) }
+            else { plan.inputs.append(MachRequest(name: value, library: true)) }
+        } else if option_is(b, "-o") { plan.output = value }
+        else if option_is(b, "-e") { plan.entry = value }
+        else if option_is(b, "-exported_symbols_list") { plan.export_lists.append(value) }
+        else if option_is(b, "-u") { plan.forced.append(value) }
+        else if option_is(b, "-syslibroot") { plan.root = value }
+        else if option_is(b, "-arch") {
+            if !option_is(value.span(), "arm64") { return .err(PlanError(message: "only arm64 Mach-O is supported", argument: at)) }
+        } else if option_is(b, "-platform_version") {
+            if !option_is(value.span(), "macos") || i + 2 > args.count() { return .err(bad) }
+            plan.minimum = mach_version(args[i].span()); plan.sdk = mach_version(args[i + 1].span()); i += 2
+            if plan.minimum < 0xe0000 || plan.minimum == 0xffffffff || plan.sdk == 0xffffffff {
+                return .err(PlanError(message: "expected macos 14.0 or later and an SDK version", argument: at))
+            }
+        } else if option_is(b, "-install_name") || option_is(b, "-dylib_install_name") { plan.install = value }
+        else if option_is(b, "-current_version") || option_is(b, "-dylib_current_version") { plan.current = mach_version(value.span()); if plan.current == 0xffffffff { return .err(bad) } }
+        else if option_is(b, "-compatibility_version") || option_is(b, "-dylib_compatibility_version") { plan.compat = mach_version(value.span()); if plan.compat == 0xffffffff { return .err(bad) } }
+        else if option_is(b, "-rpath") { plan.rpaths.append(value) }
+        else if option_is(b, "-framework") || option_is(b, "-weak_framework") {
+            plan.inputs.append(MachRequest(name: value, framework: true, weak: option_is(b, "-weak_framework")))
+        } else if option_is(b, "-force_load") || option_is(b, "-weak_library") {
+            plan.inputs.append(MachRequest(name: value, force: option_is(b, "-force_load"), weak: option_is(b, "-weak_library")))
+        } else if option_is(b, "-lto_library") || (option_is(b, "-mllvm") && option_is(value.span(), "-enable-linkonceodr-outlining")) {
+        } else { return .err(PlanError(message: "unsupported Darwin linker option", argument: at)) }
+        if value.count == 0 { return .err(bad) }
+    }
+    if !plan.dylib && have_identity {
+        return .err(PlanError(message: "dylib identity requires -dylib", argument: identity))
+    }
+    if plan.install.count == 0 { plan.install = plan.output }
+    return .ok(consume plan)
+}
+func mach_find(_ plan: borrowing MachLinkPlan, _ req: MachRequest) -> core.Buffer<u8> uses system.Files {
+    if !req.library && !req.framework { return cli_copy(req.name.span()) }
+    let dirs = if req.framework { plan.frameworks.count() } else { plan.search.count() }
+    for i in 0..<(dirs + 1) {
+        var directory = core.buffer<u8>(capacity: 128)
+        if i < dirs {
+            if req.framework { mach_add(&directory, plan.frameworks[i].span()) }
+            else { mach_add(&directory, plan.search[i].span()) }
+        } else {
+            mach_add(&directory, plan.root.span())
+            if req.framework { mach_add(&directory, core.string_bytes("/System/Library/Frameworks")) }
+            else { mach_add(&directory, core.string_bytes("/usr/lib")) }
+        }
+        if req.framework {
+            directory.append(47); mach_add(&directory, req.name.span())
+            mach_add(&directory, core.string_bytes(".framework/"))
+        } else { mach_add(&directory, core.string_bytes("/lib")) }
+        mach_add(&directory, req.name.span())
+        let stub = mach_path(directory.span(), ".tbd")
+        if cli_exists(stub.span()) { return consume stub }
+        if req.framework {
+            if cli_exists(directory.span()) { return consume directory }
+        } else {
+            let shared = mach_path(directory.span(), ".dylib")
+            if cli_exists(shared.span()) { return consume shared }
+            let archive = mach_path(directory.span(), ".a")
+            if cli_exists(archive.span()) { return consume archive }
+        }
+    }
+    return core.buffer<u8>(capacity: 0)
+}
+
+extension MachLinkPlan {
+    mutating func parse_exports(_ data: InputBytes) -> Result<(), Problem> {
+        let b = data.span()
+        var pos = 0
+        while pos < b.count {
+            let start = pos
+            if case .some(let newline) = core.find_byte(b, 10, from: pos) { pos = newline }
+            else { pos = b.count }
+            var end = pos
+            pos += 1
+            var at = start
+            while at < end && script_space(b[at]) { at += 1 }
+            if at == end || b[at] == 35 { continue }
+            while end > at && script_space(b[end - 1]) { end -= 1 }
+            var invalid = end
+            for byte in core.static_bytes(b"\0*?[") {
+                if case .some(let offset) = core.find_byte(b[at..<invalid], byte) { invalid = at + offset }
+            }
+            if invalid < end {
+                if b[invalid] == 0 { return .err(malformed("NUL in exported symbol", invalid)) }
+                return .err(unsupported("wildcard in exported symbols list", invalid))
+            }
+            if self.exports.count() >= LinkLimits().symbols { return .err(malformed("too many exported symbols")) }
+            self.exports.append(data.part(at, end - at))
+        }
+        return .ok(())
+    }
+    mutating func read_exports(_ files: inout CliFiles) -> Result<(), Problem> uses system.Files {
+        for i in 0..<self.export_lists.count() {
+            let bytes = mach_export_list(self.export_lists[i], &files)?
+            self.parse_exports(bytes)?
+        }
+        return .ok(())
+    }
+}
+
+func mach_export_list(_ name: InputBytes, _ files: inout CliFiles) -> Result<InputBytes, Problem> uses system.Files {
+    let bad = malformed("cannot read exported symbols list")
+    let allocator = core.system_allocator()
+    let limit = 64 << 20
+    guard case .ok(let path) = text.validate(name.span()), core.find_byte(text.bytes(path), 0) == nil,
+        case .ok(let file) = system.Files.open(text.bytes(path), mode: .read, allocator: allocator) else { return .err(bad) }
+    if case .ok(let info) = file.metadata(), info.kind == .regular && info.size >= (1 << 20) {
+        if info.size > limit { return .err(bad) }
+        if case .ok(let mapping) = file.map(offset: 0, size: info.size, mode: .private_copy, protection: .read) {
+            var list = mach_nil()
+            unsafe { list = input_bytes(raw.as_const(mapping.data()), count: info.size) }
+            files.maps.append(consume mapping)
+            return .ok(list)
+        }
+    }
+    guard case .ok(var reader) = io.buffered_reader<io.File>(io.from_system(consume file), capacity: 4096, allocator: allocator),
+        case .ok(let data) = reader.read_all(max_bytes: limit, allocator: allocator) else { return .err(bad) }
+    files.scripts.append(consume data)
+    unsafe { return .ok(mach_view(files.scripts[files.scripts.count() - 1].span())) }
+}

@@ -1,0 +1,120 @@
+import core
+import hlcc_core
+
+extension Lowering {
+    mutating func atomic_alignment(_ ty: QualType, _ loc: u32, _ unit: borrowing Collect) -> u32 {
+        let size = self.layout(ty, unit).size
+        let kind = unit.types.kind(ty)
+        if !(unit.types.is_integer(ty) || kind == .pointer) || !(size == 1 || size == 2 || size == 4 || size == 8) {
+            self.unsupported("an atomic object that is not an integer or a pointer of 1, 2, 4 or 8 bytes is not supported", loc)
+            return 1
+        }
+        return u32(size)
+    }
+
+    mutating func atomic_begin(_ target: ExprId, _ old: inout hlcc_core.ValueId, _ unit: borrowing Collect, _ module: borrowing hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.BlockId {
+        let row = unit.ast.exprs[Int(target.index) - 1]
+        if !row.ty.is_atomic() || row.kind == .bit_field { return hlcc_core.BlockId() }
+        let types: [hlcc_core.TypeId; 1] = [self.mir(row.ty, row.loc, unit, module)]
+        let again = body.block_taking(types[0..<1])
+        self.ensure_open(&body)
+        let first: [hlcc_core.ValueId; 1] = [old]
+        body.jump_with(again, first[0..<1])
+        self.begin(again, &body)
+        old = body.parameter(again, 0)
+        return again
+    }
+
+    mutating func atomic_finish(_ target: ExprId, _ place: hlcc_core.ValueId, _ old: hlcc_core.ValueId, _ new: hlcc_core.ValueId,
+        _ again: hlcc_core.BlockId, _ unit: borrowing Collect, _ module: borrowing hlcc_core.Module, _ body: inout hlcc_core.MirFunction) {
+        let row = unit.ast.exprs[Int(target.index) - 1]
+        let made = self.mir(row.ty, row.loc, unit, module)
+        self.ensure_open(&body)
+        let held = body.atomic_replace(made, place, old, new, alignment: self.atomic_alignment(row.ty, row.loc, unit), volatile: row.ty.is_volatile())
+        let same = self.same_bits(held, old, made, &body)
+        let done = body.block()
+        let retry = body.block()
+        self.branch(same, done, retry, &body)
+        self.begin(retry, &body)
+        let seen: [hlcc_core.ValueId; 1] = [held]
+        body.jump_with(again, seen[0..<1])
+        self.begin(done, &body)
+    }
+
+    mutating func same_bits(_ a: hlcc_core.ValueId, _ b: hlcc_core.ValueId, _ made: hlcc_core.TypeId, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        if made == self.pointer { return body.compare(.equal, body.pointer_to_integer(a), body.pointer_to_integer(b), signed: false) }
+        return body.compare(.equal, a, b, signed: false)
+    }
+
+    mutating func atomic(_ row: ExprRow, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let at = Int(row.a)
+        let what = unit.ast.pool[at]
+        let order = hlcc_core.ordering_of(unit.ast.pool[at + 4])
+        if what == atomic_do_fence {
+            self.ensure_open(&body)
+            if order != .relaxed { body.barrier() }
+            return hlcc_core.ValueId()
+        }
+        let pointer = ExprId(index: unit.ast.pool[at + 1])
+        let object = unit.types.pointee(unit.type_of(pointer)).unqualified()
+        var made = self.mir(object, row.loc, unit, module)
+        let alignment = self.atomic_alignment(object, row.loc, unit)
+        let volatile = unit.types.pointee(unit.type_of(pointer)).is_volatile()
+        let address = self.value(pointer, unit, &module, &body)
+        if what == atomic_do_load {
+            self.ensure_open(&body)
+            return body.load(made, address, alignment: alignment, volatile: volatile, atomic: order)
+        }
+        let first = self.value(ExprId(index: unit.ast.pool[at + 2]), unit, &module, &body)
+        if what == atomic_do_store {
+            self.ensure_open(&body)
+            body.store(first, address, alignment: alignment, volatile: volatile, atomic: order)
+            return hlcc_core.ValueId()
+        }
+        let mode = unit.ast.pool[at + 7]
+        if what == atomic_do_update {
+            let update = unit.ast.pool[at + 6]
+            self.ensure_open(&body)
+            var operand = first
+            let moved = made == self.pointer && update != hlcc_core.atomic_exchange
+            if moved {
+                made = self.i64
+                let scale = unit.ast.pool[at + 8]
+                if scale != 1 { operand = body.binary(.multiply, self.i64, operand, body.constant(self.i64, i64(scale)), overflow: .wrapping) }
+            }
+            let held = body.atomic_update(update, made, address, operand, alignment: alignment, ordering: order, volatile: volatile)
+            var result = held
+            if mode == atomic_return_new {
+                if update == hlcc_core.atomic_add { result = body.binary(.add, made, held, operand, overflow: .wrapping) }
+                else if update == hlcc_core.atomic_subtract { result = body.binary(.subtract, made, held, operand, overflow: .wrapping) }
+                else if update == hlcc_core.atomic_and { result = body.binary(.bit_and, made, held, operand) }
+                else if update == hlcc_core.atomic_or { result = body.binary(.bit_or, made, held, operand) }
+                else if update == hlcc_core.atomic_xor { result = body.binary(.bit_xor, made, held, operand) }
+                else if update == hlcc_core.atomic_nand { result = body.binary(.bit_xor, made, body.binary(.bit_and, made, held, operand), body.constant(made, -1)) }
+                else { result = operand }
+            }
+            if moved { return body.integer_to_pointer(result) }
+            return result
+        }
+        let replacement = self.value(ExprId(index: unit.ast.pool[at + 3]), unit, &module, &body)
+        self.ensure_open(&body)
+        var expected = first
+        if mode == atomic_compare_expected_pointer { expected = body.load(made, first, alignment: self.access(object, unit)) }
+        let held = body.atomic_replace(made, address, expected, replacement, alignment: alignment, ordering: order,
+            otherwise: hlcc_core.ordering_of(unit.ast.pool[at + 5]), volatile: volatile)
+        if mode == atomic_compare_old { return held }
+        let same = self.same_bits(held, expected, made, &body)
+        if mode == atomic_compare_expected_pointer {
+            let differs = body.block()
+            let done = body.block()
+            self.branch(same, done, differs, &body)
+            self.begin(differs, &body)
+            body.store(held, first, alignment: self.access(object, unit))
+            body.jump(done)
+            self.begin(done, &body)
+        }
+        return body.extend(self.i32, same, signed: false)
+    }
+}

@@ -1,0 +1,13 @@
+import core
+
+// Zero is an invalid identity; live IDs are one-based, except section and symbol
+// numbers inside one input file, which keep the file format's zero-based numbering
+// (number zero is the format's own null entry).
+public struct InputId: core.Equatable, core.Format { public let index: u32 = 0 }
+
+public struct LinkLimits {
+    public let input_bytes: Int = 4294967296
+    public let sections: Int = 16777216
+    public let symbols: Int = 67108864
+    public let members: Int = 16777216
+}

@@ -1,0 +1,339 @@
+import core
+
+let linker_file: u32 = 0xffff_ffff
+enum LinkerValue {
+    case image_start; case init_array_start; case init_array_end; case fini_array_start; case fini_array_end
+    case preinit_array_start; case preinit_array_end; case image_end; case zero_filled_start; case data_end
+    case code_end; case nothing; case offset_table; case requests_start; case requests_end; case dynamic_section; case thread_module_base
+    case section_start(Int); case section_end(Int)
+    case script(Int)
+}
+struct LinkerSymbol {
+    let symbol: SymId
+    let value: LinkerValue
+}
+
+@verify
+@inline(.always) func global_slot(_ start: Int, _ first: Int, _ number: Int) -> Int
+    requires 0 <= start && 0 <= first && first <= number
+    requires MathInt(start) + MathInt(number) - MathInt(first) <= 0x7fff_ffff_ffff_ffff
+    ensures 0 <= result
+    ensures MathInt(result) == MathInt(start) + MathInt(number) - MathInt(first)
+{
+    return start + (number - first)
+}
+
+@verify
+@inline(.always) func global_symbol(_ ids: borrowing core.Buffer<u64>, _ start: Int,
+                                   _ first: Int, _ number: Int) -> SymId
+    requires 0 <= start && 0 <= first && first <= number
+    requires MathInt(start) + MathInt(number) - MathInt(first) < core.contents(ids).count
+    ensures MathInt(result.index) == MathInt(core.contents(ids)[MathInt(start) +
+        MathInt(number) - MathInt(first)]) % 0x1_0000_0000
+{
+    return SymId(index: u32(truncating: ids[global_slot(start, first, number)]))
+}
+
+spec func writes_value(_ id: SymId, _ owner: u64, _ file: Int, _ slot: Int) -> Bool {
+    return id.index != 0 && owner != 0xffff_ffff_ffff_ffff &&
+        MathInt(owner) % 0x1_0000_0000 == MathInt(file) &&
+        MathInt(slot) == MathInt(id.index) - 1
+}
+
+@verify
+@inline(.always) func value_slot(_ id: SymId, _ owner: u64, _ file: Int) -> Int
+    requires 0 <= file
+    ensures (result >= 0) == (id.index != 0 && owner != 0xffff_ffff_ffff_ffff &&
+        MathInt(owner) % 0x1_0000_0000 == MathInt(file))
+    ensures result >= 0 ==> writes_value(id, owner, file, result)
+    ensures result < 0 ==> result == -1
+{
+    if id.index == 0 || owner == claim_none || Int(claim_file(owner)) != file { return -1 }
+    return Int(id.index) - 1
+}
+
+// During the value pass each global ID has one fixed claim. Two files
+// selected to write values therefore own disjoint eight-byte cells.
+proof func separate_values(_ a: SymId, _ b: SymId, _ owner_a: u64, _ owner_b: u64,
+                           _ file_a: Int, _ file_b: Int, _ slot_a: Int, _ slot_b: Int)
+    requires a.index == b.index ==> owner_a == owner_b
+    requires file_a != file_b
+    ensures writes_value(a, owner_a, file_a, slot_a) && writes_value(b, owner_b, file_b, slot_b) ==>
+        (MathInt(slot_a) * 8 + 8 <= MathInt(slot_b) * 8 ||
+         MathInt(slot_b) * 8 + 8 <= MathInt(slot_a) * 8)
+{}
+
+// Defined symbols use checked virtual-address arithmetic. Only applying a
+// relocation addend wraps.
+@verify
+@inline(.always) func placed_address(_ output: u64, _ placement: u64, _ value: u64) -> u64
+    requires MathInt(output) + MathInt(placement) + MathInt(value) < 0x1_0000_0000_0000_0000
+    ensures MathInt(result) == MathInt(output) + MathInt(placement) + MathInt(value)
+{
+    return output + placement + value
+}
+
+@verify
+@inline(.always) func local_address(_ bytes: ReadSpan<u8>, _ table: Int, _ number: Int,
+                                   _ output: u64, _ placement: u64) -> u64
+    requires 0 <= table && 0 <= number
+    requires MathInt(table) + (MathInt(number) + 1) * 24 <= MathInt(bytes.count)
+    requires MathInt(output) + MathInt(placement) +
+        little64(snapshot(bytes), MathInt(table) + MathInt(number) * 24 + 8) < 0x1_0000_0000_0000_0000
+    ensures MathInt(result) == MathInt(output) + MathInt(placement) +
+        little64(snapshot(bytes), MathInt(table) + MathInt(number) * 24 + 8)
+{
+    let value = le64(bytes, table + number * elf_symbol_size + 8)
+    return placed_address(output, placement, value)
+}
+
+@verify
+@inline(.always) func global_address(_ values: borrowing core.Buffer<u64>, _ id: SymId) -> u64
+    requires 1 <= id.index && MathInt(id.index) <= core.contents(values).count
+    ensures result == core.contents(values)[MathInt(id.index) - 1]
+{
+    return values[Int(id.index) - 1]
+}
+
+extension Link {
+    mutating func define_linker_symbol(_ name: StaticString, _ value: LinkerValue) {
+        let id = self.symbols.find(core.string_bytes(name), self.files)
+        if id.index == 0 || self.symbols.claim_of(id) != claim_none { return }
+        self.symbols.offer(id, claim(rank: rank_strong, file: linker_file))
+        self.linker_symbols.append(LinkerSymbol(symbol: id, value: value))
+    }
+
+    mutating func define_linker_symbols() {
+        self.define_linker_symbol("__ehdr_start", .image_start)
+        self.define_linker_symbol("__executable_start", .image_start)
+        self.define_linker_symbol("__init_array_start", .init_array_start)
+        self.define_linker_symbol("__init_array_end", .init_array_end)
+        self.define_linker_symbol("__fini_array_start", .fini_array_start)
+        self.define_linker_symbol("__fini_array_end", .fini_array_end)
+        self.define_linker_symbol("__preinit_array_start", .preinit_array_start)
+        self.define_linker_symbol("__preinit_array_end", .preinit_array_end)
+        self.define_linker_symbol("_end", .image_end)
+        self.define_linker_symbol("end", .image_end)
+        self.define_linker_symbol("__bss_start", .zero_filled_start)
+        self.define_linker_symbol("_edata", .data_end)
+        self.define_linker_symbol("edata", .data_end)
+        self.define_linker_symbol("_etext", .code_end)
+        self.define_linker_symbol("etext", .code_end)
+        self.define_linker_symbol("_GLOBAL_OFFSET_TABLE_", .offset_table)
+        self.define_linker_symbol("__rela_iplt_start", .requests_start)
+        self.define_linker_symbol("__rela_iplt_end", .requests_end)
+        self.define_linker_symbol("_DYNAMIC", .dynamic_section)
+        self.define_linker_symbol("_TLS_MODULE_BASE_", .thread_module_base)
+        self.define_start_stop_symbols()
+    }
+
+    func bounds_of_kind(_ kind: u32) -> (u64, u64) {
+        for i in 0..<self.outputs.count() {
+            if self.outputs[i].kind == kind && self.outputs[i].flags & flag_alloc != 0 {
+                return (self.outputs[i].address, self.outputs[i].address + self.outputs[i].size)
+            }
+        }
+        return (0, 0)
+    }
+    func linker_value(_ value: LinkerValue) -> u64 {
+        var image_end: u64 = self.base
+        var code_end: u64 = 0
+        var data_end: u64 = 0
+        var zero_start: u64 = 0
+        for i in 0..<self.outputs.count() {
+            let rank = Int(self.outputs[i].rank)
+            if rank == 9 || rank == 5 { continue }
+            let end = self.outputs[i].address + self.outputs[i].size
+            if end > image_end { image_end = end }
+            if rank == 3 && end > code_end { code_end = end }
+            if rank >= 4 && rank <= 7 && end > data_end { data_end = end }
+            if rank == 8 && (zero_start == 0 || self.outputs[i].address < zero_start) { zero_start = self.outputs[i].address }
+        }
+        if data_end == 0 { data_end = image_end }
+        if zero_start == 0 { zero_start = image_end }
+        switch value {
+        case .image_start: return self.base
+        case .init_array_start: return self.bounds_of_kind(section_init_array).0
+        case .init_array_end: return self.bounds_of_kind(section_init_array).1
+        case .fini_array_start: return self.bounds_of_kind(section_fini_array).0
+        case .fini_array_end: return self.bounds_of_kind(section_fini_array).1
+        case .preinit_array_start: return self.bounds_of_kind(section_preinit_array).0
+        case .preinit_array_end: return self.bounds_of_kind(section_preinit_array).1
+        case .image_end: return image_end
+        case .zero_filled_start: return zero_start
+        case .data_end: return data_end
+        case .code_end: return code_end
+        case .nothing: return 0
+        case .offset_table: return self.offset_table_address()
+        case .thread_module_base:
+            let (start, alignment) = self.thread_image()
+            return thread_module_base(self.machine, start, thread_bias(self.machine, start, alignment, self.thread_size()), shared: self.shared)
+        case .dynamic_section: return self.reserved_address(self.dyn.dynamic)
+        case .section_start(let k): return self.named_bounds(k).0
+        case .section_end(let k): return self.named_bounds(k).1
+        case .script(let k): return self.script_layout.symbols[k].value
+        case .requests_start:
+            if self.request_section == 0 { return 0 }
+            return self.outputs[Int(self.request_section) - 1].address + self.request_base
+        case .requests_end:
+            if self.request_section == 0 { return 0 }
+            return self.outputs[Int(self.request_section) - 1].address + self.request_base + u64(self.indirect_total() * elf_rela_size)
+        }
+    }
+
+    func defined_address(_ file: Int, _ number: Int) -> u64 {
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let entry = Int(self.files[file].object.symbols) + number * elf_symbol_size
+        let section = self.files[file].object.symbol_section(bytes, number)
+        let value = le64(bytes, entry + 8)
+        if section == section_index_absolute { return value }
+        if section == section_index_undefined || section >= section_index_reserved { return 0 }
+        if Int(section) >= self.files[file].places.count() { return 0 }
+        let place = self.files[file].places[Int(section)]
+        if place.section == 0 { return 0 }
+        if place.pool != 0 { return self.merged_address(file, Int(section), value) }
+        if place.frames { return self.outputs[Int(place.section) - 1].address + self.frame_symbol(file, value) }
+        return placed_address(self.outputs[Int(place.section) - 1].address, place.offset, value)
+    }
+
+    func value_file_symbols(_ f: Int, _ values: Cells) {
+        if !self.files[f].live || self.files[f].shared { return }
+        let first = self.files[f].object.first_global
+        for s in first..<self.files[f].object.symbol_count {
+            let id = self.global_id(f, s)
+            if id.index == 0 { continue }
+            let at = value_slot(id, self.symbols.claim_of(id), f)
+            if at < 0 || self.defines(f, s) == 0 { continue }
+            values.put(at, self.defined_address(f, s))
+        }
+    }
+    mutating func value_symbols(_ workers: borrowing Pool) {
+        let count = self.symbols.count()
+        var values = core.buffer_zeroed<u64>(count: count + 1)
+        var cells = Cells(base: nil, count: count + 1)
+        unsafe { cells = Cells(base: &values[0], count: count + 1) }
+        let value = { [link = borrow self, to = cells] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.value_file_symbols(f, to) }
+            return ()
+        }
+        each(workers, count: self.files.count(), grain: 8, value)
+        for i in 0..<self.linker_symbols.count() {
+            values[Int(self.linker_symbols[i].symbol.index) - 1] = self.linker_value(self.linker_symbols[i].value)
+        }
+        for i in 0..<self.commons.count() {
+            values[Int(self.commons[i].symbol.index) - 1] = self.outputs[Int(self.common_section) - 1].address + self.commons[i].offset
+        }
+        if self.dyn.copies.count() != 0 {
+            for i in 1..<self.dyn.copy_of.count() {
+                if self.dyn.copy_of[i] != 0 { values[i - 1] = self.copy_address(SymId(index: u32(i))) }
+            }
+        }
+        self.resolvers.clear()
+        for i in 0..<self.indirect.count() {
+            let at = Int(self.indirect[i].index) - 1
+            self.resolvers.append(values[at])
+            values[at] = self.outputs[Int(self.stub_section) - 1].address + self.stub_base + u64(i * self.stub_size())
+        }
+        for i in 0..<self.indirect_local.count() {
+            self.resolvers.append(self.defined_address(Int(self.indirect_local[i] >> 32), Int(self.indirect_local[i] & 0xffff_ffff)))
+        }
+        self.values = consume values
+    }
+
+    mutating func reserve(_ name: StaticString, kind: u32, flags: u64, size: u64, alignment: u64) -> (u32, u64) {
+        let section = self.output_for(core.string_bytes(name), kind: kind, flags: flags)
+        return self.reserve_in(section, size: size, alignment: alignment)
+    }
+
+    mutating func reserve_in(_ section: u32, size: u64, alignment: u64) -> (u32, u64) {
+        let out = Int(section) - 1
+        let base = align_up(self.outputs[out].size, alignment)
+        self.outputs[out].size = base + size
+        if self.outputs[out].alignment < alignment { self.outputs[out].alignment = alignment }
+        return (section, base)
+    }
+
+    func indirect_total() -> Int { return self.indirect.count() + self.indirect_local.count() }
+
+    mutating func plan_indirect() {
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            let first = self.files[f].object.first_global
+            for s in 1..<self.files[f].object.symbol_count {
+                if bytes[Int(self.files[f].object.symbols) + s * elf_symbol_size + 4] & 0x0f != 10 { continue }
+                if s < first {
+                    let section = Int(self.files[f].object.symbol_section(bytes, s))
+                    if section == 0 || section >= self.files[f].places.count() || self.files[f].places[section].section == 0 { continue }
+                    self.indirect_local.append((u64(f) << 32) | u64(s))
+                    continue
+                }
+                let id = self.global_id(f, s)
+                if id.index == 0 || Int(claim_file(self.symbols.claim_of(id))) != f || self.defines(f, s) == 0 { continue }
+                if self.shared && self.preemptible(id) { continue }
+                self.indirect.append(id)
+            }
+        }
+        if self.indirect_total() == 0 { return }
+        let count = u64(self.indirect_total())
+        (self.stub_section, self.stub_base) = self.reserve(".iplt", kind: section_progbits, flags: flag_alloc | flag_exec, size: count * u64(self.stub_size()),
+            alignment: 16)
+        (self.slot_section, self.slot_base) = self.reserve(".got.plt", kind: section_progbits, flags: flag_alloc | flag_write, size: count * 8, alignment: 8)
+        if !self.dynamic {
+            (self.request_section, self.request_base) = self.reserve(".rela.iplt", kind: section_rela, flags: flag_alloc, size: count * u64(elf_rela_size), alignment: 8)
+        }
+    }
+
+    func global_of(_ file: Int, _ number: Int) -> SymId {
+        let first = self.files[file].object.first_global
+        if number < first { return SymId() }
+        return self.global_id(file, number)
+    }
+
+    func symbol_address(_ file: Int, _ number: Int) -> u64 {
+        let id = self.global_of(file, number)
+        if id.index == 0 { return self.local_symbol_address(file, number) }
+        return global_address(self.values, id)
+    }
+    func local_symbol_address(_ file: Int, _ number: Int) -> u64 {
+        if self.indirect_local.count() != 0 {
+            let key = (u64(file) << 32) | u64(number)
+            for i in 0..<self.indirect_local.count() {
+                if self.indirect_local[i] == key {
+                    return self.outputs[Int(self.stub_section) - 1].address + self.stub_base + u64((self.indirect.count() + i) * self.stub_size())
+                }
+            }
+        }
+        return self.defined_address(file, number)
+    }
+
+    func defined_in_dropped(_ file: Int, _ number: Int) -> Bool {
+        var f = file
+        var s = number
+        let id = self.global_of(file, number)
+        if id.index != 0 {
+            if Int(id.index) >= self.gc.definer.count() || self.gc.definer[Int(id.index)] == 0 { return false }
+            let owner = self.symbols.claim_of(id)
+            if owner == claim_none || Int(claim_file(owner)) >= self.files.count() { return false }
+            f = Int(claim_file(owner))
+            s = Int(self.gc.definer[Int(id.index)]) - 1
+        }
+        let input = self.files[f].bytes
+        let section = self.files[f].object.symbol_section(input.span(), s)
+        if section == section_index_undefined || section >= section_index_reserved || Int(section) >= self.files[f].places.count() { return false }
+        return self.files[f].places[Int(section)].section == 0
+    }
+
+    func is_undefined(_ file: Int, _ number: Int) -> Bool {
+        let id = self.global_of(file, number)
+        return id.index != 0 && self.unbound(id) && !self.imported(id)
+    }
+
+    public func address_of(_ name: ReadSpan<u8>) -> Optional<u64> {
+        let id = self.symbols.find(name, self.files)
+        if id.index == 0 || self.unbound(id) || self.imported(id) || self.values.count() == 0 { return .none }
+        return .some(self.values[Int(id.index) - 1])
+    }
+}

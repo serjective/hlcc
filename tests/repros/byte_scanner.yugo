@@ -1,0 +1,108 @@
+import core
+import io
+import system
+import text
+
+func number(_ data: borrowing core.Array<core.Array<u8>>, _ index: Int) -> Int {
+    guard case .ok(let view) = text.validate(data[index].span()) else { return -1 }
+    guard case .ok(let value) = text.parse_integer<Int>(view) else { return -1 }
+    return value
+}
+@inline(.always)
+func is_start(_ b: u8) -> Bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95
+}
+@inline(.always)
+func is_continue(_ b: u8) -> Bool {
+    return is_start(b) || (b >= 48 && b <= 57)
+}
+@inline(.never)
+func scan_buffer(_ bytes: borrowing core.Buffer<u8>) -> u64 {
+    var sum: u64 = 0
+    var i = 0
+    let n = bytes.count()
+    while i < n {
+        if is_start(bytes[i]) {
+            let begin = i
+            i += 1
+            while i < n && is_continue(bytes[i]) { i += 1 }
+            sum = sum &+ u64(i - begin) &+ 1000
+        } else {
+            i += 1
+        }
+    }
+    return sum
+}
+@inline(.never)
+func scan_span(_ bytes: ReadSpan<u8>) -> u64 {
+    var sum: u64 = 0
+    var i = 0
+    let n = bytes.count
+    while i < n {
+        if is_start(bytes[i]) {
+            let begin = i
+            i += 1
+            while i < n && is_continue(bytes[i]) { i += 1 }
+            sum = sum &+ u64(i - begin) &+ 1000
+        } else {
+            i += 1
+        }
+    }
+    return sum
+}
+@inline(.never)
+func scan_elements(_ bytes: ReadSpan<u8>) -> u64 {
+    var sum: u64 = 0
+    var inside = false
+    for b in bytes {
+        if inside {
+            if is_continue(b) { sum = sum &+ 1 } else { inside = false }
+        } else if is_start(b) {
+            inside = true
+            sum = sum &+ 1001
+        }
+    }
+    return sum
+}
+@inline(.never)
+func scan_extent(_ bytes: ReadSpan<u8>) -> u64 {
+    var sum: u64 = 0
+    var inside = false
+    extent n of (bytes) {
+        for i in n.indices() {
+            let b = bytes[i]
+            if inside {
+                if is_continue(b) { sum = sum &+ 1 } else { inside = false }
+            } else if is_start(b) {
+                inside = true
+                sum = sum &+ 1001
+            }
+        }
+    }
+    return sum
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else { return 2 }
+    if args.count() != 4 { return 2 }
+    let mode = number(args, 1)
+    let count = number(args, 2)
+    let rounds = number(args, 3)
+    if mode < 0 || mode > 3 || count < 1 || count > 64000000 || rounds < 1 || rounds > 1000000 { return 2 }
+    let sample = core.static_bytes(b"static int kofi_broj = 67; while (ama_x1 < kumasi) { accra += drina[i]; }\n")
+    var bytes = core.buffer<u8>(capacity: count)
+    var at = 0
+    for _ in 0..<count {
+        bytes.append(sample[at])
+        at += 1
+        if at == sample.count { at = 0 }
+    }
+    var sum: u64 = 0
+    for _ in 0..<rounds {
+        if mode == 0 { sum = sum &+ scan_buffer(bytes) }
+        else if mode == 1 { sum = sum &+ scan_span(bytes.span()) }
+        else if mode == 2 { sum = sum &+ scan_elements(bytes.span()) }
+        else { sum = sum &+ scan_extent(bytes.span()) }
+    }
+    print(sum)
+    return 0
+}

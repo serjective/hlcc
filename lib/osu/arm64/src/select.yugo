@@ -1,0 +1,683 @@
+import core
+import hlcc_core
+import osu_core
+
+const fold_none: u8 = 0
+const fold_address: u8 = 1
+const fold_test: u8 = 2
+const fold_shift: u8 = 3
+const fold_indexed: u8 = 4
+const fold_alias: u8 = 5
+const fold_mask: u8 = 6
+const fold_field: u8 = 7
+const fold_flags: u8 = 8
+const fold_product: u8 = 9
+const test_none: u8 = 0
+const test_flags: u8 = 1
+const test_zero: u8 = 2
+const test_nonzero: u8 = 3
+const test_bit_zero: u8 = 4
+const test_bit_one: u8 = 5
+
+const layout_reach: Int = 0
+const small_block_limit: i64 = 64
+func fits_add(_ amount: i64) -> Bool {
+    var size = amount
+    if size < 0 { size = 0 &- size }
+    return size >= 0 && (size < 0x1000 || (size < 0x0100_0000 && (size & 0xfff) == 0))
+}
+extension DebugCompiler {
+    // Zero denotes an unknown bound. A narrow type alone says nothing about the upper
+    // register bits, so track an exclusive bound for the entire register.
+    func bounds(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> core.Buffer<u64> {
+        let count = f.instructions.count()
+        var below = core.buffer_repeating<u64>(0, count: count + 1)
+        let limit: u64 = 0x1_0000_0000
+        for value in 1..<count + 1 {
+            let made = f.instructions[value - 1]
+            if self.kinds[value] != kind_general || !module.types.is_integer(made.ty) { continue }
+            let bits = module.types.bits(made.ty, module.target)
+            if bits == 0 || bits > 32 { if made.opcode != .extend && made.opcode != .constant && made.opcode != .bit_and { continue } }
+            var a: u64 = 0
+            var b: u64 = 0
+            if made.a != 0 && Int(made.a) <= count { a = below[Int(made.a)] }
+            if made.b != 0 && Int(made.b) <= count { b = below[Int(made.b)] }
+            var found: u64 = 0
+            switch made.opcode {
+            case .constant:
+                let number = made.immediate()
+                if number >= 0 && u64(truncating: number) < limit { found = u64(truncating: number) + 1 }
+            case .load:
+                if bits == 8 || bits == 16 || bits == 32 { found = u64(1) << u64(bits) }
+            case .compare, .float_compare:
+                found = 2
+            case .extend:
+                var from: u32 = 0
+                if made.a != 0 && Int(made.a) <= count { from = module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target) }
+                if from >= 1 && from <= 32 {
+                    if !made.signed { found = u64(1) << u64(from); if a != 0 { found = core.min(found, a) } }
+                    else if a != 0 && a <= (u64(1) << u64(from - 1)) { found = a }
+                }
+            case .bit_and:
+                if a != 0 && b != 0 { found = core.min(a, b) } else if a != 0 && Int(made.a) <= count && f.instructions[Int(made.a) - 1].opcode == .constant { found = a }
+                else if b != 0 && Int(made.b) <= count && f.instructions[Int(made.b) - 1].opcode == .constant { found = b }
+            case .bit_or, .bit_xor:
+                if a != 0 && b != 0 {
+                    var power: u64 = 1
+                    while power < core.max(a, b) { power = power << 1 }
+                    found = power
+                }
+            case .add:
+                if a != 0 && b != 0 { found = a + b - 1 }
+            case .multiply:
+                if a != 0 && b != 0 && a <= limit && b <= limit { found = (a - 1) * (b - 1) + 1 }
+            case .shift_left:
+                if a != 0 && Int(made.b) <= count && f.instructions[Int(made.b) - 1].opcode == .constant {
+                    let by = f.instructions[Int(made.b) - 1].immediate()
+                    if by >= 0 && by < 32 { found = ((a - 1) << u64(by)) + 1 }
+                }
+            case .shift_right:
+                if !made.signed && Int(made.b) <= count && f.instructions[Int(made.b) - 1].opcode == .constant {
+                    let by = f.instructions[Int(made.b) - 1].immediate()
+                    if by >= 1 && by < i64(bits) {
+                        found = u64(1) << u64(i64(bits) - by)
+                        if a != 0 { found = core.min(found, ((a - 1) >> u64(by)) + 1) }
+                    }
+                }
+            default: found = 0
+            }
+            // Arithmetic that could leave the type's width may wrap there, and the register would not.
+            if bits < 64 && found > (u64(1) << u64(bits)) { found = 0 }
+            if found > limit { found = 0 }
+            below[value] = found
+        }
+        return consume below
+    }
+
+    mutating func choose_folds(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) {
+        let count = f.instructions.count()
+        self.folded.clear()
+        for _ in 0..<count + 1 { self.folded.append(fold_none) }
+        self.any_folded = false
+        self.test_kind = test_none
+        self.clean.clear()
+        if !self.optimized || self.bare { return }
+        self.fold_value.clear()
+        self.fold_amount.clear()
+        for _ in 0..<count + 1 { self.fold_value.append(0); self.fold_amount.append(0) }
+        let below = self.bounds(f, module)
+        self.clean.append(0)
+        for value in 1..<count + 1 {
+            let bits = module.types.bits(f.instructions[value - 1].ty, module.target)
+            var known: u8 = 0
+            if below[value] != 0 && bits >= 1 && bits <= 32 {
+                if below[value] <= (u64(1) << u64(bits - 1)) { known = 2 } else if below[value] <= (u64(1) << u64(bits)) { known = 1 }
+            }
+            self.clean.append(known)
+        }
+        for value in 1..<count + 1 {
+            let made = f.instructions[value - 1]
+            if made.a == 0 || Int(made.a) > count || self.kinds[value] != kind_general || self.kinds[Int(made.a)] != kind_general { continue }
+            let source = self.real(made.a)
+            var same = made.opcode == .truncate || made.opcode == .pointer_to_integer || made.opcode == .integer_to_pointer
+            if made.opcode == .extend {
+                let from = f.instructions[Int(source) - 1]
+                let bits = module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target)
+                if module.types.bits(from.ty, module.target) == bits && bits >= 2 && bits <= 64 && self.kinds[Int(source)] == kind_general {
+                    if from.opcode == .bit_and {
+                        var pattern: i64 = -1
+                        if case .some(let number) = self.integer_constant(from.b, f, module) { pattern = number }
+                        else if case .some(let number) = self.integer_constant(from.a, f, module) { pattern = number }
+                        if pattern >= 0 { same = true }
+                    }
+                    if from.opcode == .shift_right && !from.signed {
+                        if case .some(let by) = self.integer_constant(from.b, f, module) { if by >= 1 && by < i64(bits) { same = true } }
+                    }
+                }
+            }
+            if made.opcode == .extend && Int(source) <= count && below[Int(source)] != 0 {
+                let bits = module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target)
+                if bits >= 2 && bits <= 64 && (bits == 64 || below[Int(source)] <= (u64(1) << u64(bits - 1))) && self.kinds[Int(source)] == kind_general { same = true }
+            }
+            if made.opcode == .extend && !made.signed {
+                let from = f.instructions[Int(source) - 1]
+                let bits = module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target)
+                let loaded = module.types.bits(from.ty, module.target)
+                if from.opcode == .load && loaded == bits && (bits == 8 || bits == 16 || bits == 32) && self.kinds[Int(source)] == kind_general { same = true }
+                if (from.opcode == .compare || from.opcode == .float_compare) && bits == 1 && source == made.a && self.kinds[Int(source)] == kind_general { same = true }
+            }
+            if !same { continue }
+            self.folded[value] = fold_alias
+            self.fold_value[value] = source
+            self.any_folded = true
+        }
+        var total = core.buffer_repeating<u32>(0, count: count + 1)
+        var plain = core.buffer_repeating<u32>(0, count: count + 1)
+        var added = core.buffer_repeating<u32>(0, count: count + 1)
+        var sized = core.buffer_repeating<u8>(0xff, count: count + 1)
+        for index in 0..<count {
+            let made = f.instructions[index]
+            if self.folded[index + 1] == fold_alias { continue }
+            gather_operands(f, index, &self.operands)
+            for position in 0..<self.operands.count() {
+                let value = Int(self.operands[position])
+                if value != 0 && value <= count { total[Int(self.real(u32(value)))] += 1 }
+            }
+            if made.opcode == .offset && made.a != made.b { added[Int(self.real(made.b))] += 1 }
+            if self.strict || made.atomic != .none || made.a == 0 || Int(made.a) > count { continue }
+            let address = Int(self.real(made.a))
+            var size: u8 = 0xff
+            if made.opcode == .load {
+                let sort = self.kinds[index + 1]
+                let bits = module.types.bits(made.ty, module.target)
+                if sort == 0 { size = u8(size_of_bits(bits)) } else if sort != kind_wide && sort != kind_none { size = u8(float_size(bits)) }
+            } else if made.opcode == .store {
+                if case .some(let what) = f.pair(Int(made.b)) {
+                    let sort = self.kinds[Int(what.first)]
+                    let bits = module.types.bits(f.instructions[Int(what.first) - 1].ty, module.target)
+                    if what.first != made.a {
+                        if sort == 0 { size = u8(size_of_bits(bits)) } else if sort != kind_wide && sort != kind_none { size = u8(float_size(bits)) }
+                    }
+                }
+            }
+            if size == 0xff { continue }
+            plain[address] += 1
+            if sized[address] == 0xff { sized[address] = size } else if sized[address] != size { sized[address] = 0xfe }
+        }
+        for value in 1..<count + 1 {
+            let made = f.instructions[value - 1]
+            if made.opcode != .offset || total[value] == 0 || total[value] != plain[value] { continue }
+            let bytes = f.instructions[Int(made.b) - 1]
+            if bytes.opcode != .constant { continue }
+            let distance = bytes.immediate()
+            if distance <= -0x4000_0000 || distance >= 0x4000_0000 { continue }
+            if self.folded[Int(self.real(made.a))] != fold_none { continue }
+            self.folded[value] = fold_address
+            self.any_folded = true
+        }
+        for value in 1..<count + 1 {
+            let made = f.instructions[value - 1]
+            if total[value] == 0 || total[value] != added[value] || self.kinds[value] != kind_general { continue }
+            if module.types.bits(made.ty, module.target) != 64 { continue }
+            var amount: i64 = -1
+            var other = made.a
+            if made.opcode == .shift_left {
+                if case .some(let by) = self.integer_constant(made.b, f, module) { amount = by }
+            } else if made.opcode == .multiply {
+                var factor: i64 = 0
+                if case .some(let by) = self.integer_constant(made.b, f, module) { factor = by }
+                else if case .some(let by) = self.integer_constant(made.a, f, module) { factor = by; other = made.b }
+                if factor > 1 && (factor & (factor - 1)) == 0 {
+                    amount = 0
+                    while (i64(1) << amount) < factor { amount += 1 }
+                }
+            }
+            if amount < 1 || amount > 62 { continue }
+            self.folded[value] = fold_shift
+            self.fold_value[value] = self.real(other)
+            self.fold_amount[value] = u32(amount)
+            self.any_folded = true
+        }
+        self.choose_products(f, module, total)
+        for value in 1..<count + 1 {
+            let made = f.instructions[value - 1]
+            if made.opcode != .offset || self.folded[value] != fold_none || total[value] == 0 || total[value] != plain[value] { continue }
+            let adds = Int(self.real(made.b))
+            if self.folded[adds] != fold_shift || u32(sized[value]) != self.fold_amount[adds] { continue }
+            if self.folded[Int(self.real(made.a))] != fold_none { continue }
+            self.folded[value] = fold_indexed
+            self.any_folded = true
+        }
+        for value in 1..<count + 1 {
+            let made = f.instructions[value - 1]
+            if made.opcode != .compare || (made.predicate != .equal && made.predicate != .not_equal) { continue }
+            let tested = Int(self.real(made.a))
+            let masking = f.instructions[tested - 1]
+            if masking.opcode != .bit_and || total[tested] != 1 || self.folded[tested] != fold_none || self.kinds[tested] != kind_general { continue }
+            let bits = module.types.bits(masking.ty, module.target)
+            if bits != 32 && bits != 64 { continue }
+            var zero = false
+            if case .some(let number) = self.integer_constant(made.b, f, module) { zero = number == 0 }
+            if !zero { continue }
+            var other = masking.a
+            var pattern: u64 = 0
+            var has = false
+            if case .some(let number) = self.integer_constant(masking.b, f, module) { pattern = u64(truncating: number); has = true }
+            else if case .some(let number) = self.integer_constant(masking.a, f, module) { pattern = u64(truncating: number); has = true; other = masking.b }
+            if !has { continue }
+            if bits == 32 { pattern = pattern & 0xffff_ffff }
+            guard case .some(let fields) = logical_immediate(pattern, bits == 64) else { continue }
+            self.folded[tested] = fold_mask
+            self.fold_value[tested] = self.real(other)
+            self.fold_amount[tested] = fields
+            if (pattern & (pattern - 1)) == 0 {
+                var bit: u32 = 0
+                while (pattern >> u64(bit)) != 1 { bit += 1 }
+                self.fold_amount[tested] = fields | ((bit + 1) << 16)
+            }
+            self.any_folded = true
+        }
+        for value in 1..<count + 1 {
+            let made = f.instructions[value - 1]
+            if made.opcode != .bit_and || self.folded[value] != fold_none || self.kinds[value] != kind_general { continue }
+            var shifted = made.a
+            var pattern: i64 = 0
+            if case .some(let number) = self.integer_constant(made.b, f, module) { pattern = number }
+            else if case .some(let number) = self.integer_constant(made.a, f, module) { pattern = number; shifted = made.b }
+            if pattern <= 0 || (pattern & (pattern &+ 1)) != 0 { continue }
+            let from = Int(self.real(shifted))
+            let shift = f.instructions[from - 1]
+            if shift.opcode != .shift_right || shift.signed || total[from] != 1 || self.folded[from] != fold_none || self.kinds[from] != kind_general { continue }
+            guard case .some(let by) = self.integer_constant(shift.b, f, module) else { continue }
+            var bits = i64(module.types.bits(shift.ty, module.target))
+            if bits == 0 || bits > 64 { bits = 64 }
+            if by < 1 || by >= bits { continue }
+            var width: i64 = 0
+            while (i64(1) << width) <= pattern && width < 63 { width += 1 }
+            if width > bits - by { width = bits - by }
+            self.folded[from] = fold_field
+            self.fold_value[from] = self.real(shift.a)
+            self.fold_amount[from] = u32(by) | (u32(width) << 8)
+            self.any_folded = true
+        }
+        for block in f.blocks.span() {
+            if block.count < 2 { continue }
+            let last = Int(block.first) + Int(block.count) - 1
+            let end = f.instructions[last]
+            if end.opcode != .branch || Int(end.a) != last || total[last] != 1 { continue }
+            let test = f.instructions[last - 1]
+            if test.opcode == .compare && self.kinds[Int(test.a)] == kind_general { self.folded[last] = fold_test }
+            if test.opcode == .float_compare && (self.kinds[Int(test.a)] == 1 || self.kinds[Int(test.a)] == 2) { self.folded[last] = fold_test }
+        }
+        for index in 0..<f.instructions.count() - 1 {
+            let chooses = f.instructions[index + 1]
+            if chooses.opcode != .select || Int(chooses.a) != index + 1 || total[index + 1] != 1 || self.folded[index + 1] != fold_none { continue }
+            if self.kinds[index + 2] == kind_vector || self.kinds[index + 2] == kind_wide || self.kinds[index + 2] == kind_none { continue }
+            let test = f.instructions[index]
+            if test.opcode == .compare && self.kinds[Int(test.a)] == kind_general { self.folded[index + 1] = fold_flags }
+            if test.opcode == .float_compare && (self.kinds[Int(test.a)] == 1 || self.kinds[Int(test.a)] == 2) { self.folded[index + 1] = fold_flags }
+        }
+    }
+
+    mutating func choose_products(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ total: borrowing core.Buffer<u32>) {
+        let count = f.instructions.count()
+        for block in f.blocks.span() {
+            let first = Int(block.first)
+            for index in first..<first + Int(block.count) {
+                let made = f.instructions[index]
+                if (made.opcode != .add && made.opcode != .offset) || made.overflow == .checked || self.kinds[index + 1] != kind_general { continue }
+                if self.folded[index + 1] != fold_none || made.a == 0 || made.b == 0 || Int(made.a) > count || Int(made.b) > count { continue }
+                for side in 0..<2 {
+                    var product = Int(self.real(made.b))
+                    var other = Int(self.real(made.a))
+                    if side == 1 { if made.opcode == .offset { break }; product = Int(self.real(made.a)); other = Int(self.real(made.b)) }
+                    if product <= first || product > index || product == other || total[product] != 1 || self.folded[product] != fold_none { continue }
+                    let factors = f.instructions[product - 1]
+                    if factors.opcode != .multiply || factors.overflow == .checked || self.kinds[product] != kind_general { continue }
+                    if self.kinds[Int(factors.a)] != kind_general || self.kinds[Int(factors.b)] != kind_general { continue }
+                    var cheap = f.instructions[other - 1].opcode == .constant || self.folded[other] != fold_none
+                    for position in 0..<2 {
+                        var factor = factors.a
+                        if position == 1 { factor = factors.b }
+                        if case .some(let number) = self.integer_constant(factor, f, module) { if number >= 0 && (number & (number - 1)) == 0 { cheap = true } }
+                    }
+                    if cheap { continue }
+                    self.folded[product] = fold_product
+                    self.any_folded = true
+                    break
+                }
+            }
+        }
+    }
+
+    func real(_ value: u32) -> u32 {
+        if self.any_folded && self.folded[Int(value)] == fold_alias { return self.fold_value[Int(value)] }
+        return value
+    }
+
+    mutating func read_by(_ f: borrowing hlcc_core.MirFunction, _ index: Int) {
+        gather_operands(f, index, &self.operands)
+        if !self.any_folded { return }
+        if self.folded[index + 1] != fold_none && self.folded[index + 1] != fold_test && self.folded[index + 1] != fold_flags { self.operands.clear(); return }
+        let count = f.instructions.count()
+        for position in 0..<self.operands.count() {
+            let value = self.operands[position]
+            if value != 0 && Int(value) <= count { self.operands[position] = self.real(value) }
+        }
+        if self.operands.count() == 0 { return }
+        let opcode = f.instructions[index].opcode
+        if (opcode == .add || opcode == .offset) && self.operands.count() == 2 {
+            for position in 0..<2 {
+                let product = Int(self.operands[position])
+                if product == 0 || product > count || self.folded[product] != fold_product { continue }
+                self.operands[position] = self.real(f.instructions[product - 1].a)
+                self.operands.append(self.real(f.instructions[product - 1].b))
+                return
+            }
+        }
+        if opcode == .offset {
+            let adds = Int(self.operands[1])
+            if self.folded[adds] == fold_shift { self.operands[1] = self.fold_value[adds] }
+            return
+        }
+        if opcode == .bit_and {
+            for position in 0..<2 {
+                let shifted = Int(self.operands[position])
+                if shifted != 0 && shifted <= count && self.folded[shifted] == fold_field { self.operands[position] = self.fold_value[shifted] }
+            }
+            return
+        }
+        if opcode == .compare {
+            let tested = Int(self.operands[0])
+            if tested != 0 && tested <= count && self.folded[tested] == fold_mask { self.operands[0] = self.fold_value[tested] }
+            return
+        }
+        if opcode != .load && opcode != .store { return }
+        let address = Int(self.operands[0])
+        if address == 0 || address > count { return }
+        if self.folded[address] == fold_address { self.operands[0] = self.real(f.instructions[address - 1].a) }
+        if self.folded[address] == fold_indexed {
+            self.operands[0] = self.real(f.instructions[address - 1].a)
+            let index_value = self.fold_value[Int(self.real(f.instructions[address - 1].b))]
+            self.operands.append(index_value)
+        }
+    }
+
+    func integer_constant(_ value: u32, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Optional<i64> {
+        let made = f.instructions[Int(value) - 1]
+        if made.opcode != .constant || self.kinds[Int(value)] != kind_general { return .none }
+        let bits = module.types.bits(made.ty, module.target)
+        if bits == 0 { return .some(made.immediate()) }
+        return .some(as_signed(made.immediate(), bits))
+    }
+
+    mutating func add_constant(_ rd: u32, _ rn: u32, _ amount: i64) {
+        var size = amount
+        if size < 0 { size = 0 - size }
+        let shifted = size >= 0x1000
+        if shifted { size = size >> 12 }
+        if amount < 0 { self.put(enc_sub_immediate(true, rd, rn, u32(size), shifted: shifted)) }
+        else { self.put(enc_add_immediate(true, rd, rn, u32(size), shifted: shifted)) }
+    }
+
+    mutating func reach(_ given: u32, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) {
+        let value = self.real(given)
+        let made = f.instructions[Int(value) - 1]
+        self.reach_indexed = false
+        if made.opcode == .slot {
+            self.reach_base = self.base
+            self.reach_offset = i64(self.homes[Int(value)])
+            return
+        }
+        if self.folded[Int(value)] == fold_indexed {
+            self.reach_base = self.use(made.a, f, module, symbols)
+            self.reach_index = self.use(self.fold_value[Int(self.real(made.b))], f, module, symbols)
+            self.reach_offset = 0
+            self.reach_indexed = true
+            return
+        }
+        if self.folded[Int(value)] == fold_address {
+            let distance = f.instructions[Int(made.b) - 1].immediate()
+            let other = Int(self.real(made.a))
+            if f.instructions[other - 1].opcode == .slot && i64(self.homes[other]) + distance >= 0 {
+                self.reach_base = self.base
+                self.reach_offset = i64(self.homes[other]) + distance
+                return
+            }
+            self.reach_base = self.use(made.a, f, module, symbols)
+            self.reach_offset = distance
+            return
+        }
+        self.reach_base = self.use(value, f, module, symbols)
+        self.reach_offset = 0
+    }
+
+    mutating func access_reached(_ store: Bool, _ size: u32, _ register: u32, float: Bool) {
+        if !self.reach_indexed { self.access_at(store, size, register, self.reach_base, self.reach_offset, float: float); return }
+        if store { self.put(enc_store_indexed(size, register, self.reach_base, self.reach_index, float: float) | 0x1000) }
+        else { self.put(enc_load_indexed(size, register, self.reach_base, self.reach_index, float: float) | 0x1000) }
+    }
+
+    mutating func access_at(_ store: Bool, _ size: u32, _ register: u32, _ base: u32, _ offset: i64, float: Bool) {
+        if offset >= 0 && fits_scaled(u64(offset), size) { self.access(store, size, register, base, u64(offset), float: float); return }
+        if offset >= -256 && offset <= 255 && size <= 3 { self.put(enc_access_unscaled(size, store, register, base, offset, float: float)); return }
+        if offset >= 0 { self.access(store, size, register, base, u64(offset), float: float); return }
+        self.materialize(scratch_far, u64(truncating: offset))
+        if base == register_stack {
+            self.put(enc_add_stack(scratch_far, base, scratch_far))
+            if store { self.put(enc_store(size, register, scratch_far, 0, float: float)) }
+            else { self.put(enc_load(size, register, scratch_far, 0, float: float)) }
+            return
+        }
+        if store { self.put(enc_store_indexed(size, register, base, scratch_far, float: float)) }
+        else { self.put(enc_load_indexed(size, register, base, scratch_far, float: float)) }
+    }
+
+    func test_word(_ sense: Bool, _ words: i64) -> u32 {
+        if self.test_kind == test_flags {
+            var condition = self.test_condition
+            if !sense { condition = condition_inverse(condition) }
+            return enc_b_condition(condition, words)
+        }
+        if self.test_kind == test_bit_zero || self.test_kind == test_bit_one {
+            if (self.test_kind == test_bit_zero) == sense { return enc_tbz(self.test_register, self.test_bit, words) }
+            return enc_tbnz(self.test_register, self.test_bit, words)
+        }
+        if (self.test_kind == test_zero) == sense { return enc_cbz(self.test_wide, self.test_register, words) }
+        return enc_cbnz(self.test_wide, self.test_register, words)
+    }
+    // A branch to a block when the test holds, or when it does not. In a
+    // function too long for it the branch steps over a jump instead.
+    mutating func branch_when(_ sense: Bool, _ block: u32) {
+        if self.far {
+            let over = self.test_word(!sense, 2)
+            self.put(over)
+            self.branch_to(block)
+            return
+        }
+        let word = self.test_word(sense, 0)
+        self.fixups.append(Fixup(at: self.here(), block: block, conditional: true, short: self.test_kind == test_bit_zero || self.test_kind == test_bit_one))
+        self.put(word)
+    }
+    mutating func branch(_ made: hlcc_core.Instruction, _ block: u32, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        guard case .some(let then) = f.edge(Int(made.b)) else { return .err(unsupported("Osu found a branch without targets")) }
+        guard case .some(let otherwise) = f.edge(then.first + then.count) else { return .err(unsupported("Osu found a branch without targets")) }
+        if self.test_kind == test_none {
+            let condition = self.peek(made.a, temporary_b, f, module, symbols)
+            if !self.bits_refused {
+                self.test_kind = test_bit_one
+                self.test_register = condition
+                self.test_bit = 0
+            } else {
+                self.put(enc_test_low_bit(condition))
+                self.test_kind = test_flags
+                self.test_condition = condition_not_equal
+            }
+        }
+        let next = self.next_block
+        let then_moves = self.edge_moves(then.target, then.first, then.count, f)
+        let otherwise_moves = self.edge_moves(otherwise.target, otherwise.first, otherwise.count, f)
+        if !then_moves && !otherwise_moves {
+            if otherwise.target == next { self.branch_when(true, then.target) }
+            else if then.target == next { self.branch_when(false, otherwise.target) }
+            else {
+                self.branch_when(true, then.target)
+                self.branch_to(otherwise.target)
+            }
+        } else if !otherwise_moves {
+            self.branch_when(false, otherwise.target)
+            self.pass_edge(then.target, then.first, then.count, f, module, symbols)
+            if then.target != next { self.branch_to(then.target) }
+        } else if !then_moves {
+            self.branch_when(true, then.target)
+            self.pass_edge(otherwise.target, otherwise.first, otherwise.count, f, module, symbols)
+            if otherwise.target != next { self.branch_to(otherwise.target) }
+        } else {
+            let skip = self.here()
+            let word = self.test_word(false, 0)
+            self.put(word)
+            self.pass_edge(then.target, then.first, then.count, f, module, symbols)
+            if self.here() == skip + 4 && !self.far {
+                self.code.truncate(count: Int(skip))
+                self.branch_when(true, then.target)
+                self.pass_edge(otherwise.target, otherwise.first, otherwise.count, f, module, symbols)
+                if otherwise.target != next { self.branch_to(otherwise.target) }
+                self.test_kind = test_none
+                return .ok(())
+            }
+            self.branch_to(then.target)
+            let words = (i64(self.here()) - i64(skip)) / 4
+            let short = self.test_kind == test_bit_zero || self.test_kind == test_bit_one
+            if !fits_branch19(words) || (short && !fits_branch14(words)) { return .err(unsupported("Osu does not hand this many values over at one branch", span: made.span)) }
+            if short { osu_core.set_word(&self.code, Int(skip), word | ((u32(truncating: u64(truncating: words)) & 0x3fff) << 5)) }
+            else { osu_core.set_word(&self.code, Int(skip), word | ((u32(truncating: u64(truncating: words)) & 0x0007_ffff) << 5)) }
+            self.pass_edge(otherwise.target, otherwise.first, otherwise.count, f, module, symbols)
+            if otherwise.target != next { self.branch_to(otherwise.target) }
+        }
+        self.test_kind = test_none
+        return .ok(())
+    }
+    mutating func compare(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        if self.kinds[Int(made.a)] == kind_wide { return self.wide_compare(value, made, f) }
+        if self.kinds[Int(made.a)] == kind_vector { return self.vector_compare(value, made, f, module, symbols) }
+        let fused = self.folded[Int(value)] == fold_test || self.folded[Int(value)] == fold_flags
+        let tested = Int(self.real(made.a))
+        if self.folded[tested] == fold_mask {
+            let from = self.use(self.fold_value[tested], f, module, symbols)
+            var answer: u32 = 0
+            if !fused { answer = self.define(value, f, module) }
+            let one_bit = self.fold_amount[tested] >> 16
+            if one_bit != 0 && self.folded[Int(value)] == fold_test && !self.bits_refused {
+                self.test_kind = test_bit_one
+                if made.predicate == .equal { self.test_kind = test_bit_zero }
+                self.test_register = from
+                self.test_bit = one_bit - 1
+                return .ok(())
+            }
+            self.put(enc_test_pattern(module.types.bits(f.instructions[tested - 1].ty, module.target) == 64, from, self.fold_amount[tested] & 0x1fff))
+            var holds = condition_not_equal
+            if made.predicate == .equal { holds = condition_equal }
+            if fused {
+                self.test_kind = test_flags
+                self.test_condition = holds
+            } else { self.put(enc_cset(answer, holds)) }
+            return .ok(())
+        }
+        let bits = module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target)
+        let exact = bits == 32 || bits >= 64 || bits == 0
+        let wide = bits != 32
+        var number: i64 = 0
+        var small = false
+        if case .some(let constant) = self.integer_constant(made.b, f, module) {
+            number = constant
+            if !exact && !made.signed { number = i64(truncating: u64(truncating: constant) & ((u64(1) << u64(bits)) - 1)) }
+            small = number > -0x1000 && number < 0x1000
+        }
+        var left = self.use(made.a, f, module, symbols)
+        var right: u32 = 0
+        if !small { right = self.use(made.b, f, module, symbols) }
+        var result: u32 = 0
+        if !fused { result = self.define(value, f, module) }
+        if !exact {
+            left = self.widened(made.a, left, temporary_a, signed: made.signed, f, module)
+            if !small { right = self.widened(made.b, right, temporary_b, signed: made.signed, f, module) }
+        }
+        if fused && self.folded[Int(value)] == fold_test && small && number == 0 && (made.predicate == .equal || made.predicate == .not_equal) {
+            self.test_kind = test_nonzero
+            if made.predicate == .equal { self.test_kind = test_zero }
+            self.test_register = left
+            self.test_wide = wide
+            return .ok(())
+        }
+        if small {
+            if number >= 0 { self.put(enc_sub_immediate(wide, register_zero, left, u32(number)) | 0x2000_0000) }
+            else { self.put(enc_add_immediate(wide, register_zero, left, u32(0 - number)) | 0x2000_0000) }
+        } else { self.put(enc_sub(wide, register_zero, left, right, flags: true)) }
+        let condition = integer_condition(made.predicate, made.signed)
+        if fused {
+            self.test_kind = test_flags
+            self.test_condition = condition
+        } else { self.put(enc_cset(result, condition)) }
+        return .ok(())
+    }
+
+    mutating func product_added(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Bool {
+        if !self.any_folded { return false }
+        var product: u32 = 0
+        var other = made.a
+        if self.folded[Int(self.real(made.b))] == fold_product { product = self.real(made.b) }
+        else if made.opcode == .add && self.folded[Int(self.real(made.a))] == fold_product { product = self.real(made.a); other = made.b }
+        if product == 0 { return false }
+        let factors = f.instructions[Int(product) - 1]
+        let x = self.use(factors.a, f, module, symbols)
+        let y = self.use(factors.b, f, module, symbols)
+        let z = self.use(other, f, module, symbols)
+        let result = self.define(value, f, module)
+        self.put(enc_madd(true, result, x, y, z))
+        return true
+    }
+
+    mutating func with_constant(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Bool {
+        var other = made.a
+        var number: i64 = 0
+        var found = false
+        if case .some(let constant) = self.integer_constant(made.b, f, module) { number = constant; found = true }
+        else if made.opcode != .subtract && made.opcode != .shift_left && made.opcode != .offset {
+            if case .some(let constant) = self.integer_constant(made.a, f, module) { number = constant; found = true; other = made.b }
+        }
+        if !found { return false }
+        var bits = module.types.bits(made.ty, module.target)
+        if bits == 0 || bits > 64 { bits = 64 }
+        switch made.opcode {
+        case .add, .subtract, .offset:
+            if made.opcode == .subtract { number = 0 &- number }
+            if !fits_add(number) { return false }
+            let from = self.use(other, f, module, symbols)
+            let result = self.define(value, f, module)
+            self.add_constant(result, from, number)
+            return true
+        case .multiply:
+            if number < 2 || (number & (number - 1)) != 0 { return false }
+            var amount: i64 = 0
+            while (i64(1) << amount) < number { amount += 1 }
+            let from = self.use(other, f, module, symbols)
+            let result = self.define(value, f, module)
+            self.put(enc_ubfm(true, result, from, u32((64 - amount) % 64), u32(63 - amount)))
+            return true
+        case .shift_left:
+            if number < 0 || number >= i64(bits) { return false }
+            let from = self.use(other, f, module, symbols)
+            let result = self.define(value, f, module)
+            self.put(enc_ubfm(true, result, from, u32((64 - number) % 64), u32(63 - number)))
+            return true
+        case .bit_and, .bit_or, .bit_xor:
+            let shifted = Int(self.real(other))
+            if made.opcode == .bit_and && self.folded[shifted] == fold_field {
+                let from = self.use(self.fold_value[shifted], f, module, symbols)
+                let result = self.define(value, f, module)
+                let by = self.fold_amount[shifted] & 0xff
+                self.put(enc_ubfm(true, result, from, by, by + (self.fold_amount[shifted] >> 8) - 1))
+                return true
+            }
+            var fields: u32 = 0
+            var has = false
+            if case .some(let pattern) = logical_immediate(u64(truncating: number), true) { fields = pattern; has = true }
+            else if bits < 64 {
+                if case .some(let pattern) = logical_immediate(u64(truncating: number) & ((u64(1) << u64(bits)) - 1), true) { fields = pattern; has = true }
+            }
+            if !has { return false }
+            let from = self.use(other, f, module, symbols)
+            let result = self.define(value, f, module)
+            var which: u32 = 0
+            if made.opcode == .bit_or { which = 1 }
+            if made.opcode == .bit_xor { which = 2 }
+            self.put(enc_logical_immediate(which, result, from, fields))
+            return true
+        default: return false
+        }
+    }
+}

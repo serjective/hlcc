@@ -1,0 +1,293 @@
+import core
+import test
+import text
+import hlcc_core
+
+struct Lexed {
+    var symbols: hlcc_core.Interner
+    var diagnostics: hlcc_core.Diagnostics
+    var tokens: core.Columns<Token>
+    var bytes: core.Buffer<u8>
+    var lexer: Lexer
+}
+
+func lexed(_ source: ReadSpan<u8>, _ standard: hlcc_core.Standard = .c17) -> Lexed {
+    var bytes = core.buffer<u8>(capacity: source.count)
+    for byte in source { bytes.append(byte) }
+    var output = Lexed(symbols: hlcc_core.interner(), diagnostics: hlcc_core.diagnostics(),
+        tokens: core.columns<Token>(capacity: 16), bytes: consume bytes,
+        lexer: lexer(hlcc_core.FileId(index: 1), base: 100, Dialect(standard: standard), source))
+    lex_file(&output.lexer, output.bytes.span(), &output.symbols, &output.diagnostics, &output.tokens)
+    return consume output
+}
+
+func rendered(_ source: StaticString, _ standard: hlcc_core.Standard = .c17) -> core.Buffer<u8> {
+    let result = lexed(core.string_bytes(source), standard)
+    var words = core.buffer<u8>(capacity: 128)
+    for index in 0..<result.tokens.count() {
+        let token = result.tokens[index]
+        if token.kind == .end_of_file { break }
+        if index != 0 { words.append(b' ') }
+        if token.flags & flag_start_of_line != 0 { words.append(b'^') }
+        if token.flags & flag_leading_space != 0 { words.append(b'_') }
+        switch token.kind {
+        case .identifier: words.append(b'i')
+        case .number: words.append(b'n')
+        case .character: words.append(b'c')
+        case .string: words.append(b's')
+        case .unknown: words.append(b'u')
+        default: words.append(b'p')
+        }
+        switch token_prefix(token.flags) {
+        case .none: words.append(b':')
+        case .wide: words.append(b'L'); words.append(b':')
+        case .utf8: words.append(b'8'); words.append(b':')
+        case .utf16: words.append(b'u'); words.append(b':')
+        case .utf32: words.append(b'U'); words.append(b':')
+        }
+        append_spelling(result.lexer, token, result.bytes.span(), result.symbols, &words)
+        if token.flags & flag_needs_cleaning != 0 { words.append(b'~') }
+        if token.flags & flag_unterminated != 0 { words.append(b'!') }
+    }
+    return consume words
+}
+func lexes_as(_ source: StaticString, _ expected: StaticString, _ standard: hlcc_core.Standard = .c17) -> Bool {
+    let words = rendered(source, standard)
+    if !core.bytes_equal(words.span(), core.string_bytes(expected)) {
+        if case .ok(let view) = text.validate(words.span()) { print(view) }
+        return false
+    }
+    return true
+}
+func error_count(_ source: StaticString, _ standard: hlcc_core.Standard = .c17) -> Int {
+    return lexed(core.string_bytes(source), standard).diagnostics.error_count()
+}
+
+@test func drina_declaration_tokens_and_positions() {
+    assert(lexes_as("int kofi = 67;\n\treturn kofi;", "^i:int _i:kofi _p:= _n:67 p:; ^_i:return _i:kofi p:;"))
+    let result = lexed(core.string_bytes("int kofi = 67;\r\nx"))
+    assert(result.tokens.count() == 7 && result.tokens[0].loc == 100 && result.tokens[1].loc == 104)
+    assert(result.tokens[3].loc == 111 && result.tokens[3].payload == 2 && result.tokens[4].payload == 1)
+    assert(result.tokens[5].loc == 116 && result.tokens[5].flags & flag_start_of_line != 0)
+    let end = result.tokens[6]
+    assert(end.kind == .end_of_file && end.loc == 117 && end.flags & flag_start_of_line != 0)
+    let twice = lexed(core.string_bytes("ama yaa ama"))
+    assert(twice.tokens[0].payload == twice.tokens[2].payload && twice.tokens[0].payload != twice.tokens[1].payload)
+    assert(core.bytes_equal(twice.symbols.bytes(hlcc_core.SymbolId(index: twice.tokens[1].payload)), core.string_bytes("yaa")))
+}
+@test func bosphorus_end_of_file_forms() {
+    let empty = lexed(core.string_bytes(""))
+    assert(empty.tokens.count() == 1 && empty.tokens[0].kind == .end_of_file && empty.tokens[0].loc == 100)
+    var again = lexed(core.string_bytes("x"))
+    let more = again.lexer.next(again.bytes.span(), &again.symbols, &again.diagnostics)
+    assert(more.kind == .end_of_file && again.tokens.count() == 2)
+    assert(lexes_as("   \n\n  ", ""))
+    assert(lexes_as("a\rb\nc\r\nd", "^i:a ^i:b ^i:c ^i:d"))
+}
+@test func mostar_every_punctuator_has_its_kind() {
+    let source = "[ ] ( ) { } . -> ++ -- & * + - ~ ! / % << >> < > <= >= == != ^ | && || ? : :: ; ... = *= /= %= += -= <<= >>= &= ^= |= , # ##"
+    let result = lexed(core.string_bytes(source), .c23)
+    let expected: [TokenKind; 49] = [.l_bracket, .r_bracket, .l_paren, .r_paren, .l_brace, .r_brace, .period, .arrow,
+        .plus_plus, .minus_minus, .amp, .star, .plus, .minus, .tilde, .exclaim, .slash, .percent, .less_less,
+        .greater_greater, .less, .greater, .less_equal, .greater_equal, .equal_equal, .exclaim_equal, .caret, .pipe,
+        .amp_amp, .pipe_pipe, .question, .colon, .colon_colon, .semi, .ellipsis, .equal, .star_equal, .slash_equal,
+        .percent_equal, .plus_equal, .minus_equal, .less_less_equal, .greater_greater_equal, .amp_equal, .caret_equal,
+        .pipe_equal, .comma, .hash, .hash_hash]
+    assert(result.tokens.count() == 50 && result.diagnostics.error_count() == 0)
+    var index = 0
+    for kind in expected {
+        assert(result.tokens[index].kind == kind)
+        index += 1
+    }
+    let digraphs = lexed(core.string_bytes("<: :> <% %> %: %:%:"))
+    let stood: [TokenKind; 6] = [.l_bracket, .r_bracket, .l_brace, .r_brace, .hash, .hash_hash]
+    index = 0
+    for kind in stood {
+        assert(digraphs.tokens[index].kind == kind)
+        index += 1
+    }
+    assert(lexes_as("<::>%:%:", "^p:<: p::> p:%:%:"))
+}
+@test func ohrid_longest_match() {
+    assert(lexes_as("a+++b", "^i:a p:++ p:+ i:b"))
+    assert(lexes_as("x>>=y>>z>=w", "^i:x p:>>= i:y p:>> i:z p:>= i:w"))
+    assert(lexes_as("a..b...c", "^i:a p:. p:. i:b p:... i:c"))
+    assert(lexes_as("p->q-->r", "^i:p p:-> i:q p:-- p:> i:r"))
+    assert(lexes_as("a%:b%c", "^i:a p:%: i:b p:% i:c"))
+    assert(lexes_as("@ $ `", "^u:@ _u:$ _u:`"))
+    assert(lexes_as("çay = şeker;", "^i:çay _p:= _i:şeker p:;"))
+}
+@test func tuna_preprocessing_numbers() {
+    assert(lexes_as("67 0x43 0103 67u 67ULL", "^n:67 _n:0x43 _n:0103 _n:67u _n:67ULL"))
+    assert(lexes_as("1.5e+3f 0x1p-3 1e 2E-x 3+4 0xe+1", "^n:1.5e+3f _n:0x1p-3 _n:1e _n:2E-x _n:3 p:+ n:4 _n:0xe+1"))
+    assert(lexes_as(".5 . 5 a.5 1..2 .x", "^n:.5 _p:. _n:5 _i:a n:.5 _n:1..2 _p:. i:x"))
+    assert(lexes_as("1'000'000", "^n:1'000'000", .c23))
+    assert(lexes_as("1'000'000", "^n:1 c:'000' n:000", .c17))
+    assert(lexes_as("1'", "^n:1 c:'!", .c23))
+}
+@test func izmir_character_and_string_literals() {
+    assert(lexes_as("'a' \"kofi\" '\\'' \"a\\\"b\" \"\" '\\\\'", "^c:'a' _s:\"kofi\" _c:'\\'' _s:\"a\\\"b\" _s:\"\" _c:'\\\\'"))
+    assert(lexes_as("L'x' L\"w\" u\"s\" U\"s\" u8\"s\" u'c' U'c'", "^cL:L'x' _sL:L\"w\" _su:u\"s\" _sU:U\"s\" _s8:u8\"s\" _cu:u'c' _cU:U'c'"))
+    assert(lexes_as("u\"s\" u8\"s\" L\"w\"", "^i:u s:\"s\" _i:u8 s:\"s\" _sL:L\"w\"", .c99))
+    assert(lexes_as("u8'c'", "^i:u8 c:'c'", .c17))
+    assert(lexes_as("u8'c'", "^c8:u8'c'", .c23))
+    assert(lexes_as("L x Lx u8 U", "^i:L _i:x _i:Lx _i:u8 _i:U"))
+    assert(lexes_as("\"open\nnext 'c", "^s:\"open! ^i:next _c:'c!"))
+    assert(error_count("\"open\nnext 'c") == 2 && error_count("'a' \"b\"") == 0)
+    let failed = lexed(core.string_bytes("x = \"open"))
+    assert(failed.diagnostics.entries[0].code == .invalid_token)
+    assert(failed.diagnostics.entries[0].span == hlcc_core.Span(file: hlcc_core.FileId(index: 1), begin: 4, end: 9))
+}
+@test func kumasi_comments_are_white_space() {
+    assert(lexes_as("a/* one */b /* two\nlines */ c", "^i:a _i:b _i:c"))
+    assert(lexes_as("a // rest of line\nb", "^i:a ^i:b"))
+    assert(lexes_as("a // b", "^i:a _p:/ p:/ _i:b", .c89))
+    assert(lexes_as("a /* // */ b // /* \n c */", "^i:a _i:b ^_i:c _p:* p:/"))
+    assert(lexes_as("\"/* not a comment */\" '/' /**/", "^s:\"/* not a comment */\" _c:'/'"))
+    assert(lexes_as("a // one \\\n still comment\nb", "^i:a ^i:b"))
+    assert(lexes_as("a /\\\n* hidden *\\\n/ b", "^i:a _i:b"))
+    assert(lexes_as("a /\\\n/ hidden\nb", "^i:a ^i:b"))
+    assert(error_count("a /* never closed") == 1 && lexes_as("a /* never closed", "^i:a"))
+    assert(error_count("a /* closed */ b /*/ not closed") == 1)
+}
+@test func edirne_line_splices() {
+    assert(lexes_as("a \\\n b\nc", "^i:a _i:b ^i:c"))
+    assert(lexes_as("#define KOFI \\\r\n 67\r\nx", "^p:# i:define _i:KOFI _n:67 ^i:x"))
+    assert(lexes_as("ko\\\nfi", "^i:kofi~"))
+    assert(lexes_as("+\\\n+ <\\\n<\\\n= 6\\\n7", "^p:++~ _p:<<=~ _n:67~"))
+    assert(lexes_as("\"ab\\\ncd\" 'x\\\n'", "^s:\"abcd\"~ _c:'x'~"))
+    assert(lexes_as("a\\\n\\\n\\\nb c", "^i:ab~ _i:c"))
+    assert(lexes_as("a\\\n b", "^i:a~ _i:b"))
+    let joined = lexed(core.string_bytes("ko\\\nfi kofi"))
+    assert(joined.tokens[0].payload == joined.tokens[1].payload && joined.tokens[0].flags & flag_needs_cleaning != 0)
+    assert(joined.tokens[1].flags & flag_needs_cleaning == 0 && joined.tokens[1].loc == 107)
+    assert(lexes_as("a \\ b", "^i:a _u:\\ _i:b"))
+}
+@test func trabzon_long_spliced_tokens() {
+    var source = core.buffer<u8>(capacity: 1500)
+    for index in 0..<700 {
+        source.append(u8(97 + index % 26))
+        if index == 300 { source.append(92); source.append(10) }
+    }
+    source.append(b';')
+    let result = lexed(source.span())
+    assert(result.tokens.count() == 3 && result.tokens[0].kind == .identifier && result.tokens[0].payload != 0)
+    assert(result.symbols.bytes(hlcc_core.SymbolId(index: result.tokens[0].payload)).count == 700)
+    assert(result.tokens[1].kind == .semi && result.tokens[1].loc == 100 + 702)
+}
+@test func konya_trigraphs_are_left_as_written() {
+    assert(lexes_as("??=define X ??( ??/", "^p:? p:? p:= i:define _i:X _p:? p:? p:( _p:? p:? p:/"))
+    assert(lexes_as("\"a??/n\"", "^s:\"a??/n\""))
+    assert(lexes_as("??=", "^p:? p:? p:=", .c23))
+    assert(lexes_as("ko??/\nfi", "^i:ko p:? p:? p:/ ^i:fi"))
+    let warned = lexed(core.string_bytes("x = \"a??/n\"; y ??= 1; ??("), .c17)
+    assert(warned.diagnostics.entries.count() == 1 && !warned.diagnostics.has_errors())
+    assert(warned.diagnostics.entries[0].severity == .warning && warned.diagnostics.entries[0].code == .unsupported)
+    assert(warned.diagnostics.entries[0].span == hlcc_core.Span(file: hlcc_core.FileId(index: 1), begin: 6, end: 9))
+    assert(lexed(core.string_bytes("y ??= 1;"), .c23).diagnostics.entries.count() == 0)
+    assert(lexed(core.string_bytes("a ??x ? b ?? c"), .c89).diagnostics.entries.count() == 0)
+}
+@test func ankara_keywords_depend_on_the_standard() {
+    var symbols = hlcc_core.interner()
+    let table = test.expect_ok(keywords(&symbols))
+    let restrict = test.expect_ok(symbols.intern(core.string_bytes("restrict")))
+    let boolean = test.expect_ok(symbols.intern(core.string_bytes("bool")))
+    let old_boolean = test.expect_ok(symbols.intern(core.string_bytes("_Bool")))
+    let generic = test.expect_ok(symbols.intern(core.string_bytes("_Generic")))
+    let plain = test.expect_ok(symbols.intern(core.string_bytes("kofi")))
+    let integer = test.expect_ok(symbols.intern(core.string_bytes("int")))
+    let c89 = Dialect(standard: .c89)
+    let c99 = Dialect(standard: .c99)
+    let c17 = Dialect(standard: .c17)
+    let c23 = Dialect(standard: .c23)
+    assert(table.classify(integer, c89) == .kw_int && table.classify(integer, c23) == .kw_int)
+    assert(table.classify(restrict, c89) == .identifier && table.classify(restrict, c99) == .kw_restrict)
+    assert(table.classify(old_boolean, c89) == .identifier && table.classify(old_boolean, c99) == .kw_Bool)
+    assert(table.classify(generic, c99) == .identifier && table.classify(generic, c17) == .kw_Generic)
+    assert(table.classify(boolean, c17) == .identifier && table.classify(boolean, c23) == .kw_bool)
+    assert(table.classify(plain, c23) == .identifier)
+    let later = test.expect_ok(symbols.intern(core.string_bytes("typeof_later")))
+    assert(table.classify(later, c23) == .identifier && table.classify(hlcc_core.SymbolId(index: 67000), c23) == .identifier)
+    assert(table.classify(hlcc_core.SymbolId(), c23) == .identifier)
+    var busy = hlcc_core.interner()
+    for name in ["ama", "int", "yaa", "while"] { _ = test.expect_ok(busy.intern(core.string_bytes(name))) }
+    let second = test.expect_ok(keywords(&busy))
+    assert(second.classify(busy.find(core.string_bytes("while")), c89) == .kw_while)
+    assert(second.classify(busy.find(core.string_bytes("ama")), c89) == .identifier)
+    assert(second.classify(busy.find(core.string_bytes("typeof")), c23) == .kw_typeof)
+    assert(token_kind_name(.kw_while) == "keyword" && token_kind_name(.hash_hash) == "punctuator")
+}
+@test func skopje_locations_name_files_and_inclusions() {
+    var table = locations()
+    let first = hlcc_core.FileId(index: 1)
+    let header = hlcc_core.FileId(index: 2)
+    let main = test.expect_ok(table.enter(first, length: 67))
+    assert(main == 1)
+    let include = SourceLocation(position: main + 10)
+    let once = test.expect_ok(table.enter(header, length: 5, included_from: include))
+    let twice = test.expect_ok(table.enter(header, length: 5, included_from: SourceLocation(position: main + 40)))
+    assert(once == 69 && twice == 75)
+    assert(test.expect_some(table.resolve(SourceLocation(position: 68))) == ResolvedLocation(file: first, offset: 67, included_from: SourceLocation()))
+    assert(test.expect_some(table.resolve(SourceLocation(position: 69))) == ResolvedLocation(file: header, offset: 0, included_from: include))
+    let later = test.expect_some(table.resolve(SourceLocation(position: twice + 3)))
+    assert(later.file == header && later.offset == 3 && later.included_from.position == main + 40)
+    test.expect_none(table.resolve(SourceLocation()))
+    test.expect_none(table.resolve(SourceLocation(position: 81)))
+    assert(test.expect_some(table.resolve(SourceLocation(position: 80))).offset == 5)
+    assert(table.span(SourceLocation(position: main + 4), length: 3) == hlcc_core.Span(file: first, begin: 4, end: 7))
+    assert(table.span(SourceLocation(), length: 3) == hlcc_core.Span())
+    assert(test.expect_err(table.enter(first, length: 4294967290)).code == .source_limit)
+    assert(test.expect_err(table.enter(first, length: -1)).code == .source_limit)
+}
+@test func tema_token_dump_is_exact() {
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    var source = core.buffer<u8>(capacity: 64)
+    for byte in core.string_bytes("int ama = 0x43; /* c */\n  s = \"ko\\\nfi\";\n") { source.append(byte) }
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("tema.c")), consume source))
+    var output = core.buffer<u8>(capacity: 256)
+    dump_tokens(context.sources.at(Int(id.index) - 1).pointee, base: 1, Dialect(standard: .c17), &context.symbols,
+        &context.diagnostics, &output)
+    let expected = "1:1 identifier int\n1:5 identifier ama\n1:9 punctuator =\n1:11 number 0x43\n1:15 punctuator ;\n2:3 identifier s\n2:5 punctuator =\n2:7 string \"kofi\"\n3:4 punctuator ;\n4:1 eof\n"
+    if !core.bytes_equal(output.span(), core.string_bytes(expected)) {
+        if case .ok(let view) = text.validate(output.span()) { print(view) }
+    }
+    assert(core.bytes_equal(output.span(), core.string_bytes(expected)) && !context.diagnostics.has_errors())
+}
+@test func varna_expansion_and_scratch_locations() {
+    var table = locations()
+    let file = hlcc_core.FileId(index: 1)
+    let main = test.expect_ok(table.enter(file, length: 67))
+    let body: [u32; 2] = [main + 8, main + 12]
+    let outer = test.expect_ok(table.enter_expansion(site: SourceLocation(position: main + 40), spelling: body[0..<2]))
+    let scratch = test.expect_ok(table.enter_scratch(offset: 100, length: 6))
+    let pasted: [u32; 1] = [scratch + 2]
+    let inner = test.expect_ok(table.enter_expansion(site: SourceLocation(position: outer + 1), spelling: pasted[0..<1]))
+    assert(table.spelling(SourceLocation(position: outer + 1)).position == main + 12)
+    assert(table.spelling(SourceLocation(position: main + 5)).position == main + 5)
+    assert(table.expansion_site(SourceLocation(position: outer)).position == main + 40)
+    assert(table.expansion_site(SourceLocation(position: main + 5)).position == 0)
+    assert(table.presumed(SourceLocation(position: inner)).position == main + 40)
+    assert(table.span(SourceLocation(position: inner), length: 4) == hlcc_core.Span(file: file, begin: 40, end: 44))
+    let made = test.expect_some(table.resolve(SourceLocation(position: inner)))
+    assert(made.scratch && made.offset == 102 && made.file.index == 0)
+    let spelled = test.expect_some(table.resolve(SourceLocation(position: outer)))
+    assert(!spelled.scratch && spelled.file == file && spelled.offset == 8)
+    assert(table.span(SourceLocation(position: scratch), length: 1) == hlcc_core.Span())
+    test.expect_none(table.resolve(SourceLocation(position: inner + 1)))
+}
+@test func tirana_raw_tokens_and_header_names() {
+    var symbols = hlcc_core.interner()
+    var diagnostics = hlcc_core.diagnostics()
+    let source = core.string_bytes("#include <sys/kofi.h> rest\n#include <open\nama")
+    var scanner = lexer(hlcc_core.FileId(index: 1), base: 1, Dialect(standard: .c17), source)
+    assert(scanner.next_raw(source, &symbols, &diagnostics).kind == .hash)
+    let name = scanner.next_raw(source, &symbols, &diagnostics)
+    assert(name.kind == .identifier && name.payload == 7 && symbols.count() == 0)
+    let header = test.expect_some(scanner.header_name(source))
+    assert(header.kind == .header_name && header.loc == 1 + 9 && header.payload == 12 && header.flags & flag_leading_space != 0)
+    assert(scanner.next(source, &symbols, &diagnostics).kind == .identifier && symbols.count() == 1)
+    _ = scanner.next_raw(source, &symbols, &diagnostics)
+    _ = scanner.next_raw(source, &symbols, &diagnostics)
+    test.expect_none(scanner.header_name(source))
+    assert(scanner.next_raw(source, &symbols, &diagnostics).kind == .less)
+}

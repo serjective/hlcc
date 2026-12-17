@@ -1,0 +1,139 @@
+import core
+import hlcc_core
+
+public enum TokenKind: u8, core.Equatable, core.Format {
+    case end_of_file; case unknown
+    case macro_parameter; case stringify_parameter; case paste_operator; case placemarker
+    case va_opt; case va_string; case va_end
+    case identifier; case number; case character; case string; case header_name
+    case pragma_pack
+    // "#pragma GCC visibility": the visibility then in effect (0 default, 1
+    // hidden, 2 protected), plus 256 when the directive was a pop.
+    case pragma_visibility
+    case l_bracket; case r_bracket; case l_paren; case r_paren; case l_brace; case r_brace
+    case period; case arrow; case plus_plus; case minus_minus; case amp; case star; case plus; case minus
+    case tilde; case exclaim; case slash; case percent; case less_less; case greater_greater
+    case less; case greater; case less_equal; case greater_equal; case equal_equal; case exclaim_equal
+    case caret; case pipe; case amp_amp; case pipe_pipe; case question; case colon; case colon_colon
+    case semi; case ellipsis; case equal; case star_equal; case slash_equal; case percent_equal
+    case plus_equal; case minus_equal; case less_less_equal; case greater_greater_equal
+    case amp_equal; case caret_equal; case pipe_equal; case comma; case hash; case hash_hash
+    case kw_auto; case kw_break; case kw_case; case kw_char; case kw_const; case kw_continue; case kw_default
+    case kw_do; case kw_double; case kw_else; case kw_enum; case kw_extern; case kw_float; case kw_for
+    case kw_goto; case kw_if; case kw_int; case kw_long; case kw_register; case kw_return; case kw_short
+    case kw_signed; case kw_sizeof; case kw_static; case kw_struct; case kw_switch; case kw_typedef
+    case kw_union; case kw_unsigned; case kw_void; case kw_volatile; case kw_while
+    case kw_inline; case kw_restrict; case kw_Bool; case kw_Complex; case kw_Imaginary
+    case kw_Alignas; case kw_Alignof; case kw_Atomic; case kw_Generic; case kw_Noreturn
+    case kw_Static_assert; case kw_Thread_local
+    case kw_alignas; case kw_alignof; case kw_bool; case kw_constexpr; case kw_false; case kw_nullptr
+    case kw_static_assert; case kw_thread_local; case kw_true; case kw_typeof; case kw_typeof_unqual
+    case kw_BitInt; case kw_Decimal32; case kw_Decimal64; case kw_Decimal128
+    case kw_attribute; case kw_extension; case kw_asm; case kw_Float16; case kw_int128; case kw_uint128; case kw_wide; case kw_auto_type; case kw_local_label
+    case kw_func
+    case kw_builtin_va_list; case kw_builtin_va_start; case kw_builtin_va_arg; case kw_builtin_va_end; case kw_builtin_va_copy
+}
+public const flag_leading_space: u8 = 0x01
+public const flag_start_of_line: u8 = 0x02
+public const flag_needs_cleaning: u8 = 0x04
+// Bits 3 to 5: the encoding prefix of a character or string literal.
+public const flag_prefix_shift: u8 = 3
+public const flag_prefix_mask: u8 = 0x38
+public const flag_unterminated: u8 = 0x40
+public const flag_no_expand: u8 = 0x80
+public enum Prefix: u8, core.Equatable, core.Format { case none; case wide; case utf8; case utf16; case utf32 }
+
+public struct Token: core.Columnar {
+    public var kind: TokenKind
+    public var flags: u8
+    public var loc: u32
+    public var payload: u32
+}
+public func token_prefix(_ flags: u8) -> Prefix {
+    switch (flags & flag_prefix_mask) >> flag_prefix_shift {
+    case 1: return .wide
+    case 2: return .utf8
+    case 3: return .utf16
+    case 4: return .utf32
+    default: return .none
+    }
+}
+public func prefix_bits(_ prefix: Prefix) -> u8 {
+    switch prefix {
+    case .none: return 0
+    case .wide: return 1 << flag_prefix_shift
+    case .utf8: return 2 << flag_prefix_shift
+    case .utf16: return 3 << flag_prefix_shift
+    case .utf32: return 4 << flag_prefix_shift
+    }
+}
+
+public func punctuator_text(_ kind: TokenKind) -> StaticString {
+    switch kind {
+    case .l_bracket: return "["
+    case .r_bracket: return "]"
+    case .l_paren: return "("
+    case .r_paren: return ")"
+    case .l_brace: return "{"
+    case .r_brace: return "}"
+    case .period: return "."
+    case .arrow: return "->"
+    case .plus_plus: return "++"
+    case .minus_minus: return "--"
+    case .amp: return "&"
+    case .star: return "*"
+    case .plus: return "+"
+    case .minus: return "-"
+    case .tilde: return "~"
+    case .exclaim: return "!"
+    case .slash: return "/"
+    case .percent: return "%"
+    case .less_less: return "<<"
+    case .greater_greater: return ">>"
+    case .less: return "<"
+    case .greater: return ">"
+    case .less_equal: return "<="
+    case .greater_equal: return ">="
+    case .equal_equal: return "=="
+    case .exclaim_equal: return "!="
+    case .caret: return "^"
+    case .pipe: return "|"
+    case .amp_amp: return "&&"
+    case .pipe_pipe: return "||"
+    case .question: return "?"
+    case .colon: return ":"
+    case .colon_colon: return "::"
+    case .semi: return ";"
+    case .ellipsis: return "..."
+    case .equal: return "="
+    case .star_equal: return "*="
+    case .slash_equal: return "/="
+    case .percent_equal: return "%="
+    case .plus_equal: return "+="
+    case .minus_equal: return "-="
+    case .less_less_equal: return "<<="
+    case .greater_greater_equal: return ">>="
+    case .amp_equal: return "&="
+    case .caret_equal: return "^="
+    case .pipe_equal: return "|="
+    case .comma: return ","
+    case .hash: return "#"
+    case .hash_hash: return "##"
+    default: return ""
+    }
+}
+
+public func token_kind_name(_ kind: TokenKind) -> StaticString {
+    switch kind {
+    case .end_of_file: return "eof"
+    case .unknown: return "unknown"
+    case .identifier: return "identifier"
+    case .number: return "number"
+    case .character: return "character"
+    case .string: return "string"
+    case .header_name: return "header"
+    default:
+        if kind.raw_value() >= TokenKind.kw_auto.raw_value() { return "keyword" }
+        return "punctuator"
+    }
+}

@@ -1,0 +1,253 @@
+import core
+import raw
+
+struct MachAtom {
+    let begin: Int
+    let end: Int
+    var live: Bool = false
+    var placed: Int = -1
+}
+
+struct MachEdge: ZeroValid {
+    // -1 for inseparable sections and -2 for descriptive unwind entries.
+    let source: i32
+    let target: i32
+    let minus: i32
+    let next: i32 = -1
+}
+struct MachCut { let section: Int; let offset: Int }
+// Keep the random accesses during traversal in one 32-bit word per atom.
+// -1 means a leaf, -2 means visited. Queue the adjacency list itself so
+// a leaf never needs to enter the work list.
+struct MachTrace {
+    var heads: core.Buffer<i32>
+    var pending: core.Buffer<i32>
+    mutating func reach(_ id: Int) {
+        if id < 0 { return }
+        let first = self.heads[id]
+        if first == -2 { return }
+        self.heads[id] = -2
+        if first >= 0 { self.pending.append(first) }
+    }
+}
+extension MachLink {
+    func atom(_ sec: MachSection, _ offset: Int) -> Int {
+        if sec.atoms == 0 { return -1 }
+        var lo = sec.first
+        var hi = lo + sec.atoms
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if self.atoms[mid].begin <= offset { lo = mid } else { hi = mid }
+        }
+        return lo
+    }
+    func moved(_ sec: MachSection, _ offset: Int) -> Int {
+        if sec.atoms == 0 { return offset }
+        let atom = self.atoms[self.atom(sec, offset)]
+        if !atom.live { return -1 }
+        return atom.placed + offset - atom.begin
+    }
+    func target_atom(_ f: Int, _ id: Int, _ add: Int) -> Int {
+        if id < 0 { return self.atom(self.objects[f].sections[-id - 1], add) }
+        let t = self.targets[id]
+        if t.file < 0 { return -1 }
+        let sym = self.objects[t.file].symbols[t.number]
+        if sym.section < 0 { return -1 }
+        let sec = self.objects[t.file].sections[sym.section]
+        return self.atom(sec, sym.value - sec.addr)
+    }
+    func describes_code(_ src: MachSection, _ r: MachRel) -> Bool {
+        if src.unwind() { return r.offset() % 32 == 0 }
+        // A CIE's pointer-to-GOT retains its personality routine. The FDE
+        // keeps its LSDA, but must not keep the described function alive.
+        if r.kind != 0 || !option_is(src.name.span(), "__eh_frame") { return false }
+        if r.id() < 0 { return self.objects[r.file()].sections[-r.id() - 1].flags & 0x80000400 != 0 }
+        let t = self.targets[r.id()]
+        if t.file < 0 { return false }
+        let section = self.objects[t.file].symbols[t.number].section
+        return section >= 0 && self.objects[t.file].sections[section].flags & 0x80000400 != 0
+    }
+
+    func section_edges(_ job: MachChunk, _ ids: borrowing core.Buffer<i32>, _ out: Slots<MachEdge>)
+        -> Result<core.Buffer<i32>, Problem> {
+        let sec = self.objects[job.file].sections[job.section]
+        var links = core.buffer_repeating<i32>(-1, count: sec.atoms)
+        var source = sec.first
+        for i in job.begin..<job.end {
+            let r = self.rels[i]
+            if r.width == 0 { continue }
+            let target = if r.id() < 0 { i32(self.target_atom(job.file, r.id(), r.add())) } else { ids[r.id()] }
+            let minus = ids[r.minus()]
+            if sec.atoms == 0 {
+                if self.describes_code(sec, r) {
+                    out.put(i, MachEdge(source: -2, target: target, minus: minus))
+                } else {
+                    if target >= 0 { links.append(target) }
+                    if minus >= 0 { links.append(minus) }
+                    out.put(i, MachEdge(source: -1, target: target, minus: minus))
+                }
+                continue
+            }
+            let offset = r.offset()
+            if offset < self.atoms[source].begin {
+                if source > sec.first && offset >= self.atoms[source - 1].begin { source -= 1 }
+                else { source = self.atom(sec, offset) }
+            } else if offset >= self.atoms[source].end {
+                source = self.atom(sec, offset)
+            }
+            if offset + Int(r.width) > self.atoms[source].end { return .err(malformed("relocation crosses atom boundary")) }
+            let local = source - sec.first
+            out.put(i, MachEdge(source: i32(source), target: target, minus: minus, next: links[local]))
+            if target >= 0 || minus >= 0 { links[local] = i32(i) }
+        }
+        return .ok(consume links)
+    }
+    func atom_edges(_ workers: borrowing Pool, _ jobs: borrowing core.Buffer<MachChunk>, _ trace: inout MachTrace) -> Result<core.Buffer<MachEdge>, Problem> {
+        var ids = core.buffer_zeroed<i32>(count: self.targets.count())
+        let indices = slots_of(&ids)
+        let resolve = { [link = borrow self, out = indices] (begin: Int, end: Int, worker: Int) -> () in
+            for id in begin..<end { out.put(id, i32(link.pointee.target_atom(0, id, 0))) }
+            return ()
+        }
+        each(workers, count: ids.count(), grain: 512, resolve)
+        var results = core.buffer<Result<core.Buffer<i32>, Problem>>(capacity: jobs.count())
+        for _ in 0..<jobs.count() { results.append(.err(malformed("missing subsection edges"))) }
+        var edges = core.buffer_zeroed<MachEdge>(count: self.rels.count())
+        let slots = slots_of(&edges)
+        let dest = slots_of(&results)
+        let locate = { [link = borrow self, symbols = borrow ids, work = borrow jobs, out = slots, lists = dest]
+            (begin: Int, end: Int, worker: Int) -> () in
+            for i in begin..<end { lists.put(i, link.pointee.section_edges(work.pointee[i], symbols.pointee, out)) }
+            return ()
+        }
+        each(workers, count: jobs.count(), grain: 1, locate)
+        // Install all heads before tracing any references, including
+        // references into a section that comes later in the input.
+        for i in 0..<jobs.count() {
+            let job = jobs[i]
+            let sec = self.objects[job.file].sections[job.section]
+            if sec.atoms == 0 { continue }
+            let links = core.replace(&results[i], .err(malformed("taken")))?
+            for j in 0..<links.count() { trace.heads[sec.first + j] = links[j] }
+        }
+        for i in 0..<jobs.count() {
+            let job = jobs[i]
+            if self.objects[job.file].sections[job.section].atoms != 0 { continue }
+            let roots = core.replace(&results[i], .err(malformed("taken")))?
+            for root in roots.span() { trace.reach(Int(root)) }
+        }
+        for root in self.roots.span() { trace.reach(Int(ids[Int(root)])) }
+        return .ok(consume edges)
+    }
+    func atom_cuts(_ f: Int) -> core.Buffer<MachCut> {
+        var cuts = core.buffer<MachCut>(capacity: self.objects[f].symbols.count())
+        for sym in self.objects[f].symbols.span() {
+            if sym.section < 0 || sym.desc & 0x200 != 0 { continue }
+            let sec = self.objects[f].sections[sym.section]
+            let value = sym.value - sec.addr
+            if value > 0 && value < sec.size { cuts.append(MachCut(section: sym.section, offset: value)) }
+        }
+        var before = { [] (a: borrowing MachCut, b: borrowing MachCut) -> Bool in
+            return a.section < b.section || (a.section == b.section && a.offset < b.offset)
+        }
+        core.sort(cuts.mutable_span(), &before)
+        return consume cuts
+    }
+    mutating func split_atoms(_ workers: borrowing Pool) -> Result<(), Problem> {
+        self.atoms = core.buffer<MachAtom>(capacity: self.targets.count())
+        var files = core.buffer<core.Buffer<MachCut>>(capacity: self.files.count())
+        for _ in 0..<self.files.count() { files.append(core.buffer<MachCut>(capacity: 0)) }
+        let results = slots_of(&files)
+        let sort = { [link = borrow self, out = results] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end {
+                if link.pointee.files[f].live && link.pointee.objects[f].subsections {
+                    out.put(f, link.pointee.atom_cuts(f))
+                }
+            }
+            return ()
+        }
+        each(workers, count: files.count(), grain: 1, sort)
+        for f in 0..<self.files.count() {
+            if !self.files[f].live { continue }
+            let cuts = core.replace(&files[f], core.buffer<MachCut>(capacity: 0))
+            var next = 0
+            for s in 0..<self.objects[f].sections.count() {
+                let sec = self.objects[f].sections[s]
+                let kind = sec.flags & 0xff
+                if sec.metadata() || sec.unwind() || option_is(sec.name.span(), "__eh_frame") ||
+                    kind > 1 || sec.flags & 0x10000000 != 0 || sec.size == 0 { continue }
+                while next < cuts.count() && cuts[next].section < s { next += 1 }
+                let first = self.atoms.count()
+                var start = 0
+                while next < cuts.count() && cuts[next].section == s {
+                    let cut = cuts[next].offset
+                    if start < cut { self.atoms.append(MachAtom(begin: start, end: cut)) }
+                    start = cut; next += 1
+                }
+                self.atoms.append(MachAtom(begin: start, end: sec.size))
+                self.objects[f].sections[s].first = first
+                self.objects[f].sections[s].atoms = self.atoms.count() - first
+            }
+        }
+        if self.atoms.count() > 0x7fffffff { return .err(Problem(code: .input_limit, message: "too many Mach-O atoms")) }
+        self.mark("split subsections")
+        return .ok(())
+    }
+    mutating func mark_live(_ workers: borrowing Pool, _ jobs: borrowing core.Buffer<MachChunk>) -> Result<(), Problem> {
+        self.split_atoms(workers)?
+        var trace = MachTrace(heads: core.buffer_repeating<i32>(-1, count: self.atoms.count()), pending: core.buffer<i32>(capacity: 256))
+        let edges = self.atom_edges(workers, jobs, &trace)?
+        self.mark("locate relocation edges")
+        while case .some(let first) = trace.pending.pop() {
+            var i = Int(first)
+            while i >= 0 {
+                let edge = edges[i]
+                trace.reach(Int(edge.target))
+                trace.reach(Int(edge.minus))
+                i = Int(edge.next)
+            }
+        }
+        self.mark("trace live subsections")
+        for f in 0..<self.files.count() {
+            for s in 0..<self.objects[f].sections.count() {
+                let sec = self.objects[f].sections[s]
+                if sec.atoms == 0 { continue }
+                var size = 0
+                for i in sec.first..<(sec.first + sec.atoms) {
+                    let part = self.atoms[i]
+                    if trace.heads[i] != -2 { continue }
+                    self.atoms[i].live = true
+                    size += (part.begin - size) & (sec.align - 1)
+                    self.atoms[i].placed = size
+                    size += part.end - part.begin
+                }
+                self.objects[f].sections[s].kept = size
+            }
+        }
+        // Keep the indices used by the decoder's sparse work lists. Each
+        // worker owns exactly its range of relocation rows until the join.
+        let slots = slots_of(&self.rels)
+        let trim = { [parts = borrow self.atoms, graph = borrow edges, rows = slots]
+            (begin: Int, end: Int, worker: Int) -> () in
+            for i in begin..<end {
+                let edge = graph.pointee[i]
+                if edge.source == -1 { continue }
+                unsafe {
+                    let r = raw.offset(rows.base, by: i)
+                    if (*r).width == 0 { continue }
+                    if edge.source == -2 {
+                        if edge.target >= 0 && !parts.pointee[Int(edge.target)].live { (*r).width = 0 }
+                    } else {
+                        let part = parts.pointee[Int(edge.source)]
+                        if !part.live { (*r).width = 0; continue }
+                        (*r).place = u32(part.placed + ((*r).offset() - part.begin))
+                    }
+                }
+            }
+            return ()
+        }
+        each(workers, count: slots.count, grain: 1024, trim)
+        self.mark("compact subsections")
+        return .ok(())
+    }
+}

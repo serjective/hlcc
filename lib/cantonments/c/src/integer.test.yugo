@@ -1,0 +1,63 @@
+import core
+import test
+import hlcc_core
+
+@test func takoradi_every_builtin_kind_names_its_own_type() {
+    let types = c_types(hlcc_core.Target(platform: .linux_arm64))
+    for index in 1...19 {
+        let ty = ctype_builtin(u32(index))
+        assert(types.builtin(types.kind(ty)) == ty)
+    }
+    assert(!types.builtin(.pointer).is_valid() && !types.builtin(.invalid).is_valid())
+}
+@test func ohrid_integer_constants_take_the_first_type_that_holds_them() {
+    assert(integer_constant_kind(67, true, false, 0) == .int)
+    assert(integer_constant_kind(0x7fff_ffff, true, false, 0) == .int)
+    assert(integer_constant_kind(0x8000_0000, true, false, 0) == .long)
+    assert(integer_constant_kind(0x8000_0000, false, false, 0) == .unsigned_int)
+    assert(integer_constant_kind(0x1_0000_0000, false, false, 0) == .long)
+    assert(integer_constant_kind(0x8000_0000_0000_0000, false, false, 0) == .unsigned_long)
+    assert(integer_constant_kind(0x8000_0000_0000_0000, true, false, 0) == .invalid)
+    assert(integer_constant_kind(0x8000_0000_0000_0000, true, false, 2) == .invalid)
+    assert(integer_constant_kind(67, true, true, 0) == .unsigned_int)
+    assert(integer_constant_kind(0x1_0000_0000, true, true, 0) == .unsigned_long)
+    assert(integer_constant_kind(67, true, false, 1) == .long)
+    assert(integer_constant_kind(67, true, true, 1) == .unsigned_long)
+    assert(integer_constant_kind(67, true, false, 2) == .long_long)
+    assert(integer_constant_kind(67, true, true, 2) == .unsigned_long_long)
+    assert(integer_constant_kind(0x8000_0000_0000_0000, false, false, 2) == .unsigned_long_long)
+}
+@test func bolgatanga_mixed_signs_follow_rank_then_range() {
+    assert(ctype_arithmetic_kind(.int, .unsigned_int, true) == .unsigned_int)
+    assert(ctype_arithmetic_kind(.long, .unsigned_int, true) == .long)
+    assert(ctype_arithmetic_kind(.long_long, .unsigned_long, true) == .unsigned_long_long)
+    assert(ctype_arithmetic_kind(.int128, .unsigned_long_long, true) == .int128)
+    assert(ctype_arithmetic_kind(.char, .boolean, false) == .int)
+    assert(ctype_arithmetic_kind(.unsigned_short, .short, true) == .int)
+    assert(ctype_arithmetic_kind(.double, .int, true) == .invalid)
+}
+@test func tirana_values_are_narrowed_and_extended_as_their_type_reads() {
+    assert(integer_in_width(0x1ff, 8, false) == 0xff && integer_in_width(0x1ff, 8, true) == 0xffff_ffff_ffff_ffff)
+    assert(integer_in_width(0x17f, 8, true) == 0x7f && integer_in_width(0x8000, 16, true) == 0xffff_ffff_ffff_8000)
+    assert(integer_in_width(0x1_8000_0043, 32, false) == 0x8000_0043 && integer_in_width(0x1_8000_0043, 32, true) == 0xffff_ffff_8000_0043)
+    assert(integer_in_width(0xffff_ffff_ffff_ffff, 64, true) == 0xffff_ffff_ffff_ffff && integer_in_width(67, 128, true) == 67)
+    assert(integer_in_width(67, 0, true) == 0)
+}
+@test func sekondi_constants_fold_as_c_computes_them() {
+    let minus_seven: u64 = 0xffff_ffff_ffff_fff9
+    assert(fold_binary(.add, 60, 7, true, 32) == .some(67) && fold_binary(.subtract, 7, 14, true, 32) == .some(minus_seven))
+    assert(fold_binary(.multiply, minus_seven, minus_seven, true, 32) == .some(49))
+    assert(fold_binary(.divide, minus_seven, 2, true, 32) == .some(0xffff_ffff_ffff_fffd))
+    assert(fold_binary(.remainder, minus_seven, 2, true, 32) == .some(0xffff_ffff_ffff_ffff))
+    assert(fold_binary(.divide, minus_seven, 2, false, 64) == .some(0x7fff_ffff_ffff_fffc))
+    assert(fold_binary(.divide, 67, 0, true, 32) == .none && fold_binary(.remainder, 67, 0, false, 32) == .none)
+    assert(fold_binary(.divide, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff, true, 64) == .none)
+    assert(fold_binary(.divide, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff, false, 64) == .some(0))
+    assert(fold_binary(.shift_left, 1, 31, true, 32) == .some(0x8000_0000) && fold_binary(.shift_left, 1, 32, true, 32) == .none)
+    assert(fold_binary(.shift_right, minus_seven, 1, true, 32) == .some(0xffff_ffff_ffff_fffc))
+    assert(fold_binary(.shift_right, minus_seven, 1, false, 64) == .some(0x7fff_ffff_ffff_fffc))
+    assert(fold_binary(.shift_left, 67, 64, false, 128) == .none && fold_binary(.shift_right, 67, minus_seven, true, 32) == .none)
+    assert(fold_binary(.less, minus_seven, 2, true, 32) == .some(1) && fold_binary(.less, minus_seven, 2, false, 32) == .some(0))
+    assert(fold_binary(.greater_equal, 67, 67, true, 32) == .some(1) && fold_binary(.not_equal, 67, 67, false, 32) == .some(0))
+    assert(fold_binary(.bit_and, 0xf0, 0x3c, false, 32) == .some(0x30) && fold_binary(.bit_xor, 0xf0, 0x3c, false, 32) == .some(0xcc))
+}

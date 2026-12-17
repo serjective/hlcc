@@ -1,0 +1,318 @@
+import core
+import test
+
+struct Kit {
+    var symbols: Interner
+    var program: Module
+    let i1: TypeId
+    let i8: TypeId
+    let i32: TypeId
+    let i64: TypeId
+}
+func kit() -> Kit {
+    let program = module(Target(platform: .macos_arm64))
+    return Kit(symbols: interner(), program: consume program, i1: mir_i1, i8: mir_i8,
+        i32: mir_i32, i64: mir_i64)
+}
+func named(_ kit: inout Kit, _ name: StaticString) -> SymbolId {
+    return test.expect_ok(kit.symbols.intern(core.string_bytes(name)))
+}
+
+func signature(_ kit: inout Kit, _ bits: u32, _ count: Int) -> TypeId {
+    let ty = test.expect_ok(kit.program.types.integer(bits))
+    let parameters: [TypeId; 3] = [ty, ty, ty]
+    return test.expect_ok(kit.program.types.function(ty, parameters[0..<count]))
+}
+func run(_ kit: borrowing Kit, _ entry: u32 = 1) -> Result<i64, Diagnostic> {
+    return interpret_entry(kit.program, kit.symbols, entry: FunctionId(index: entry))
+}
+func run_with(_ kit: borrowing Kit, _ argument: u64, _ entry: u32 = 1) -> Result<i64, Diagnostic> {
+    let arguments: [u64; 1] = [argument]
+    return interpret(kit.program, kit.symbols, entry: FunctionId(index: entry), arguments: arguments[0..<1])
+}
+func check(_ kit: borrowing Kit) -> Result<(), Diagnostic> { return verify(kit.program, kit.symbols) }
+
+func folded(_ opcode: Opcode, _ a: i64, _ b: i64, overflow: Overflow = .undefined, signed: Bool = true,
+    wide: Bool = false) -> Kit {
+    var output = kit()
+    var ty = output.i32
+    var bits: u32 = 32
+    if wide { ty = output.i64; bits = 64 }
+    var body = function(named(&output, "edirne"), signature(&output, bits, 0), output.program.types)
+    let left = body.constant(ty, a)
+    let right = body.constant(ty, b)
+    body.ret(body.binary(opcode, ty, left, right, overflow: overflow, signed: signed))
+    _ = output.program.add(consume body)
+    return consume output
+}
+
+@test func sarajevo_verified_execution() {
+    var symbols = interner()
+    let program = test.expect_ok(demonstration(Target(platform: .macos_arm64), &symbols))
+    test.expect_ok(verify(program, symbols))
+    assert(test.expect_ok(interpret_entry(program, symbols)) == 67)
+}
+
+func summation() -> Kit {
+    var output = kit()
+    let i32 = output.i32
+    var body = function(named(&output, "drina_sum"), signature(&output, 32, 1), output.program.types)
+    let head_types: [TypeId; 2] = [i32, i32]
+    let head = body.block_taking(head_types[0..<2])
+    let step = body.block()
+    let exit_types: [TypeId; 1] = [i32]
+    let exit = body.block_taking(exit_types[0..<1])
+    let n = body.parameter(body.entry(), 0)
+    let start: [ValueId; 2] = [body.constant(i32, 0), body.constant(i32, 1)]
+    body.jump_with(head, start[0..<2])
+    body.begin(head)
+    let total = body.parameter(head, 0)
+    let counter = body.parameter(head, 1)
+    let none: [ValueId; 0] = []
+    let result: [ValueId; 1] = [total]
+    body.branch_with(body.compare(.less_equal, counter, n), step, none[0..<0], exit, result[0..<1])
+    body.begin(step)
+    let one = body.constant(i32, 1)
+    let next: [ValueId; 2] = [body.binary(.add, i32, total, counter), body.binary(.add, i32, counter, one)]
+    body.jump_with(head, next[0..<2])
+    body.begin(exit)
+    body.ret(body.parameter(exit, 0))
+    _ = output.program.add(consume body)
+    return consume output
+}
+@test func drina_loop_carries_block_parameters() {
+    let program = summation()
+    test.expect_ok(check(program))
+    assert(test.expect_ok(run_with(program, 10)) == 55)
+    assert(test.expect_ok(run_with(program, 67)) == 2278)
+    assert(test.expect_ok(run_with(program, 0)) == 0)
+    let many: [u64; 1] = [67]
+    assert(test.expect_err(interpret(program.program, program.symbols, arguments: many[0..<1],
+        limits: Limits(steps: 50))).code == .step_limit)
+}
+
+func factorial() -> Kit {
+    var output = kit()
+    let i64 = output.i64
+    var body = function(named(&output, "kumasi_factorial"), signature(&output, 64, 1), output.program.types)
+    let base = body.block()
+    let recurse = body.block()
+    let n = body.parameter(body.entry(), 0)
+    let one = body.constant(i64, 1)
+    body.branch(body.compare(.less_equal, n, one), base, recurse)
+    body.begin(base)
+    body.ret(one)
+    body.begin(recurse)
+    let argument: [ValueId; 1] = [body.binary(.subtract, i64, n, one)]
+    let inner = body.call(FunctionId(index: 1), i64, argument[0..<1])
+    body.ret(body.binary(.multiply, i64, n, inner))
+    _ = output.program.add(consume body)
+    var caller = function(named(&output, "main"), signature(&output, 64, 0), output.program.types)
+    let ten: [ValueId; 1] = [caller.constant(i64, 10)]
+    caller.ret(caller.call(FunctionId(index: 1), i64, ten[0..<1]))
+    _ = output.program.add(consume caller)
+    return consume output
+}
+@test func kumasi_calls_and_recursion() {
+    let program = factorial()
+    test.expect_ok(check(program))
+    assert(test.expect_ok(run(program, 2)) == 3628800)
+    assert(test.expect_ok(run_with(program, 20)) == 2432902008176640000)
+    assert(test.expect_err(run_with(program, 21)).code == .undefined_behavior)
+    let deep: [u64; 1] = [20]
+    assert(test.expect_err(interpret(program.program, program.symbols, arguments: deep[0..<1],
+        limits: Limits(call_depth: 8))).code == .step_limit)
+    assert(test.expect_ok(interpret(program.program, program.symbols, arguments: deep[0..<1],
+        limits: Limits(call_depth: 20))) == 2432902008176640000)
+}
+@test func edirne_overflow_policies_are_distinct() {
+    assert(test.expect_err(run(folded(.add, 2147483647, 1))).code == .undefined_behavior)
+    assert(test.expect_err(run(folded(.add, 2147483647, 1, overflow: .checked))).code == .integer_range)
+    assert(test.expect_ok(run(folded(.add, 2147483647, 1, overflow: .wrapping))) == -2147483648)
+    assert(test.expect_ok(run(folded(.multiply, 65536, 65536, overflow: .wrapping))) == 0)
+    assert(test.expect_ok(run(folded(.subtract, -2147483648, 1, overflow: .wrapping))) == 2147483647)
+    assert(test.expect_err(run(folded(.add, 4294967295, 1, signed: false))).code == .undefined_behavior)
+    assert(test.expect_ok(run(folded(.add, 4294967295, 1))) == 0)
+    assert(test.expect_ok(run(folded(.add, 2147483647, 1, signed: false))) == -2147483648)
+    assert(test.expect_err(run(folded(.multiply, 4611686018427387904, 2, wide: true))).code == .undefined_behavior)
+    assert(test.expect_ok(run(folded(.multiply, 4611686018427387904, 2, signed: false, wide: true))) == -9223372036854775808)
+    assert(test.expect_err(run(folded(.subtract, 0, 1, signed: false, wide: true))).code == .undefined_behavior)
+}
+@test func mostar_division_and_shift_semantics() {
+    assert(test.expect_ok(run(folded(.divide, -67, 2))) == -33)
+    assert(test.expect_ok(run(folded(.remainder, -67, 2))) == -1)
+    assert(test.expect_ok(run(folded(.divide, -1, 2, signed: false))) == 2147483647)
+    assert(test.expect_ok(run(folded(.remainder, -1, 67, signed: false))) == 4294967295 % 67)
+    assert(test.expect_err(run(folded(.divide, 67, 0))).code == .undefined_behavior)
+    assert(test.expect_err(run(folded(.remainder, 67, 0, signed: false))).code == .undefined_behavior)
+    assert(test.expect_err(run(folded(.divide, -2147483648, -1))).code == .undefined_behavior)
+    assert(test.expect_err(run(folded(.remainder, -2147483648, -1))).code == .undefined_behavior)
+    assert(test.expect_ok(run(folded(.divide, 67, -1))) == -67)
+    assert(test.expect_ok(run(folded(.shift_right, -8, 1))) == -4)
+    assert(test.expect_ok(run(folded(.shift_right, -8, 1, signed: false))) == 2147483644)
+    assert(test.expect_ok(run(folded(.shift_left, 1, 31))) == -2147483648)
+    assert(test.expect_err(run(folded(.shift_left, 1, 32))).code == .undefined_behavior)
+    assert(test.expect_ok(run(folded(.shift_left, 1, 63, wide: true))) == -9223372036854775808)
+    assert(test.expect_ok(run(folded(.bit_xor, 60, 127))) == 67)
+    assert(test.expect_ok(run(folded(.bit_and, 195, 127))) == 67)
+    assert(test.expect_ok(run(folded(.bit_or, 64, 3))) == 67)
+}
+
+func conversion(_ value: i64, _ signed: Bool) -> Kit {
+    var output = kit()
+    var body = function(named(&output, "ohrid"), signature(&output, 32, 0), output.program.types)
+    let smaller = body.block()
+    let other = body.block()
+    let narrow = body.truncate(output.i8, body.constant(output.i32, value))
+    let wide = body.extend(output.i32, narrow, signed: signed)
+    let one = body.constant(output.i32, 1)
+    body.branch(body.compare(.less, wide, one, signed: signed), smaller, other)
+    body.begin(smaller)
+    body.ret(wide)
+    body.begin(other)
+    body.ret(body.binary(.add, output.i32, wide, body.constant(output.i32, 1000)))
+    _ = output.program.add(consume body)
+    return consume output
+}
+@test func ohrid_conversions_and_comparisons_read_signedness() {
+    assert(test.expect_ok(run(conversion(255, true))) == -1)
+    assert(test.expect_ok(run(conversion(255, false))) == 1255)
+    assert(test.expect_ok(run(conversion(300, true))) == 1044)
+    assert(test.expect_ok(run(conversion(-128, true))) == -128)
+    assert(test.expect_ok(run(conversion(-128, false))) == 1128)
+}
+@test func ankara_work_limits_and_cancellation() {
+    var symbols = interner()
+    let program = test.expect_ok(demonstration(Target(platform: .linux_arm64), &symbols))
+    assert(test.expect_err(interpret_entry(program, symbols, limits: Limits(steps: 2))).code == .step_limit)
+    assert(test.expect_err(verify(program, symbols, limits: Limits(instructions: 2))).code == .instruction_limit)
+    assert(test.expect_err(verify(program, symbols, limits: Limits(instructions: -1))).code == .instruction_limit)
+    assert(test.expect_err(interpret_entry(program, symbols, cancelled: true)).code == .cancelled)
+    assert(test.expect_err(interpret_entry(program, symbols, entry: FunctionId())).code == .invalid_operand)
+    let extra: [u64; 1] = [67]
+    assert(test.expect_err(interpret(program, symbols, arguments: extra[0..<1])).code == .invalid_operand)
+    var spinning = kit()
+    var body = function(named(&spinning, "bosphorus"), signature(&spinning, 32, 0), spinning.program.types)
+    let loop = body.block()
+    body.jump(loop)
+    body.begin(loop)
+    body.jump(loop)
+    _ = spinning.program.add(consume body)
+    test.expect_ok(check(spinning))
+    assert(test.expect_err(interpret_entry(spinning.program, spinning.symbols, limits: Limits(steps: 1000))).code == .step_limit)
+}
+@test func accra_declarations_and_unreachable_blocks() {
+    var output = kit()
+    let i32 = output.i32
+    let unary = signature(&output, 32, 1)
+    _ = output.program.add(declaration(named(&output, "abs"), unary))
+    var body = function(named(&output, "main"), signature(&output, 32, 0), output.program.types)
+    let dead = body.block()
+    let value: [ValueId; 1] = [body.constant(i32, -67)]
+    body.ret(body.call(FunctionId(index: 1), i32, value[0..<1]))
+    body.begin(dead)
+    body.unreachable()
+    _ = output.program.add(consume body)
+    test.expect_ok(check(output))
+    assert(test.expect_err(run(output, 2)).code == .unsupported)
+    assert(test.expect_err(run_with(output, 67, 1)).code == .unsupported)
+}
+@test func tema_primitive_ids_match_the_type_table() {
+    let table = types()
+    let target = Target(platform: .macos_arm64)
+    assert(table.valid(mir_void) && table.kind(mir_void) == .void && table.void() == mir_void)
+    assert(table.kind(mir_pointer) == .pointer && table.pointer() == mir_pointer)
+    let integers: [TypeId; 6] = [mir_i1, mir_i8, mir_i16, mir_i32, mir_i64, mir_i128]
+    let widths: [u32; 6] = [1, 8, 16, 32, 64, 128]
+    for i in 0..<6 {
+        let ty = integers[i]
+        assert(test.expect_ok(table.integer(widths[i])) == ty)
+        assert(table.kind(ty) == .integer && table.bits(ty, target) == widths[i])
+    }
+    let floats: [TypeId; 4] = [mir_f16, mir_f32, mir_f64, mir_f128]
+    let float_widths: [u32; 4] = [16, 32, 64, 128]
+    for i in 0..<4 {
+        let ty = floats[i]
+        let bits = float_widths[i]
+        assert(test.expect_ok(table.float(bits)) == ty)
+        assert(table.kind(ty) == .float && table.bits(ty, target) == bits)
+    }
+}
+@test func skopje_function_types_are_structural() {
+    var output = kit()
+    let first = signature(&output, 32, 2)
+    let again = signature(&output, 32, 2)
+    let other = signature(&output, 32, 1)
+    let wide = signature(&output, 64, 2)
+    assert(first == again && first != other && first != wide && other != wide)
+    let none: [TypeId; 0] = []
+    let variadic = test.expect_ok(output.program.types.function(output.i32, none[0..<0], variadic: true))
+    assert(variadic != signature(&output, 32, 0) && output.program.types.is_variadic(variadic))
+    assert(output.program.types.parameter_count(first) == 2 && output.program.types.parameter(first, 1) == output.i32)
+    assert(output.program.types.parameter(first, 2).index == 0 && output.program.types.result(wide) == output.i64)
+    let invalid: [TypeId; 1] = [output.program.types.void()]
+    assert(test.expect_err(output.program.types.function(output.i32, invalid[0..<1])).code == .invalid_type)
+    assert(test.expect_err(output.program.types.function(first, none[0..<0])).code == .invalid_type)
+    assert(test.expect_err(output.program.types.integer(24)).code == .unsupported)
+    assert(output.program.types.bits(output.program.types.pointer(), output.program.target) == 64)
+    var seen = core.buffer<u32>(capacity: 67)
+    for width in 0..<67 {
+        var parameters = core.buffer<TypeId>(capacity: 67)
+        for _ in 0..<width { parameters.append(output.i8) }
+        seen.append(test.expect_ok(output.program.types.function(output.i8, parameters.span())).index)
+    }
+    for width in 1..<67 { assert(seen[width] != seen[width - 1]) }
+    var parameters = core.buffer<TypeId>(capacity: 67)
+    for _ in 0..<40 { parameters.append(output.i8) }
+    assert(test.expect_ok(output.program.types.function(output.i8, parameters.span())).index == seen[40])
+}
+@test func tirana_text_form_is_exact() {
+    var symbols = interner()
+    let program = test.expect_ok(demonstration(Target(platform: .macos_arm64), &symbols))
+    var text = core.buffer<u8>(capacity: 256)
+    print_module(program, symbols, &text)
+    let expected = "function main fn() -> i32 {\nb1():\n  %1 = constant i32 60\n  %2 = constant i32 7\n  %3 = add undefined signed i32 %1, %2\n  return %3\n}\n"
+    assert(core.bytes_equal(text.span(), core.string_bytes(expected)))
+    let loop = summation()
+    text.clear()
+    print_module(loop.program, loop.symbols, &text)
+    let listing = "function drina_sum fn(i32) -> i32 {\nb1(%1: i32):\n  %2 = constant i32 0\n  %3 = constant i32 1\n  jump b2(%2, %3)\nb2(%5: i32, %6: i32):\n  %7 = compare less_equal signed %6, %1\n  branch %7, b3(), b4(%5)\nb3():\n  %9 = constant i32 1\n  %10 = add undefined signed i32 %5, %6\n  %11 = add undefined signed i32 %6, %9\n  jump b2(%10, %11)\nb4(%13: i32):\n  return %13\n}\n"
+    assert(core.bytes_equal(text.span(), core.string_bytes(listing)))
+    var output = kit()
+    _ = output.program.add(declaration(named(&output, "abs"), signature(&output, 32, 1)))
+    var body = function(named(&output, "kofi"), signature(&output, 32, 0), output.program.types, linkage: .local)
+    let value: [ValueId; 1] = [body.constant(output.i32, -67)]
+    body.ret(body.call(FunctionId(index: 1), output.i32, value[0..<1]))
+    _ = output.program.add(consume body)
+    text.clear()
+    print_module(output.program, output.symbols, &text)
+    let calls = "declare abs fn(i32) -> i32\nlocal function kofi fn() -> i32 {\nb1():\n  %1 = constant i32 -67\n  %2 = call abs(%1)\n  return %2\n}\n"
+    assert(core.bytes_equal(text.span(), core.string_bytes(calls)))
+}
+@test func bitola_builder_places_parameters_itself() {
+    var output = kit()
+    let i32 = output.i32
+    let i64 = output.i64
+    let mixed: [TypeId; 2] = [i32, i64]
+    let shape = test.expect_ok(output.program.types.function(i64, mixed[0..<2]))
+    var body = function(named(&output, "bitola"), shape, output.program.types)
+    assert(body.instructions.count() == 2 && body.parameter(body.entry(), 0).index == 1 && body.parameter(body.entry(), 1).index == 2)
+    let later_types: [TypeId; 1] = [i64]
+    let later = body.block_taking(later_types[0..<1])
+    assert(body.parameter(later, 0).index == 0 && body.parameter(body.entry(), 2).index == 0)
+    assert(body.parameter(BlockId(), 0).index == 0 && body.parameter(BlockId(index: 67), 0).index == 0)
+    let widened = body.extend(i64, body.parameter(body.entry(), 0), signed: true)
+    let sum: [ValueId; 1] = [body.binary(.add, i64, widened, body.parameter(body.entry(), 1))]
+    body.jump_with(later, sum[0..<1])
+    body.begin(later)
+    let count = body.instructions.count()
+    body.begin(later)
+    assert(body.instructions.count() == count && body.parameter(later, 0).index == u32(count))
+    body.ret(body.parameter(later, 0))
+    _ = output.program.add(consume body)
+    test.expect_ok(check(output))
+    let arguments: [u64; 2] = [60, 7]
+    assert(test.expect_ok(interpret(output.program, output.symbols, arguments: arguments[0..<2])) == 67)
+    let outside = declaration(named(&output, "kofi"), shape)
+    assert(outside.is_declaration() && outside.parameter(outside.entry(), 0).index == 0)
+}

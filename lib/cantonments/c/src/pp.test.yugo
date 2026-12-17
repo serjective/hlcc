@@ -1,0 +1,420 @@
+import core
+import test
+import text
+import hlcc_core
+
+struct Preprocessed {
+    var words: core.Buffer<u8>
+    var listing: core.Buffer<u8>
+    var errors: Int
+    var warnings: Int
+}
+
+func preprocessed<const N: Int>(_ lines: [StaticString; N], _ standard: hlcc_core.Standard = .c17) -> Preprocessed {
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    var source = core.buffer<u8>(capacity: 256)
+    for line in lines {
+        for byte in core.string_bytes(line) { source.append(byte) }
+        source.append(10)
+    }
+    let length = source.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("kumasi.c")), consume source))
+    var engine = preprocessor(Dialect(standard: standard))
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    assert(engine.run(context.sources, &context.symbols, &context.diagnostics) == .finished)
+    var result = Preprocessed(words: core.buffer<u8>(capacity: 256), listing: core.buffer<u8>(capacity: 256),
+        errors: context.diagnostics.error_count(), warnings: context.diagnostics.entries.count() - context.diagnostics.error_count())
+    var first = true
+    for token in borrow engine.output {
+        if token.kind == .end_of_file { break }
+        if token.kind == .pragma_pack { continue }
+        if !first { result.words.append(32) }
+        first = false
+        engine.append_text(Token(kind: token.kind, flags: token.flags, loc: token.loc, payload: token.payload),
+            context.sources, context.symbols, &result.words)
+    }
+    render_output(engine, context.sources, context.symbols, &result.listing)
+    return consume result
+}
+
+func expands_to<const N: Int>(_ lines: [StaticString; N], _ expected: StaticString, _ standard: hlcc_core.Standard = .c17) -> Bool {
+    let result = preprocessed(lines, standard)
+    if result.errors != 0 || !core.bytes_equal(result.words.span(), core.string_bytes(expected)) {
+        if case .ok(let view) = text.validate(result.words.span()) { print(view) }
+        return false
+    }
+    return true
+}
+func error_total<const N: Int>(_ lines: [StaticString; N]) -> Int { return preprocessed(lines).errors }
+
+@test func sarajevo_object_and_function_macros() {
+    assert(expands_to(["#define LIMIT 67", "int ama = LIMIT;"], "int ama = 67 ;"))
+    assert(expands_to(["#define ADD(a, b) ((a) + (b))", "ADD(1, 2) ADD (3,4) ADD;"], "( ( 1 ) + ( 2 ) ) ( ( 3 ) + ( 4 ) ) ADD ;"))
+    assert(expands_to(["#define FIRST(a, b) a", "FIRST((1, 2),", "  f(3, 4))", "next"], "( 1 , 2 ) next"))
+    assert(expands_to(["#define EMPTY", "#define NOTHING()", "a EMPTY b NOTHING() c"], "a b c"))
+    assert(expands_to(["#define kofi kofi + 1", "#define ama yaa", "#define yaa ama", "kofi ama yaa"], "kofi + 1 ama yaa"))
+    assert(expands_to(["#define f(a) a*g", "#define g(a) f(a)", "f(2)(9)"], "2 * 9 * g"))
+    assert(expands_to(["#define X 1", "X", "#undef X", "X", "#define X 2", "X", "#undef NEVER_DEFINED"], "1 X 2"))
+    assert(expands_to(["#define TWICE(x) x x", "#define ONE 1", "TWICE(ONE) TWICE(TWICE(ONE))"], "1 1 1 1 1 1"))
+    let spaced = preprocessed(["#define LIMIT 67", "int  ama=LIMIT ;", "", "x"])
+    assert(core.bytes_equal(spaced.listing.span(), core.string_bytes("int ama=67 ;\nx\n")))
+    let apart = preprocessed(["#define EMPTY", "#define DOT .", "a+EMPTY+b -EMPTY> 1 DOT 5 x EMPTY=EMPTY= /EMPTY/ c EMPTY(d) <EMPTY: 1EMPTY.e"])
+    assert(core.bytes_equal(apart.listing.span(), core.string_bytes("a+ +b - > 1 . 5 x = = / / c (d) < : 1EMPTY.e\n")))
+}
+@test func ankara_rescanning_examples_from_the_standard() {
+    let lines: [StaticString; 19] = ["#define x 3", "#define f(a) f(x * (a))", "#undef x", "#define x 2", "#define g f",
+        "#define z z[0]", "#define h g(~", "#define m(a) a(w)", "#define w 0,1", "#define t(a) a", "#define p() int",
+        "#define q(x) x", "#define r(x,y) x ## y", "#define str(x) # x",
+        "f(y+1) + f(f(z)) % t(t(g)(0) + t)(1);", "g(x+(3,4)-w) | h 5) & m", "(f)^m(m);",
+        "p() i[q()] = { q(1), r(2,3), r(4,), r(,5), r(,) };", "char c[2][6] = { str(hello), str() };"]
+    assert(expands_to(lines, "f ( 2 * ( y + 1 ) ) + f ( 2 * ( f ( 2 * ( z [ 0 ] ) ) ) ) % f ( 2 * ( 0 ) ) + t ( 1 ) ; f ( 2 * ( 2 + ( 3 , 4 ) - 0 , 1 ) ) | f ( 2 * ( ~ 5 ) ) & f ( 2 * ( 0 , 1 ) ) ^ m ( 0 , 1 ) ; int i [ ] = { 1 , 23 , 4 , 5 , } ; char c [ 2 ] [ 6 ] = { \"hello\" , \"\" } ;"))
+}
+@test func izmir_stringify_and_paste_examples_from_the_standard() {
+    let lines: [StaticString; 16] = ["#define str(s) # s", "#define xstr(s) str(s)",
+        #"#define debug(s, t) printf("x" # s "= %d, x" # t "= %s", \"#, "  x ## s, x ## t)",
+        "#define INCFILE(n) vers ## n", "#define glue(a, b) a ## b", "#define xglue(a, b) glue(a, b)",
+        #"#define HIGHLOW "hello""#, #"#define LOW LOW ", world""#,
+        "debug(1, 2);", #"fputs(str(strncmp("abc\0d", "abc", '\4') // this goes away"#, #"  == 0) str(: @\n), s);"#,
+        "xstr(INCFILE(2).h)", "glue(HIGH, LOW);", "xglue(HIGH, LOW)", ""]
+    assert(expands_to(lines, #"printf ( "x" "1" "= %d, x" "2" "= %s" , x1 , x2 ) ; fputs ( "strncmp(\"abc\\0d\", \"abc\", '\\4') == 0" ": @\n" , s ) ; "vers2.h" "hello" ; "hello" ", world""#))
+    assert(expands_to(["#define t(x,y,z) x ## y ## z",
+        "int j[] = { t(1,2,3), t(,4,5), t(6,,7), t(8,9,), t(10,,), t(,11,), t(,,12), t(,,) };"],
+        "int j [ ] = { 123 , 45 , 67 , 89 , 10 , 11 , 12 , } ;"))
+    assert(expands_to(["#define CAT(a, b) a ## b", "CAT(<, <) CAT(<<, =) CAT(1, .5e) CAT(L, 'x') CAT(kofi, 67) CAT(-, >)"],
+        "<< <<= 1.5e L'x' kofi67 ->"))
+}
+@test func kumasi_variadic_macros() {
+    let lines: [StaticString; 7] = ["#define debug(...) fprintf(stderr, __VA_ARGS__)", "#define showlist(...) puts(#__VA_ARGS__)",
+        "#define report(test, ...) ((test)?puts(#test): printf(__VA_ARGS__))",
+        #"debug("Flag");"#, #"debug("X = %d\n", x);"#, "showlist(The first, second, and third items.);",
+        #"report(x>y, "x is %d but y is %d", x, y);"#]
+    assert(expands_to(lines, #"fprintf ( stderr , "Flag" ) ; fprintf ( stderr , "X = %d\n" , x ) ; puts ( "The first, second, and third items." ) ; ( ( x > y ) ? puts ( "x>y" ) : printf ( "x is %d but y is %d" , x , y ) ) ;"#))
+    assert(expands_to(["#define LOG(format, ...) log(format, __VA_ARGS__)", "LOG(a) LOG(a,) LOG(a, b, c)"],
+        "log ( a , ) log ( a , ) log ( a , b , c )"))
+    assert(expands_to(["#define COUNT(...) n(__VA_ARGS__)", "COUNT() COUNT(1) COUNT((1, 2), 3)"], "n ( ) n ( 1 ) n ( ( 1 , 2 ) , 3 )"))
+}
+@test func tema_built_in_macros() {
+    assert(expands_to(["__LINE__", "", "__LINE__ __FILE__", "#define WHERE __LINE__", "", "WHERE"], #"1 3 "kumasi.c" 6"#))
+    assert(expands_to(["__COUNTER__ __COUNTER__ __COUNTER__"], "0 1 2"))
+    assert(expands_to(["__STDC__ __STDC_HOSTED__ __STDC_VERSION__"], "1 1 201710L"))
+    assert(expands_to(["__STDC_VERSION__"], "202311L", .c23))
+    assert(expands_to(["__STDC__ __STDC_VERSION__"], "1 __STDC_VERSION__", .c89))
+    assert(expands_to(["#define ID(x) x", "ID(", "  __LINE__)"], "3"))
+}
+@test func trabzon_malformed_definitions_and_invocations() {
+    assert(error_total(["#define", "x"]) == 1 && error_total(["#define 67 x"]) == 1 && error_total(["#define defined 1"]) == 1)
+    assert(error_total(["#define F(a, a) a"]) == 1 && error_total(["#define F(a b) a"]) == 1 && error_total(["#define F(a,"]) == 1)
+    assert(error_total(["#define F(..., a) a"]) == 1 && error_total(["#define F(a) #b"]) == 1)
+    assert(error_total(["#define F ## x"]) == 1 && error_total(["#define F x ##"]) == 1)
+    assert(error_total(["#define F(a) __VA_ARGS__"]) == 1)
+    assert(expands_to(["#define HASH # x", "HASH"], "# x"))
+    assert(error_total(["#define F(a, b) a", "F(1) F(1, 2, 3)"]) == 2 && error_total(["#define F() 1", "F(1)"]) == 1)
+    assert(error_total(["#define F(a) a", "F(1"]) == 1)
+    assert(error_total(["#define N 1 + 2", "#define N 1 + 2", "#define N 1 /* same */ + 2"]) == 0)
+    assert(preprocessed(["#define N 1 + 2", "#define N 1+2"]).warnings == 1 && preprocessed(["#define N(a) a", "#define N(b) b"]).warnings == 1)
+    assert(preprocessed(["#define N 1", "#define N() 1"]).warnings == 1)
+    assert(error_total(["#define CAT(a, b) a ## b", "CAT(+, -) CAT(x, +)"]) == 2)
+    assert(error_total(["#undef", "#undef 67", "#undef A B"]) == 3)
+    assert(error_total(["#frobnicate now", "# 67", "#"]) == 2)
+}
+@test func mostar_conditional_groups() {
+    assert(expands_to(["#define A 1", "#ifdef A", "yes", "#else", "no", "#endif", "#ifndef A", "no", "#else", "yes", "#endif"], "yes yes"))
+    assert(expands_to(["#if 0", "a", "#elif 1", "b", "#elif 1", "c", "#else", "d", "#endif", "e"], "b e"))
+    assert(expands_to(["#if 0", "a", "#elif 0", "b", "#else", "d", "#endif"], "d"))
+    assert(expands_to(["#if 1", "a", "#elif 1", "b", "#else", "d", "#endif"], "a"))
+    assert(expands_to(["#if 1", "#if 0", "a", "#else", "b", "#endif", "c", "#else", "#if 1", "d", "#endif", "#endif"], "b c"))
+    assert(expands_to(["#if 0", "#if 1", "a", "#else", "b", "#endif", "#elif 1", "c", "#endif"], "c"))
+    assert(expands_to(["#if 0", "#error never", "#define X 1", "it's a 'stray quote", "#bogus", "#endif", "X"], "X"))
+    assert(expands_to(["#define B", "#ifdef A", "a", "#elifdef B", "b", "#elifndef C", "c", "#endif"], "b", .c23))
+    assert(expands_to(["#ifdef A", "a", "#elifndef C", "c", "#endif"], "c", .c23))
+    assert(error_total(["#ifdef A", "#elifdef B", "#endif"]) == 1)
+    assert(error_total(["#endif"]) == 1 && error_total(["#else", "x"]) == 1 && error_total(["#elif 1"]) == 1)
+    assert(error_total(["#if 1", "x"]) == 1 && error_total(["#if 0", "x"]) == 1 && error_total(["#if 1", "#if 1", "x"]) == 2)
+    assert(error_total(["#if 1", "#else", "#else", "#endif"]) == 1 && error_total(["#if 0", "#else", "#elif 1", "#endif"]) == 1)
+    assert(error_total(["#ifdef", "#endif"]) == 1 && error_total(["#ifdef A B", "#endif"]) == 1 && error_total(["#ifndef 67", "#endif"]) == 1)
+}
+
+func condition_holds(_ expression: StaticString, _ standard: hlcc_core.Standard = .c17) -> Bool {
+    var line = core.buffer<u8>(capacity: 64)
+    for byte in core.string_bytes("#if ") { line.append(byte) }
+    for byte in core.string_bytes(expression) { line.append(byte) }
+    for byte in core.string_bytes("\nyes\n#endif\n") { line.append(byte) }
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    let length = line.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("konya.c")), consume line))
+    var engine = preprocessor(Dialect(standard: standard))
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    engine.define_text(core.string_bytes("SIXTY 60"), &context.symbols, context.sources, &context.diagnostics)
+    engine.define_text(core.string_bytes("ADD(a, b) ((a) + (b))"), &context.symbols, context.sources, &context.diagnostics)
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    _ = engine.run(context.sources, &context.symbols, &context.diagnostics)
+    return engine.output.count() == 2 && !context.diagnostics.has_errors()
+}
+func condition_fails(_ expression: StaticString) -> Bool {
+    var line = core.buffer<u8>(capacity: 64)
+    for byte in core.string_bytes("#if ") { line.append(byte) }
+    for byte in core.string_bytes(expression) { line.append(byte) }
+    for byte in core.string_bytes("\n#endif\n") { line.append(byte) }
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    let length = line.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("konya.c")), consume line))
+    var engine = preprocessor(Dialect(standard: .c17))
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    _ = engine.run(context.sources, &context.symbols, &context.diagnostics)
+    return context.diagnostics.error_count() == 1
+}
+@test func konya_conditional_expressions() {
+    assert(condition_holds("1") && !condition_holds("0") && condition_holds("67 == 0x43") && condition_holds("0103 == 67"))
+    assert(condition_holds("1 + 2 * 3 == 7") && condition_holds("(1 + 2) * 3 == 9") && condition_holds("10 - 4 - 3 == 3"))
+    assert(condition_holds("1 << 2 + 1 == 8") && condition_holds("7 & 3 == 3") && condition_holds("(7 & 3) == 3"))
+    assert(condition_holds("1 | 2 ^ 3 & 4 == 1 | (2 ^ (3 & (4 == 1)))") && condition_holds("2 > 1 == 1"))
+    assert(condition_holds("1 ? 2 : 0") && !condition_holds("0 ? 2 : 0") && condition_holds("0 ? 0 : 1 ? 5 : 0"))
+    assert(condition_holds("-1 < 0") && condition_holds("!0 && !!5 && ~0 == -1") && condition_holds("+ - + 3 == -3"))
+    assert(!condition_holds("-1 < 0u") && condition_holds("-1 > 0u") && condition_holds("0u - 1 == 18446744073709551615u"))
+    assert(condition_holds("-7 / 2 == -3") && condition_holds("-7 % 2 == -1") && condition_holds("7u / 2 == 3"))
+    assert(condition_holds("-8 >> 1 == -4") && condition_holds("1 << 63 < 0") && condition_holds("(1u << 63) > 0"))
+    assert(condition_holds("18446744073709551615 == -1") && condition_holds("9223372036854775807 + 1 < 0"))
+    assert(condition_holds("(1 ? -1 : 0u) > 0"))
+    assert(condition_holds("'a' == 97 && '\\n' == 10 && '\\0' == 0 && '\\x43' == 67"))
+    assert(condition_holds("SIXTY + 7 == 67") && condition_holds("ADD(SIXTY, 7) == 67") && !condition_holds("unknown_name"))
+    assert(condition_holds("defined SIXTY && defined(ADD) && !defined(NOPE) && !defined NOPE"))
+    assert(condition_holds("defined(__STDC__) && __STDC_VERSION__ >= 201112L"))
+    assert(!condition_holds("true") && condition_holds("true", .c23) && !condition_holds("false", .c23))
+    assert(condition_holds("1 || 1 / 0") && !condition_holds("0 && 1 / 0") && condition_holds("1 ? 1 : 1 / 0"))
+    assert(condition_fails("") && condition_fails("1 / 0") && condition_fails("1 % 0") && condition_fails("1 +"))
+    assert(condition_fails("(1") && condition_fails("1 2") && condition_fails("1 ? 2") && condition_fails("1.5") && condition_fails("\"text\""))
+    assert(condition_fails("defined") && condition_fails("defined(") && condition_fails("defined(X") && condition_fails("1 << 64"))
+    assert(condition_fails("08") && condition_fails("'ab'") && condition_fails("18446744073709551616") && condition_fails("="))
+}
+@test func varna_messages_and_pragmas() {
+    let failed = preprocessed(["#error don't panic, kofi", "after"])
+    assert(failed.errors == 1 && core.bytes_equal(failed.words.span(), core.string_bytes("after")))
+    let warned = preprocessed(["#warning it's only a warning", "#pragma pack(1)", "#pragma STDC FP_CONTRACT ON", "after"])
+    assert(warned.errors == 0 && warned.warnings == 2 && core.bytes_equal(warned.words.span(), core.string_bytes("after")))
+    assert(preprocessed(["#pragma pack(3)", "x"]).warnings == 1 && preprocessed(["#pragma pack(push, 2)", "#pragma pack(pop)", "#pragma pack()", "x"]).warnings == 0)
+    assert(preprocessed(["#pragma once", "x"]).warnings == 0)
+    assert(preprocessed(["#pragma GCC diagnostic push", "#pragma clang diagnostic ignored \"-Wall\"", "#pragma GCC visibility push(default)", "#pragma GCC visibility pop", "#pragma mark - section", "x"]).warnings == 0)
+    assert(preprocessed(["#pragma GCC visibility push(hidden)", "#pragma GCC poison x", "y"]).warnings == 1)
+    assert(preprocessed(["#pragma GCC visibility push(sideways)", "y"]).warnings == 1)
+    assert(error_total(["#embed \"a.bin\""]) == 1)
+}
+struct MemoryFile {
+    let name: StaticString
+    let text: StaticString
+}
+struct Included {
+    var words: core.Buffer<u8>
+    var errors: Int
+    var entered: Int
+    var header_skips: Bool
+}
+
+func including<const N: Int>(_ files: [MemoryFile; N]) -> Included {
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    var engine = preprocessor(Dialect(standard: .c17))
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    var ids = core.buffer_repeating<u32>(0, count: N)
+    var result = Included(words: core.buffer<u8>(capacity: 256), errors: 0, entered: 0, header_skips: false)
+    var wanted = 0
+    var from = SourceLocation()
+    while true {
+        if wanted >= 0 {
+            if ids[wanted] == 0 {
+                var bytes = core.buffer<u8>(capacity: 64)
+                for byte in core.string_bytes(files[wanted].text) { bytes.append(byte) }
+                ids[wanted] = test.expect_ok(context.add_source(test.expect_ok(text.string(files[wanted].name)), consume bytes)).index
+            }
+            let id = hlcc_core.FileId(index: ids[wanted])
+            if !engine.skips_reinclusion(id) {
+                let length = context.sources.at(Int(id.index) - 1).pointee.bytes.count()
+                let base = test.expect_ok(engine.locations.enter(id, length: length, included_from: from))
+                engine.enter(id, base: base, context.sources)
+                result.entered += 1
+            }
+        }
+        if engine.run(context.sources, &context.symbols, &context.diagnostics) == .finished { break }
+        wanted = -1
+        from = engine.include_location()
+        for index in 0..<N {
+            if core.bytes_equal(engine.include_name(), core.string_bytes(files[index].name)) { wanted = index }
+        }
+        if wanted < 0 { engine.include_failed(&context.symbols, &context.diagnostics) }
+    }
+    var first = true
+    for token in borrow engine.output {
+        if token.kind == .end_of_file { break }
+        if !first { result.words.append(32) }
+        first = false
+        engine.append_text(Token(kind: token.kind, flags: token.flags, loc: token.loc, payload: token.payload),
+            context.sources, context.symbols, &result.words)
+    }
+    result.errors = context.diagnostics.error_count()
+    result.header_skips = N > 1 && ids[1] != 0 && engine.skips_reinclusion(hlcc_core.FileId(index: ids[1]))
+    return consume result
+}
+func includes_to<const N: Int>(_ files: [MemoryFile; N], _ expected: StaticString, entered: Int) -> Bool {
+    let result = including(files)
+    if result.errors != 0 || result.entered != entered || !core.bytes_equal(result.words.span(), core.string_bytes(expected)) {
+        if case .ok(let view) = text.validate(result.words.span()) { print(view) }
+        print(result.entered)
+        return false
+    }
+    return true
+}
+@test func bitola_include_forms_and_nesting() {
+    assert(includes_to([MemoryFile(name: "main.c", text: "a\n#include \"ama.h\"\nb\n#include <sys/yaa.h>\nc\n"),
+        MemoryFile(name: "ama.h", text: "ama\n"), MemoryFile(name: "sys/yaa.h", text: "yaa\n")], "a ama b yaa c", entered: 3))
+    assert(includes_to([MemoryFile(name: "main.c", text: "#define HEADER \"ama.h\"\n#define SYS <sys/yaa.h>\n#include HEADER\n#include SYS\n"),
+        MemoryFile(name: "ama.h", text: "ama\n"), MemoryFile(name: "sys/yaa.h", text: "yaa\n")], "ama yaa", entered: 3))
+    assert(includes_to([MemoryFile(name: "main.c", text: "#include \"limit.h\"\nLIMIT __LINE__ __FILE__\n"),
+        MemoryFile(name: "limit.h", text: "#define LIMIT 67\n__FILE__ __LINE__\n")], "\"limit.h\" 2 67 2 \"main.c\"", entered: 2))
+    assert(includes_to([MemoryFile(name: "main.c", text: "#include \"outer.h\"\nend\n"),
+        MemoryFile(name: "outer.h", text: "before\n#include \"inner.h\"\nafter\n"), MemoryFile(name: "inner.h", text: "inner\n")],
+        "before inner after end", entered: 3))
+    let open = including([MemoryFile(name: "main.c", text: "#include \"open.h\"\n#endif\n"), MemoryFile(name: "open.h", text: "#if 1\nx\n")])
+    assert(open.errors == 2)
+    let missing = including([MemoryFile(name: "main.c", text: "#include \"nowhere.h\"\n#include\n#include 67\nrest\n")])
+    assert(missing.errors == 3 && core.bytes_equal(missing.words.span(), core.string_bytes("rest")))
+    let endless = including([MemoryFile(name: "main.c", text: "#include \"main.c\"\nx\n")])
+    assert(endless.errors == 1 && endless.entered == 200)
+}
+@test func tamale_headers_are_not_read_twice() {
+    assert(includes_to([MemoryFile(name: "main.c", text: "#include \"guarded.h\"\n#include \"guarded.h\"\nGUARDED\n"),
+        MemoryFile(name: "guarded.h", text: "/* a comment first */\n#ifndef GUARDED_H\n#define GUARDED_H\n#define GUARDED 67\nbody\n#endif\n")],
+        "body 67", entered: 2))
+    assert(including([MemoryFile(name: "main.c", text: "#include \"guarded.h\"\n"),
+        MemoryFile(name: "guarded.h", text: "#ifndef G\n#define G\n#endif\n")]).header_skips)
+    assert(includes_to([MemoryFile(name: "main.c", text: "#include \"once.h\"\n#include \"once.h\"\n"),
+        MemoryFile(name: "once.h", text: "#pragma once\nbody\n")], "body", entered: 2))
+    assert(includes_to([MemoryFile(name: "main.c", text: "#include \"h.h\"\n#include \"h.h\"\n"),
+        MemoryFile(name: "h.h", text: "#ifndef G\n#define G\nbody\n#endif\ntail\n")], "body tail tail", entered: 3))
+    assert(includes_to([MemoryFile(name: "main.c", text: "#include \"h.h\"\n#include \"h.h\"\n"),
+        MemoryFile(name: "h.h", text: "#define BEFORE\n#ifndef G\n#define G\nbody\n#endif\n")], "body", entered: 3))
+    assert(includes_to([MemoryFile(name: "main.c", text: "#include \"h.h\"\n#include \"h.h\"\n"),
+        MemoryFile(name: "h.h", text: "#ifndef G\n#define G\nfirst\n#else\nagain\n#endif\n")], "first again", entered: 3))
+    assert(includes_to([MemoryFile(name: "main.c", text: "#include \"h.h\"\n#include \"h.h\"\n"),
+        MemoryFile(name: "h.h", text: "#ifndef G\nbody\n#endif\n")], "body body", entered: 3))
+    assert(includes_to([MemoryFile(name: "main.c", text: "#include \"h.h\"\n#undef G\n#include \"h.h\"\n"),
+        MemoryFile(name: "h.h", text: "#ifndef G\n#define G\nbody\n#endif\n")], "body body", entered: 3))
+}
+@test func bolga_skipped_text_hides_only_real_directives() {
+    let skipped = preprocessed(["#if 0", "/* a comment", "#else in a comment", "*/ text", "\"a string with /* in it\" more", "#elif 0",
+        "don't /* the lone quote is a token", "#else still in the comment */", "'#' '\\'' \"\\\"#else\"", "x /* one */ # else not first on its line",
+        "  %: else", "kept", "#endif", "after"])
+    assert(skipped.errors == 0 && core.bytes_equal(skipped.words.span(), core.string_bytes("kept after")))
+    let spliced = preprocessed(["#if 0", "// a line comment that goes on \\", "#else in the comment", "a \\", "#else continues the line above", "#  else", "taken", "#endif"])
+    assert(spliced.errors == 0 && core.bytes_equal(spliced.words.span(), core.string_bytes("taken")))
+    let nested = preprocessed(["#if 0", "#if 1", "#else", "#endif", "#ifdef X", "#elif 1", "#endif", "/ * not a comment", "#elif 1", "chosen", "#else", "no", "#endif"])
+    assert(nested.errors == 0 && core.bytes_equal(nested.words.span(), core.string_bytes("chosen")))
+}
+@test func keta_feature_test_operators() {
+    let asked = preprocessed(["#if defined(__has_feature) && defined __has_attribute && !__has_feature(modules) && !__has_extension(blocks)", "a", "#endif",
+        "#if __has_attribute(format) && __has_attribute(__packed__) && __has_attribute(vector_size) && !__has_attribute(nonesuch_attribute) && !__has_c_attribute(nodiscard)", "b", "#endif",
+        "#if __has_builtin(__builtin_expect) && __has_builtin(__builtin_va_arg) && !__has_builtin(__builtin_cpu_init)", "c", "#endif",
+        "#ifdef __has_builtin", "d", "#endif", "#if !defined(__has_feature) || !__has_feature(modules)", "e", "#endif"])
+    assert(asked.errors == 0 && core.bytes_equal(asked.words.span(), core.string_bytes("a b c d e")))
+    let defined = preprocessed(["#define __has_feature(x) 1", "#if __has_feature(modules)", "macro", "#endif"])
+    assert(defined.errors == 0 && core.bytes_equal(defined.words.span(), core.string_bytes("macro")))
+    assert(preprocessed(["#if __has_attribute", "x", "#endif"]).errors == 1)
+    let through = preprocessed(["#define supports(b, major) __has_builtin(b)", "#if supports(__builtin_bswap32, 4) && !supports(__builtin___memcpy_chk, 0)", "yes", "#endif"])
+    assert(through.errors == 0 && core.bytes_equal(through.words.span(), core.string_bytes("yes")))
+}
+@test func ho_line_directive_and_macro_stack() {
+    let lines = preprocessed(["#define where 1000", "#line where", "__LINE__", "__LINE__ __FILE__", "#line 67 \"kejetia.c\"", "__LINE__ __FILE__"])
+    assert(lines.errors == 0 && core.bytes_equal(lines.words.span(), core.string_bytes("1000 1001 \"kumasi.c\" 67 \"kejetia.c\"")))
+    assert(preprocessed(["#line 0"]).errors == 1 && preprocessed(["#line x"]).errors == 1 && preprocessed(["#line 5 6"]).errors == 1)
+    let stack = preprocessed(["#define fufu 1", "#pragma push_macro(\"fufu\")", "#undef fufu", "#define fufu 2", "#pragma push_macro(\"fufu\")",
+        "#undef fufu", "#define fufu 3", "fufu", "#pragma pop_macro(\"fufu\")", "fufu", "#pragma pop_macro(\"fufu\")", "fufu",
+        "#pragma push_macro(\"banku\")", "#define banku 4", "banku", "#pragma pop_macro(\"banku\")", "banku", "#pragma pop_macro(\"banku\")", "banku"])
+    assert(stack.errors == 0 && core.bytes_equal(stack.words.span(), core.string_bytes("3 2 1 4 banku banku")))
+}
+@test func bawku_lenient_preprocessing() {
+    let comma = preprocessed(["#if (1 ? -1 : (0, 0u)) < 0", "signed", "#else", "unsigned", "#endif", "#if (5, 0)", "five", "#endif"])
+    assert(comma.errors == 0 && core.bytes_equal(comma.words.span(), core.string_bytes("unsigned")))
+    let again = preprocessed(["#define a 1", "#define a(i) i", "a(67)"])
+    assert(again.errors == 0 && again.warnings == 1 && core.bytes_equal(again.words.span(), core.string_bytes("67")))
+}
+@test func axim_pragma_operator() {
+    assert(expands_to(["#define QUIET _Pragma(\"GCC diagnostic ignored \\\"-Wunused\\\"\") _Pragma(\"GCC optimize(\\\"O3\\\")\")", "a QUIET b _Pragma(\"mark here\") c"], "a b c"))
+    assert(error_total(["_Pragma(once)"]) == 1 && error_total(["_Pragma \"once\""]) == 1)
+    assert(expands_to(["_Pragma"], "_Pragma", .c89))
+}
+
+func mapped_file_names(_ maps: [StaticString; 4]) -> core.Buffer<u8> {
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .linux_arm64))
+    var source = core.buffer<u8>(capacity: 64)
+    for byte in core.string_bytes("__FILE__\n#line 67 \"/work/linux/kejetia.c\"\n__FILE__\n") { source.append(byte) }
+    let length = source.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("/work/linux/kernel/kumasi.c")), consume source))
+    var engine = preprocessor(Dialect(standard: .c17))
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    engine.map_file_prefix(core.string_bytes(maps[0]), core.string_bytes(maps[1]))
+    engine.map_file_prefix(core.string_bytes(maps[2]), core.string_bytes(maps[3]))
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    assert(engine.run(context.sources, &context.symbols, &context.diagnostics) == .finished)
+    var words = core.buffer<u8>(capacity: 64)
+    for token in borrow engine.output {
+        if token.kind == .end_of_file { break }
+        if words.count() != 0 { words.append(32) }
+        engine.append_text(Token(kind: token.kind, flags: token.flags, loc: token.loc, payload: token.payload), context.sources, context.symbols, &words)
+    }
+    return consume words
+}
+@test func winneba_file_prefix_maps() {
+    let kernel = mapped_file_names(["/elsewhere/", "x/", "/work/linux/", ""])
+    assert(core.bytes_equal(kernel.span(), core.string_bytes("\"kernel/kumasi.c\" \"kejetia.c\"")))
+    let last = mapped_file_names(["/work/linux/", "", "/work/", "w/"])
+    assert(core.bytes_equal(last.span(), core.string_bytes("\"w/linux/kernel/kumasi.c\" \"w/linux/kejetia.c\"")))
+    let none = mapped_file_names(["/other/", "o/", "/work/linux/kernel/kumasi.c/", "z"])
+    assert(core.bytes_equal(none.span(), core.string_bytes("\"/work/linux/kernel/kumasi.c\" \"/work/linux/kejetia.c\"")))
+}
+
+@test func accra_optional_variadic_tokens() {
+    assert(expands_to(["#define NIL", "#define F(x,...) x __VA_OPT__(+ (__VA_ARGS__))", "F(67) F(67,) F(67,NIL) F(60,7)"], "67 67 67 60 + ( 7 )", .c23))
+    assert(expands_to(["#define F(...) a ## __VA_OPT__(b) ## c", "F() F(67)"], "ac abc", .c23))
+    assert(expands_to(["#define S(x,...) #__VA_OPT__(x ## x)", "S(a) S(b,1) S(,1)"], "\"\" \"bb\" \"\"", .c23))
+    assert(expands_to(["#define V(...) __VA_OPT__(__VA_ARGS__) __VA_ARGS__", "V(__COUNTER__) __COUNTER__"], "0 0 1", .c23))
+    assert(preprocessed(["#define V(x) __VA_OPT__(x)"], .c23).errors == 1)
+    assert(preprocessed(["#define V(...) __VA_OPT__(__VA_OPT__(x))"], .c23).errors == 1)
+    assert(preprocessed(["#define V(...) __VA_OPT__(x ##)"], .c23).errors == 1)
+    assert(preprocessed(["#define V(...) __VA_OPT__(x"], .c23).errors == 1)
+}
+
+@test func volta_embed_resource_as_tokens() {
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    var source = core.buffer<u8>(capacity: 128)
+    for byte in core.string_bytes("#embed \"data.bin\" limit(1+1) prefix(67,) suffix(,3)\n") { source.append(byte) }
+    let length = source.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("tema.c")), consume source))
+    var bytes = core.buffer<u8>(capacity: 3)
+    bytes.append(0)
+    bytes.append(255)
+    bytes.append(2)
+    let data = test.expect_ok(context.add_source(test.expect_ok(text.string("data.bin")), consume bytes))
+    var engine = preprocessor(Dialect(standard: .c23))
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    assert(engine.run(context.sources, &context.symbols, &context.diagnostics) == .include && engine.embedding())
+    assert(core.bytes_equal(engine.include_name(), core.string_bytes("data.bin")))
+    engine.supply_resource(data, context.sources, &context.symbols, &context.diagnostics)
+    assert(engine.run(context.sources, &context.symbols, &context.diagnostics) == .finished && !context.diagnostics.has_errors())
+    var result = core.buffer<u8>(capacity: 64)
+    render_output(engine, context.sources, context.symbols, &result)
+    assert(core.bytes_equal(result.span(), core.string_bytes("67,0,255,3\n")))
+    assert(preprocessed(["#embed \"a.bin\" limit(-1)"], .c23).errors != 0)
+    assert(preprocessed(["#embed \"a.bin\" suffix(1) suffix(2)"], .c23).errors != 0)
+    assert(preprocessed(["#embed \"a.bin\" prefix([)"], .c23).errors != 0)
+}
+
+@test func shai_c23_attribute_probes_expand_operands_once() {
+    assert(expands_to(["#define NAME maybe_unused", "#define HAS __has_c_attribute", "#if HAS(NAME) == 202311L && __has_c_attribute(NAME) && !HAS(maybe_unused::other)", "yes", "#endif"], "yes", .c23))
+    assert(expands_to(["#define TEST __has_c_attribute", "#if defined(TEST) && defined(__has_c_attribute) && TEST(__nodiscard__)", "ok", "#endif"], "ok", .c23))
+    assert(preprocessed(["#if __has_c_attribute(nodiscard,deprecated)", "x", "#endif"], .c23).errors == 1)
+    assert(preprocessed(["#if __has_c_attribute(nodiscard::)", "x", "#endif"], .c23).errors == 1)
+}

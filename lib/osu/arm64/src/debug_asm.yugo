@@ -1,0 +1,233 @@
+import core
+import hlcc_core
+import osu_core
+
+struct AsmPlace {
+    var kind: u32 = 0
+    var flags: u32 = 0
+    var value: u32 = 0
+    var ty: u32 = 0
+    var register: u32 = 32
+    var float: Bool = false
+    var number: i64 = 0
+    var symbol: u32 = 0
+}
+
+func register_of(_ name: ReadSpan<u8>) -> Optional<u32> {
+    if name.count < 2 || name.count > 3 { return .none }
+    var number: u32 = 0
+    for index in 1..<name.count {
+        if name[index] < 48 || name[index] > 57 { return .none }
+        number = number * 10 + u32(name[index] - 48)
+    }
+    let letter = lower(name[0])
+    if (letter == b'x' || letter == b'w') && number <= 30 { return .some(number) }
+    if (letter == b'v' || letter == b'q' || letter == b'd' || letter == b's' || letter == b'h' || letter == b'b') && number <= 31 { return .some(32 + number) }
+    return .none
+}
+func put_decimal(_ out: inout core.Buffer<u8>, _ value: i64) {
+    if value < 0 { out.append(b'-'); put_number(&out, u64(0 - value)) } else { put_number(&out, u64(value)) }
+}
+// A register the caller keeps and the function has not saved cannot be
+// handed to an asm statement or changed by one.
+func kept_by_caller(_ register: u32) -> Bool {
+    if register >= 32 { return register >= 40 && register <= 47 }
+    return register >= 19 && register <= 29
+}
+extension DebugCompiler {
+    func asm_problem(_ message: StaticString, _ made: hlcc_core.Instruction) -> hlcc_core.Diagnostic {
+        return hlcc_core.Diagnostic(code: .unsupported, message: message, span: made.span)
+    }
+
+    mutating func asm_store(_ places: borrowing core.Buffer<AsmPlace>, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module,
+        _ symbols: borrowing hlcc_core.Interner) {
+        for index in 0..<places.count() {
+            let place = places[index]
+            if (place.flags & hlcc_core.assembly_output) == 0 || place.kind == hlcc_core.assembly_memory { continue }
+            let bits = module.types.bits(hlcc_core.TypeId(index: place.ty), module.target)
+            self.read_into(place.value, temporary_a, f, module, symbols)
+            if place.float { self.put(enc_store(float_size(bits), place.register - 32, temporary_a, 0, float: true)) }
+            else { self.put(enc_store(size_of_bits(bits), place.register, temporary_a, 0)) }
+        }
+    }
+    mutating func assembly(_ value: u32, _ made: hlcc_core.Instruction, _ block: u32, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        let at = Int(made.a)
+        if at < 0 || at + 5 > f.pool.count() || at + 5 + Int(f.pool[at + 4]) * 6 > f.pool.count() { return .err(self.asm_problem("Osu found an asm statement without its description", made)) }
+        let count = Int(f.pool[at + 4])
+        let words = f.text.span()
+        self.goto_count += 1
+        var taken: u64 = 0
+        var from = Int(f.pool[at + 2])
+        let clobbers_end = from + Int(f.pool[at + 3])
+        while from < clobbers_end {
+            var to = from
+            while to < clobbers_end && words[to] != 0 { to += 1 }
+            if case .some(let register) = register_of(words[from..<to]) {
+                if kept_by_caller(register) { return .err(self.asm_problem("Osu does not yet keep the registers a caller owns (x19 to x29, v8 to v15) for an asm statement that changes them", made)) }
+                taken = taken | (u64(1) << u64(register))
+            }
+            from = to + 1
+        }
+        var places = core.buffer<AsmPlace>(capacity: count)
+        for index in 0..<count {
+            let entry = at + 5 + index * 6
+            var place = AsmPlace(kind: f.pool[entry], flags: f.pool[entry + 1], value: f.pool[entry + 2], ty: f.pool[entry + 3])
+            if place.kind == hlcc_core.assembly_named {
+                let first = Int(f.pool[entry + 4])
+                guard case .some(let register) = register_of(words[first..<first + Int(f.pool[entry + 5])]) else {
+                    return .err(self.asm_problem("Osu does not know the register an asm operand names", made))
+                }
+                if kept_by_caller(register) { return .err(self.asm_problem("Osu does not yet keep the registers a caller owns (x19 to x29, v8 to v15) for an asm operand in one", made)) }
+                place.register = register
+                place.float = register >= 32
+                taken = taken | (u64(1) << u64(register))
+            }
+            if place.kind == hlcc_core.assembly_same { place.number = i64(f.pool[entry + 4]) }
+            if place.kind == hlcc_core.assembly_immediate {
+                var from = self.real(place.value)
+                var steps = 0
+                while steps < 16 {
+                    steps += 1
+                    let part = f.instructions[Int(from) - 1]
+                    if part.opcode == .pointer_to_integer || part.opcode == .integer_to_pointer { from = self.real(part.a); continue }
+                    if part.opcode == .offset {
+                        let by = f.instructions[Int(self.real(part.b)) - 1]
+                        if by.opcode != .constant { break }
+                        place.number = place.number &+ by.immediate()
+                        from = self.real(part.a)
+                        continue
+                    }
+                    break
+                }
+                let constant = f.instructions[Int(from) - 1]
+                if constant.opcode == .constant { place.number = place.number &+ constant.immediate() }
+                else if constant.opcode == .global_address { place.symbol = self.global_symbol(constant.a, module, symbols).index }
+                else if constant.opcode == .function_address { place.symbol = self.function_symbol(constant.a, module, symbols).index }
+                else { return .err(self.asm_problem("Osu takes only numbers and the addresses of functions and data as immediate asm operands", made)) }
+            }
+            places.append(place)
+        }
+        if !self.bare { self.save_all() }
+        let general_order: [u32; 15] = [9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]
+        for index in 0..<count {
+            let kind = places[index].kind
+            let float = kind == hlcc_core.assembly_float_register
+            if kind != hlcc_core.assembly_register && kind != hlcc_core.assembly_memory && !float { continue }
+            var chosen: u32 = 64
+            if float {
+                for candidate in 0..<24 {
+                    let register = 32 + u32((16 + candidate) % 32)
+                    if chosen == 64 && !kept_by_caller(register) && (taken & (u64(1) << u64(register))) == 0 { chosen = register }
+                }
+            } else {
+                for register in general_order { if chosen == 64 && (taken & (u64(1) << u64(register))) == 0 { chosen = register } }
+            }
+            if chosen == 64 { return .err(self.asm_problem("Osu has no register left for an asm statement's operands", made)) }
+            taken = taken | (u64(1) << u64(chosen))
+            places[index].register = chosen
+            places[index].float = float
+        }
+        for index in 0..<count {
+            if places[index].kind != hlcc_core.assembly_same { continue }
+            let other = Int(places[index].number)
+            if other < 0 || other >= count || places[other].register == 32 { return .err(self.asm_problem("Osu found an asm operand tied to one without a register", made)) }
+            places[index].register = places[other].register
+            places[index].float = places[other].float
+        }
+        for index in 0..<count {
+            let place = places[index]
+            if place.register == 32 { continue }
+            let sort = self.kinds[Int(place.value)]
+            if (place.flags & hlcc_core.assembly_output) == 0 || place.kind == hlcc_core.assembly_memory {
+                if place.kind != hlcc_core.assembly_memory && (sort == kind_wide || in_float_register(sort) != place.float) {
+                    return .err(self.asm_problem("Osu does not put this kind of value in the register an asm operand asks for", made))
+                }
+                self.read_into(place.value, place.register & 0x1f, f, module, symbols)
+                continue
+            }
+            if (place.flags & hlcc_core.assembly_also_input) == 0 { continue }
+            let bits = module.types.bits(hlcc_core.TypeId(index: place.ty), module.target)
+            self.read_into(place.value, temporary_a, f, module, symbols)
+            if place.float { self.put(enc_load(float_size(bits), place.register - 32, temporary_a, 0, float: true)) }
+            else { self.put(enc_load(size_of_bits(bits), place.register, temporary_a, 0)) }
+        }
+        var text = core.buffer<u8>(capacity: Int(f.pool[at + 1]) + 16)
+        var position = Int(f.pool[at])
+        let end = position + Int(f.pool[at + 1])
+        while position < end {
+            let byte = words[position]
+            position += 1
+            if byte != b'%' { text.append(byte); continue }
+            if position < end && words[position] == b'%' { text.append(b'%'); position += 1; continue }
+            var modifier: u8 = 0
+            if position < end && (words[position] < 48 || words[position] > 57) { modifier = words[position]; position += 1 }
+            var number = 0
+            var digits = 0
+            while position < end && words[position] >= 48 && words[position] <= 57 { number = number * 10 + Int(words[position] - 48); position += 1; digits += 1 }
+            if digits == 0 { return .err(self.asm_problem("Osu does not understand an operand reference in an asm template", made)) }
+            if modifier == b'l' {
+                self.goto_name(&text, number - count)
+                continue
+            }
+            if number >= count { return .err(self.asm_problem("Osu found an asm template naming an operand the statement does not have", made)) }
+            let place = places[number]
+            if place.kind == hlcc_core.assembly_immediate {
+                if place.symbol == 0 { put_decimal(&text, place.number); continue }
+                let named = self.object.symbols[Int(place.symbol) - 1]
+                for letter in self.object.name(named) { text.append(letter) }
+                if place.number > 0 { text.append(b'+') }
+                if place.number != 0 { put_decimal(&text, place.number) }
+                continue
+            }
+            if place.kind == hlcc_core.assembly_memory {
+                text.append(b'[')
+                text.append(b'x')
+                put_decimal(&text, i64(place.register))
+                text.append(b']')
+                continue
+            }
+            if place.float {
+                var letter: u8 = b'v'
+                if modifier == b'b' || modifier == b'h' || modifier == b's' || modifier == b'd' || modifier == b'q' { letter = modifier }
+                text.append(letter)
+                put_decimal(&text, i64(place.register - 32))
+                continue
+            }
+            if modifier == b'a' { text.append(b'[') }
+            if modifier == b'w' { text.append(b'w') } else { text.append(b'x') }
+            put_decimal(&text, i64(place.register))
+            if modifier == b'a' { text.append(b']') }
+        }
+        let start = self.here()
+        self.stream_run(text.span(), made)?
+        while (self.code.count() & 3) != 0 { self.code.append(0) }
+        self.object.written_ranges.append(osu_core.DataRange(section: self.text, first: start, end: self.here()))
+        if made.opcode == .assembly {
+            if !self.bare { self.asm_store(places, f, module, symbols) }
+            return .ok(())
+        }
+        let targets = Int(made.b)
+        if targets < 0 || targets + 2 > f.pool.count() || targets + 2 + Int(f.pool[targets + 1]) > f.pool.count() { return .err(self.asm_problem("Osu found an asm statement without its targets", made)) }
+        self.asm_store(places, f, module, symbols)
+        self.branch_to(f.pool[targets])
+        var label = core.buffer<u8>(capacity: 32)
+        for index in 0..<Int(f.pool[targets + 1]) {
+            label.clear()
+            self.goto_name(&label, index)
+            label.append(b':')
+            self.stream_run(label.span(), made)?
+            self.asm_store(places, f, module, symbols)
+            self.branch_to(f.pool[targets + 2 + index])
+        }
+        return .ok(())
+    }
+
+    func goto_name(_ text: inout core.Buffer<u8>, _ label: Int) {
+        if self.elf { text.append(b'.') }
+        for letter in core.string_bytes("Lhlcc.goto.") { text.append(letter) }
+        put_decimal(&text, i64(self.goto_count))
+        text.append(b'.')
+        put_decimal(&text, i64(label))
+    }
+}

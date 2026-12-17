@@ -1,0 +1,766 @@
+import core
+import hlcc_core
+import osu_core
+
+const own_home: u32 = 0x4000_0000
+const upper_home: u32 = 0x2000_0000
+const edge_done: u8 = 0
+const edge_waiting: u8 = 1
+const edge_aside: u8 = 2
+const edge_held: u8 = 3
+func round_up32(_ value: u64, _ alignment: u64) -> u64 { return (value + alignment - 1) & ~(alignment - 1) }
+func size_of_bits(_ bits: u32) -> u32 {
+    if bits <= 8 { return 0 }
+    if bits <= 16 { return 1 }
+    if bits <= 32 { return 2 }
+    return 3
+}
+extension DebugCompiler {
+    mutating func assign(_ first: Int, _ count: Int, _ signature: hlcc_core.TypeId, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ passing: inout core.Buffer<Passed>) -> Result<u32, hlcc_core.Diagnostic> {
+        passing.clear()
+        var assigner = Assigner(apple: module.target.system() == .macos)
+        let fixed = module.types.parameter_count(signature)
+        let variadic = module.types.is_variadic(signature)
+        let indirect = module.types.has_indirect_result(signature)
+        for index in 0..<count {
+            let value = f.pool[first + index]
+            let ty = f.instructions[Int(value) - 1].ty
+            let sort = scalar_class(ty, module)
+            if sort == kind_none { return .err(unsupported("Osu does not compile vectors wider than 128 bits yet", span: f.instructions[Int(value) - 1].span)) }
+            if index == 0 && indirect { passing.append(Passed(kind: passed_general, at: indirect_result_register, size: 3)); continue }
+            if sort == kind_wide { passing.append(assigner.next_pair(variable: variadic && index >= fixed)); continue }
+            passing.append(assigner.next(module.types.bits(ty, module.target), sort != 0, variable: variadic && index >= fixed))
+        }
+        return .ok(assigner.stack)
+    }
+
+    mutating func count_uses(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) {
+        let count = f.instructions.count()
+        self.kinds.clear()
+        self.kinds.append(0)
+        for made in f.instructions.span() {
+            if module.types.is_value(made.ty) { self.kinds.append(scalar_class(made.ty, module)) } else { self.kinds.append(0) }
+        }
+        self.remaining.clear()
+        self.escapes.clear()
+        self.held_in.clear()
+        self.unsaved.clear()
+        for _ in 0..<count + 1 {
+            self.remaining.append(0)
+            self.escapes.append(0)
+            self.held_in.append(0)
+            self.unsaved.append(0)
+        }
+        self.choose_folds(f, module)
+        for block in f.blocks.span() {
+            let first = Int(block.first)
+            let end = first + Int(block.count)
+            for index in first..<end {
+                if f.instructions[index].opcode == .parameter { self.escapes[index + 1] = 1 }
+                self.read_by(f, index)
+                for position in 0..<self.operands.count() {
+                    let value = Int(self.operands[position])
+                    if value == 0 || value > count { continue }
+                    self.remaining[value] += 1
+                    if value - 1 < first || value - 1 >= end { self.escapes[value] = 1 }
+                }
+            }
+        }
+    }
+
+    mutating func plan_frame(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Result<(), hlcc_core.Diagnostic> {
+        self.count_uses(f, module)
+        self.plan_registers(f, module)?
+        self.homes.clear()
+        for _ in 0..<f.instructions.count() + 1 { self.homes.append(0) }
+        var passing = core.buffer<Passed>(capacity: 16)
+        var offset: u64 = 0
+        self.dynamic = false
+        var slots = false
+        var upper: u64 = 0
+        var upper_alignment: u64 = 16
+        var edge: u64 = 0
+        var outgoing: u64 = 0
+        var shared: u64 = 0
+        let total = f.instructions.count()
+        var last_read = core.buffer_repeating<u32>(0, count: total + 1)
+        var falls_free = core.buffer_repeating<u32>(0, count: total + 1)
+        var next_free = core.buffer_repeating<u32>(0, count: total + 1)
+        var free_eight = core.buffer<u32>(capacity: 16)
+        var free_sixteen = core.buffer<u32>(capacity: 4)
+        for block in f.blocks.span() {
+            var mine: u64 = 0
+            free_eight.clear()
+            free_sixteen.clear()
+            for at in Int(block.first)..<Int(block.first) + Int(block.count) {
+                self.read_by(f, at)
+                for position in 0..<self.operands.count() {
+                    let value = Int(self.operands[position])
+                    if value != 0 && value <= total { last_read[value] = u32(at) }
+                }
+            }
+            for at in Int(block.first)..<Int(block.first) + Int(block.count) {
+                let made = f.instructions[at]
+                let index = at + 1
+                if at > Int(block.first) {
+                    var freed = falls_free[at - 1]
+                    while freed != 0 {
+                        let home = self.homes[Int(freed)] & ~shared_home
+                        if self.kinds[Int(freed)] == kind_wide || self.kinds[Int(freed)] == kind_vector { free_sixteen.append(home) } else { free_eight.append(home) }
+                        freed = next_free[Int(freed)]
+                    }
+                }
+                if made.opcode == .stack_allocate || made.opcode == .stack_save || made.opcode == .stack_restore { self.dynamic = true }
+                if made.opcode == .slot {
+                    slots = true
+                    guard case .some(let shape) = f.triple(Int(made.a)) else { return .err(unsupported("Osu found a slot without a size")) }
+                    let alignment = u64(core.max(shape.third, 1))
+                    let size = u64(shape.first) | (u64(shape.second) << 32)
+                    if size > 8 {
+                        upper = round_up32(upper, alignment)
+                        self.homes[index] = upper_home | u32(truncating: upper)
+                        upper += size
+                        upper_alignment = core.max(upper_alignment, alignment)
+                    } else {
+                        offset = round_up32(offset, alignment)
+                        self.homes[index] = own_home | u32(truncating: offset)
+                        offset += size
+                    }
+                    if offset + upper > frame_limit { return .err(unsupported("Osu does not make stack frames of 16 megabytes or more yet", span: made.span)) }
+                    continue
+                }
+                let remade = made.opcode == .constant || made.opcode == .function_address ||
+                    (made.opcode == .global_address && !module.globals[Int(made.a) - 1].thread_local)
+                if remade {
+                    if scalar_class(made.ty, module) == kind_none { return .err(unsupported("Osu does not compile vectors wider than 128 bits yet", span: made.span)) }
+                    continue
+                }
+                if made.opcode == .call {
+                    guard case .some(let list) = f.list(Int(made.b)) else { return .err(unsupported("Osu found a call without arguments")) }
+                    outgoing = core.max(outgoing, u64(self.assign(list.first, list.count, module.functions[Int(made.a) - 1].signature, f, module, &passing)?))
+                } else if made.opcode == .call_indirect {
+                    guard case .some(let list) = f.list(Int(made.b) + 1) else { return .err(unsupported("Osu found a call without arguments")) }
+                    outgoing = core.max(outgoing, u64(self.assign(list.first, list.count, hlcc_core.TypeId(index: f.pool[Int(made.b)]), f, module, &passing)?))
+                } else if made.opcode == .jump {
+                    if case .some(let list) = f.list(Int(made.b)) { edge = core.max(edge, u64(list.count)) }
+                } else if made.opcode == .branch {
+                    if case .some(let then) = f.edge(Int(made.b)) {
+                        edge = core.max(edge, u64(then.count))
+                        if case .some(let otherwise) = f.edge(then.first + then.count) { edge = core.max(edge, u64(otherwise.count)) }
+                    }
+                }
+                if !module.types.is_value(made.ty) { continue }
+                let sort = self.kinds[index]
+                if sort == kind_none { return .err(unsupported("Osu does not compile vectors wider than 128 bits yet", span: made.span)) }
+                if self.fixed[index] != 0 || self.folded[index] != fold_none { continue }
+                var room: u64 = 8
+                if sort == kind_wide || sort == kind_vector { room = 16 }
+                if self.escapes[index] != 0 {
+                    offset = round_up32(offset, room)
+                    self.homes[index] = own_home | u32(truncating: offset)
+                    offset += room
+                } else {
+                    var place: u32 = 0
+                    var found = false
+                    if room == 16 { if free_sixteen.count() != 0 { place = free_sixteen[free_sixteen.count() - 1]; _ = free_sixteen.pop(); found = true } }
+                    else if free_eight.count() != 0 { place = free_eight[free_eight.count() - 1]; _ = free_eight.pop(); found = true }
+                    if !found {
+                        mine = round_up32(mine, room)
+                        place = u32(truncating: mine)
+                        mine += room
+                    }
+                    self.homes[index] = shared_home | place
+                    var until = Int(last_read[index])
+                    if until < at { until = at }
+                    next_free[index] = falls_free[until]
+                    falls_free[until] = u32(index)
+                }
+                if offset + mine > frame_limit { return .err(unsupported("Osu does not make stack frames of 16 megabytes or more yet", span: made.span)) }
+            }
+            shared = core.max(shared, mine)
+        }
+        outgoing = round_up32(outgoing, 16)
+        offset = round_up32(offset, 16)
+        for index in 0..<self.homes.count() {
+            let planned = self.homes[index]
+            if (planned & upper_home) != 0 { continue }
+            if (planned & shared_home) != 0 { self.homes[index] = u32(truncating: outgoing + offset) + (planned & ~shared_home) }
+            else if (planned & own_home) != 0 { self.homes[index] = u32(truncating: outgoing) + (planned & ~own_home) }
+        }
+        offset = round_up32(offset + shared, 16)
+        self.edge_scratch = u32(truncating: outgoing + offset)
+        offset = round_up32(offset + edge * 16, upper_alignment)
+        for index in 0..<self.homes.count() {
+            if (self.homes[index] & upper_home) != 0 { self.homes[index] = u32(truncating: outgoing + offset) + (self.homes[index] & ~upper_home) }
+        }
+        offset = round_up32(offset + upper, 16)
+        self.keeps_arguments = self.elf && module.types.is_variadic(f.signature)
+        if self.keeps_arguments {
+            self.kept_general = u32(truncating: outgoing + offset)
+            self.kept_float = u32(truncating: outgoing + offset + 64)
+            offset += 64 + 128
+        }
+        self.protected = self.protection == 3 || (self.protection != 0 && (slots || self.dynamic))
+        if self.protected {
+            self.guard_at = u32(truncating: outgoing + offset)
+            offset += 16
+        }
+        if self.dynamic { self.saved_pairs = self.saved_pairs | 0x1 }
+        var saved: u64 = 16
+        for pair in 0..<12 { if (self.saved_pairs & (u32(1) << u32(pair))) != 0 { saved += 16 } }
+        if offset + outgoing + saved > frame_limit { return .err(unsupported("Osu does not make stack frames of 16 megabytes or more yet")) }
+        self.outgoing = u32(truncating: outgoing)
+        self.frame = u32(truncating: offset + outgoing + saved)
+        self.incoming = self.frame
+        self.base = register_stack
+        if self.dynamic { self.base = 19 }
+        return .ok(())
+    }
+
+    mutating func prologue() {
+        self.signed_at = 0xffff_ffff
+        if self.sign != 0 {
+            self.signed_at = (self.here() - self.entry) / 4
+            if self.sign_b { self.put(0xd503_237f) } else { self.put(0xd503_233f) }
+        }
+        if self.shadowed { self.put(0xf800_865e) }
+        self.lead = (self.here() - self.entry) / 4
+        self.put(enc_push_pair(register_frame, register_link, register_stack, -2))
+        self.put(enc_add_immediate(true, register_frame, register_stack, 0))
+        var rest = self.frame - 16
+        rest -= self.push_saved()
+        if rest != 0 {
+            if rest < 0x1000 { self.put(enc_sub_immediate(true, register_stack, register_stack, rest)) }
+            else {
+                self.put(enc_sub_immediate(true, register_stack, register_stack, rest >> 12, shifted: true))
+                if (rest & 0xfff) != 0 { self.put(enc_sub_immediate(true, register_stack, register_stack, rest & 0xfff)) }
+            }
+        }
+        if self.dynamic { self.put(enc_add_immediate(true, 19, register_stack, 0)) }
+        if self.protected {
+            self.load_guard(temporary_a)
+            self.access(true, 3, temporary_a, self.base, u64(self.guard_at), float: false)
+        }
+    }
+
+    mutating func clear_registers() {
+        if self.clearing < 2 { return }
+        // 2 used-gpr-arg, 3 used-gpr, 4 used-arg, 5 used, 6 all-gpr-arg, 7 all-gpr, 8 all-arg, 9 all.
+        let way = (self.clearing - 2) & 3
+        let arguments_only = way == 0 || way == 2
+        let general_only = way == 0 || way == 1
+        var last: u32 = 17
+        if arguments_only { last = 7 }
+        for register in 0..<last + 1 {
+            if (self.result_general & (u32(1) << register)) == 0 { self.put(enc_mov(true, register, register_zero)) }
+        }
+        if general_only || self.general_only { return }
+        for register in 0..<32 {
+            let number = u32(register)
+            if arguments_only && number > 7 { break }
+            if number >= 8 && number <= 15 { continue }
+            if (self.result_float & (u32(1) << number)) == 0 { self.put(0x6f00_e400 | number) }
+        }
+    }
+
+    mutating func epilogue(jump: Bool = false) {
+        if self.protected {
+            self.load_guard(temporary_a)
+            self.access(false, 3, temporary_b, self.base, u64(self.guard_at), float: false)
+            self.put(enc_sub(true, register_zero, temporary_a, temporary_b, flags: true))
+            self.put(enc_b_condition(condition_equal, 2))
+            if self.guard_failed.index == 0 { self.guard_failed = self.library_symbol("__stack_chk_fail") }
+            self.object.relocate(self.text, self.here(), self.guard_failed, .branch26)
+            self.put(enc_bl(0))
+        }
+        self.load_saved()
+        self.put(enc_add_immediate(true, register_stack, register_frame, 0))
+        self.put(enc_pop_pair(register_frame, register_link, register_stack, 2))
+        if self.shadowed { self.put(0xf85f_8e5e) }
+        self.clear_registers()
+        if self.sign != 0 { if self.sign_b { self.put(0xd503_23ff) } else { self.put(0xd503_23bf) } }
+        if !jump { self.put(enc_ret()) }
+    }
+
+    mutating func receive(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Result<(), hlcc_core.Diagnostic> {
+        var assigner = Assigner(apple: module.target.system() == .macos)
+        let count = module.types.parameter_count(f.signature)
+        let indirect = module.types.has_indirect_result(f.signature)
+        for index in 0..<count {
+            let value = u32(index) + 1
+            let ty = module.types.parameter(f.signature, index)
+            let sort = scalar_class(ty, module)
+            if sort == kind_none { return .err(unsupported("Osu does not compile vectors wider than 128 bits yet")) }
+            if index == 0 && indirect { self.arrive(value, indirect_result_register); continue }
+            let arrives = u64(self.incoming)
+            if sort == kind_wide {
+                let from = assigner.next_pair(variable: false)
+                if from.kind == passed_pair { self.keep_wide(value, from.at, from.at + 1); continue }
+                self.access(false, 3, temporary_a, self.base, arrives + u64(from.at), float: false)
+                self.access(false, 3, temporary_b, self.base, arrives + u64(from.at) + 8, float: false)
+                self.keep_wide(value, temporary_a, temporary_b)
+                continue
+            }
+            let from = assigner.next(module.types.bits(ty, module.target), sort != 0, variable: false)
+            if from.kind == passed_general { self.arrive(value, from.at) }
+            else if from.kind == passed_float { self.arrive_float(value, from.at) }
+            else if sort == 0 {
+                let through = self.landing(value, temporary_a)
+                self.access(false, from.size, through, self.base, arrives + u64(from.at), float: false)
+                self.arrive(value, through)
+            } else {
+                let through = self.landing(value, float_temporary)
+                self.access(false, from.size, through, self.base, arrives + u64(from.at), float: true)
+                self.arrive_float(value, through)
+            }
+        }
+        self.named_stack = u32(truncating: round_up32(u64(assigner.stack), 8))
+        if self.keeps_arguments {
+            self.named_general = assigner.general
+            self.named_float = assigner.float
+            for register in 0..<8 { self.access(true, 3, u32(register), self.base, u64(self.kept_general) + u64(register) * 8, float: false) }
+            if !self.general_only {
+                for register in 0..<8 { self.access(true, 4, u32(register), self.base, u64(self.kept_float) + u64(register) * 16, float: true) }
+            }
+        }
+        return .ok(())
+    }
+
+    mutating func pass_edge(_ target: u32, _ first: Int, _ count: Int, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) {
+        if count == 0 { return }
+        let parameters = f.blocks[Int(target) - 1].first
+        var register_reads: [u32; 64] = [0; 64]
+        self.edge_state.clear()
+        self.edge_reads.clear()
+        for _ in 0..<count { self.edge_state.append(edge_done); self.edge_reads.append(0) }
+        var left = 0
+        var spare = true
+        for index in 0..<count { if self.kinds[Int(parameters) + index + 1] == kind_wide { spare = false } }
+        for index in 0..<count {
+            let value = self.real(f.pool[first + index])
+            let parameter = parameters + u32(index) + 1
+            if value == parameter { continue }
+            let own = self.fixed[Int(value)]
+            if own != 0 {
+                if own == self.fixed[Int(parameter)] { continue }
+                register_reads[Int(own) - 1] += 1
+            } else if self.held_in[Int(value)] == 0 && value > parameters && value <= parameters + u32(count) {
+                self.edge_reads[Int(value - parameters) - 1] += 1
+            }
+            self.edge_state[index] = edge_waiting
+            left += 1
+        }
+        while left > 0 {
+            var moved = false
+            for index in 0..<count {
+                let state = self.edge_state[index]
+                if state == edge_done { continue }
+                let parameter = parameters + u32(index) + 1
+                let own = self.fixed[Int(parameter)]
+                if own != 0 { if register_reads[Int(own) - 1] != 0 { continue } }
+                else if self.edge_reads[index] != 0 { continue }
+                let value = self.real(f.pool[first + index])
+                if state == edge_held {
+                    self.arrive(parameter, temporary_b)
+                    spare = true
+                } else { self.edge_move(value, parameter, index, state == edge_aside, f, module, symbols) }
+                if state == edge_waiting {
+                    let from = self.fixed[Int(value)]
+                    if from != 0 { register_reads[Int(from) - 1] -= 1 }
+                    else if self.held_in[Int(value)] == 0 && value > parameters && value <= parameters + u32(count) { self.edge_reads[Int(value - parameters) - 1] -= 1 }
+                }
+                self.edge_state[index] = edge_done
+                left -= 1
+                moved = true
+            }
+            if moved { continue }
+            for index in 0..<count {
+                if self.edge_state[index] != edge_waiting { continue }
+                let value = self.real(f.pool[first + index])
+                let parameter = parameters + u32(index) + 1
+                var held = false
+                if spare && self.kinds[Int(parameter)] == kind_general {
+                    self.read_into(value, temporary_b, f, module, symbols)
+                    spare = false
+                    held = true
+                } else { self.edge_aside(value, parameter, index, f, module, symbols) }
+                let from = self.fixed[Int(value)]
+                if from != 0 { register_reads[Int(from) - 1] -= 1 }
+                else if self.held_in[Int(value)] == 0 && value > parameters && value <= parameters + u32(count) { self.edge_reads[Int(value - parameters) - 1] -= 1 }
+                self.edge_state[index] = edge_aside
+                if held { self.edge_state[index] = edge_held }
+                break
+            }
+        }
+    }
+
+    func edge_moves(_ target: u32, _ first: Int, _ count: Int, _ f: borrowing hlcc_core.MirFunction) -> Bool {
+        let parameters = f.blocks[Int(target) - 1].first
+        for index in 0..<count {
+            let value = self.real(f.pool[first + index])
+            let parameter = parameters + u32(index) + 1
+            if value == parameter { continue }
+            if self.fixed[Int(value)] != 0 && self.fixed[Int(value)] == self.fixed[Int(parameter)] { continue }
+            return true
+        }
+        return false
+    }
+
+    mutating func edge_move(_ value: u32, _ parameter: u32, _ index: Int, _ aside: Bool, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) {
+        let sort = self.kinds[Int(parameter)]
+        let waiting = u64(self.edge_scratch) + u64(index) * 16
+        if sort == kind_wide {
+            if aside {
+                self.access(false, 3, temporary_a, self.base, waiting, float: false)
+                self.access(false, 3, temporary_b, self.base, waiting + 8, float: false)
+            } else { self.load_wide(value, temporary_a, temporary_b, f) }
+            self.keep_wide(parameter, temporary_a, temporary_b)
+            return
+        }
+        let float = in_float_register(sort)
+        var size: u32 = 3
+        if sort == kind_vector { size = 4 }
+        let own = self.fixed[Int(parameter)]
+        if own != 0 {
+            let register = (u32(own) - 1) & 0x1f
+            if aside { self.access(false, size, register, self.base, waiting, float: float) }
+            else { self.read_into(value, register, f, module, symbols) }
+            return
+        }
+        var temporary = temporary_a
+        if float { temporary = float_temporary }
+        var from = temporary
+        if aside { self.access(false, size, temporary, self.base, waiting, float: float) }
+        else { from = self.peek(value, temporary, f, module, symbols) }
+        if float { self.keep_float(parameter, from) } else { self.keep(parameter, from) }
+    }
+    mutating func edge_aside(_ value: u32, _ parameter: u32, _ index: Int, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) {
+        let sort = self.kinds[Int(parameter)]
+        let waiting = u64(self.edge_scratch) + u64(index) * 16
+        if sort == kind_wide {
+            self.load_wide(value, temporary_a, temporary_b, f)
+            self.access(true, 3, temporary_a, self.base, waiting, float: false)
+            self.access(true, 3, temporary_b, self.base, waiting + 8, float: false)
+            return
+        }
+        let float = in_float_register(sort)
+        var size: u32 = 3
+        if sort == kind_vector { size = 4 }
+        var temporary = temporary_a
+        if float { temporary = float_temporary }
+        let from = self.peek(value, temporary, f, module, symbols)
+        self.access(true, size, from, self.base, waiting, float: float)
+    }
+
+    mutating func lay_out(_ f: borrowing hlcc_core.MirFunction) {
+        let count = f.blocks.count()
+        self.order.clear()
+        if !self.optimized || self.bare {
+            for block in 0..<count { if f.blocks[block].count != 0 { self.order.append(u32(block) + 1) } }
+            return
+        }
+        var placed = core.buffer_repeating<Bool>(false, count: count + 1)
+        var lowest = 1
+        var current: u32 = 0
+        if count != 0 && f.blocks[0].count != 0 { current = 1 }
+        while true {
+            if current == 0 {
+                while lowest <= count && (placed[lowest] || f.blocks[lowest - 1].count == 0) { lowest += 1 }
+                if lowest > count { break }
+                current = u32(lowest)
+            }
+            placed[Int(current)] = true
+            self.order.append(current)
+            let block = f.blocks[Int(current) - 1]
+            let end = f.instructions[Int(block.first) + Int(block.count) - 1]
+            var following: u32 = 0
+            if end.opcode == .jump { following = end.a }
+            else if end.opcode == .branch {
+                if case .some(let then) = f.edge(Int(end.b)) {
+                    following = then.target
+                    if placed[Int(following)] {
+                        if case .some(let otherwise) = f.edge(then.first + then.count) { following = otherwise.target }
+                    }
+                }
+            }
+            if following == 0 || Int(following) > count || placed[Int(following)] || f.blocks[Int(following) - 1].count == 0 { following = 0 }
+            // A loop tested at its top: its body goes first and the test after it, so that a round ends
+            // in the test's one branch back and not in a jump up to the test as well.
+            if following != 0 { following = self.body_first(f, following, placed) }
+            current = following
+        }
+    }
+
+    func body_first(_ f: borrowing hlcc_core.MirFunction, _ header: u32, _ placed: borrowing core.Buffer<Bool>) -> u32 {
+        let count = f.blocks.count()
+        let block = f.blocks[Int(header) - 1]
+        let end = f.instructions[Int(block.first) + Int(block.count) - 1]
+        if end.opcode != .branch { return header }
+        guard case .some(let then) = f.edge(Int(end.b)) else { return header }
+        guard case .some(let otherwise) = f.edge(then.first + then.count) else { return header }
+        for way in 0..<2 {
+            var start = then.target
+            if way == 1 { start = otherwise.target }
+            if start == header || start == 0 || Int(start) > count || placed[Int(start)] || f.blocks[Int(start) - 1].count == 0 { continue }
+            var at = start
+            var closes = false
+            for _ in 0..<layout_reach {
+                let here = f.blocks[Int(at) - 1]
+                let last = f.instructions[Int(here.first) + Int(here.count) - 1]
+                var next: u32 = 0
+                if last.opcode == .jump {
+                    if last.a == header { closes = true; break }
+                    next = last.a
+                } else if last.opcode == .branch {
+                    if case .some(let first) = f.edge(Int(last.b)) {
+                        next = first.target
+                        if next == header || next == at || placed[Int(next)] {
+                            if case .some(let second) = f.edge(first.first + first.count) { next = second.target }
+                        }
+                    }
+                }
+                if next == 0 || Int(next) > count || next == header || next == at || next == start || placed[Int(next)] || f.blocks[Int(next) - 1].count == 0 { break }
+                at = next
+            }
+            if closes { return start }
+        }
+        return header
+    }
+
+    mutating func function(_ number: u32, _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        let relocations = self.object.relocations.count()
+        let tables = self.object.data_ranges.count()
+        let written = self.object.written_ranges.count()
+        let strings = self.object.string_ranges.count()
+        let stream = self.stream_mark()
+        let calls = self.local_calls.count()
+        let rows = self.debug_rows.count()
+        let scopes = self.debug_scopes.count()
+        let warned = self.warnings.count()
+        self.far = false
+        self.bits_refused = false
+        self.leaf_refused = false
+        self.passing_refused = false
+        for _ in 0..<6 {
+            self.again_for_leaf = false
+            self.again_for_bits = false
+            self.called = false
+            self.unexpected = false
+            self.patched_section = 0
+            if self.body(number, module.functions[Int(number) - 1], module, symbols)? { return .ok(()) }
+            self.code.truncate(count: Int(self.began))
+            if self.patched_section != 0 { self.object.sections[Int(self.patched_section) - 1].bytes.truncate(count: Int(self.patched_at)) }
+            self.object.relocations.truncate(count: relocations)
+            self.object.data_ranges.truncate(count: tables)
+            self.object.written_ranges.truncate(count: written)
+            self.object.string_ranges.truncate(count: strings)
+            self.stream_back(stream)
+            self.local_calls.truncate(count: calls)
+            self.debug_rows.truncate(count: rows)
+            self.debug_scopes.truncate(count: scopes)
+            self.warnings.truncate(count: warned)
+            if self.again_for_leaf || self.again_for_bits { continue }
+            if self.far { break }
+            self.far = true
+        }
+        return .err(unsupported("Osu could not place the branches of a function"))
+    }
+
+    mutating func body(_ number: u32, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module,
+        _ symbols: borrowing hlcc_core.Interner) -> Result<Bool, hlcc_core.Diagnostic> {
+        self.bare = f.bare
+        self.shadowed = self.shadow && !f.no_shadow_stack && !f.bare
+        self.clearing = self.zeroing
+        if f.zero_call_used != 0 { self.clearing = f.zero_call_used }
+        var patch_entry = self.patch_entry
+        var patch_prefix = self.patch_prefix
+        if f.patchable { patch_entry = f.patchable_entry; patch_prefix = f.patchable_prefix }
+        if patch_prefix > patch_entry || patch_entry > 1024 { return .err(unsupported("Osu makes at most 1024 patchable no-ops at a function's entry, those before it among them")) }
+        if patch_entry != 0 && !self.elf { return .err(unsupported("Osu makes patchable function entries only in ELF objects yet")) }
+        self.landings.clear()
+        for _ in 0..<f.blocks.count() + 1 { self.landings.append(false) }
+        if self.landing {
+            var out = core.buffer<u32>(capacity: 8)
+            for made in f.instructions.span() {
+                if made.opcode != .multiway && made.opcode != .dispatch { continue }
+                indirect_targets(f, made, &out)
+                for index in 0..<out.count() { if Int(out[index]) < self.landings.count() { self.landings[Int(out[index])] = true } }
+            }
+        }
+        self.current = number
+        self.plan_frame(f, module)?
+        if self.general_only {
+            for index in 0..<self.kinds.count() {
+                if in_float_register(self.kinds[index]) {
+                    return .err(hlcc_core.Diagnostic(code: .unsupported, message: "function '{}' uses floating-point or vector values, which cannot be without their registers",
+                        span: f.instructions[core.max(index, 1) - 1].span, subject: f.name))
+                }
+            }
+        }
+        if self.frame_bound != 0 && u64(self.frame) > self.frame_bound {
+            if self.frame_fatal {
+                return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "the stack frame of '{}' is {#} bytes, larger than -Wframe-larger-than= allows, and that is an error",
+                    subject: f.name, number: i64(self.frame)))
+            }
+            self.warnings.append(hlcc_core.Diagnostic(code: .backend_failure, message: "the stack frame of '{}' is {#} bytes, larger than -Wframe-larger-than= allows",
+                severity: .warning, subject: f.name, number: i64(self.frame), warning: hlcc_core.warning_frame_larger_than))
+        }
+        var section = self.main_text
+        if f.section.index != 0 {
+            section = self.object.named_section(.text, symbols.bytes(f.section))
+            self.object.sections[Int(section.index) - 1].alignment = 4
+        } else if self.elf && self.function_sections {
+            var name = core.buffer<u8>(capacity: 48)
+            for byte in core.string_bytes(".text.") { name.append(byte) }
+            for byte in symbols.bytes(f.name) { name.append(byte) }
+            section = self.object.named_section(.text, name.span())
+            self.object.sections[Int(section.index) - 1].alignment = 4
+        }
+        self.enter_section(section)
+        if self.alignment > self.object.sections[Int(section.index) - 1].alignment { self.object.sections[Int(section.index) - 1].alignment = self.alignment }
+        while (self.code.count() & (Int(self.alignment) - 1)) != 0 { self.code.append(0) }
+        let symbol = self.function_symbol(number, module, symbols)
+        let patch_first = self.here()
+        for _ in 0..<patch_prefix { self.put(0xd503_201f) }
+        let start = self.here()
+        self.began = patch_first
+        self.object.define(symbol, self.text, u64(start))
+        if patch_entry != 0 {
+            let places = self.object.named_section(.data, core.string_bytes("__patchable_function_entries"))
+            self.object.sections[Int(places.index) - 1].alignment = 8
+            let at = u32(self.object.sections[Int(places.index) - 1].bytes.count())
+            self.patched_section = places.index
+            self.patched_at = at
+            for _ in 0..<8 { self.object.sections[Int(places.index) - 1].bytes.append(0) }
+            self.object.relocate(places, at, symbol, .absolute64, addend: i64(patch_first) - i64(start))
+        }
+        let patch_after = patch_entry - patch_prefix
+        if self.landing && (self.sign == 0 || patch_after != 0 || self.bare) { self.put(0xd503_245f) }
+        for _ in 0..<patch_after { self.put(0xd503_201f) }
+        self.entry = start
+        self.block_at.clear()
+        for _ in 0..<f.blocks.count() + 1 { self.block_at.append(0) }
+        self.fixups.clear()
+        self.entries.clear()
+        let traced = self.tracing && f.traced
+        let rows_first = u32(self.debug_rows.count())
+        var row_file = f.origin.file
+        var row_line = f.origin.line
+        if traced { self.debug_rows.append(osu_core.LineRow(offset: 0, file: row_file, line: row_line, column: f.origin.column)) }
+        let scopes_first = self.debug_scopes.count()
+        if traced { for _ in 0..<f.scopes.count() * 2 { self.debug_scopes.append(0) } }
+        if !self.bare {
+            self.prologue()
+            self.receive(f, module)?
+        }
+        self.lay_out(f)
+        self.table_at.clear()
+        for _ in 0..<f.blocks.count() + 1 { self.table_at.append(0) }
+        self.table_uses.clear()
+        for position in 0..<self.order.count() {
+            let number_of_block = self.order[position]
+            self.next_block = 0
+            if position + 1 < self.order.count() { self.next_block = self.order[position + 1] }
+            let block = f.blocks[Int(number_of_block) - 1]
+            self.block_at[Int(number_of_block)] = self.here()
+            if self.landing && self.landings[Int(number_of_block)] { self.put(0xd503_249f) }
+            for index in Int(block.first)..<Int(block.first) + Int(block.count) {
+                if f.instructions[index].opcode == .parameter { continue }
+                if traced && index < f.places.count() {
+                    let place = f.places[index]
+                    if place.line != 0 && (place.line != row_line || place.file != row_file || Int(rows_first) + 1 == self.debug_rows.count()) {
+                        row_file = place.file
+                        row_line = place.line
+                        self.debug_rows.append(osu_core.LineRow(offset: self.here() - start, file: place.file, line: place.line, column: place.column))
+                    }
+                }
+                let before = self.here()
+                self.expected = !self.passing || (index < self.changing.count() && self.changing[index] != 0)
+                self.instruction(u32(index) + 1, number_of_block, f, module, symbols)?
+                self.conclude(index, f)
+                if traced && index < f.places.count() && self.here() > before {
+                    var scope = f.places[index].scope
+                    while scope != 0 && Int(scope) <= f.scopes.count() {
+                        let at = scopes_first + (Int(scope) - 1) * 2
+                        if self.debug_scopes[at + 1] == 0 || before - start < self.debug_scopes[at] { self.debug_scopes[at] = before - start }
+                        if self.here() - start > self.debug_scopes[at + 1] { self.debug_scopes[at + 1] = self.here() - start }
+                        scope = f.scopes[Int(scope) - 1].parent
+                    }
+                }
+            }
+            self.forget_all()
+        }
+        for index in 0..<self.table_uses.count() {
+            let use = self.table_uses[index]
+            let distance = i64(self.table_at[Int(use.block)]) - i64(use.at)
+            if self.table_at[Int(use.block)] == 0 || distance < -0x10_0000 || distance >= 0x10_0000 { return .ok(false) }
+            osu_core.set_word(&self.code, Int(use.at), enc_adr(temporary_b, distance))
+        }
+        for index in 0..<self.fixups.count() {
+            let fixup = self.fixups[index]
+            let words = (i64(self.block_at[Int(fixup.block)]) - i64(fixup.at)) / 4
+            if fixup.short {
+                if !fits_branch14(words) { self.bits_refused = true; self.again_for_bits = true; return .ok(false) }
+                let word = osu_core.word_at(self.code, Int(fixup.at))
+                osu_core.set_word(&self.code, Int(fixup.at), word | ((u32(truncating: u64(truncating: words)) & 0x3fff) << 5))
+                continue
+            }
+            if fixup.conditional {
+                if !fits_branch19(words) { return .ok(false) }
+                let word = osu_core.word_at(self.code, Int(fixup.at))
+                osu_core.set_word(&self.code, Int(fixup.at), word | ((u32(truncating: u64(truncating: words)) & 0x0007_ffff) << 5))
+                continue
+            }
+            if !fits_branch26(words) { return .err(unsupported("Osu does not compile functions larger than 128 megabytes")) }
+            osu_core.set_word(&self.code, Int(fixup.at), enc_b(words))
+        }
+        for index in 0..<self.entries.count() {
+            let entry = self.entries[index]
+            let distance = i64(self.block_at[Int(entry.block)]) - i64(entry.table)
+            osu_core.set_word(&self.code, Int(entry.at), u32(truncating: u64(truncating: distance)))
+        }
+        if self.leaf && self.called {
+            self.leaf_refused = true
+            self.again_for_leaf = true
+            return .ok(false)
+        }
+        if self.passing && self.unexpected {
+            self.passing_refused = true
+            self.again_for_leaf = true
+            return .ok(false)
+        }
+        self.object.describe(symbol, .function, u64(self.here() - start))
+        var layout: u32 = 0x0400_0000 | self.saved_pairs
+        if self.elf {
+            layout = self.saved_pairs | (core.min(self.lead, 0x3ff) << 12)
+            if self.signed_at != 0xffff_ffff { layout = layout | (core.min(self.signed_at + 1, 0x3ff) << 22) }
+        }
+        if !self.bare { self.unwinding.append(TableEntry(at: self.here() - start, block: symbol.index, table: layout)) }
+        if traced {
+            let locals_first = u32(self.debug_locals.count())
+            for variable in f.variables.span() {
+                if variable.storage.index == 0 || Int(variable.storage.index) >= self.homes.count() { self.debug_locals.append(osu_core.no_location); continue }
+                self.debug_locals.append(i64(self.homes[Int(variable.storage.index)]) - (i64(self.frame) - 16))
+            }
+            self.debug_functions.append(osu_core.DebugFunction(function: number, symbol: symbol, length: self.here() - start,
+                rows_first: rows_first, rows_count: u32(self.debug_rows.count()) - rows_first, locals_first: locals_first,
+                scopes_first: u32(scopes_first)))
+        }
+        return .ok(true)
+    }
+}
+
+func indirect_targets(_ f: borrowing hlcc_core.MirFunction, _ made: hlcc_core.Instruction, _ into: inout core.Buffer<u32>) {
+    into.clear()
+    let at = Int(made.b)
+    if at + 1 >= f.pool.count() { return }
+    into.append(f.pool[at])
+    let count = Int(f.pool[at + 1])
+    for arm in 0..<count {
+        if at + 4 + arm * 3 < f.pool.count() { into.append(f.pool[at + 4 + arm * 3]) }
+    }
+}

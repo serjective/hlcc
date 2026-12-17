@@ -1,0 +1,25 @@
+import core
+import io
+import vrste
+const zvijezda: u8 = 3
+func classify(_ kind: u8) -> Int {
+    switch kind {
+        case vrste.plus:
+            return 67
+        case vrste.minus:
+            return 68
+        case zvijezda:
+            return 69
+        default:
+            return 0
+    }
+}
+func compare(_ kind: u8) -> Int {
+    if kind == vrste.plus { return 67 }
+    if kind == vrste.minus { return 68 }
+    return 0
+}
+func main() -> Int {
+    print(classify(1) + compare(2))
+    return 0
+}

@@ -1,0 +1,80 @@
+import core
+import hlcc_core
+
+const place_unknown: u8 = 0
+const place_slot: u8 = 1
+const place_global: u8 = 2
+struct Place {
+    var kind: u8 = place_unknown
+    var base: u32 = 0
+    var known: Bool = false
+    var distance: i64 = 0
+}
+struct Memory {
+    var places: core.Buffer<Place>
+    var own: core.Buffer<Bool>
+    var renamed: Bool = false
+}
+func memory_of(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Memory {
+    let count = f.instructions.count()
+    var memory = Memory(places: core.buffer_repeating<Place>(Place(), count: count + 1), own: own_addresses(f))
+    for alias in module.aliases.span() { if alias.function.index == 0 { memory.renamed = true } }
+    for index in 0..<count {
+        let made = f.instructions[index]
+        if made.opcode == .slot { memory.places[index + 1] = Place(kind: place_slot, base: u32(index) + 1, known: true); continue }
+        if made.opcode == .global_address { memory.places[index + 1] = Place(kind: place_global, base: made.a, known: true); continue }
+        if made.opcode != .offset || made.a == 0 || Int(made.a) > count { continue }
+        var place = memory.places[Int(made.a)]
+        if place.kind == place_unknown { continue }
+        var by: Optional<i64> = .none
+        if made.b != 0 && Int(made.b) <= count && f.instructions[Int(made.b) - 1].opcode == .constant { by = .some(f.instructions[Int(made.b) - 1].immediate()) }
+        if case .some(let distance) = by {
+            if place.known && distance > -0x4000_0000 && distance < 0x4000_0000 { place.distance = place.distance + distance } else { place.known = false }
+        } else { place.known = false }
+        memory.places[index + 1] = place
+    }
+    return consume memory
+}
+extension Memory {
+    // Whether `first_size` bytes at one address and `second_size` bytes at
+    // another are surely not the same bytes. A size of zero is not known.
+    func apart(_ first: u32, _ first_size: u64, _ second: u32, _ second_size: u64) -> Bool {
+        if first == 0 || second == 0 || Int(first) >= self.places.count() || Int(second) >= self.places.count() { return false }
+        let one = self.places[Int(first)]
+        let two = self.places[Int(second)]
+        if one.kind == place_unknown || two.kind == place_unknown {
+            if one.kind == place_slot && self.own[Int(first)] { return true }
+            if two.kind == place_slot && self.own[Int(second)] { return true }
+            return false
+        }
+        if one.kind != two.kind { return true }
+        if one.base != two.base { return one.kind == place_slot || !self.renamed }
+        if !one.known || !two.known || first_size == 0 || second_size == 0 { return false }
+        if first_size > 0x4000_0000 || second_size > 0x4000_0000 { return false }
+        return one.distance + i64(first_size) <= two.distance || two.distance + i64(second_size) <= one.distance
+    }
+
+    func writes(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ index: Int, _ address: u32, _ size: u64) -> Bool {
+        let made = f.instructions[index]
+        switch made.opcode {
+        case .store:
+            var bytes: u64 = 0
+            if case .some(let what) = f.pair(Int(made.b)) {
+                if what.first != 0 && Int(what.first) <= f.instructions.count() { bytes = u64(module.types.bits(f.instructions[Int(what.first) - 1].ty, module.target) + 7) / 8 }
+            }
+            return !self.apart(made.a, bytes, address, size)
+        case .copy, .fill:
+            var bytes: u64 = 0
+            if case .some(let what) = f.triple(Int(made.b)) {
+                if what.second != 0 && Int(what.second) <= f.instructions.count() && f.instructions[Int(what.second) - 1].opcode == .constant {
+                    bytes = u64(truncating: f.instructions[Int(what.second) - 1].immediate())
+                }
+            }
+            return !self.apart(made.a, bytes, address, size)
+        case .call, .call_indirect, .assembly, .assembly_branch, .atomic_update, .atomic_replace, .stack_restore:
+            if address == 0 || Int(address) >= self.places.count() { return true }
+            return !(self.places[Int(address)].kind == place_slot && self.own[Int(address)])
+        default: return false
+        }
+    }
+}

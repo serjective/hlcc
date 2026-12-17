@@ -1,0 +1,230 @@
+import core
+
+struct VersionSuffix {
+    let base: Int
+    let version: Int
+}
+
+spec func splits_version(_ name: Seq<u8>, _ parts: VersionSuffix) -> Bool {
+    let base = MathInt(parts.base)
+    let version = MathInt(parts.version)
+    if base == name.count {
+        return version == name.count && (name.count == 0 || name[0] == 0x40 ||
+            forall (i: MathInt) { 0 <= i && i < name.count ==> name[i] != 0x40 })
+    }
+    if base <= 0 || base >= name.count || name[base] != 0x40 { return false }
+    if base + 1 < name.count && name[base + 1] == 0x40 {
+        if version != base + 2 { return false }
+    } else if version != base + 1 { return false }
+    return forall (i: MathInt) { 0 <= i && i < base ==> name[i] != 0x40 }
+}
+
+@verify
+@inline(.always) func version_suffix(_ name: ReadSpan<u8>) -> VersionSuffix
+    ensures 0 <= result.base && result.base <= result.version && result.version <= name.count
+    ensures splits_version(snapshot(name), result)
+{
+    let sign = byte_position(name, 0x40)
+    if sign <= 0 { return VersionSuffix(base: name.count, version: name.count) }
+    let next = sign + 1
+    if next < name.count && name[next] == 0x40 {
+        return VersionSuffix(base: sign, version: next + 1)
+    }
+    return VersionSuffix(base: sign, version: next)
+}
+
+@verify
+@inline(.always) func definition_length(_ name: ReadSpan<u8>, _ defined: Bool) -> Int
+    ensures 0 <= result && result <= name.count
+    ensures result < name.count ==> defined && result > 0 && result < name.count - 1 &&
+        name[result] == 0x40 && name[result + 1] == 0x40
+    ensures forall (i: MathInt) { result < name.count && 0 <= i && i < MathInt(result) ==>
+        name[i] != 0x40 }
+    ensures forall (i: MathInt) { defined && 0 < i && i + 1 < MathInt(name.count) && name[i] == 0x40 &&
+        name[i + 1] == 0x40 && (forall (j: MathInt) { 0 <= j && j < i ==> name[j] != 0x40 }) ==>
+        MathInt(result) == i }
+{
+    if !defined { return name.count }
+    let parts = version_suffix(name)
+    if parts.version - parts.base == 2 { return parts.base }
+    return name.count
+}
+
+// The synthetic input stores __wrap_NAME and a NUL per option. The NUL
+// must be addressable too, and offsets in symbol rows are 32 bits.
+@verify
+func wrap_fits(_ used: Int, _ length: Int) -> Bool
+    requires 0 <= used && 0 <= length
+    ensures result == (MathInt(used) + 7 + MathInt(length) + 1 <= 0x1_0000_0000)
+{
+    return length <= 0xffff_fff8 - used
+}
+
+@verify
+@inline(.always) func matches_wrap(_ wrapper: ReadSpan<u8>, _ name: ReadSpan<u8>) -> Bool
+    ensures wrapper.count < 7 ==> !result
+    ensures wrapper.count >= 7 && name.count == wrapper.count - 7 ==>
+        result == (snapshot(wrapper).subrange(7, MathInt(wrapper.count)) == snapshot(name))
+    ensures wrapper.count >= 7 && name.count == wrapper.count ==>
+        result == (snapshot(name).subrange(0, 7) == "__real_" &&
+            snapshot(name).subrange(7, MathInt(name.count)) ==
+            snapshot(wrapper).subrange(7, MathInt(wrapper.count)))
+    ensures result ==> wrapper.count >= 7 &&
+        (name.count == wrapper.count || name.count == wrapper.count - 7)
+{
+    if wrapper.count < 7 { return false }
+    let target = wrapper[7..<wrapper.count]
+    if core.bytes_equal(target, name) { return true }
+    if name.count != wrapper.count { return false }
+    if !core.bytes_equal(name[0..<7], core.string_bytes("__real_")) { return false }
+    return core.bytes_equal(name[7..<name.count], target)
+}
+
+spec func wrap_record(_ all: Seq<u8>, _ begin: MathInt, _ end: MathInt) -> Bool {
+    return 0 <= begin && begin <= end && end < all.count &&
+        (begin == 0 || all[begin - 1] == 0) && all[end] == 0 &&
+        (forall (i: MathInt) { begin <= i && i < end ==> all[i] != 0 })
+}
+
+proof func one_wrap(_ all: Seq<u8>, _ begin: MathInt, _ end: MathInt, _ size: MathInt)
+    requires 0 <= begin && begin <= end && end < all.count && all[end] == 0
+    requires forall (i: MathInt) { begin <= i && i < end ==> all[i] != 0 }
+    ensures wrap_record(all, begin, begin + size) ==> begin + size == end
+{}
+
+@verify
+func find_wrap(_ all: ReadSpan<u8>, _ name: ReadSpan<u8>) -> NameRange
+    requires all.count == 0 || all[all.count - 1] == 0
+    ensures 0 <= result.begin && result.begin <= result.end && result.end <= all.count
+    ensures result.begin == all.count ==> result.end == all.count
+    ensures result.begin < all.count ==>
+        wrap_record(snapshot(all), MathInt(result.begin), MathInt(result.end)) &&
+        MathInt(result.end) >= MathInt(result.begin) + 7 &&
+        (MathInt(result.end) == MathInt(result.begin) + 7 + MathInt(name.count) ||
+         MathInt(result.end) == MathInt(result.begin) + MathInt(name.count))
+    ensures result.begin < all.count && result.end - result.begin != name.count ==>
+        snapshot(all).subrange(MathInt(result.begin) + 7, MathInt(result.end)) == snapshot(name)
+    ensures result.begin < all.count && result.end - result.begin == name.count ==>
+        name.count >= 7 && snapshot(name).subrange(0, 7) == "__real_" &&
+        snapshot(name).subrange(7, MathInt(name.count)) ==
+            snapshot(all).subrange(MathInt(result.begin) + 7, MathInt(result.end))
+    ensures forall (b: MathInt) { -1 <= b && b + 1 < MathInt(result.begin) &&
+        b + 8 + MathInt(name.count) < MathInt(all.count) &&
+        (b == -1 || all[b] == 0) && wrap_record(snapshot(all), b + 1, b + 8 + MathInt(name.count)) ==>
+        snapshot(all).subrange(b + 8, b + 8 + MathInt(name.count)) != snapshot(name) }
+    ensures forall (b: MathInt) { -1 <= b && b + 1 < MathInt(result.begin) && name.count >= 7 &&
+        b + 1 + MathInt(name.count) < MathInt(all.count) &&
+        (b == -1 || all[b] == 0) && wrap_record(snapshot(all), b + 1, b + 1 + MathInt(name.count)) &&
+        snapshot(name).subrange(0, 7) == "__real_" ==>
+        snapshot(name).subrange(7, MathInt(name.count)) !=
+            snapshot(all).subrange(b + 8, b + 1 + MathInt(name.count)) }
+{
+    var begin = 0
+    while begin < all.count
+        invariant 0 <= begin && begin <= all.count
+        invariant begin == 0 || all[begin - 1] == 0
+        invariant forall (b: MathInt) { -1 <= b && b + 1 < MathInt(begin) &&
+            b + 8 + MathInt(name.count) < MathInt(all.count) &&
+            (b == -1 || all[b] == 0) && wrap_record(snapshot(all), b + 1, b + 8 + MathInt(name.count)) ==>
+            snapshot(all).subrange(b + 8, b + 8 + MathInt(name.count)) != snapshot(name) }
+        invariant forall (b: MathInt) { -1 <= b && b + 1 < MathInt(begin) && name.count >= 7 &&
+            b + 1 + MathInt(name.count) < MathInt(all.count) &&
+            (b == -1 || all[b] == 0) && wrap_record(snapshot(all), b + 1, b + 1 + MathInt(name.count)) &&
+            snapshot(name).subrange(0, 7) == "__real_" ==>
+            snapshot(name).subrange(7, MathInt(name.count)) !=
+                snapshot(all).subrange(b + 8, b + 1 + MathInt(name.count)) }
+        decreases MathInt(all.count) - MathInt(begin)
+    {
+        let end = zero_byte_at(all, begin, all.count)
+        proof {
+            one_wrap(snapshot(all), MathInt(begin), MathInt(end), 7 + MathInt(name.count))
+            one_wrap(snapshot(all), MathInt(begin), MathInt(end), MathInt(name.count))
+        }
+        if matches_wrap(all[begin..<end], name) {
+            return NameRange(begin: begin, end: end)
+        }
+        proof {
+            assert(MathInt(end) == MathInt(begin) + 7 + MathInt(name.count) ==>
+                snapshot(all).subrange(MathInt(begin) + 7, MathInt(end)) != snapshot(name))
+            assert(name.count >= 7 && MathInt(end) == MathInt(begin) + MathInt(name.count) &&
+                snapshot(name).subrange(0, 7) == "__real_" ==>
+                snapshot(name).subrange(7, MathInt(name.count)) !=
+                    snapshot(all).subrange(MathInt(begin) + 7, MathInt(end)))
+            assert(wrap_record(snapshot(all), MathInt(begin), MathInt(begin) + 7 + MathInt(name.count)) ==>
+                snapshot(all).subrange(MathInt(begin) + 7, MathInt(begin) + 7 + MathInt(name.count)) != snapshot(name))
+        }
+        proof {
+            let previous = MathInt(begin) - 1
+            let after = MathInt(end)
+            assert(forall (b: MathInt) { -1 <= b && b < after &&
+                (b == -1 || all[b] == 0) ==> b <= previous })
+        }
+        begin = end + 1
+    }
+    return NameRange(begin: all.count, end: all.count)
+}
+
+// A zero length means no substitution. A real reference keeps its
+// original file. An ordinary reference uses the complete synthetic name.
+struct WrapTarget {
+    let file: u32
+    let at: u32
+    let length: u32
+}
+
+@verify
+@inline(.always) func wrap_target(_ rule: NameRange, _ wrap_file: u32,
+                                  _ file: u32, _ at: u32, _ length: Int) -> WrapTarget
+    requires 0 <= length && MathInt(at) + MathInt(length) <= 0xffff_ffff
+    requires 0 <= rule.begin && rule.begin <= rule.end && rule.end <= 0x1_0000_0000
+    requires rule.begin < rule.end ==> rule.end <= 0xffff_ffff && rule.end - rule.begin >= 7 &&
+        (rule.end - rule.begin == length || MathInt(rule.end) - MathInt(rule.begin) == MathInt(length) + 7)
+    ensures (result.length == 0) == (rule.begin == rule.end ||
+        (length == 7 && rule.end - rule.begin == 7))
+    ensures rule.begin < rule.end && rule.end - rule.begin != length ==>
+        result.file == wrap_file && MathInt(result.at) == MathInt(rule.begin) &&
+        MathInt(result.length) == MathInt(length) + 7 &&
+        MathInt(result.at) + MathInt(result.length) == MathInt(rule.end)
+    ensures rule.begin < rule.end && rule.end - rule.begin == length ==>
+        result.file == file && MathInt(result.at) == MathInt(at) + 7 &&
+        MathInt(result.length) == MathInt(length) - 7 &&
+        MathInt(result.at) + MathInt(result.length) == MathInt(at) + MathInt(length)
+{
+    let size = rule.end - rule.begin
+    if size == 0 { return WrapTarget(file: 0, at: 0, length: 0) }
+    if size == length { return WrapTarget(file: file, at: at + 7, length: u32(size - 7)) }
+    return WrapTarget(file: wrap_file, at: u32(rule.begin), length: u32(size))
+}
+
+@verify
+func wrapped_name(_ all: ReadSpan<u8>, _ name: ReadSpan<u8>, _ wrap_file: u32,
+                  _ file: u32, _ at: u32) -> WrapTarget
+    requires all.count == 0 || all[all.count - 1] == 0
+    requires all.count <= 0x1_0000_0000 && wrap_file != file
+    requires MathInt(at) + MathInt(name.count) <= 0xffff_ffff
+    ensures result.length > 0 ==> result.file == wrap_file || result.file == file
+    ensures result.length > 0 && result.file == wrap_file ==>
+        MathInt(result.at) + MathInt(result.length) < MathInt(all.count) &&
+        MathInt(result.length) == 7 + MathInt(name.count) &&
+        all[MathInt(result.at) + MathInt(result.length)] == 0 &&
+        snapshot(all).subrange(MathInt(result.at) + 7,
+            MathInt(result.at) + MathInt(result.length)) == snapshot(name)
+    ensures result.length > 0 && result.file == file ==>
+        name.count > 7 && snapshot(name).subrange(0, 7) == "__real_" &&
+        MathInt(result.at) == MathInt(at) + 7 &&
+        MathInt(result.at) + MathInt(result.length) == MathInt(at) + MathInt(name.count)
+    ensures forall (b: MathInt) { -1 <= b && result.length == 0 &&
+        (name.count != 7 || snapshot(name) != "__real_") &&
+        b + 8 + MathInt(name.count) < MathInt(all.count) &&
+        (b == -1 || all[b] == 0) && wrap_record(snapshot(all), b + 1, b + 8 + MathInt(name.count)) ==>
+        snapshot(all).subrange(b + 8, b + 8 + MathInt(name.count)) != snapshot(name) }
+    ensures forall (b: MathInt) { -1 <= b && result.length == 0 && name.count > 7 &&
+        b + 1 + MathInt(name.count) < MathInt(all.count) &&
+        (b == -1 || all[b] == 0) && wrap_record(snapshot(all), b + 1, b + 1 + MathInt(name.count)) &&
+        snapshot(name).subrange(0, 7) == "__real_" ==>
+        snapshot(name).subrange(7, MathInt(name.count)) !=
+            snapshot(all).subrange(b + 8, b + 1 + MathInt(name.count)) }
+{
+    let rule = find_wrap(all, name)
+    return wrap_target(rule, wrap_file, file, at, name.count)
+}

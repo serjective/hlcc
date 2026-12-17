@@ -1,0 +1,217 @@
+import core
+
+public struct TypeId: core.Equatable, core.Format { public let index: u32 = 0 }
+
+public const mir_void: TypeId = TypeId(index: 1)
+public const mir_i1: TypeId = TypeId(index: 2)
+public const mir_i8: TypeId = TypeId(index: 3)
+public const mir_i16: TypeId = TypeId(index: 4)
+public const mir_i32: TypeId = TypeId(index: 5)
+public const mir_i64: TypeId = TypeId(index: 6)
+public const mir_pointer: TypeId = TypeId(index: 7)
+public const mir_f32: TypeId = TypeId(index: 8)
+public const mir_f64: TypeId = TypeId(index: 9)
+public const mir_f128: TypeId = TypeId(index: 10)
+public const mir_i128: TypeId = TypeId(index: 11)
+public const mir_f16: TypeId = TypeId(index: 12)
+const primitive_type_count: Int = 12
+
+public enum TypeKind: core.Equatable, core.Format { case void; case integer; case pointer; case function; case float; case vector }
+struct TypeRow {
+    let kind: TypeKind
+    let variadic: Bool = false
+    let indirect: Bool = false
+    let pieces: u32 = 1
+    let bits: u32 = 0
+    let result: u32 = 0
+    let first: u32 = 0
+    let count: u32 = 0
+    let hash: u32 = 0
+}
+public struct Types {
+    var rows: core.Buffer<TypeRow>
+    var pool: core.Buffer<u32>
+    var slots: core.Buffer<u32>
+    public func count() -> Int { return self.rows.count() }
+    public func valid(_ id: TypeId) -> Bool { return id.index != 0 && Int(id.index) <= self.rows.count() }
+    public func kind(_ id: TypeId) -> TypeKind {
+        if !self.valid(id) { return .void }
+        return self.rows[Int(id.index) - 1].kind
+    }
+    public func void() -> TypeId { return mir_void }
+    public func pointer() -> TypeId { return mir_pointer }
+
+    public func integer(_ bits: u32) -> Result<TypeId, Diagnostic> {
+        switch bits {
+        case 1: return .ok(mir_i1)
+        case 8: return .ok(mir_i8)
+        case 16: return .ok(mir_i16)
+        case 32: return .ok(mir_i32)
+        case 64: return .ok(mir_i64)
+        case 128: return .ok(mir_i128)
+        default: return .err(Diagnostic(code: .unsupported, message: "integer type width is not implemented"))
+        }
+    }
+    public func is_integer(_ id: TypeId) -> Bool { return self.kind(id) == .integer }
+    public func is_float(_ id: TypeId) -> Bool { return self.kind(id) == .float }
+    // MIR constants have 64 bits. A binary128 constant stores the binary64
+    // pattern of its exact value. The interpreter does not compute with binary128.
+    public func float(_ bits: u32) -> Result<TypeId, Diagnostic> {
+        switch bits {
+        case 16: return .ok(mir_f16)
+        case 32: return .ok(mir_f32)
+        case 64: return .ok(mir_f64)
+        case 128: return .ok(mir_f128)
+        default: return .err(Diagnostic(code: .unsupported, message: "floating-point type width is not implemented"))
+        }
+    }
+
+    public func bits(_ id: TypeId, _ target: Target) -> u32 {
+        if !self.valid(id) { return 0 }
+        let row = self.rows[Int(id.index) - 1]
+        if row.kind == .pointer { return target.pointer_bits() }
+        return row.bits
+    }
+    public func result(_ function: TypeId) -> TypeId {
+        if self.kind(function) != .function { return TypeId() }
+        return TypeId(index: self.rows[Int(function.index) - 1].result)
+    }
+    public func is_variadic(_ function: TypeId) -> Bool {
+        if self.kind(function) != .function { return false }
+        return self.rows[Int(function.index) - 1].variadic
+    }
+    public func has_indirect_result(_ function: TypeId) -> Bool {
+        if self.kind(function) != .function { return false }
+        return self.rows[Int(function.index) - 1].indirect
+    }
+    public func result_pieces(_ function: TypeId) -> u32 {
+        if self.kind(function) != .function { return 1 }
+        return self.rows[Int(function.index) - 1].pieces
+    }
+    public func parameter_count(_ function: TypeId) -> Int {
+        if self.kind(function) != .function { return 0 }
+        return Int(self.rows[Int(function.index) - 1].count)
+    }
+    public func parameter(_ function: TypeId, _ index: Int) -> TypeId {
+        if index < 0 || index >= self.parameter_count(function) { return TypeId() }
+        return TypeId(index: self.pool[Int(self.rows[Int(function.index) - 1].first) + index])
+    }
+
+    public func is_value(_ id: TypeId) -> Bool {
+        let kind = self.kind(id)
+        return self.valid(id) && (kind == .integer || kind == .pointer || kind == .float || kind == .vector)
+    }
+
+    public mutating func vector(_ element: TypeId, _ lanes: u32) -> Result<TypeId, Diagnostic> {
+        let width = self.rows[Int(core.max(element.index, 1)) - 1].bits
+        let lane = (self.is_integer(element) && width >= 8 && width <= 64) || (element == mir_f32 || element == mir_f64)
+        let whole = u64(width) * u64(lanes)
+        if !lane || lanes < 2 || (lanes & (lanes - 1)) != 0 || (whole != 64 && whole != 128 && whole != 256 && whole != 512) {
+            return .err(Diagnostic(code: .unsupported, message: "a vector is 64 to 512 bits of integer or float lanes, a power of two of them"))
+        }
+        var number: u32 = 0
+        for row in self.rows.span() {
+            number += 1
+            if row.kind == .vector && row.result == element.index && row.count == lanes { return .ok(TypeId(index: number)) }
+        }
+        if self.rows.count() >= 0xffff_fffe { return .err(Diagnostic(code: .type_limit, message: "type table identity budget exceeded")) }
+        self.rows.append(TypeRow(kind: .vector, bits: width * lanes, result: element.index, count: lanes))
+        return .ok(TypeId(index: u32(self.rows.count())))
+    }
+
+    public func has_integer_lanes(_ id: TypeId) -> Bool { return self.is_vector(id) && self.is_integer(self.element(id)) }
+    public func has_float_lanes(_ id: TypeId) -> Bool { return self.is_vector(id) && self.is_float(self.element(id)) }
+    public func is_vector(_ id: TypeId) -> Bool { return self.kind(id) == .vector }
+
+    public func element(_ id: TypeId) -> TypeId {
+        if self.kind(id) != .vector { return TypeId() }
+        return TypeId(index: self.rows[Int(id.index) - 1].result)
+    }
+    public func lanes(_ id: TypeId) -> u32 {
+        if self.kind(id) != .vector { return 0 }
+        return self.rows[Int(id.index) - 1].count
+    }
+
+    public mutating func function(_ result: TypeId, _ parameters: ReadSpan<TypeId>, variadic: Bool = false,
+        indirect_result: Bool = false, result_pieces: u32 = 1) -> Result<TypeId, Diagnostic> {
+        if !((self.is_value(result) && !self.is_vector(result)) || result == self.void()) {
+            return .err(Diagnostic(code: .invalid_type, message: "function result must be void or a value type"))
+        }
+        if result_pieces < 1 || result_pieces > 4 || (result_pieces > 1 &&
+            !(self.is_float(result) || (self.is_integer(result) && self.rows[Int(result.index) - 1].bits == 64))) {
+            return .err(Diagnostic(code: .invalid_type, message: "a result in several registers is 2 to 4 floats or 64-bit integers"))
+        }
+        if indirect_result && (result != self.void() || parameters.count == 0 || parameters[0] != self.pointer()) {
+            return .err(Diagnostic(code: .invalid_type, message: "an indirect result needs a void function whose first parameter is a pointer"))
+        }
+        var hash: u64 = 0xcbf2_9ce4_8422_2325 ^ u64(result.index) ^ (u64(result_pieces) << 40)
+        if variadic { hash = hash ^ 67 }
+        if indirect_result { hash = hash ^ 6700 }
+        for parameter in parameters {
+            if !self.is_value(parameter) || self.is_vector(parameter) {
+                return .err(Diagnostic(code: .invalid_type, message: "function parameter must be a value type"))
+            }
+            hash = (hash ^ u64(parameter.index)) &* 0x0000_0100_0000_01b3
+        }
+        let folded = u32(truncating: hash ^ (hash >> 32))
+        let mask = self.slots.count() - 1
+        var slot = Int(folded) & mask
+        while self.slots[slot] != 0 {
+            let row = self.rows[Int(self.slots[slot]) - 1]
+            if row.hash == folded && row.result == result.index && row.variadic == variadic &&
+                row.indirect == indirect_result && row.pieces == result_pieces &&
+                Int(row.count) == parameters.count {
+                var same = true
+                var index = 0
+                for parameter in parameters {
+                    if self.pool[Int(row.first) + index] != parameter.index { same = false }
+                    index += 1
+                }
+                if same { return .ok(TypeId(index: self.slots[slot])) }
+            }
+            slot = (slot + 1) & mask
+        }
+        if self.rows.count() >= 0xffff_fffe || self.pool.count() > 0xffff_ffff - parameters.count {
+            return .err(Diagnostic(code: .type_limit, message: "type table identity budget exceeded"))
+        }
+        let first = u32(self.pool.count())
+        for parameter in parameters { self.pool.append(parameter.index) }
+        self.rows.append(TypeRow(kind: .function, variadic: variadic, indirect: indirect_result, pieces: result_pieces, result: result.index,
+            first: first, count: u32(parameters.count), hash: folded))
+        let id = u32(self.rows.count())
+        self.slots[slot] = id
+        if self.rows.count() * 2 > self.slots.count() { self.grow() }
+        return .ok(TypeId(index: id))
+    }
+    mutating func grow() {
+        let size = self.slots.count() * 2
+        var next = core.buffer_repeating<u32>(0, count: size)
+        let mask = size - 1
+        var number: u32 = 0
+        for row in self.rows.span() {
+            number += 1
+            if row.kind != .function { continue }
+            var slot = Int(row.hash) & mask
+            while next[slot] != 0 { slot = (slot + 1) & mask }
+            next[slot] = number
+        }
+        self.slots = consume next
+    }
+}
+public func types() -> Types {
+    var rows = core.buffer<TypeRow>(capacity: 64)
+    for _ in 0..<primitive_type_count { rows.append(TypeRow(kind: .void)) }
+    rows[Int(mir_i1.index) - 1] = TypeRow(kind: .integer, bits: 1)
+    rows[Int(mir_i8.index) - 1] = TypeRow(kind: .integer, bits: 8)
+    rows[Int(mir_i16.index) - 1] = TypeRow(kind: .integer, bits: 16)
+    rows[Int(mir_i32.index) - 1] = TypeRow(kind: .integer, bits: 32)
+    rows[Int(mir_i64.index) - 1] = TypeRow(kind: .integer, bits: 64)
+    rows[Int(mir_pointer.index) - 1] = TypeRow(kind: .pointer)
+    rows[Int(mir_f16.index) - 1] = TypeRow(kind: .float, bits: 16)
+    rows[Int(mir_f32.index) - 1] = TypeRow(kind: .float, bits: 32)
+    rows[Int(mir_f64.index) - 1] = TypeRow(kind: .float, bits: 64)
+    rows[Int(mir_f128.index) - 1] = TypeRow(kind: .float, bits: 128)
+    rows[Int(mir_i128.index) - 1] = TypeRow(kind: .integer, bits: 128)
+    return Types(rows: consume rows, pool: core.buffer<u32>(capacity: 64),
+        slots: core.buffer_repeating<u32>(0, count: 64))
+}

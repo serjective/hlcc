@@ -1,0 +1,637 @@
+import core
+import hlcc_core
+
+public const entry_bit_field: u32 = 0x8000_0000
+public const entry_exact_bits: u32 = 0x4000_0000
+extension Parser {
+    func is_aggregate(_ ty: QualType) -> Bool {
+        let kind = self.collect.types.kind(ty)
+        return kind == .array || kind == .unsized_array || kind == .record
+    }
+    func byte_size(_ ty: QualType) -> u64 {
+        if case .ok(let layout) = self.collect.types.layout(ty) { return layout.size }
+        return 0
+    }
+    mutating func entry(_ offset: u64, _ expression: ExprId, _ size: u64, _ loc: u32, _ entries: inout core.Buffer<u32>) {
+        if expression.index == 0 { return }
+        if offset > 0xffff_ffff || size > 0xffff_ffff {
+            self.unsupported("an initialized object larger than 4 GiB is not supported")
+            return
+        }
+        if self.constant_initializer { self.initialized_until = core.max(self.initialized_until, offset + 1) }
+        entries.append(u32(offset))
+        entries.append(expression.index)
+        entries.append(u32(size))
+    }
+    // Inference needs the initializer before the new name enters scope.
+    // constexpr qualifies the object itself, even when it is a pointer.
+    mutating func object_type(_ declared: Declarator, _ specifiers: Specifiers, _ given: inout ExprId) -> QualType {
+        var ty = declared.ty
+        if specifiers.inferred {
+            if ty != specifiers.ty || specifiers.is_typedef || !self.accept(.equal) {
+                self.fail_at("type inference needs one plain variable with an initializer", declared.loc)
+                return QualType()
+            }
+            given = self.collect.value(self.assignment_expression())
+            if given.index == 0 { return QualType() }
+            ty = self.collect.type_of(given).unqualified().with(specifiers.ty.qualifiers())
+            if self.collect.types.kind(ty) == .void { self.fail_at("cannot infer an object type from void", declared.loc); return QualType() }
+            if self.kind() == .comma { self.fail("type inference needs just one declarator") }
+        }
+        if specifiers.constant {
+            var budget = 65536
+            if !self.collect.constant_object_type(ty, &budget) {
+                self.fail_at("invalid type for a constexpr object", declared.loc)
+                return QualType()
+            }
+            ty = ty.with(qualifier_const)
+        }
+        return ty
+    }
+    mutating func object_initializer(_ made: DeclId, _ ty: QualType, _ specifiers: Specifiers, _ given: ExprId, _ loc: u32) {
+        let outer = self.collect.in_deprecated
+        if made.index != 0 && self.collect.ast.decls[Int(made.index) - 1].attributes.deprecated != 0 {
+            self.collect.in_deprecated = true
+        }
+        self.read_object_initializer(made, ty, specifiers, given, loc)
+        self.collect.in_deprecated = outer
+    }
+    mutating func read_object_initializer(_ made: DeclId, _ ty: QualType, _ specifiers: Specifiers, _ given: ExprId, _ loc: u32) {
+        if specifiers.constant && made.index != 0 { self.collect.ast.decls[Int(made.index) - 1].constant = true }
+        if given.index != 0 { self.initializer(made, ty, loc, given: given) }
+        else if self.kind() == .equal {
+            let site = self.token().loc
+            self.advance()
+            self.initializer(made, ty, site)
+        } else if specifiers.constant { self.fail_at("constexpr requires an initializer", loc) }
+    }
+
+    mutating func initializer(_ declaration: DeclId, _ ty: QualType, _ loc: u32, given ready: ExprId = ExprId()) {
+        let outer_constant = self.constant_initializer
+        let outer_start = self.union_start
+        let outer_until = self.initialized_until
+        self.initialized_until = 0
+        self.union_start = self.union_choices.count()
+        self.constant_initializer = declaration.index != 0 && self.collect.ast.decls[Int(declaration.index) - 1].constant
+        self.read_initializer(declaration, ty, loc, ready)
+        if self.union_choices.count() > self.union_start {
+            let choices = self.union_choices.span()
+            let list = self.collect.ast.list(choices[self.union_start..<choices.count])
+            self.collect.ast.decls[Int(declaration.index) - 1].b = list + 1
+            self.union_choices.truncate(count: self.union_start)
+        }
+        self.union_start = outer_start
+        self.initialized_until = outer_until
+        self.constant_initializer = outer_constant
+    }
+    mutating func read_initializer(_ declaration: DeclId, _ ty: QualType, _ loc: u32, _ ready: ExprId) {
+        var entries = core.buffer<u32>(capacity: 12)
+        if self.dialect.plain_keywords() && self.collect.types.is_variably_sized(ty) && ready.index == 0 {
+            if self.kind() != .l_brace || self.kind_ahead(1) != .r_brace {
+                self.fail_at("a variable length array needs an empty initializer", loc)
+                self.recover_initializer()
+                return
+            }
+            self.advance()
+            self.advance()
+            if declaration.index != 0 {
+                let at = Int(declaration.index) - 1
+                self.collect.ast.decls[at].flags = self.collect.ast.decls[at].flags | decl_defined
+            }
+            return
+        }
+        var final = ty
+        var single = ExprId()
+        let aggregate = self.is_aggregate(ty)
+        if !aggregate {
+            if !self.collect.types.is_scalar(ty) {
+                self.fail_at("an object of this type cannot be initialized", loc)
+                self.recover_initializer()
+                return
+            }
+            if ready.index != 0 { single = self.initial_value(ready, ty, loc) } else { single = self.scalar_initializer(ty, loc) }
+        } else {
+            if self.collect.types.kind(ty) == .record && !self.collect.types.is_complete(ty) {
+                self.recover_initializer()
+                return
+            }
+            var count: u64 = 0
+            if self.kind() == .l_brace && ready.index == 0 {
+                if self.kind_ahead(1) == .r_brace && self.dialect.plain_keywords() && self.collect.types.kind(ty) == .unsized_array {
+                    self.fail_at("an empty initializer cannot determine an array bound", loc)
+                }
+                count = self.braced(ty, 0, loc, &entries)
+            }
+            else {
+                var given = ready
+                if ready.index == 0 { given = self.assignment_expression() }
+                if given.index == 0 { return }
+                count = self.whole(given, ty, 0, loc, &entries)
+                if count == 0 {
+                    self.fail_at("an array, struct or union needs an initializer in braces", loc)
+                    return
+                }
+            }
+            if self.collect.types.kind(ty) == .unsized_array {
+                switch self.collect.types.array(self.collect.types.element(ty), count) {
+                case .ok(let sized): final = sized.with(ty.qualifiers())
+                case .err(let problem): self.fail_with(problem)
+                }
+            }
+        }
+        if declaration.index == 0 { return }
+        let row = self.collect.ast.decls[Int(declaration.index) - 1]
+        if row.kind != .variable {
+            self.fail_at("only a variable can have an initializer", loc)
+            return
+        }
+        if row.flags & decl_defined != 0 { self.fail_at("'{}' is initialized twice", loc, subject: row.name) }
+        let lasting = row.constant || row.flags & decl_file_scope != 0 || row.storage == .local
+        if !aggregate {
+            if single.index == 0 { return }
+            if lasting && !self.collect.is_constant(single) {
+                self.fail_at("the initializer of '{}' is not a constant", loc, subject: row.name)
+                return
+            }
+            if row.constant { single = self.collect.checked_constant(single, loc) }
+            self.collect.ast.decls[Int(declaration.index) - 1].a = single.index
+            self.collect.ast.decls[Int(declaration.index) - 1].flags = row.flags | decl_defined
+            return
+        }
+        if lasting {
+            var at = 0
+            while at < entries.count() {
+                let value = ExprId(index: entries[at + 1])
+                if self.collect.ast.exprs[Int(value.index) - 1].kind != .string && !self.collect.is_constant(value) {
+                    self.fail_at("the initializer of '{}' is not a constant", self.collect.ast.exprs[Int(value.index) - 1].loc, subject: row.name)
+                    return
+                }
+                if row.constant && self.collect.ast.expr_row(value).kind != .string {
+                    entries[at + 1] = self.collect.checked_constant(value, loc).index
+                }
+                at += 3
+            }
+        }
+        let list = self.collect.ast.list(entries.span())
+        self.collect.ast.decls[Int(declaration.index) - 1].a = list
+        self.collect.ast.decls[Int(declaration.index) - 1].flags = row.flags | decl_defined | decl_aggregate
+        if final != ty {
+            self.collect.ast.decls[Int(declaration.index) - 1].ty = final
+            let bound = self.collect.scopes.lookup(.ordinary, row.name)
+            if self.collect.scopes.binding(bound).payload == declaration.index {
+                _ = self.collect.scopes.revise(bound, final, declaration.index)
+            }
+        }
+    }
+    mutating func initial_value(_ source: ExprId, _ ty: QualType, _ loc: u32) -> ExprId {
+        let converted = self.collect.convert(source, ty, loc)
+        if self.constant_initializer && converted.index != 0 && converted != source && !self.collect.exact_conversion(source, converted) {
+            self.fail_at("constexpr initializer changes value on conversion", loc)
+        }
+        return converted
+    }
+
+    mutating func scalar_initializer(_ ty: QualType, _ loc: u32) -> ExprId {
+        let braces = self.accept(.l_brace)
+        if braces && self.accept(.r_brace) {
+            if !self.dialect.plain_keywords() { self.pedantic("an initializer of empty braces needs C23", loc) }
+            return self.initial_value(self.collect.integer(0, self.collect.types.int(), loc), ty, loc)
+        }
+        let value = self.initial_value(self.collect.value(self.assignment_expression()), ty, loc)
+        if braces {
+            _ = self.accept(.comma)
+            if !self.expect(.r_brace, "expected '}' after the initializer of a scalar") { self.recover_initializer() }
+        }
+        return value
+    }
+    // The byte layout cannot distinguish two members of the same
+    // union. Keep that information separately from the values to lower.
+    mutating func select_union(_ ty: QualType, _ offset: u64, _ index: u32, _ designated: Bool,
+        _ entries: inout core.Buffer<u32>) {
+        if offset > 0xffff_ffff { self.unsupported("union offset exceeds 4 GiB"); return }
+        // Increasing offsets (notably an array of unions) cannot
+        // supersede an earlier selection. Avoid scanning the whole array.
+        if designated && offset < self.initialized_until {
+            var at = self.union_choices.count()
+            while at > self.union_start {
+                at -= 3
+                if self.union_choices[at] != u32(offset) || self.union_choices[at + 1] != ty.index() { continue }
+                if self.union_choices[at + 2] == index { return }
+                let end = offset + self.byte_size(ty)
+                discard_range(&entries, 0, offset, end)
+                discard_range(&self.union_choices, at, offset, end)
+                break
+            }
+        }
+        self.initialized_until = core.max(self.initialized_until, offset + 1)
+        self.union_choices.append(u32(offset))
+        self.union_choices.append(ty.index())
+        self.union_choices.append(index)
+    }
+
+    mutating func clear_subobject(_ ty: QualType, _ offset: u64, _ entries: inout core.Buffer<u32>) {
+        if offset >= self.initialized_until { return }
+        let end = offset + self.byte_size(ty)
+        discard_range(&entries, 0, offset, end)
+        var kept = self.union_start
+        var read = kept
+        while read < self.union_choices.count() {
+            let inner = u64(self.union_choices[read])
+            let union = self.union_choices[read + 1]
+            if inner < offset || inner >= end || !self.contains_union(ty, inner - offset, union, 0) {
+                if kept != read {
+                    for word in 0..<3 { self.union_choices[kept + word] = self.union_choices[read + word] }
+                }
+                kept += 3
+            }
+            read += 3
+        }
+        self.union_choices.truncate(count: kept)
+    }
+
+    mutating func copy_part(_ part: ConstantPart, _ ty: QualType, _ offset: u64, _ loc: u32, _ entries: inout core.Buffer<u32>) {
+        let object = self.collect.ast.decl_row(part.owner)
+        let list = Int(object.a)
+        let end = part.offset + self.byte_size(ty)
+        let whole = object.ty.unqualified() == ty.unqualified()
+        for index in 0..<(Int(self.collect.ast.pool[list]) / 3) {
+            let at = list + 1 + index * 3
+            let inner = u64(self.collect.ast.pool[at])
+            if !whole && (inner < part.offset || inner >= end) { continue }
+            let value = ExprId(index: self.collect.ast.pool[at + 1])
+            let size = u64(self.collect.ast.pool[at + 2])
+            self.entry(offset + (inner - part.offset), value, size, loc, &entries)
+        }
+        if !self.constant_initializer || object.b == 0 { return }
+        let choices = Int(object.b)
+        for index in 0..<(Int(self.collect.ast.pool[choices - 1]) / 3) {
+            let at = choices + index * 3
+            let inner = u64(self.collect.ast.pool[at])
+            if inner < part.offset || inner >= end { continue }
+            let union = self.collect.ast.pool[at + 1]
+            if !whole && !self.contains_union(ty, inner - part.offset, union, 0) { continue }
+            let position = offset + (inner - part.offset)
+            if position > 0xffff_ffff { self.unsupported("union offset exceeds 4 GiB"); return }
+            self.initialized_until = core.max(self.initialized_until, position + 1)
+            self.union_choices.append(u32(position))
+            self.union_choices.append(union)
+            self.union_choices.append(self.collect.ast.pool[at + 2])
+        }
+    }
+
+    func contains_union(_ ty: QualType, _ offset: u64, _ union: u32, _ depth: Int) -> Bool {
+        if depth >= 128 { return false }
+        if offset == 0 && ty.index() == union { return true }
+        if self.collect.types.kind(ty) == .array {
+            let element = self.collect.types.element(ty)
+            let stride = self.byte_size(element)
+            return stride != 0 && self.contains_union(element, offset % stride, union, depth + 1)
+        }
+        for index in 0..<self.collect.types.field_count(ty) {
+            let field = self.collect.types.field(ty, index)
+            if offset < field.offset || offset - field.offset >= self.byte_size(field.ty) { continue }
+            if self.contains_union(field.ty, offset - field.offset, union, depth + 1) { return true }
+        }
+        return false
+    }
+
+    mutating func whole(_ given: ExprId, _ ty: QualType, _ offset: u64, _ loc: u32, _ entries: inout core.Buffer<u32>) -> u64 {
+        let kind = self.collect.types.kind(ty)
+        let row = self.collect.ast.exprs[Int(given.index) - 1]
+        if kind == .record {
+            if self.collect.types.kind(row.ty) != .record || !self.collect.types.compatible(row.ty.unqualified(), ty.unqualified()) { return 0 }
+            if case .some(let part) = self.collect.constant_part(given) {
+                self.copy_part(part, ty, offset, loc, &entries)
+                return 1
+            }
+            if row.kind == .compound_literal && !self.constant_initializer &&
+                    self.collect.ast.decls[Int(row.a) - 1].flags & decl_aggregate != 0 {
+                self.copy_part(ConstantPart(owner: DeclId(index: row.a), offset: 0), ty, offset, loc, &entries)
+                return 1
+            }
+            self.entry(offset, self.collect.value(given), self.byte_size(ty), loc, &entries)
+            return 1
+        }
+        if row.kind != .string { return 0 }
+        let unit = self.collect.types.element(row.ty)
+        let width = self.byte_size(unit)
+        let element = self.collect.types.kind(self.collect.types.element(ty))
+        if width == 1 {
+            if element != .char && element != .signed_char && element != .unsigned_char { return 0 }
+            if self.constant_initializer && self.collect.types.is_signed(unit) != self.collect.types.is_signed(self.collect.types.element(ty)) {
+                let start = Int(self.collect.ast.string_starts[Int(row.a)])
+                let length = Int(self.collect.types.array_count(row.ty))
+                for at in start..<(start + length) {
+                    if self.collect.ast.string_bytes[at] >= 128 {
+                        self.fail_at("a character in the constexpr string initializer changes value on conversion", row.loc)
+                        break
+                    }
+                }
+            }
+        } else if !self.collect.types.compatible(unit.unqualified(), self.collect.types.element(ty).unqualified()) { return 0 }
+        // The terminating zero is dropped when the array has room for
+        // everything but it.
+        let units = self.collect.types.array_count(row.ty)
+        if kind == .unsized_array {
+            self.entry(offset, given, units * width, loc, &entries)
+            return units
+        }
+        let room = self.collect.types.array_count(ty)
+        if units - 1 > room { self.fail_at("the string is longer than the array it initializes", row.loc) }
+        self.entry(offset, given, core.min(units, room) * width, loc, &entries)
+        return core.max(room, 1)
+    }
+
+    mutating func braced(_ ty: QualType, _ offset: u64, _ loc: u32, _ entries: inout core.Buffer<u32>) -> u64 {
+        self.advance()
+        var count: u64 = 0
+        if !self.is_aggregate(ty) {
+            if self.collect.types.is_scalar(ty) && self.kind() == .r_brace {
+                if !self.dialect.plain_keywords() { self.pedantic("an initializer of empty braces needs C23", loc) }
+                if self.constant_initializer {
+                    let zero = self.collect.integer(0, self.collect.types.int(), loc)
+                    self.entry(offset, self.initial_value(zero, ty, loc), self.byte_size(ty), loc, &entries)
+                }
+            } else if self.collect.types.is_scalar(ty) {
+                let value = self.initial_value(self.collect.value(self.assignment_expression()), ty, loc)
+                self.entry(offset, value, self.byte_size(ty), loc, &entries)
+            } else { self.fail_at("an object of this type cannot be initialized", loc) }
+            _ = self.accept(.comma)
+        } else if self.kind() == .string {
+            let given = self.assignment_expression()
+            if given.index != 0 {
+                count = self.whole(given, ty, offset, loc, &entries)
+                if count != 0 { _ = self.accept(.comma) }
+                else { count = self.initializer_list(ty, offset, true, given, loc, &entries) }
+            }
+        } else { count = self.initializer_list(ty, offset, true, ExprId(), loc, &entries) }
+        if !self.expect(.r_brace, "expected '}' at the end of an initializer") {
+            self.skip_list()
+            _ = self.accept(.r_brace)
+        }
+        return count
+    }
+
+    mutating func extend_object(_ array: QualType, _ offset: u64, _ count: u64, _ mark: Int, _ loc: u32, _ entries: inout core.Buffer<u32>) {
+        let stride = self.byte_size(self.collect.types.element(array))
+        if count == 0 || stride == 0 { return }
+        let zero = self.collect.integer(0, self.collect.types.unsigned_char(), loc)
+        let before = entries.count()
+        self.entry(offset + count * stride - 1, zero, 1, loc, &entries)
+        if entries.count() != before + 3 { return }
+        var at = before
+        while at > mark {
+            at -= 1
+            entries[at + 3] = entries[at]
+        }
+        entries[mark] = u32(offset + count * stride - 1)
+        entries[mark + 1] = zero.index
+        entries[mark + 2] = 1
+    }
+
+    mutating func element(_ given: ExprId, _ ty: QualType, _ offset: u64, _ loc: u32, _ entries: inout core.Buffer<u32>) {
+        if given.index == 0 { return }
+        if !self.is_aggregate(ty) {
+            if !self.collect.types.is_scalar(ty) { return }
+            let at = self.collect.ast.exprs[Int(given.index) - 1].loc
+            self.entry(offset, self.initial_value(self.collect.value(given), ty, at), self.byte_size(ty), loc, &entries)
+            return
+        }
+        if self.whole(given, ty, offset, loc, &entries) != 0 { return }
+        _ = self.initializer_list(ty, offset, false, given, loc, &entries)
+    }
+
+    mutating func initializer_list(_ ty: QualType, _ offset: u64, _ braced: Bool, _ pending: ExprId, _ loc: u32,
+        _ entries: inout core.Buffer<u32>) -> u64 {
+        let kind = self.collect.types.kind(ty)
+        let is_vector = self.collect.types.is_vector(ty)
+        let is_array = kind != .record || is_vector
+        let is_union = kind == .record && self.collect.types.is_union(ty)
+        var limit = u64(self.collect.types.field_count(ty))
+        if kind == .array { limit = self.collect.types.array_count(ty) }
+        if kind == .unsized_array { limit = 0xffff_ffff_ffff_ffff }
+        if is_vector { limit = u64(self.collect.types.lanes(ty)) }
+        var element_type = self.collect.types.element(ty)
+        if is_vector { element_type = self.collect.types.lane(ty) }
+        let stride = self.byte_size(element_type)
+        var index: u64 = 0
+        var highest: u64 = 0
+        var first = pending
+        if braced && first.index == 0 && self.kind() == .r_brace { return 0 }
+        while true {
+            var designated = false
+            var mark = entries.count()
+            var last = index
+            if first.index == 0 && (self.kind() == .l_bracket || self.kind() == .period || self.inner_member != 0) {
+                designated = true
+                if !self.collect.dialect.mixed_declarations() { self.fail("a designator needs C99") }
+                if !self.designator(ty, &index, &last) {
+                    self.skip_list()
+                    return highest
+                }
+            } else { last = index }
+            if index >= limit || last >= limit {
+                self.fail("there are more initializers than members")
+                self.skip_list()
+                return highest
+            }
+            var member_type = element_type
+            var member_offset = offset + index * stride
+            var bit_width: u32 = 0
+            var bit_offset: u32 = 0
+            var exact = false
+            if !is_array {
+                let member = self.collect.types.field(ty, Int(index))
+                member_type = member.ty
+                member_offset = offset + member.offset
+                bit_width = member.bit_width
+                bit_offset = member.bit_offset
+                exact = member.exact
+            }
+            if is_union && self.constant_initializer {
+                self.select_union(ty, offset, u32(index), designated, &entries)
+            }
+            if bit_width != 0 {
+                if designated { _ = self.expect(.equal, "expected '=' after a designator") }
+                let braces = first.index == 0 && self.accept(.l_brace)
+                var given = first
+                first = ExprId()
+                if braces && self.kind() == .r_brace && self.dialect.plain_keywords() {
+                    given = self.collect.integer(0, self.collect.types.int(), loc)
+                } else if given.index == 0 { given = self.assignment_expression() }
+                if braces {
+                    _ = self.accept(.comma)
+                    if !self.expect(.r_brace, "expected '}' after the initializer of a scalar") { self.skip_list() }
+                }
+                let value = self.initial_value(self.collect.value(given), member_type, loc)
+                if self.constant_initializer {
+                    if case .some(let bits) = self.collect.wide_value(value) {
+                        let signed = self.collect.types.is_signed(member_type)
+                        if bits.in_width(u64(bit_width), signed) != bits {
+                            self.fail_at("constexpr initializer does not fit the bit-field", loc)
+                        }
+                    }
+                }
+                var size = entry_bit_field | (bit_offset << 8) | bit_width
+                if exact { size = size | entry_exact_bits }
+                self.entry(member_offset, value, u64(size), loc, &entries)
+            } else if designated && (self.kind() == .l_bracket || self.kind() == .period || self.inner_member != 0) {
+                if !self.is_aggregate(member_type) {
+                    self.fail("this designator names a member of something that has none")
+                    self.skip_list()
+                    return highest
+                }
+                _ = self.initializer_list(member_type, member_offset, false, ExprId(), loc, &entries)
+            } else {
+                if designated { _ = self.expect(.equal, "expected '=' after a designator") }
+                let flexible = !is_array && self.collect.types.kind(member_type) == .unsized_array
+                if self.constant_initializer && designated && self.is_aggregate(member_type) && !flexible {
+                    self.clear_subobject(member_type, member_offset, &entries)
+                    mark = entries.count()
+                }
+                if first.index == 0 && self.kind() == .l_brace {
+                    let given_count = self.braced(member_type, member_offset, loc, &entries)
+                    if flexible { self.extend_object(member_type, member_offset, given_count, mark, loc, &entries) }
+                } else {
+                    var given = first
+                    first = ExprId()
+                    if given.index == 0 { given = self.assignment_expression() }
+                    if given.index == 0 {
+                        self.skip_list()
+                        return highest
+                    }
+                    var taken: u64 = 0
+                    if flexible { taken = self.whole(given, member_type, member_offset, loc, &entries) }
+                    if taken != 0 { self.extend_object(member_type, member_offset, taken, mark, loc, &entries) }
+                    else { self.element(given, member_type, member_offset, loc, &entries) }
+                }
+            }
+            if last > index {
+                let end = entries.count()
+                var repeatable = true
+                var at = mark
+                while at < end {
+                    if !self.collect.repeatable(ExprId(index: entries[at + 1])) && !self.collect.is_constant(ExprId(index: entries[at + 1])) { repeatable = false }
+                    at += 3
+                }
+                if !repeatable { self.unsupported("a range designator whose value has side effects is not supported") }
+                else {
+                    var step: u64 = 1
+                    while step <= last - index {
+                        at = mark
+                        while at < end {
+                            let inner = u64(entries[at]) + step * stride
+                            let value = ExprId(index: entries[at + 1])
+                            let size = u64(entries[at + 2])
+                            self.entry(inner, value, size, loc, &entries)
+                            at += 3
+                        }
+                        step += 1
+                    }
+                }
+                index = last
+            }
+            index += 1
+            highest = core.max(highest, index)
+            if is_union { index = limit }
+            if braced {
+                if !self.accept(.comma) || self.kind() == .r_brace { return highest }
+                continue
+            }
+            if index >= limit || self.kind() != .comma { return highest }
+            let next = self.kind_ahead(1)
+            if next == .r_brace || next == .l_bracket || next == .period { return highest }
+            self.advance()
+        }
+    }
+
+    mutating func skip_list() {
+        var depth = 0
+        while self.kind() != .end_of_file {
+            let kind = self.kind()
+            if depth == 0 && (kind == .r_brace || kind == .semi) { return }
+            if kind == .l_brace { depth += 1 }
+            if kind == .r_brace { depth -= 1 }
+            self.advance()
+        }
+    }
+
+    mutating func designator(_ ty: QualType, _ index: inout u64, _ last: inout u64) -> Bool {
+        let kind = self.collect.types.kind(ty)
+        if self.inner_member == 0 && self.accept(.l_bracket) {
+            if kind == .record {
+                self.fail("an index cannot name a member of a struct or union")
+                return false
+            }
+            guard case .some(let value) = self.constant_integer() else { return false }
+            if value < 0 {
+                self.fail("the index of a designator cannot be negative")
+                return false
+            }
+            index = u64(value)
+            last = index
+            if self.accept(.ellipsis) {
+                guard case .some(let end) = self.constant_integer() else { return false }
+                if end < value {
+                    self.fail("the end of a range designator is before its start")
+                    return false
+                }
+                last = u64(end)
+            }
+            return self.expect(.r_bracket, "expected ']' after the index of a designator")
+        }
+        var symbol = self.inner_member
+        var place = self.token().loc
+        if symbol != 0 { self.inner_member = 0 }
+        else {
+            self.advance()
+            let name = self.token()
+            if kind != .record || name.kind != .identifier {
+                self.fail("expected the name of a member of a struct or union")
+                return false
+            }
+            self.advance()
+            symbol = name.payload
+            place = name.loc
+        }
+        for at in 0..<self.collect.types.field_count(ty) {
+            let field = self.collect.types.field(ty, at)
+            if field.name.index == symbol {
+                self.collect.check_deprecated(field.deprecated, field.name, place)
+                index = u64(at)
+                last = index
+                return true
+            }
+        }
+        for at in 0..<self.collect.types.field_count(ty) {
+            let field = self.collect.types.field(ty, at)
+            if field.name.index != 0 || self.collect.types.kind(field.ty) != .record { continue }
+            if case .some(_) = self.collect.types.find_field(field.ty, hlcc_core.SymbolId(index: symbol)) {
+                index = u64(at)
+                last = index
+                self.inner_member = symbol
+                return true
+            }
+        }
+        self.fail_at("no member named '{}'", place, subject: hlcc_core.SymbolId(index: symbol))
+        return false
+    }
+}
+
+// Initializer and union-selection triples both start with a byte offset. Preserve their
+// relative order when dropping superseded entries.
+func discard_range(_ entries: inout core.Buffer<u32>, _ first: Int, _ start: u64, _ end: u64) {
+    var kept = first
+    var read = first
+    while read < entries.count() {
+        let offset = u64(entries[read])
+        if offset < start || offset >= end {
+            if kept != read {
+                for word in 0..<3 { entries[kept + word] = entries[read + word] }
+            }
+            kept += 3
+        }
+        read += 3
+    }
+    entries.truncate(count: kept)
+}

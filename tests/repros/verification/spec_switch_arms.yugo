@@ -1,0 +1,22 @@
+// HL-YUGO-019: an arm of a switch in a spec function takes one case, where
+// executable code may list several. yugoc verify: E0400 "logical switch arms
+// support one '.case(bindings)' pattern without 'where'". The specification of
+// a table over an enumeration therefore needs one line per case
+// (lib/cantonments/c/src/integer.yugo, integer_rank).
+enum Cloth: u8 { case kente; case adinkra; case kilim }
+spec func woven(_ cloth: Cloth) -> Bool {
+    switch cloth {
+    case .kente, .kilim: return true
+    default: return false
+    }
+}
+@verify
+func is_woven(_ cloth: Cloth) -> Bool
+    ensures result == woven(cloth)
+{
+    switch cloth {
+    case .kente, .kilim: return true
+    default: return false
+    }
+}
+func main() -> Int { if is_woven(.kente) { return 67 } else { return 0 } }

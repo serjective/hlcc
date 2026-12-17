@@ -1,0 +1,1031 @@
+import core
+import hlcc_core
+
+public const qualifier_const: u32 = 0x01
+public const qualifier_volatile: u32 = 0x02
+public const qualifier_restrict: u32 = 0x04
+public const qualifier_atomic: u32 = 0x08
+// Bits 0 to 3 are the qualifiers above; bits 4 to 31 are a one-based type
+// index. Index zero is no type.
+public struct QualType: core.Equatable, core.Format {
+    public let bits: u32 = 0
+    public func index() -> u32 { return self.bits >> 4 }
+    public func qualifiers() -> u32 { return self.bits & 0x0f }
+    public func is_valid() -> Bool { return self.bits >> 4 != 0 }
+    public func is_const() -> Bool { return self.bits & qualifier_const != 0 }
+    public func is_volatile() -> Bool { return self.bits & qualifier_volatile != 0 }
+    public func is_restrict() -> Bool { return self.bits & qualifier_restrict != 0 }
+    public func is_atomic() -> Bool { return self.bits & qualifier_atomic != 0 }
+
+    public func with(_ qualifiers: u32) -> QualType { return QualType(bits: self.bits | (qualifiers & 0x0f)) }
+    public func unqualified() -> QualType { return QualType(bits: self.bits & 0xffff_fff0) }
+}
+public const ctype_index_limit: Int = 0x0fff_ffff
+public enum CTypeKind: u8, core.Equatable, core.Format {
+    case invalid; case void; case boolean
+    case char; case signed_char; case unsigned_char
+    case short; case unsigned_short; case int; case unsigned_int
+    case long; case unsigned_long; case long_long; case unsigned_long_long
+    case float; case double; case long_double
+    case pointer; case array; case unsized_array; case function
+    case record; case enumeration
+    case float16
+    case int128; case unsigned_int128; case nullptr
+    case bit_int; case unsigned_bit_int
+    case variable_array
+}
+
+public struct CField {
+    public let name: hlcc_core.SymbolId = hlcc_core.SymbolId()
+    public let ty: QualType
+    public let width: u32 = 0xffff_ffff
+    public let alignment: u32 = 0
+    public let packed: Bool = false
+    public let deprecated: u32 = 0
+}
+public const ctype_no_width: u32 = 0xffff_ffff
+
+public struct CMember {
+    public let name: hlcc_core.SymbolId = hlcc_core.SymbolId()
+    public let ty: QualType = QualType()
+    public let offset: u64 = 0
+    public let bit_offset: u32 = 0
+    public let bit_width: u32 = 0
+    public let alignment: u32 = 0
+    public let exact: Bool = false
+    public let deprecated: u32 = 0
+}
+const ctype_flag_variadic: u8 = 0x01
+const ctype_flag_prototype: u8 = 0x02
+const ctype_flag_union: u8 = 0x04
+const ctype_flag_complete: u8 = 0x08
+// A scalar type with an alignment of its own, smaller than the natural one
+// (a typedef with "aligned"). `alignment` holds it and `first` the bits of
+// the type it otherwise is.
+const ctype_flag_realigned: u8 = 0x10
+const ctype_flag_transparent: u8 = 0x20
+const ctype_flag_vector: u8 = 0x40
+const ctype_flag_fixed: u8 = 0x80
+// Each field occupies six pool words for name, type, offset halves, packed bit-field
+// metadata and deprecation message.
+const ctype_field_words: Int = 6
+struct CTypeRow {
+    let kind: CTypeKind
+    var flags: u8 = 0
+    var inner: u32 = 0
+    let tag: u32 = 0
+    var first: u32 = 0
+    var count: u32 = 0
+    var size: u64 = 0
+    var alignment: u32 = 0
+    var members_alignment: u32 = 0
+    let hash: u32 = 0
+}
+
+func member_alignment_of(_ word: u32) -> u32 {
+    let power = (word >> 24) & 0x7f
+    if power == 0 { return 0 }
+    return u32(1) << (power - 1)
+}
+const ctype_exact_bits: u32 = 0x8000_0000
+func ctype_builtin(_ index: u32) -> QualType { return QualType(bits: index << 4) }
+func ctype_problem(_ message: StaticString) -> hlcc_core.Diagnostic {
+    return hlcc_core.Diagnostic(code: .invalid_type, message: message)
+}
+
+func ctype_float_member(_ width: u32, _ bits: inout u32) -> u32 {
+    if bits == 0 { bits = width }
+    if bits != width { return 5 }
+    return 1
+}
+func ctype_too_large() -> hlcc_core.Diagnostic {
+    return hlcc_core.Diagnostic(code: .unsupported, message: "object size exceeds the target's address space")
+}
+public struct CTypes {
+    public let target: hlcc_core.Target
+    var rows: core.Buffer<CTypeRow>
+    var pool: core.Buffer<u32>
+    var slots: core.Buffer<u32>
+    let type_limit: Int
+    let pool_limit: Int
+    public var has_packed: Bool = false
+    public var char_signed: Bool = true
+    public var short_wchar: Bool = false
+    public func count() -> Int { return self.rows.count() }
+
+    public func void() -> QualType { return ctype_builtin(1) }
+    public func boolean() -> QualType { return ctype_builtin(2) }
+    public func char() -> QualType { return ctype_builtin(3) }
+    public func signed_char() -> QualType { return ctype_builtin(4) }
+    public func unsigned_char() -> QualType { return ctype_builtin(5) }
+    public func short() -> QualType { return ctype_builtin(6) }
+    public func unsigned_short() -> QualType { return ctype_builtin(7) }
+    public func int() -> QualType { return ctype_builtin(8) }
+    public func unsigned_int() -> QualType { return ctype_builtin(9) }
+    public func long() -> QualType { return ctype_builtin(10) }
+    public func unsigned_long() -> QualType { return ctype_builtin(11) }
+    public func long_long() -> QualType { return ctype_builtin(12) }
+    public func unsigned_long_long() -> QualType { return ctype_builtin(13) }
+    public func float() -> QualType { return ctype_builtin(14) }
+    public func double() -> QualType { return ctype_builtin(15) }
+    public func long_double() -> QualType { return ctype_builtin(16) }
+    public func float16() -> QualType { return ctype_builtin(17) }
+    public func int128() -> QualType { return ctype_builtin(18) }
+    public func unsigned_int128() -> QualType { return ctype_builtin(19) }
+    public func nullptr() -> QualType { return ctype_builtin(20) }
+
+    public func builtin(_ kind: CTypeKind) -> QualType {
+        switch kind {
+        case .void: return self.void()
+        case .boolean: return self.boolean()
+        case .nullptr: return self.nullptr()
+        case .char: return self.char()
+        case .signed_char: return self.signed_char()
+        case .unsigned_char: return self.unsigned_char()
+        case .short: return self.short()
+        case .unsigned_short: return self.unsigned_short()
+        case .int: return self.int()
+        case .unsigned_int: return self.unsigned_int()
+        case .long: return self.long()
+        case .unsigned_long: return self.unsigned_long()
+        case .long_long: return self.long_long()
+        case .unsigned_long_long: return self.unsigned_long_long()
+        case .float: return self.float()
+        case .double: return self.double()
+        case .long_double: return self.long_double()
+        case .float16: return self.float16()
+        case .int128: return self.int128()
+        case .unsigned_int128: return self.unsigned_int128()
+        default: return QualType()
+        }
+    }
+
+    public func is_wide(_ ty: QualType) -> Bool {
+        let row = self.row(ty)
+        return row.kind == .int128 || row.kind == .unsigned_int128 ||
+            ((row.kind == .bit_int || row.kind == .unsigned_bit_int) && row.size > 64)
+    }
+
+    func row(_ ty: QualType) -> CTypeRow {
+        let index = Int(ty.index())
+        if index == 0 || index > self.rows.count() { return CTypeRow(kind: .invalid) }
+        return self.rows[index - 1]
+    }
+    public func kind(_ ty: QualType) -> CTypeKind { return self.row(ty).kind }
+
+    public mutating func pointer(_ to: QualType) -> Result<QualType, hlcc_core.Diagnostic> {
+        if self.kind(to) == .invalid { return .err(ctype_problem("pointer to a type that does not exist")) }
+        let none: [QualType; 0] = []
+        return self.derive(.pointer, 1, 0, to.bits, 0, none[0..<0])
+    }
+
+    public mutating func array(_ element: QualType, _ count: u64) -> Result<QualType, hlcc_core.Diagnostic> {
+        if !self.is_complete(element) { return .err(ctype_problem("array element type is not a complete object type")) }
+        let none: [QualType; 0] = []
+        return self.derive(.array, 2, 0, element.bits, count, none[0..<0])
+    }
+
+    public mutating func variable_array(_ element: QualType, _ length: u32) -> Result<QualType, hlcc_core.Diagnostic> {
+        if !self.is_complete(element) { return .err(ctype_problem("array element type is not a complete object type")) }
+        return self.nominal(CTypeRow(kind: .variable_array, inner: element.bits, first: length))
+    }
+
+    public func length_declaration(_ ty: QualType) -> u32 {
+        let row = self.row(ty)
+        if row.kind != .variable_array { return 0 }
+        return row.first
+    }
+
+    public func is_variably_sized(_ ty: QualType) -> Bool {
+        var row = self.row(ty)
+        while row.kind == .array { row = self.row(QualType(bits: row.inner)) }
+        return row.kind == .variable_array
+    }
+
+    public func element_alignment(_ ty: QualType) -> u32 {
+        var current = ty
+        var row = self.row(current)
+        while row.kind == .array || row.kind == .variable_array || row.kind == .unsized_array {
+            current = QualType(bits: row.inner)
+            row = self.row(current)
+        }
+        if case .ok(let layout) = self.layout(current) { return layout.alignment }
+        return 1
+    }
+    public mutating func unsized_array(_ element: QualType) -> Result<QualType, hlcc_core.Diagnostic> {
+        if !self.is_complete(element) { return .err(ctype_problem("array element type is not a complete object type")) }
+        let none: [QualType; 0] = []
+        return self.derive(.unsized_array, 3, 0, element.bits, 0, none[0..<0])
+    }
+
+    public mutating func function(_ result: QualType, _ parameters: ReadSpan<QualType>, variadic: Bool = false,
+        prototype: Bool = true, properties: u8 = 0) -> Result<QualType, hlcc_core.Diagnostic> {
+        let returned = self.kind(result)
+        if returned == .invalid || returned == .function || returned == .array || returned == .unsized_array {
+            return .err(ctype_problem("function result type is a function, an array or no type"))
+        }
+        if !prototype && (variadic || parameters.count != 0) {
+            return .err(ctype_problem("a function type without a prototype has no parameter list"))
+        }
+        for parameter in parameters {
+            let passed = self.kind(parameter)
+            if passed == .invalid || passed == .void || passed == .function || passed == .array || passed == .unsized_array {
+                return .err(ctype_problem("function parameter type is void, a function, an array or no type"))
+            }
+        }
+        var flags = properties & function_properties
+        if variadic { flags = flags | ctype_flag_variadic }
+        if prototype { flags = flags | ctype_flag_prototype }
+        return self.derive(.function, 4, flags, result.bits, 0, parameters)
+    }
+
+    public mutating func bit_integer(_ width: u32, unsigned: Bool) -> Result<QualType, hlcc_core.Diagnostic> {
+        if width == 0 || width > 128 || (!unsigned && width == 1) {
+            return .err(ctype_problem("_BitInt width must be 2 through 128, or 1 through 128 for unsigned"))
+        }
+        let none: [QualType; 0] = []
+        if unsigned { return self.derive(.unsigned_bit_int, 8, 0, 0, u64(width), none[0..<0]) }
+        return self.derive(.bit_int, 7, 0, 0, u64(width), none[0..<0])
+    }
+    public func bit_precision(_ ty: QualType) -> u32 {
+        let row = self.row(ty)
+        if row.kind == .bit_int || row.kind == .unsigned_bit_int { return u32(row.size) }
+        return 0
+    }
+    func bit_storage(_ width: u64) -> u64 {
+        if width <= 8 { return 1 }
+        if width <= 16 { return 2 }
+        if width <= 32 { return 4 }
+        if width <= 64 { return 8 }
+        return 16
+    }
+
+    mutating func derive(_ kind: CTypeKind, _ salt: u64, _ flags: u8, _ inner: u32, _ size: u64,
+        _ parts: ReadSpan<QualType>) -> Result<QualType, hlcc_core.Diagnostic> {
+        var hash: u64 = (0xcbf2_9ce4_8422_2325 ^ salt ^ (u64(flags) << 8)) &* 0x0000_0100_0000_01b3
+        hash = (hash ^ u64(inner)) &* 0x0000_0100_0000_01b3
+        hash = (hash ^ size) &* 0x0000_0100_0000_01b3
+        for part in parts { hash = (hash ^ u64(part.bits)) &* 0x0000_0100_0000_01b3 }
+        let folded = u32(truncating: hash ^ (hash >> 32))
+        let mask = self.slots.count() - 1
+        var slot = Int(folded) & mask
+        while self.slots[slot] != 0 {
+            let number = self.slots[slot]
+            let row = self.rows[Int(number) - 1]
+            if row.hash == folded && row.kind == kind && row.flags == flags && row.inner == inner && row.size == size &&
+                self.same_parts(row, parts) {
+                return .ok(ctype_builtin(number))
+            }
+            slot = (slot + 1) & mask
+        }
+        if self.rows.count() >= self.type_limit || parts.count > self.pool_limit - self.pool.count() {
+            return .err(hlcc_core.Diagnostic(code: .type_limit, message: "C type table identity budget exceeded"))
+        }
+        let first = u32(self.pool.count())
+        for part in parts { self.pool.append(part.bits) }
+        self.rows.append(CTypeRow(kind: kind, flags: flags, inner: inner, first: first, count: u32(parts.count),
+            size: size, hash: folded))
+        let number = u32(self.rows.count())
+        self.slots[slot] = number
+        if self.rows.count() * 2 >= self.slots.count() { self.grow() }
+        return .ok(ctype_builtin(number))
+    }
+    func same_parts(_ row: CTypeRow, _ parts: ReadSpan<QualType>) -> Bool {
+        if Int(row.count) != parts.count { return false }
+        var at = Int(row.first)
+        for part in parts {
+            if self.pool[at] != part.bits { return false }
+            at += 1
+        }
+        return true
+    }
+    mutating func grow() {
+        let size = self.slots.count() * 2
+        var next = core.buffer_repeating<u32>(0, count: size)
+        let mask = size - 1
+        var number: u32 = 0
+        for row in self.rows.span() {
+            number += 1
+            if !(row.kind == .bit_int || row.kind == .unsigned_bit_int || row.kind == .pointer || row.kind == .array || row.kind == .unsized_array || row.kind == .function) { continue }
+            var slot = Int(row.hash) & mask
+            while next[slot] != 0 { slot = (slot + 1) & mask }
+            next[slot] = number
+        }
+        self.slots = consume next
+    }
+
+    public func pointee(_ ty: QualType) -> QualType {
+        let row = self.row(ty)
+        if row.kind != .pointer { return QualType() }
+        return QualType(bits: row.inner)
+    }
+    public func element(_ ty: QualType) -> QualType {
+        let row = self.row(ty)
+        if row.kind != .array && row.kind != .unsized_array && row.kind != .variable_array { return QualType() }
+        return QualType(bits: row.inner)
+    }
+
+    public func array_count(_ ty: QualType) -> u64 {
+        let row = self.row(ty)
+        if row.kind != .array { return 0 }
+        return row.size
+    }
+    public func result(_ function: QualType) -> QualType {
+        let row = self.row(function)
+        if row.kind != .function { return QualType() }
+        return QualType(bits: row.inner)
+    }
+    public func parameter_count(_ function: QualType) -> Int {
+        let row = self.row(function)
+        if row.kind != .function { return 0 }
+        return Int(row.count)
+    }
+    public func parameter(_ function: QualType, _ index: Int) -> QualType {
+        if index < 0 || index >= self.parameter_count(function) { return QualType() }
+        return QualType(bits: self.pool[Int(self.row(function).first) + index])
+    }
+    public func is_variadic(_ function: QualType) -> Bool {
+        let row = self.row(function)
+        return row.kind == .function && row.flags & ctype_flag_variadic != 0
+    }
+    // C23 properties belong to the function type and do not participate in
+    // prototype compatibility. Keep distinct rows so unrelated declarations
+    // with the same prototype cannot inherit one another's properties.
+    func properties(_ ty: QualType) -> u8 {
+        let row = self.row(ty)
+        if row.kind == .function { return row.flags & function_properties }
+        if row.kind == .pointer {
+            let target = self.row(QualType(bits: row.inner))
+            if target.kind == .function { return target.flags & function_properties }
+        }
+        return 0
+    }
+    mutating func adding_properties(_ ty: QualType, _ added: u8) -> Result<QualType, hlcc_core.Diagnostic> {
+        if self.properties(ty) & added == added { return .ok(ty) }
+        var base = ty
+        if self.kind(ty) == .pointer { base = self.pointee(ty) }
+        let row = self.row(base)
+        if row.kind != .function { return .err(ctype_problem("expected a function type")) }
+        var parameters = core.buffer<QualType>(capacity: Int(row.count))
+        for index in 0..<Int(row.count) { parameters.append(self.parameter(base, index)) }
+        let made = self.derive(.function, 4, row.flags | added, row.inner, 0, parameters.span())?
+        if self.kind(ty) == .pointer {
+            let pointer = self.pointer(made.with(base.qualifiers()))?
+            return .ok(pointer.with(ty.qualifiers()))
+        }
+        return .ok(made.with(ty.qualifiers()))
+    }
+    public func has_prototype(_ function: QualType) -> Bool {
+        let row = self.row(function)
+        return row.kind == .function && row.flags & ctype_flag_prototype != 0
+    }
+
+    public mutating func realigned(_ ty: QualType, _ alignment: u32) -> Result<QualType, hlcc_core.Diagnostic> {
+        let base = self.natural(ty)
+        var row = self.row(base)
+        row.flags = row.flags | ctype_flag_realigned
+        row.first = base.unqualified().bits
+        row.alignment = alignment
+        let made = self.nominal(row)?
+        return .ok(made.with(ty.qualifiers()))
+    }
+
+    public mutating func realigned_record(_ ty: QualType, _ alignment: u32) -> Result<QualType, hlcc_core.Diagnostic> {
+        let base = self.natural(ty)
+        var row = self.row(base)
+        row.flags = row.flags | ctype_flag_realigned
+        row.inner = base.unqualified().bits
+        row.alignment = alignment
+        let made = self.nominal(row)?
+        return .ok(made.with(ty.qualifiers()))
+    }
+
+    public mutating func raise_alignment(_ record: QualType, _ alignment: u32) {
+        let at = Int(record.index()) - 1
+        if self.rows[at].kind != .record || alignment <= self.rows[at].alignment { return }
+        self.rows[at].alignment = alignment
+        self.rows[at].size = (self.rows[at].size + u64(alignment) - 1) / u64(alignment) * u64(alignment)
+    }
+
+    public func natural(_ ty: QualType) -> QualType {
+        let row = self.row(ty)
+        if row.flags & ctype_flag_realigned == 0 || row.kind == .function { return ty }
+        if row.kind == .record { return QualType(bits: row.inner).with(ty.qualifiers()) }
+        return QualType(bits: row.first).with(ty.qualifiers())
+    }
+
+    public mutating func record(_ tag: hlcc_core.SymbolId, is_union: Bool = false) -> Result<QualType, hlcc_core.Diagnostic> {
+        var flags: u8 = 0
+        if is_union { flags = ctype_flag_union }
+        return self.nominal(CTypeRow(kind: .record, flags: flags, tag: tag.index))
+    }
+    public mutating func enumeration(_ tag: hlcc_core.SymbolId) -> Result<QualType, hlcc_core.Diagnostic> {
+        return self.nominal(CTypeRow(kind: .enumeration, tag: tag.index))
+    }
+    mutating func nominal(_ row: CTypeRow) -> Result<QualType, hlcc_core.Diagnostic> {
+        if self.rows.count() >= self.type_limit {
+            return .err(hlcc_core.Diagnostic(code: .type_limit, message: "C type table identity budget exceeded"))
+        }
+        self.rows.append(row)
+        let number = u32(self.rows.count())
+        if self.rows.count() * 2 >= self.slots.count() { self.grow() }
+        return .ok(ctype_builtin(number))
+    }
+
+    public mutating func complete_record(_ record: QualType, _ fields: ReadSpan<CField>, alignment: u32 = 0, pack: u32 = 0,
+        packed: Bool = false) -> Result<hlcc_core.Layout, hlcc_core.Diagnostic> {
+        let row = self.row(record)
+        if row.kind != .record { return .err(ctype_problem("only a struct or union can be given members")) }
+        if row.flags & ctype_flag_complete != 0 { return .err(ctype_problem("struct or union is already complete")) }
+        if fields.count > (self.pool_limit - self.pool.count()) / ctype_field_words {
+            return .err(hlcc_core.Diagnostic(code: .type_limit, message: "C type table member budget exceeded"))
+        }
+        let first = self.pool.count()
+        let rules = RecordRules(is_union: row.flags & ctype_flag_union != 0,
+            aapcs: self.target.platform != .macos_arm64, pack: pack)
+        var cursor = RecordCursor()
+        var stored: u32 = 0
+        var runs = core.buffer<u32>(capacity: fields.count)
+        var run: u32 = 1
+        for field in fields {
+            var problem: Optional<hlcc_core.Diagnostic> = .none
+            var member = hlcc_core.Layout(size: 0, alignment: 1)
+            if self.kind(field.ty) == .unsized_array {
+                switch self.layout(self.element(field.ty)) {
+                case .ok(let found): member = hlcc_core.Layout(size: 0, alignment: found.alignment)
+                case .err(let failure): problem = .some(failure)
+                }
+            } else {
+                switch self.layout(field.ty) {
+                case .ok(let found): member = found
+                case .err(let failure): problem = .some(failure)
+                }
+            }
+            if field.width == ctype_no_width && field.name.index == 0 && self.kind(field.ty) != .record {
+                problem = .some(ctype_problem("a member without a name must be a struct or union"))
+            }
+            if field.width != ctype_no_width && (!self.is_integer(field.ty) || u64(field.width) > member.size * 8 ||
+                (self.bit_precision(field.ty) != 0 && field.width > self.bit_precision(field.ty)) ||
+                (field.width == 0 && field.name.index != 0)) {
+                problem = .some(ctype_problem("a bit-field needs an integer type at least as wide as it is"))
+            }
+            if member.size > member_size_limit || cursor.bits > record_bit_limit { problem = .some(ctype_too_large()) }
+            let natural = member.alignment
+            var aligned = natural
+            if packed || field.packed { aligned = 1 }
+            if field.alignment > aligned { aligned = field.alignment }
+            if pack != 0 && pack < aligned { aligned = pack }
+            if aligned < natural { self.has_packed = true }
+            if case .some(let failure) = problem {
+                self.pool.truncate(count: first)
+                return .err(failure)
+            }
+            let shape = MemberShape(size: member.size, natural: natural, aligned: aligned, width: field.width,
+                own_alignment: field.alignment, named: field.name.index != 0, packed: packed || field.packed)
+            guard case .some(let place) = cursor.place(shape, rules) else {
+                self.pool.truncate(count: first)
+                return .err(ctype_too_large())
+            }
+            if place.ends_run { run += 1 }
+            if !place.stored { continue }
+            let offset = place.offset
+            var word: u32 = 0
+            if field.width != ctype_no_width { word = member_word(place.shift, field.width) }
+            if field.width == ctype_no_width { runs.append(0) } else { runs.append(run) }
+            self.pool.append(field.name.index)
+            self.pool.append(field.ty.bits)
+            self.pool.append(u32(truncating: offset))
+            self.pool.append(u32(truncating: offset >> 32))
+            // The top byte: one more than the power of two of the member's own alignment.
+            if field.alignment > 1 {
+                var power: u32 = 0
+                while (u32(1) << power) < field.alignment { power += 1 }
+                word = word | ((power + 1) << 24)
+            }
+            self.pool.append(word)
+            self.pool.append(field.deprecated)
+            stored += 1
+        }
+        var bits = cursor.bits
+        if rules.is_union { bits = cursor.widest }
+        var needed = cursor.needed
+        let members_alignment = needed
+        if alignment > needed {
+            if alignment & (alignment - 1) != 0 || alignment > 4096 {
+                self.pool.truncate(count: first)
+                return .err(ctype_problem("an alignment must be a power of two no larger than 4096"))
+            }
+            needed = alignment
+        }
+        guard case .some(let size) = record_size(bits, needed) else {
+            self.pool.truncate(count: first)
+            if bits > 0x7_ffff_ffff_ffff { return .err(ctype_too_large()) }
+            return .err(ctype_problem("a member's alignment must be a power of two"))
+        }
+        let layout = hlcc_core.Layout(size: size, alignment: needed)
+        // A storage-unit write may overwrite an unrelated member, violating C11's memory
+        // model. Use exact byte accesses if the unit crosses the record boundary or includes
+        // another memory location.
+        for index in 0..<Int(stored) {
+            let entry = first + index * ctype_field_words
+            let word = self.pool[entry + 4]
+            let width = u64(member_word_width(word))
+            if width == 0 { continue }
+            var reach: u64 = 0
+            if case .ok(let own) = self.layout(QualType(bits: self.pool[entry + 1])) { reach = own.size }
+            let offset = u64(self.pool[entry + 2]) | (u64(self.pool[entry + 3]) << 32)
+            let shift = member_word_shift(word)
+            var exact = u64(shift) + width > reach * 8 || offset + reach > layout.size
+            if !exact && !rules.is_union { exact = self.unit_is_shared(first, index, Int(stored), offset, offset + reach, runs) }
+            if exact {
+                let byte = exact_byte(offset, shift)
+                self.pool[entry + 2] = u32(truncating: byte)
+                self.pool[entry + 3] = u32(truncating: byte >> 32)
+                self.pool[entry + 4] = member_word_exact(word)
+            }
+        }
+        let at = Int(record.index()) - 1
+        self.rows[at].flags = row.flags | ctype_flag_complete
+        self.rows[at].first = u32(first)
+        self.rows[at].count = stored
+        self.rows[at].size = layout.size
+        self.rows[at].alignment = layout.alignment
+        self.rows[at].members_alignment = members_alignment
+        return .ok(layout)
+    }
+
+    public mutating func opaque_record(size: u64, alignment: u32) -> Result<QualType, hlcc_core.Diagnostic> {
+        let made = self.record(hlcc_core.SymbolId())?
+        let at = Int(made.index()) - 1
+        self.rows[at].flags = self.rows[at].flags | ctype_flag_complete
+        self.rows[at].first = u32(self.pool.count())
+        self.rows[at].size = size
+        self.rows[at].alignment = alignment
+        return .ok(made)
+    }
+
+    func fixed_enumeration(_ enumeration: QualType) -> Bool {
+        let row = self.row(enumeration)
+        return row.kind == .enumeration && row.flags & ctype_flag_fixed != 0
+    }
+    public mutating func complete_enumeration(_ enumeration: QualType, _ underlying: QualType, fixed: Bool = false) -> Result<(), hlcc_core.Diagnostic> {
+        let row = self.row(enumeration)
+        if row.kind != .enumeration { return .err(ctype_problem("only an enumeration can be given an underlying type")) }
+        if row.flags & ctype_flag_complete != 0 { return .err(ctype_problem("enumeration is already complete")) }
+        if ctype_builtin_rank(self.kind(underlying)) == 0 {
+            return .err(ctype_problem("an enumeration's underlying type must be a builtin integer type"))
+        }
+        let at = Int(enumeration.index()) - 1
+        self.rows[at].flags = ctype_flag_complete
+        if fixed { self.rows[at].flags = ctype_flag_complete | ctype_flag_fixed }
+        self.rows[at].inner = underlying.unqualified().bits
+        return .ok(())
+    }
+
+    public mutating func set_constants(_ enumeration: QualType, _ first: u32, _ count: u32) {
+        if self.row(enumeration).kind != .enumeration { return }
+        let at = Int(enumeration.index()) - 1
+        self.rows[at].first = first
+        self.rows[at].count = count
+    }
+    public func constants_first(_ enumeration: QualType) -> Int { return Int(self.row(enumeration).first) }
+    public func constants_count(_ enumeration: QualType) -> Int {
+        if self.row(enumeration).kind != .enumeration { return 0 }
+        return Int(self.row(enumeration).count)
+    }
+
+    public func tag(_ ty: QualType) -> hlcc_core.SymbolId { return hlcc_core.SymbolId(index: self.row(ty).tag) }
+    public func is_union(_ ty: QualType) -> Bool {
+        let row = self.row(ty)
+        return row.kind == .record && row.flags & ctype_flag_union != 0
+    }
+
+    public func underlying(_ ty: QualType) -> QualType {
+        let row = self.row(ty)
+        if row.kind != .enumeration { return QualType() }
+        return QualType(bits: row.inner)
+    }
+
+    public mutating func vector(_ element: QualType, _ lanes: u32) -> Result<QualType, hlcc_core.Diagnostic> {
+        let lane = self.layout(element)?
+        let size = lane.size * u64(lanes)
+        let integers = self.is_integer(element) && self.bit_precision(element) == 0 && self.kind(element) != .boolean && self.kind(element) != .enumeration
+        let floats = self.kind(element) == .float || self.kind(element) == .double
+        if !(integers || floats) || lanes < 2 || (size != 8 && size != 16) {
+            return .err(hlcc_core.Diagnostic(code: .unsupported, message: "a vector is 8 or 16 bytes of an integer type, of float or of double"))
+        }
+        let wanted = self.natural(element).unqualified().bits
+        var number: u32 = 0
+        for row in self.rows.span() {
+            number += 1
+            if row.kind == .record && row.flags & ctype_flag_vector != 0 && row.inner == wanted && row.size == size { return .ok(ctype_builtin(number)) }
+        }
+        return self.nominal(CTypeRow(kind: .record, flags: ctype_flag_complete | ctype_flag_vector, inner: wanted, size: size, alignment: u32(size)))
+    }
+    public func is_vector(_ ty: QualType) -> Bool {
+        let row = self.row(ty)
+        return row.kind == .record && row.flags & ctype_flag_vector != 0
+    }
+
+    public func lane(_ ty: QualType) -> QualType {
+        if !self.is_vector(ty) { return QualType() }
+        return QualType(bits: self.row(ty).inner)
+    }
+    public func lanes(_ ty: QualType) -> u32 {
+        if !self.is_vector(ty) { return 0 }
+        if case .ok(let lane) = self.layout(self.lane(ty)) { return u32(self.row(ty).size / core.max(lane.size, 1)) }
+        return 0
+    }
+
+    func holds_vector(_ ty: QualType) -> Bool {
+        let row = self.row(ty)
+        if row.kind == .array { return self.is_vector(QualType(bits: row.inner)) || self.holds_vector(QualType(bits: row.inner)) }
+        if row.kind != .record || row.flags & ctype_flag_vector != 0 { return false }
+        for index in 0..<self.field_count(ty) {
+            let member = self.field(ty, index).ty
+            if self.is_vector(member) || self.holds_vector(member) { return true }
+        }
+        return false
+    }
+    public mutating func mark_transparent(_ record: QualType) {
+        let at = Int(record.index()) - 1
+        if self.rows[at].kind == .record && self.rows[at].flags & ctype_flag_union != 0 { self.rows[at].flags = self.rows[at].flags | ctype_flag_transparent }
+    }
+    public func is_transparent(_ ty: QualType) -> Bool {
+        let row = self.row(ty)
+        return row.kind == .record && row.flags & ctype_flag_transparent != 0
+    }
+    // Members are in offset order, so only the two neighbours can be the first to overlap
+    // the storage unit.
+    func unit_is_shared(_ first: Int, _ index: Int, _ count: Int, _ from: u64, _ to: u64,
+        _ runs: borrowing core.Buffer<u32>) -> Bool {
+        var other = index
+        while other > 0 {
+            other -= 1
+            let entry = first + other * ctype_field_words
+            let end = self.member_end(entry)
+            if end <= from { break }
+            if end > self.member_start(entry) && (runs[other] == 0 || runs[other] != runs[index]) { return true }
+        }
+        other = index + 1
+        while other < count {
+            let entry = first + other * ctype_field_words
+            let start = self.member_start(entry)
+            if start >= to { break }
+            if self.member_end(entry) > start && (runs[other] == 0 || runs[other] != runs[index]) { return true }
+            other += 1
+        }
+        return false
+    }
+
+    func member_start(_ entry: Int) -> u64 {
+        let offset = u64(self.pool[entry + 2]) | (u64(self.pool[entry + 3]) << 32)
+        let word = self.pool[entry + 4]
+        if word & 0xff == 0 { return offset }
+        return offset + u64((word >> 8) & 0xffff) / 8
+    }
+
+    func member_end(_ entry: Int) -> u64 {
+        let offset = u64(self.pool[entry + 2]) | (u64(self.pool[entry + 3]) << 32)
+        let word = self.pool[entry + 4]
+        if word & 0xff != 0 { return (offset * 8 + u64((word >> 8) & 0xffff) + u64(word & 0xff) + 7) / 8 }
+        let ty = QualType(bits: self.pool[entry + 1])
+        if self.kind(ty) == .unsized_array { return offset }
+        if case .ok(let found) = self.layout(ty) { return offset + found.size }
+        return offset
+    }
+
+    public func field_count(_ record: QualType) -> Int {
+        let row = self.row(record)
+        if row.kind != .record { return 0 }
+        return Int(row.count)
+    }
+    func same_members(_ first: QualType, _ second: QualType) -> Bool {
+        let count = self.field_count(first)
+        if count != self.field_count(second) { return false }
+        let a = self.row(first)
+        let b = self.row(second)
+        if a.alignment != b.alignment || a.size != b.size { return false }
+        for index in 0..<count {
+            let left = self.field(first, index)
+            let right = self.field(second, index)
+            if left.name != right.name || left.ty != right.ty || left.offset != right.offset ||
+                left.alignment != right.alignment || left.bit_offset != right.bit_offset ||
+                left.bit_width != right.bit_width || left.exact != right.exact { return false }
+        }
+        return true
+    }
+    public func field(_ record: QualType, _ index: Int) -> CMember {
+        if index < 0 || index >= self.field_count(record) { return CMember() }
+        let at = Int(self.row(record).first) + index * ctype_field_words
+        return CMember(name: hlcc_core.SymbolId(index: self.pool[at]), ty: QualType(bits: self.pool[at + 1]),
+            offset: u64(self.pool[at + 2]) | (u64(self.pool[at + 3]) << 32), bit_offset: (self.pool[at + 4] >> 8) & 0xffff,
+            bit_width: self.pool[at + 4] & 0xff, alignment: member_alignment_of(self.pool[at + 4]),
+            exact: self.pool[at + 4] & ctype_exact_bits != 0, deprecated: self.pool[at + 5])
+    }
+
+    public func find_field(_ record: QualType, _ name: hlcc_core.SymbolId) -> Optional<CMember> {
+        if name.index == 0 { return .none }
+        let row = self.row(record)
+        if row.kind != .record { return .none }
+        let first = Int(row.first)
+        for index in 0..<Int(row.count) {
+            let written = self.pool[first + index * ctype_field_words]
+            if written != name.index && written != 0 { continue }
+            let member = self.field(record, index)
+            if member.name == name { return .some(member) }
+            if member.name.index != 0 { continue }
+            if case .some(let found) = self.find_field(member.ty, name) {
+                return .some(CMember(name: found.name, ty: found.ty, offset: member.offset + found.offset, bit_offset: found.bit_offset,
+                    bit_width: found.bit_width, exact: found.exact, deprecated: core.max(member.deprecated, found.deprecated)))
+            }
+        }
+        return .none
+    }
+
+    public func is_complete(_ ty: QualType) -> Bool {
+        let row = self.row(ty)
+        switch row.kind {
+        case .invalid, .void, .function, .unsized_array: return false
+        case .record, .enumeration: return row.flags & ctype_flag_complete != 0
+        default: return true
+        }
+    }
+
+    public func is_integer(_ ty: QualType) -> Bool {
+        let kind = self.kind(ty)
+        return kind == .bit_int || kind == .unsigned_bit_int || kind == .enumeration || ctype_builtin_rank(kind) != 0
+    }
+    public func is_floating(_ ty: QualType) -> Bool {
+        let kind = self.kind(ty)
+        return kind == .float || kind == .double || kind == .long_double || kind == .float16
+    }
+    public func is_arithmetic(_ ty: QualType) -> Bool { return self.is_integer(ty) || self.is_floating(ty) }
+    public func is_scalar(_ ty: QualType) -> Bool { return self.is_arithmetic(ty) || self.kind(ty) == .pointer || self.kind(ty) == .nullptr }
+
+    public func is_signed(_ ty: QualType) -> Bool {
+        let row = self.row(ty)
+        if row.kind == .enumeration { return self.is_signed(QualType(bits: row.inner)) }
+        return row.kind == .bit_int || ctype_kind_signed(row.kind, self.char_signed)
+    }
+
+    public func rank(_ ty: QualType) -> u32 {
+        let row = self.row(ty)
+        if row.kind == .enumeration { return ctype_builtin_rank(self.kind(QualType(bits: row.inner))) }
+        return ctype_builtin_rank(row.kind)
+    }
+
+    // Size and alignment of a complete object type. An _Atomic struct or union
+    // may need padding that is not modelled, so it is refused.
+    public func layout(_ ty: QualType) -> Result<hlcc_core.Layout, hlcc_core.Diagnostic> {
+        var current = ty
+        var count: u64 = 1
+        var row = self.row(current)
+        while row.kind == .array {
+            if row.size != 0 && count > 9223372036854775807 / row.size {
+                return .err(ctype_too_large())
+            }
+            count = count * row.size
+            current = QualType(bits: row.inner)
+            row = self.row(current)
+        }
+        let unit = self.unit_layout(current, row)?
+        return hlcc_core.array_layout(unit, count)
+    }
+    func unit_layout(_ ty: QualType, _ row: CTypeRow) -> Result<hlcc_core.Layout, hlcc_core.Diagnostic> {
+        if row.flags & ctype_flag_realigned != 0 && row.kind != .record && row.kind != .function {
+            let usual = self.layout(QualType(bits: row.first))?
+            return .ok(hlcc_core.Layout(size: usual.size, alignment: row.alignment))
+        }
+        switch row.kind {
+        case .invalid: return .err(ctype_problem("no type has no size"))
+        case .void: return .err(ctype_problem("void has no size"))
+        case .function: return .err(ctype_problem("a function type has no size"))
+        case .unsized_array: return .err(ctype_problem("an array of unknown size has no size"))
+        case .variable_array: return .err(ctype_problem("the size of a variable length array is only known when the program runs"))
+        case .bit_int, .unsigned_bit_int:
+            let bytes = self.bit_storage(row.size)
+            return .ok(hlcc_core.Layout(size: bytes, alignment: u32(bytes)))
+        case .pointer, .nullptr: return .ok(hlcc_core.pointer_layout(self.target))
+        case .long_double:
+            if self.target.platform == .macos_arm64 { return .ok(hlcc_core.Layout(size: 8, alignment: 8)) }
+            return .ok(hlcc_core.Layout(size: 16, alignment: 16))
+        case .record:
+            if row.flags & ctype_flag_complete == 0 { return .err(ctype_problem("incomplete struct or union has no size")) }
+            if ty.is_atomic() {
+                return .err(hlcc_core.Diagnostic(code: .unsupported, message: "_Atomic struct and union layout is not implemented"))
+            }
+            return .ok(hlcc_core.Layout(size: row.size, alignment: row.alignment))
+        case .enumeration:
+            if row.flags & ctype_flag_complete == 0 { return .err(ctype_problem("incomplete enumeration has no size")) }
+            let bytes = ctype_scalar_bytes(self.kind(QualType(bits: row.inner)))
+            return .ok(hlcc_core.Layout(size: bytes, alignment: u32(bytes)))
+        default:
+            let bytes = ctype_scalar_bytes(row.kind)
+            return .ok(hlcc_core.Layout(size: bytes, alignment: u32(bytes)))
+        }
+    }
+
+    public func promote(_ ty: QualType) -> QualType {
+        var current = self.natural(ty).unqualified()
+        let row = self.row(current)
+        if row.kind == .enumeration && row.flags & ctype_flag_complete != 0 { current = QualType(bits: row.inner) }
+        if self.bit_precision(current) != 0 { return current }
+        let kind = self.kind(current)
+        let promoted = ctype_promoted_kind(kind, self.char_signed)
+        if promoted == kind { return current }
+        return self.builtin(promoted)
+    }
+
+    public func usual_arithmetic(_ a: QualType, _ b: QualType) -> Result<QualType, hlcc_core.Diagnostic> {
+        if !self.is_arithmetic(a) || !self.is_arithmetic(b) {
+            return .err(ctype_problem("the usual arithmetic conversions need arithmetic operands"))
+        }
+        let left = self.kind(a)
+        let right = self.kind(b)
+        if left == .long_double || right == .long_double { return .ok(self.long_double()) }
+        if left == .double || right == .double { return .ok(self.double()) }
+        if left == .float || right == .float { return .ok(self.float()) }
+        if left == .float16 || right == .float16 { return .ok(self.float16()) }
+        let x = self.promote(a)
+        let y = self.promote(b)
+        let px = self.bit_precision(x)
+        let py = self.bit_precision(y)
+        if px != 0 || py != 0 {
+            var wx = px
+            var wy = py
+            if wx == 0 { wx = u32(ctype_scalar_bytes(self.kind(x))) * 8 }
+            if wy == 0 { wy = u32(ctype_scalar_bytes(self.kind(y))) * 8 }
+            if wx > wy { return .ok(x) }
+            if wy > wx { return .ok(y) }
+            if px != 0 && py != 0 {
+                if !self.is_signed(y) { return .ok(y) }
+                return .ok(x)
+            }
+            var regular = x
+            if px != 0 { regular = y }
+            if self.is_signed(regular) && (!self.is_signed(x) || !self.is_signed(y)) {
+                if self.kind(regular) == .int { return .ok(self.unsigned_int()) }
+                if self.kind(regular) == .long { return .ok(self.unsigned_long()) }
+                if self.kind(regular) == .int128 { return .ok(self.unsigned_int128()) }
+                return .ok(self.unsigned_long_long())
+            }
+            return .ok(regular)
+        }
+        if self.rank(x) == 0 || self.rank(y) == 0 {
+            return .err(ctype_problem("an incomplete enumeration has no arithmetic conversion"))
+        }
+        let common = ctype_arithmetic_kind(self.kind(x), self.kind(y), self.char_signed)
+        if common == self.kind(x) { return .ok(x) }
+        if common == self.kind(y) { return .ok(y) }
+        return .ok(self.builtin(common))
+    }
+
+    public func compatible(_ first: QualType, _ second: QualType) -> Bool {
+        let a = self.natural(first)
+        let b = self.natural(second)
+        if !a.is_valid() || !b.is_valid() || a.qualifiers() != b.qualifiers() { return false }
+        if a.index() == b.index() { return true }
+        let left = self.row(a)
+        let right = self.row(b)
+        if left.kind == .enumeration { return left.inner != 0 && left.inner >> 4 == b.index() }
+        if right.kind == .enumeration { return right.inner != 0 && right.inner >> 4 == a.index() }
+        if left.kind == .pointer && right.kind == .pointer {
+            return self.compatible(QualType(bits: left.inner), QualType(bits: right.inner))
+        }
+        if left.kind == .function && right.kind == .function { return self.compatible_functions(left, right) }
+        let left_array = left.kind == .array || left.kind == .unsized_array || left.kind == .variable_array
+        let right_array = right.kind == .array || right.kind == .unsized_array || right.kind == .variable_array
+        if !left_array || !right_array { return false }
+        if left.kind == .array && right.kind == .array && left.size != right.size { return false }
+        return self.compatible(QualType(bits: left.inner), QualType(bits: right.inner))
+    }
+
+    func compatible_functions(_ left: CTypeRow, _ right: CTypeRow) -> Bool {
+        if !self.compatible(QualType(bits: left.inner), QualType(bits: right.inner)) { return false }
+        let left_prototype = left.flags & ctype_flag_prototype != 0
+        let right_prototype = right.flags & ctype_flag_prototype != 0
+        if !left_prototype && !right_prototype { return true }
+        if !left_prototype { return self.survives_default_promotions(right) }
+        if !right_prototype { return self.survives_default_promotions(left) }
+        if (left.flags ^ right.flags) & ctype_flag_variadic != 0 || left.count != right.count { return false }
+        for index in 0..<Int(left.count) {
+            let mine = QualType(bits: self.pool[Int(left.first) + index])
+            let theirs = QualType(bits: self.pool[Int(right.first) + index])
+            if !self.compatible(mine.unqualified(), theirs.unqualified()) { return false }
+        }
+        return true
+    }
+    func survives_default_promotions(_ function: CTypeRow) -> Bool {
+        if function.flags & ctype_flag_variadic != 0 { return false }
+        for index in 0..<Int(function.count) {
+            let parameter = QualType(bits: self.pool[Int(function.first) + index]).unqualified()
+            if self.kind(parameter) == .float { return false }
+            if self.is_integer(parameter) && !self.compatible(self.promote(parameter), parameter) { return false }
+        }
+        return true
+    }
+
+    public func mir_type(_ ty: QualType, _ types: borrowing hlcc_core.Types) -> Result<hlcc_core.TypeId, hlcc_core.Diagnostic> {
+        let row = self.row(ty)
+        switch row.kind {
+        case .bit_int, .unsigned_bit_int: return types.integer(u32(self.bit_storage(row.size)) * 8)
+        case .pointer, .nullptr: return .ok(types.pointer())
+        case .float16: return types.float(16)
+        case .float: return types.float(32)
+        case .double: return types.float(64)
+        case .long_double: return types.float(u32(self.layout(ty)?.size) * 8)
+        case .enumeration:
+            if row.flags & ctype_flag_complete == 0 { return .err(ctype_problem("incomplete enumeration has no value type")) }
+            return types.integer(u32(ctype_scalar_bytes(self.kind(QualType(bits: row.inner)))) * 8)
+        default:
+            if ctype_builtin_rank(row.kind) == 0 { return .err(ctype_problem("only scalar types have a MIR value type")) }
+            return types.integer(u32(ctype_scalar_bytes(row.kind)) * 8)
+        }
+    }
+
+    public func abi_type(_ ty: QualType) -> Result<hlcc_core.AbiType, hlcc_core.Diagnostic> {
+        let layout = self.layout(ty)?
+        let kind = self.kind(ty)
+        if self.is_floating(ty) { return .ok(hlcc_core.AbiType(kind: .float, size: layout.size, alignment: layout.alignment)) }
+        if kind != .record && kind != .array {
+            return .ok(hlcc_core.AbiType(kind: .integer, size: layout.size, alignment: layout.alignment))
+        }
+        if self.is_vector(ty) {
+            return .ok(hlcc_core.AbiType(kind: .aggregate, size: layout.size, alignment: layout.alignment, float_members: 1, float_bits: u32(layout.size) * 8))
+        }
+        if self.holds_vector(ty) {
+            return .err(hlcc_core.Diagnostic(code: .unsupported, message: "passing a struct, union or array that holds vectors is not implemented"))
+        }
+        var bits: u32 = 0
+        let members = self.float_members(ty, &bits)
+        if members >= 1 && members <= 4 && layout.size == u64(members * (bits / 8)) {
+            return .ok(hlcc_core.AbiType(kind: .aggregate, size: layout.size, alignment: layout.alignment,
+                float_members: members, float_bits: bits))
+        }
+        var natural: u32 = 0
+        if kind == .record { natural = self.row(self.natural(ty)).members_alignment }
+        return .ok(hlcc_core.AbiType(kind: .aggregate, size: layout.size, alignment: layout.alignment, natural_alignment: natural))
+    }
+
+    func float_members(_ ty: QualType, _ bits: inout u32) -> u32 {
+        let row = self.row(ty)
+        switch row.kind {
+        case .float16: return ctype_float_member(16, &bits)
+        case .float: return ctype_float_member(32, &bits)
+        case .double: return ctype_float_member(64, &bits)
+        case .long_double:
+            if self.target.platform != .macos_arm64 { return ctype_float_member(128, &bits) }
+            return ctype_float_member(64, &bits)
+        case .array:
+            if row.size == 0 { return 0 }
+            let each = self.float_members(QualType(bits: row.inner), &bits)
+            if each == 0 { return 0 }
+            if row.size > 4 { return 5 }
+            return core.min(each * u32(row.size), 5)
+        case .record: return self.record_float_members(ty, row, &bits)
+        default: return 5
+        }
+    }
+    func record_float_members(_ record: QualType, _ row: CTypeRow, _ bits: inout u32) -> u32 {
+        var total: u32 = 0
+        for index in 0..<Int(row.count) {
+            let members = self.float_members(self.field(record, index).ty, &bits)
+            if members > 4 { return 5 }
+            if row.flags & ctype_flag_union != 0 { total = core.max(total, members) }
+            else { total += members }
+            if total > 4 { return 5 }
+        }
+        return total
+    }
+}
+
+public func c_types(_ target: hlcc_core.Target, type_limit: Int = 0x0fff_ffff, pool_limit: Int = 0xffff_ffff) -> CTypes {
+    var rows = core.buffer<CTypeRow>(capacity: 256)
+    rows.append(CTypeRow(kind: .void))
+    rows.append(CTypeRow(kind: .boolean))
+    rows.append(CTypeRow(kind: .char))
+    rows.append(CTypeRow(kind: .signed_char))
+    rows.append(CTypeRow(kind: .unsigned_char))
+    rows.append(CTypeRow(kind: .short))
+    rows.append(CTypeRow(kind: .unsigned_short))
+    rows.append(CTypeRow(kind: .int))
+    rows.append(CTypeRow(kind: .unsigned_int))
+    rows.append(CTypeRow(kind: .long))
+    rows.append(CTypeRow(kind: .unsigned_long))
+    rows.append(CTypeRow(kind: .long_long))
+    rows.append(CTypeRow(kind: .unsigned_long_long))
+    rows.append(CTypeRow(kind: .float))
+    rows.append(CTypeRow(kind: .double))
+    rows.append(CTypeRow(kind: .long_double))
+    rows.append(CTypeRow(kind: .float16))
+    rows.append(CTypeRow(kind: .int128))
+    rows.append(CTypeRow(kind: .unsigned_int128))
+    rows.append(CTypeRow(kind: .nullptr))
+    var made = CTypes(target: target, rows: consume rows, pool: core.buffer<u32>(capacity: 256),
+        slots: core.buffer_repeating<u32>(0, count: 64),
+        type_limit: core.min(core.max(type_limit, 20), ctype_index_limit),
+        pool_limit: core.min(core.max(pool_limit, 0), 0xffff_ffff))
+    made.char_signed = target.platform == .macos_arm64
+    return consume made
+}

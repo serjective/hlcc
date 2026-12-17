@@ -1,0 +1,221 @@
+import core
+
+
+struct Island {
+    let file: u32
+    let original: u64
+    var room: u64 = 0
+    var targets: core.Buffer<u64>
+}
+struct ThunkPlan {
+    var islands: core.Buffer<Island>
+    var shift: core.Buffer<u64>
+    var section: u32 = 0
+}
+func thunk_plan() -> ThunkPlan {
+    return ThunkPlan(islands: core.buffer<Island>(capacity: 0), shift: core.buffer<u64>(capacity: 0))
+}
+
+extension Link {
+    func code_span() -> u64 {
+        var low: u64 = 0
+        var high: u64 = 0
+        var any = false
+        for i in 0..<self.outputs.count() {
+            let out = self.outputs[i]
+            if out.flags & flag_alloc == 0 || out.flags & flag_exec == 0 || out.size == 0 { continue }
+            if !any || out.address < low { low = out.address }
+            if !any || out.address + out.size > high { high = out.address + out.size }
+            any = true
+        }
+        return high - low
+    }
+
+    func island_address(_ i: Int) -> u64 {
+        var before: u64 = 0
+        for j in 0..<i { before += self.thunks.islands[j].room }
+        return self.outputs[Int(self.thunks.section) - 1].address + self.thunks.islands[i].original + before
+    }
+
+    func island_near(_ place: u64) -> Int {
+        var best = 0
+        var distance: u64 = 0xffff_ffff_ffff_ffff
+        for i in 0..<self.thunks.islands.count() {
+            let at = self.island_address(i)
+            var here = at &- place
+            if place > at { here = place - at }
+            if here < distance {
+                distance = here
+                best = i
+            }
+        }
+        return best
+    }
+
+    func thunk_for(_ place: u64, _ target: u64) -> u64 {
+        let i = self.island_near(place)
+        let targets = self.thunks.islands[i].targets.span()
+        var low = 0
+        var high = targets.count
+        while low < high {
+            let middle = (low + high) / 2
+            if targets[middle] < target { low = middle + 1 } else { high = middle }
+        }
+        if low == targets.count || targets[low] != target { core.panic("no thunk for a far branch") }
+        return self.island_address(i) + u64(low) * thunk_size(self.machine)
+    }
+
+    func branch_target(_ file: Int, _ number: Int, _ addend: u64, _ place: u64) -> u64 {
+        var target = self.symbol_address(file, number) &+ addend
+        let id = self.global_of(file, number)
+        if self.preemptible(id) { target = self.plt_address(id) &+ addend }
+        if self.is_undefined(file, number) { target = place + 4 }
+        return target
+    }
+
+    func far_branches(_ f: Int, _ far: Slots<core.Buffer<u64>>, worker: Int) {
+        if !self.files[f].live || self.files[f].shared { return }
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        var found = core.buffer<u64>(capacity: 0)
+        for s in 0..<self.files[f].places.count() {
+            let place = self.files[f].places[s]
+            let row = self.files[f].object.sections[s]
+            if place.section == 0 || place.folded || row.relocations == 0 || row.flags & flag_exec == 0 || place.frames || place.pool != 0 { continue }
+            let out = self.outputs[Int(place.section) - 1]
+            let table = self.files[f].object.sections[Int(row.relocations)]
+            for r in 0..<Int(table.size) / elf_rela_size {
+                let at = Int(table.offset) + r * elf_rela_size
+                let info = le64(bytes, at + 8)
+                let kind = u32(truncating: info)
+                let number = Int(info >> 32)
+                if !reloc_is_call(self.machine, kind) || number >= self.files[f].object.symbol_count { continue }
+                let address = out.address + place.offset + le64(bytes, at)
+                let target = self.branch_target(f, number, le64(bytes, at + 16), address)
+                if branch_fits(self.machine, target, address) { continue }
+                found.append(u64(self.island_near(address)))
+                found.append(target)
+            }
+        }
+        far.put(f, consume found)
+    }
+
+    mutating func plan_thunks(_ workers: borrowing Pool) -> Bool {
+        if self.thunks.islands.count() == 0 {
+            let reach = branch_reach(self.machine)
+            if reach == 0 || self.code_span() <= reach - 1048576 { return false }
+            self.start_islands()
+            if self.thunks.islands.count() == 0 { return false }
+        }
+        self.value_symbols(workers)
+        let files = self.files.count()
+        var found = core.buffer<core.Buffer<u64>>(capacity: files)
+        for _ in 0..<files { found.append(core.buffer<u64>(capacity: 0)) }
+        let slots = slots_of(&found)
+        let search = { [link = borrow self, to = slots] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.far_branches(f, to, worker: worker) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, search)
+        let islands = self.thunks.islands.count()
+        var wanted = core.buffer<core.Buffer<u64>>(capacity: islands)
+        for _ in 0..<islands { wanted.append(core.buffer<u64>(capacity: 0)) }
+        for f in 0..<files {
+            var k = 0
+            while k + 1 < found[f].count() {
+                wanted[Int(found[f][k])].append(found[f][k + 1])
+                k += 2
+            }
+        }
+        let out = Int(self.thunks.section) - 1
+        var granule = self.outputs[out].alignment
+        if granule < 4 { granule = 4 }
+        var grew = false
+        for i in 0..<islands {
+            var earlier = { [] (a: borrowing u64, b: borrowing u64) -> Bool in return a < b }
+            core.sort(wanted[i].mutable_span(), &earlier)
+            var targets = core.buffer<u64>(capacity: wanted[i].count())
+            for k in 0..<wanted[i].count() {
+                if k == 0 || wanted[i][k] != wanted[i][k - 1] { targets.append(wanted[i][k]) }
+            }
+            let room = align_up(u64(targets.count()) * thunk_size(self.machine), granule)
+            if room > self.thunks.islands[i].room {
+                self.thunks.islands[i].room = room
+                grew = true
+            }
+            self.thunks.islands[i].targets = consume targets
+        }
+        if grew { self.move_for_islands() }
+        return grew
+    }
+    // The islands, in the largest code section: one in front of every file whose
+    // code would end more than 96 MiB after the last island (or after the start),
+    // and one after all of it. A branch is then never further than 96 MiB, or the
+    // length of its own file's code, from an island.
+    mutating func start_islands() {
+        var largest = -1
+        for i in 0..<self.outputs.count() {
+            let out = self.outputs[i]
+            if out.flags & flag_alloc == 0 || out.flags & flag_exec == 0 { continue }
+            if largest < 0 || out.size > self.outputs[largest].size { largest = i }
+        }
+        if largest < 0 { return }
+        self.thunks.section = u32(largest + 1)
+        let files = self.files.count()
+        self.thunks.shift = core.buffer_zeroed<u64>(count: files + 1)
+        var last: u64 = 0
+        for f in 0..<files {
+            if !self.files[f].live || self.files[f].shared { continue }
+            var start: u64 = 0xffff_ffff_ffff_ffff
+            var end: u64 = 0
+            for s in 0..<self.files[f].places.count() {
+                let place = self.files[f].places[s]
+                if Int(place.section) != largest + 1 || place.frames || place.pool != 0 { continue }
+                if place.offset < start { start = place.offset }
+                let finish = place.offset + self.files[f].object.sections[s].size
+                if finish > end { end = finish }
+            }
+            if start == 0xffff_ffff_ffff_ffff || end - last <= branch_reach(self.machine) / 4 * 3 { continue }
+            self.thunks.islands.append(Island(file: u32(f), original: start, targets: core.buffer<u64>(capacity: 0)))
+            last = start
+        }
+        self.thunks.islands.append(Island(file: u32(files), original: self.outputs[largest].size, targets: core.buffer<u64>(capacity: 0)))
+    }
+
+    mutating func move_for_islands() {
+        let section = self.thunks.section
+        var total: u64 = 0
+        var island = 0
+        for f in 0..<self.files.count() {
+            while island < self.thunks.islands.count() && Int(self.thunks.islands[island].file) <= f {
+                total += self.thunks.islands[island].room
+                island += 1
+            }
+            let delta = total - self.thunks.shift[f]
+            if delta == 0 { continue }
+            self.thunks.shift[f] = total
+            for s in 0..<self.files[f].places.count() {
+                let place = self.files[f].places[s]
+                if place.section != section || place.frames || place.pool != 0 { continue }
+                self.files[f].places[s] = Placement(section: section, offset: place.offset + delta, folded: place.folded)
+            }
+        }
+        var all: u64 = 0
+        for i in 0..<self.thunks.islands.count() { all += self.thunks.islands[i].room }
+        let added = all - self.thunks.shift[self.files.count()]
+        self.thunks.shift[self.files.count()] = all
+        self.outputs[Int(section) - 1].size += added
+    }
+
+    func write_thunks(_ image: ImageBytes) {
+        if self.thunks.islands.count() == 0 { return }
+        let out = self.outputs[Int(self.thunks.section) - 1]
+        for i in 0..<self.thunks.islands.count() {
+            let address = self.island_address(i)
+            for k in 0..<self.thunks.islands[i].targets.count() {
+                let at = address + u64(k) * thunk_size(self.machine)
+                write_thunk(self.machine, image, at: Int(out.offset + (at - out.address)), address: at, to: self.thunks.islands[i].targets[k])
+            }
+        }
+    }
+}

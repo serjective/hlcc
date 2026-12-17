@@ -1,0 +1,123 @@
+import core
+import test
+
+func names_of(_ a: StaticString) -> core.Buffer<StaticString> {
+    var names = core.buffer<StaticString>(capacity: 1)
+    names.append(a)
+    return consume names
+}
+func symbol_id(_ linked: borrowing Link, _ name: StaticString) -> SymId {
+    return linked.symbols.find(core.string_bytes(name), linked.files)
+}
+
+@test func osu_a_shared_library_satisfies_what_nothing_else_defines() {
+    let library = shared_library(no_names())
+    let user = saying_two("kofi", .refers, "kwame", .defines)
+    var linked = link()
+    _ = test.expect_ok(linked.add_object(handle(user)))
+    linked.add_shared(handle(library), as_needed: true, name: core.string_bytes("libama.so"))
+    linked.resolve(pool(threads: 2))
+    assert(linked.problems.count() == 0 && linked.dynamic)
+    assert(linked.definer(named("kofi")) == 1 && linked.files[1].needed)
+    assert(linked.imported(symbol_id(linked, "kofi")) && !linked.imported(symbol_id(linked, "kwame")))
+    assert(!linked.imported(symbol_id(linked, "yaw")) && linked.definer(named("esi")) == -1)
+    assert(core.bytes_equal(linked.needed_name(1), core.string_bytes("libama.so.1")))
+}
+@test func larteh_older_versions_are_not_seen_by_the_link() {
+    let library = shared_library(no_names())
+    let user = saying("esi", .refers)
+    var linked = link()
+    _ = test.expect_ok(linked.add_object(handle(user)))
+    linked.add_shared(handle(library), name: core.string_bytes("libama.so"))
+    linked.resolve(pool(threads: 1))
+    assert(linked.problems.count() == 1 && linked.problems[0].code == .undefined_symbol)
+    assert(core.bytes_equal(linked.symbol_name(linked.problems[0].symbol), core.string_bytes("esi")))
+}
+@test func peki_a_weak_use_does_not_make_a_library_needed() {
+    let library = shared_library(no_names())
+    for weakly in [true, false] {
+        let user = saying_two("kofi", if weakly { .refers_weakly } else { .refers }, "kwame", .defines)
+        for as_needed in [true, false] {
+            var linked = link()
+            _ = test.expect_ok(linked.add_object(handle(user)))
+            linked.add_shared(handle(library), as_needed: as_needed, name: core.string_bytes("libama.so"))
+            linked.resolve(pool(threads: 2))
+            assert(linked.problems.count() == 0)
+            let needed = !weakly || !as_needed
+            assert(linked.files[1].needed == needed && linked.dynamic == needed)
+            assert(linked.imported(symbol_id(linked, "kofi")) == needed)
+            assert(linked.unbound(symbol_id(linked, "kofi")) == !needed)
+        }
+    }
+}
+@test func akatsi_the_link_s_own_definitions_come_first() {
+    let library = shared_library(no_names())
+    let own = saying_two("kofi", .defines_weakly, "kwame", .defines)
+    var linked = link()
+    linked.add_shared(handle(library), name: core.string_bytes("libama.so"))
+    _ = test.expect_ok(linked.add_object(handle(own)))
+    linked.resolve(pool(threads: 2))
+    assert(linked.problems.count() == 0 && linked.definer(named("kofi")) == 1 && !linked.imported(symbol_id(linked, "kofi")))
+    assert(linked.files[0].needed && linked.dynamic)
+}
+@test func nsawam_a_library_and_an_archive_member_go_by_command_line_order() {
+    let library = shared_library(names_of("efua"))
+    let member = saying("efua", .defines)
+    let user = saying_two("efua", .refers, "kwame", .defines)
+    var archive = archive_start(b"!<arch>\n")
+    archive_member(&archive, "efua.o/", member.span())
+    for library_first in [true, false] {
+        var linked = link()
+        _ = test.expect_ok(linked.add_object(handle(user)))
+        if library_first {
+            linked.add_shared(handle(library), as_needed: true, name: core.string_bytes("libama.so"))
+            _ = test.expect_ok(linked.add_archive(handle(archive)))
+        } else {
+            _ = test.expect_ok(linked.add_archive(handle(archive)))
+            linked.add_shared(handle(library), as_needed: true, name: core.string_bytes("libama.so"))
+        }
+        linked.resolve(pool(threads: 2))
+        assert(linked.problems.count() == 0)
+        if library_first {
+            assert(linked.definer(named("efua")) == 1 && !linked.is_live(2) && linked.files[1].needed)
+        } else {
+            assert(linked.definer(named("efua")) == 1 && linked.is_live(1) && !linked.files[2].needed && !linked.dynamic)
+        }
+    }
+}
+@test func assin_fosu_what_a_library_uses_must_be_defined_when_asked() {
+    let library = shared_library(no_names())
+    let main = saying("main", .defines)
+    let yaw = saying("yaw", .defines)
+    for way in 0..<3 {
+        var linked = link()
+        linked.check_libraries = way != 0
+        _ = test.expect_ok(linked.add_object(handle(main)))
+        if way == 2 { _ = test.expect_ok(linked.add_object(handle(yaw))) }
+        linked.add_shared(handle(library), name: core.string_bytes("libama.so"))
+        linked.resolve(pool(threads: 2))
+        if way == 1 {
+            assert(linked.problems.count() == 1 && linked.problems[0].code == .undefined_symbol)
+            assert(linked.problems[0].symbol == linked.symbols.find(core.string_bytes("yaw"), linked.files).index)
+        } else { assert(linked.problems.count() == 0) }
+    }
+}
+@test func twifo_praso_a_use_of_a_library_s_symbol_by_version() {
+    let library = shared_library(no_names())
+    let user = saying_two("main", .defines, "kofi@AMA_2", .refers)
+    var linked = link()
+    _ = test.expect_ok(linked.add_object(handle(user)))
+    linked.add_shared(handle(library), as_needed: true, name: core.string_bytes("libama.so"))
+    linked.resolve(pool(threads: 2))
+    let id = linked.symbols.find(core.string_bytes("kofi@AMA_2"), linked.files)
+    assert(linked.problems.count() == 0 && linked.definer(named("kofi@AMA_2")) == 1 && linked.imported(id) && linked.files[1].needed)
+    assert(linked.versioned_uses.count() == 2 && linked.versioned_uses[0] == u64(id.index) && linked.versioned_uses[1] >> 32 == 1)
+    for absent in ["kofi@AMA_9", "kwame@AMA_2", "kofi@"] {
+        let other = saying_two("main", .defines, absent, .refers)
+        var refused = link()
+        _ = test.expect_ok(refused.add_object(handle(other)))
+        refused.add_shared(handle(library), name: core.string_bytes("libama.so"))
+        refused.resolve(pool(threads: 2))
+        assert(refused.problems.count() == 1 && refused.problems[0].code == .undefined_symbol && refused.versioned_uses.count() == 0)
+    }
+}

@@ -1,0 +1,265 @@
+import core
+import hlcc_core
+
+extension Parser {
+    public mutating func translation_unit(_ symbols: borrowing hlcc_core.Interner) {
+        let formatted: [StaticString; 7] = ["printf", "scanf", "fprintf", "fscanf", "sprintf", "sscanf", "snprintf"]
+        for name in formatted { self.formatted_names.append(symbols.find(core.string_bytes(name)).index) }
+        var index = 0
+        while index < self.input.tokens.count() {
+            if self.input.tokens[index].kind != .kw_asm { index += 1; continue }
+            var depth = 0
+            index += 1
+            while index < self.input.tokens.count() {
+                let kind = self.input.tokens[index].kind
+                if kind == .l_paren { depth += 1 }
+                if kind == .r_paren { depth -= 1; if depth <= 0 { break } }
+                if depth == 0 && (kind == .semi || kind == .l_brace) { break }
+                var named = index
+                if kind == .l_bracket && index + 2 < self.input.tokens.count() && self.input.tokens[index + 1].kind == .identifier &&
+                    self.input.tokens[index + 2].kind == .r_bracket { named = index + 1 }
+                if (kind == .identifier && depth == 1) || named != index {
+                    if named == index { named = index }
+                    let spelled = symbols.bytes(hlcc_core.SymbolId(index: self.input.tokens[named].payload))
+                    self.asm_names.append(self.input.tokens[named].payload)
+                    self.asm_names.append(u32(self.asm_text.count()))
+                    self.asm_names.append(u32(spelled.count))
+                    for byte in spelled { self.asm_text.append(byte) }
+                }
+                index += 1
+            }
+        }
+        let attributes = standard_attributes()
+        for index in 0..<14 { self.attribute_names[index] = symbols.find(core.string_bytes(attributes[index])).index }
+        self.unused_names[0] = symbols.find(core.string_bytes("unused")).index
+        self.unused_names[1] = symbols.find(core.string_bytes("__unused__")).index
+        self.main_name = symbols.find(core.string_bytes("main")).index
+        let modes: [StaticString; 18] = ["QI", "__QI__", "HI", "__HI__", "SI", "__SI__", "DI", "__DI__", "TI", "__TI__", "word", "__word__",
+            "pointer", "__pointer__", "byte", "__byte__", "unwind_word", "__unwind_word__"]
+        for index in 0..<18 { self.mode_names[index] = symbols.find(core.string_bytes(modes[index])).index }
+        let extras: [StaticString; 26] = ["used", "__used__", "constructor", "__constructor__", "destructor", "__destructor__", "always_inline",
+            "__always_inline__", "noinline", "__noinline__", "naked", "__naked__", "section", "__section__", "alias", "__alias__",
+            "patchable_function_entry", "__patchable_function_entry__", "no_sanitize", "__no_sanitize__", "zero_call_used_regs", "__zero_call_used_regs__",
+            "error", "__error__", "warning", "__warning__"]
+        for index in 0..<26 { self.extra_names[index] = symbols.find(core.string_bytes(extras[index])).index }
+        let unsanitizing: [StaticString; 10] = ["no_sanitize_address", "__no_sanitize_address__", "no_address_safety_analysis",
+            "__no_address_safety_analysis__", "no_sanitize_thread", "__no_sanitize_thread__", "no_sanitize_coverage", "__no_sanitize_coverage__",
+            "disable_sanitizer_instrumentation", "__disable_sanitizer_instrumentation__"]
+        for index in 0..<10 { self.unsanitized_names[index] = symbols.find(core.string_bytes(unsanitizing[index])).index }
+        self.unchecked_names[0] = symbols.find(core.string_bytes("no_sanitize_undefined")).index
+        self.unchecked_names[1] = symbols.find(core.string_bytes("__no_sanitize_undefined__")).index
+        self.cleanup_names[0] = symbols.find(core.string_bytes("cleanup")).index
+        self.cleanup_names[1] = symbols.find(core.string_bytes("__cleanup__")).index
+        self.weak_names[0] = symbols.find(core.string_bytes("weak")).index
+        self.weak_names[1] = symbols.find(core.string_bytes("__weak__")).index
+        self.transparent_names[0] = symbols.find(core.string_bytes("transparent_union")).index
+        self.transparent_names[1] = symbols.find(core.string_bytes("__transparent_union__")).index
+        self.visibility_names[0] = symbols.find(core.string_bytes("visibility")).index
+        self.visibility_names[1] = symbols.find(core.string_bytes("__visibility__")).index
+        self.noreturn_names[0] = symbols.find(core.string_bytes("noreturn")).index
+        self.noreturn_names[1] = symbols.find(core.string_bytes("__noreturn__")).index
+        let formats: [StaticString; 4] = ["format", "__format__", "printf", "__printf__"]
+        for index in 0..<4 { self.format_names[index] = symbols.find(core.string_bytes(formats[index])).index }
+        while self.kind() != .end_of_file {
+            let before = self.at
+            self.external_declaration(symbols)
+            if self.at == before { self.advance() }
+        }
+        for number in self.collect.ast.top.span() {
+            let declared = self.collect.ast.decls[Int(number) - 1]
+            if declared.kind == .function && declared.storage == .local && declared.flags & decl_defined != 0 && declared.marks & 7 == 0 {
+                self.warn_at("function '{}' is never used", declared.loc, hlcc_core.warning_unused_function, subject: declared.name)
+            }
+            if declared.kind == .variable && declared.storage != .external && self.collect.types.kind(declared.ty) == .record &&
+                !self.collect.types.is_complete(declared.ty) {
+                self.fail_at("variable '{}' has an incomplete type", declared.loc, subject: declared.name)
+            }
+        }
+    }
+
+    mutating func static_assertion() -> Bool {
+        if self.kind() != .kw_Static_assert && self.kind() != .kw_static_assert { return false }
+        let loc = self.token().loc
+        self.advance()
+        _ = self.expect(.l_paren, "expected '(' after _Static_assert")
+        let value = self.constant_integer(truth: true)
+        var message: u32 = 0
+        if self.accept(.comma) {
+            if self.kind() != .string { self.fail("expected the message of a static assertion") }
+            message = self.read_message()
+        }
+        if !self.expect(.r_paren, "expected ')' after a static assertion") || !self.expect(.semi, "expected ';' after a static assertion") {
+            self.recover()
+        }
+        if case .some(let truth) = value {
+            if truth == 0 { self.collect.fail("static assertion failed", loc, detail: message) }
+        }
+        return true
+    }
+
+    mutating func note_extras(_ made: DeclId) {
+        let at = Int(made.index) - 1
+        self.collect.ast.decls[at].extra = self.collect.ast.decls[at].extra | self.extra_seen
+        if self.extra_seen & (decl_extra_used | decl_extra_constructor | decl_extra_destructor) != 0 || self.alias_seen != 0 {
+            self.collect.ast.decls[at].marks = self.collect.ast.decls[at].marks | decl_mark_referenced
+        }
+        if self.section_seen != 0 { self.collect.ast.decls[at].section = self.section_seen }
+        if self.alias_seen != 0 { self.collect.ast.decls[at].alias_of = self.alias_seen }
+        if self.priority_seen != 65535 { self.collect.ast.decls[at].priority = self.priority_seen }
+        if self.patchable_seen != 0 { self.collect.ast.decls[at].patchable = self.patchable_seen }
+        if self.zeroing_seen != 0 { self.collect.ast.decls[at].zeroing = self.zeroing_seen }
+        self.collect.ast.decls[at].unsanitized = self.collect.ast.decls[at].unsanitized | self.unsanitized_seen
+        self.collect.ast.decls[at].unchecked = self.collect.ast.decls[at].unchecked | self.unchecked_seen
+        self.note_complaint(made)
+    }
+
+    mutating func note_complaint(_ made: DeclId) {
+        if self.complains_seen == 0 { return }
+        let at = Int(made.index) - 1
+        if self.collect.ast.decls[at].kind != .function {
+            self.fail_at("the error and warning attributes are for functions", self.collect.ast.decls[at].loc)
+            return
+        }
+        self.collect.ast.decls[at].complains = self.complains_seen
+        self.collect.ast.decls[at].complaint = self.complaint_seen
+    }
+    mutating func external_declaration(_ symbols: borrowing hlcc_core.Interner) {
+        self.extension_declared = false
+        if self.kind() == .semi {
+            self.pedantic("a ';' outside of a function declares nothing", self.token().loc)
+            self.advance()
+            return
+        }
+        if self.static_assertion() { return }
+        if self.kind() == .kw_asm && self.kind_ahead(1) == .l_paren {
+            self.advance()
+            self.advance()
+            var valid = self.kind() == .string
+            while self.kind() == .string {
+                if !decode_string(self.input.literal(self.token()), &self.collect.ast.assembly) { valid = false }
+                self.advance()
+            }
+            if !valid { self.fail("expected the assembly text as a string") }
+            self.collect.ast.assembly.append(10)
+            _ = self.expect(.r_paren, "expected ')' after the assembly text")
+            _ = self.expect(.semi, "expected ';' after an asm declaration")
+            return
+        }
+        self.unused_seen = false
+        self.noreturn_seen = false
+        self.visibility_seen = 0
+        self.mode = 0
+        self.weak_seen = false
+        self.raised = 0
+        self.extra_seen = 0
+        self.patchable_seen = 0
+        self.zeroing_seen = 0
+        self.unsanitized_seen = 0
+        self.unchecked_seen = 0
+        self.complains_seen = 0
+        self.section_seen = 0
+        self.alias_seen = 0
+        self.priority_seen = 65535
+        self.format_seen = [0, 0]
+        self.parameter_types.clear()
+        self.parameter_names.clear()
+        self.parameter_locs.clear()
+        self.parameter_decls.clear()
+        self.pending_lengths.clear()
+        self.prototype_lengths.clear()
+        self.gnu_inline = false
+        let leading = self.read_attributes()
+        if leading.bits == 0 && self.accept(.semi) { return }
+        var specifiers = self.specifiers(leading: leading)
+        if !specifiers.valid && self.dialect.implicit_int() && (self.kind() == .identifier || self.kind() == .star || self.kind() == .l_paren) {
+            self.warn_at("the type is left out and taken to be int", self.token().loc, hlcc_core.warning_implicit_int)
+            specifiers = Specifiers(ty: self.collect.types.int(), valid: true, loc: self.token().loc)
+        }
+        if !specifiers.valid {
+            self.fail("expected a declaration")
+            self.recover()
+            return
+        }
+        if self.dialect.plain_keywords() && specifiers.storage == .automatic { self.fail_at("file-scope auto requires type inference", specifiers.loc) }
+        var storage = specifiers.storage
+        if specifiers.constant {
+            if storage == .register { self.fail_at("a file-scope constant cannot be register", specifiers.loc) }
+            storage = .local
+        }
+        if self.accept(.semi) {
+            if leading.bits != 0 { self.fail_at("this attribute needs a declarator", specifiers.loc) }
+            if specifiers.constant || specifiers.inferred { self.fail_at("expected an initialized object", specifiers.loc) }
+            return
+        }
+        var first = true
+        while true {
+            let declared = self.declarator(specifiers.ty, abstract: false)
+            if !declared.valid || declared.name.index == 0 {
+                self.recover()
+                return
+            }
+            let attributes = leading.merged(declared.attributes)
+            let label = self.after_declarator()
+            var given = ExprId()
+            let ty = self.object_type(declared, specifiers, &given)
+            if !ty.is_valid() { self.recover(); return }
+            let named = self.check_alignment(ty, declared.loc, specifiers)
+            if first && declared.parameters != 0 && self.collect.types.kind(declared.ty) == .function &&
+                !self.collect.types.has_prototype(declared.ty) && self.kind() != .l_brace && self.kind() != .semi &&
+                self.kind() != .comma && self.kind() != .equal {
+                self.old_style_parameters(declared)
+            }
+            if first && self.kind() == .l_brace && self.collect.types.kind(declared.ty) == .function {
+                let spelled = symbols.bytes(declared.name)
+                self.function_name = self.collect.keep_string(spelled) + 1
+                self.function_name_length = spelled.count
+                self.function_definition(specifiers, declared, attributes)
+                self.function_name = 0
+                return
+            }
+            first = false
+            let made = self.collect.declare(declared.name, declared.loc, named, storage, is_typedef: specifiers.is_typedef,
+                is_thread: specifiers.is_thread)
+            self.note_attributes(made, attributes, declared, specifiers.is_typedef)
+            if made.index != 0 && specifiers.alias != 0 && self.collect.ast.decls[Int(made.index) - 1].alias == 0 {
+                self.collect.ast.decls[Int(made.index) - 1].alias = specifiers.alias
+                self.collect.ast.decls[Int(made.index) - 1].alias_ty = specifiers.alias_ty
+            }
+            if label != 0 && made.index != 0 { self.collect.ast.decls[Int(made.index) - 1].label = label }
+            if made.index != 0 && !specifiers.is_typedef && specifiers.storage != .external && self.collect.ast.decls[Int(made.index) - 1].kind == .variable {
+                self.collect.ast.decls[Int(made.index) - 1].defined_at = declared.loc
+            }
+            if self.visibility_seen == 0 && self.input.visibilities.count() != 0 && !specifiers.is_typedef && specifiers.storage != .local { self.visibility_seen = self.pragma_visibility() }
+            if made.index != 0 && self.visibility_seen != 0 { self.collect.ast.decls[Int(made.index) - 1].marks = self.collect.ast.decls[Int(made.index) - 1].marks | self.visibility_seen }
+            if made.index != 0 && self.weak_seen { self.collect.ast.decls[Int(made.index) - 1].weak = true }
+            if made.index != 0 { self.note_extras(made) }
+            if made.index != 0 && self.raised != 0 { self.collect.ast.decls[Int(made.index) - 1].aligned = core.max(self.collect.ast.decls[Int(made.index) - 1].aligned, self.raised) }
+            self.raised = 0
+            if made.index != 0 && self.collect.ast.decls[Int(made.index) - 1].kind == .function {
+                if self.noreturn_seen { self.collect.ast.decls[Int(made.index) - 1].marks = self.collect.ast.decls[Int(made.index) - 1].marks | decl_mark_noreturn }
+                if self.format_seen[0] != 0 { self.collect.note_format(made, self.format_seen[0], self.format_seen[1]) }
+            }
+            if made.index != 0 && !self.gnu_inline && (!specifiers.is_inline || specifiers.storage == .external) {
+                self.collect.ast.decls[Int(made.index) - 1].flags = self.collect.ast.decls[Int(made.index) - 1].flags | decl_not_inline
+            }
+            self.object_initializer(made, ty, specifiers, given, declared.loc)
+            if self.accept(.comma) { continue }
+            if !self.expect(.semi, "expected ';' after a declaration") { self.recover() }
+            return
+        }
+    }
+
+    mutating func constant_integer(truth: Bool = false) -> Optional<i64> {
+        let loc = self.token().loc
+        let expression = self.collect.value(self.conditional_expression())
+        if expression.index == 0 { return .none }
+        var result: Optional<u64> = .none
+        if truth { result = self.collect.integer_condition(expression) }
+        else { result = self.collect.constant_value(expression) }
+        guard case .some(let value) = result else {
+            self.fail_at("expected an integer constant expression", loc)
+            return .none
+        }
+        return .some(i64(truncating: value))
+    }
+}

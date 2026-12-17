@@ -1,0 +1,25 @@
+// HL-YUGO-020: the solver does not relate a shift by a variable amount to
+// multiplication or division by the power of two (hlcc's two_to lists the 64
+// powers instead of recurring; the outcome is the same). yugoc --verify: both postconditions are left unknown
+// (:reason-unknown "canceled"). With a constant amount in place of `by`
+// (shifted_by_three) it is proved at once. hlcc proves the general facts in
+// HOL4 (lib/hlcc_core/proofs/IntegerScript.sml).
+spec func two_to(_ bits: MathInt) -> MathInt
+    decreases bits
+{
+    if bits <= 0 { return 1 }
+    return 2 * two_to(bits - 1)
+}
+proof func shift_left_multiplies(_ word: u64, _ by: u64)
+    requires by < 64
+    ensures MathInt(word << by) == (MathInt(word) * two_to(MathInt(by))) % 0x1_0000_0000_0000_0000
+{}
+proof func shift_right_divides(_ word: u64, _ by: u64)
+    requires by < 64
+    ensures MathInt(word >> by) == MathInt(word) / two_to(MathInt(by))
+{}
+proof func shifted_by_three(_ word: u64)
+    ensures MathInt(word >> 3) == MathInt(word) / 8
+    ensures MathInt(word << 3) == (MathInt(word) * 8) % 0x1_0000_0000_0000_0000
+{}
+func main() -> Int { return 67 }

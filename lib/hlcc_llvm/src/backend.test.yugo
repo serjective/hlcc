@@ -1,0 +1,474 @@
+import core
+import test
+import hlcc_core
+
+func checked_program(_ symbols: inout hlcc_core.Interner) -> hlcc_core.Module {
+    var module = hlcc_core.module(hlcc_core.Target(platform: .macos_arm64))
+    let i32 = test.expect_ok(module.types.integer(32))
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = test.expect_ok(module.types.function(i32, none[0..<0]))
+    var body = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("main"))), signature, module.types)
+    let a = body.constant(i32, 60)
+    let b = body.constant(i32, 7)
+    body.ret(body.binary(.add, i32, a, b, overflow: .checked))
+    _ = module.add(consume body)
+    return consume module
+}
+@test func istanbul_backend_rejects_checked_arithmetic() {
+    var symbols = hlcc_core.interner()
+    let module = checked_program(&symbols)
+    let backend = LlvmBackend()
+    assert(!backend.capabilities().checked_arithmetic)
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions())).code == .unsupported)
+}
+@test func plovdiv_backend_rejects_malformed_mir() {
+    let symbols = hlcc_core.interner()
+    var module = hlcc_core.module(hlcc_core.Target(platform: .linux_arm64))
+    let backend = LlvmBackend()
+    _ = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions()))
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = test.expect_ok(module.types.function(module.types.void(), none[0..<0]))
+    _ = module.add(hlcc_core.declaration(hlcc_core.SymbolId(), signature))
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions())).code == .invalid_mir)
+}
+@test func accra_backend_rejects_unsupported_optimization() {
+    var symbols = hlcc_core.interner()
+    let module = test.expect_ok(hlcc_core.demonstration(hlcc_core.Target(platform: .linux_arm64), &symbols))
+    let backend = LlvmBackend()
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions(optimization: 3))).code == .unsupported)
+}
+@test func tema_backend_emits_ir_for_the_demonstration() {
+    var symbols = hlcc_core.interner()
+    let module = test.expect_ok(hlcc_core.demonstration(hlcc_core.Target(platform: .macos_arm64), &symbols))
+    let backend = LlvmBackend()
+    let artifact = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(artifact.kind == .llvm_ir && artifact.bytes.count() > 67)
+}
+func has(_ bytes: borrowing core.Buffer<u8>, _ wanted: StaticString) -> Bool {
+    let text = bytes.span()
+    let part = core.string_bytes(wanted)
+    if part.count > text.count { return false }
+    for start in 0..<(text.count - part.count + 1) {
+        if core.bytes_equal(text[start..<start + part.count], part) { return true }
+    }
+    return false
+}
+@test func takoradi_backend_describes_functions_lines_and_variables() {
+    var symbols = hlcc_core.interner()
+    var module = hlcc_core.module(hlcc_core.Target(platform: .macos_arm64))
+    let i32 = test.expect_ok(module.types.integer(32))
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = test.expect_ok(module.types.function(i32, none[0..<0]))
+    let file = test.expect_ok(symbols.intern(core.string_bytes("takoradi.c")))
+    var body = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("main"))), signature, module.types, traced: true,
+        origin: hlcc_core.Place(file: file, line: 3, column: 5))
+    let slot = body.slot(4, 4)
+    body.here = hlcc_core.Place(file: file, line: 4, column: 9)
+    body.store(body.constant(i32, 67), slot, alignment: 4)
+    body.here = hlcc_core.Place(file: file, line: 6, column: 2)
+    body.ret(body.load(i32, slot, alignment: 4))
+    module.debug_types.append(hlcc_core.DebugType(kind: .base, name: test.expect_ok(symbols.intern(core.string_bytes("int"))), bits: 32, encoding: 5))
+    module.debug_types.append(hlcc_core.DebugType(kind: .record, name: test.expect_ok(symbols.intern(core.string_bytes("esi"))), bits: 128, count: 2, first: 0))
+    module.debug_types.append(hlcc_core.DebugType(kind: .pointer, bits: 64, inner: 2))
+    module.debug_members.append(hlcc_core.DebugMember(name: test.expect_ok(symbols.intern(core.string_bytes("kofi"))), ty: 1, offset_bits: 0))
+    module.debug_members.append(hlcc_core.DebugMember(name: test.expect_ok(symbols.intern(core.string_bytes("next"))), ty: 3, offset_bits: 64))
+    body.variables.append(hlcc_core.DebugVariable(name: test.expect_ok(symbols.intern(core.string_bytes("ama"))), ty: 1,
+        place: hlcc_core.Place(file: file, line: 4, column: 9), storage: slot))
+    module.debug_types.append(hlcc_core.DebugType(kind: .alias, name: test.expect_ok(symbols.intern(core.string_bytes("afua_t"))), inner: 1))
+    module.debug_members.append(hlcc_core.DebugMember(name: test.expect_ok(symbols.intern(core.string_bytes("MANGO"))), ty: 0, offset_bits: 0))
+    module.debug_members.append(hlcc_core.DebugMember(name: test.expect_ok(symbols.intern(core.string_bytes("PAPAYA"))), ty: 0, offset_bits: 67))
+    module.debug_types.append(hlcc_core.DebugType(kind: .enumeration, name: test.expect_ok(symbols.intern(core.string_bytes("fruit"))), bits: 32, encoding: 7,
+        inner: 1, count: 2, first: 2))
+    body.scopes.append(hlcc_core.DebugScope(parent: 0, place: hlcc_core.Place(file: file, line: 5, column: 3)))
+    body.scopes.append(hlcc_core.DebugScope(parent: 1, place: hlcc_core.Place(file: file, line: 5, column: 9)))
+    body.variables.append(hlcc_core.DebugVariable(name: test.expect_ok(symbols.intern(core.string_bytes("yaw"))), ty: 4,
+        place: hlcc_core.Place(file: file, line: 5, column: 4), storage: slot, scope: 1))
+    body.variables.append(hlcc_core.DebugVariable(name: test.expect_ok(symbols.intern(core.string_bytes("adjoa"))), ty: 5,
+        place: hlcc_core.Place(file: file, line: 5, column: 10), storage: slot, scope: 2))
+    assert(body.places.count() == body.instructions.count())
+    _ = module.add(consume body)
+    let backend = LlvmBackend()
+    let directory = test.expect_ok(symbols.intern(core.string_bytes("/sekondi")))
+    let plain = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(!has(plain.bytes, "DISubprogram") && !has(plain.bytes, "!dbg"))
+    let artifact = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir, debug: true, unit_name: file, directory: directory)))
+    assert(has(artifact.bytes, "DICompileUnit(language: DW_LANG_C99") && has(artifact.bytes, "producer: \"hlcc\"") && has(artifact.bytes, "directory: \"/sekondi\""))
+    assert(has(artifact.bytes, "DISubprogram(name: \"main\"") && has(artifact.bytes, "DILocation(line: 4, column: 9") && has(artifact.bytes, "DILocation(line: 6, column: 2"))
+    assert(has(artifact.bytes, "DILocalVariable(name: \"ama\"") && has(artifact.bytes, "DIBasicType(name: \"int\", size: 32, encoding: DW_ATE_signed)"))
+    assert(has(artifact.bytes, "DIDerivedType(tag: DW_TAG_typedef, name: \"afua_t\"") && has(artifact.bytes, "DICompositeType(tag: DW_TAG_enumeration_type, name: \"fruit\""))
+    assert(has(artifact.bytes, "DIEnumerator(name: \"PAPAYA\", value: 67, isUnsigned: true)") && has(artifact.bytes, "DILexicalBlock(scope: ") && has(artifact.bytes, "line: 5, column: 9)"))
+    assert(has(artifact.bytes, "DILocalVariable(name: \"yaw\", scope: ") && has(artifact.bytes, "DILocalVariable(name: \"adjoa\", scope: "))
+    _ = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, optimization: 2, debug: true, unit_name: file, directory: directory)))
+}
+@test func kumasi_backend_applies_code_options_visibility_and_assembly() {
+    var symbols = hlcc_core.interner()
+    var module = hlcc_core.module(hlcc_core.Target(platform: .macos_arm64))
+    let i32 = test.expect_ok(module.types.integer(32))
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = test.expect_ok(module.types.function(i32, none[0..<0]))
+    var body = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("_abena"))), signature, module.types, visibility: .hidden)
+    body.ret(body.constant(i32, 67))
+    _ = module.add(consume body)
+    let bytes: [u8; 4] = [67, 0, 0, 0]
+    _ = module.add_global(test.expect_ok(symbols.intern(core.string_bytes("_adwoa"))), size: 4, alignment: 4, bytes: bytes[0..<4], visibility: .protected)
+    for byte in core.string_bytes(".globl _esi\n_esi:\n ret\n") { module.assembly.append(byte) }
+    let backend = LlvmBackend()
+    let usual = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(has(usual.bytes, "define hidden i32 @_abena") && has(usual.bytes, "protected global") && has(usual.bytes, "module asm \".globl _esi\""))
+    assert(has(usual.bytes, "\"frame-pointer\"=\"non-leaf\"") && has(usual.bytes, "uwtable") && !has(usual.bytes, "ssp") && !has(usual.bytes, "no-builtins"))
+    assert(has(usual.bytes, "\"PIC Level\", i32 2") && !has(usual.bytes, "PIE Level"))
+    var code = hlcc_core.CodeOptions()
+    code.frame_pointers = .all
+    code.unwind_tables = false
+    code.stack_protector = 3
+    code.no_builtins = true
+    code.position_independent = 1
+    code.executable_only = true
+    let chosen = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir, code: code)))
+    assert(has(chosen.bytes, "\"frame-pointer\"=\"all\"") && !has(chosen.bytes, "uwtable") && has(chosen.bytes, "sspreq") && has(chosen.bytes, "no-builtins"))
+    assert(has(chosen.bytes, "\"PIC Level\", i32 1") && has(chosen.bytes, "\"PIE Level\", i32 1"))
+    let object = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .assembly, code: code)))
+    assert(has(object.bytes, "_esi:") && has(object.bytes, ".private_extern"))
+    code.function_sections = true
+    code.data_sections = true
+    _ = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, code: code)))
+    var linux = hlcc_core.module(hlcc_core.Target(platform: .linux_arm64))
+    let elsewhere = test.expect_ok(linux.types.function(test.expect_ok(linux.types.integer(32)), none[0..<0]))
+    var plain = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("esi"))), elsewhere, linux.types)
+    plain.ret(plain.constant(i32, 67))
+    let esi = linux.add(consume plain)
+    var placed = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("yaa"))), elsewhere, linux.types)
+    placed.section = test.expect_ok(symbols.intern(core.string_bytes(".init.text")))
+    placed.kept = true
+    placed.inlining = .never
+    placed.ret(placed.constant(i32, 1))
+    let yaa = linux.add(consume placed)
+    let ama = linux.add_global(test.expect_ok(symbols.intern(core.string_bytes("ama"))), size: 4, alignment: 4, bytes: bytes[0..<4])
+    linux.aliases.append(hlcc_core.Alias(name: test.expect_ok(symbols.intern(core.string_bytes("akosua"))), function: hlcc_core.FunctionId(), global: ama))
+    _ = linux.add_global(test.expect_ok(symbols.intern(core.string_bytes("kofi"))), size: 8, alignment: 8, bytes: bytes[0..<0])
+    linux.aliases.append(hlcc_core.Alias(name: test.expect_ok(symbols.intern(core.string_bytes("efua"))), function: esi, weak: true))
+    linux.initializers.append(hlcc_core.Initializer(function: yaa))
+    linux.initializers.append(hlcc_core.Initializer(function: esi, priority: 101))
+    linux.initializers.append(hlcc_core.Initializer(function: esi, after: true))
+    code.position_independent = 0
+    code.executable_only = false
+    let elf = test.expect_ok(backend.emit(linux, symbols, hlcc_core.EmitOptions(kind: .llvm_ir, code: code)))
+    assert(has(elf.bytes, "@esi() #") && has(elf.bytes, "section \".text.esi\"") && has(elf.bytes, "section \".init.text\"") && has(elf.bytes, "section \".data.ama\"") && has(elf.bytes, "section \".bss.kofi\""))
+    assert(has(elf.bytes, "@efua = weak dso_local alias i32 (), ptr @esi") && has(elf.bytes, "define dso_local ") && has(elf.bytes, "@akosua = dso_local alias") && has(elf.bytes, "ptr @ama") && has(elf.bytes, "@llvm.compiler.used = appending global") && has(elf.bytes, "noinline"))
+    assert(has(elf.bytes, "section \".init_array\"") && has(elf.bytes, "section \".init_array.00101\"") && has(elf.bytes, "section \".fini_array\"") && !has(elf.bytes, "PIC Level"))
+    _ = test.expect_ok(backend.emit(linux, symbols, hlcc_core.EmitOptions(kind: .object, optimization: 2, code: code)))
+    code.general_registers_only = true
+    _ = test.expect_ok(backend.emit(linux, symbols, hlcc_core.EmitOptions(kind: .object, code: code)))
+    var floating = hlcc_core.module(hlcc_core.Target(platform: .linux_arm64))
+    let double = test.expect_ok(floating.types.float(64))
+    let real = test.expect_ok(floating.types.function(double, none[0..<0]))
+    var half = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("half"))), real, floating.types)
+    half.ret(half.constant(double, 0))
+    _ = floating.add(consume half)
+    assert(test.expect_err(backend.emit(floating, symbols, hlcc_core.EmitOptions(code: code))).code == .unsupported)
+}
+@test func nsuta_backend_emits_atomic_accesses_and_frame_addresses() {
+    var symbols = hlcc_core.interner()
+    var module = hlcc_core.module(hlcc_core.Target(platform: .macos_arm64))
+    let i32 = test.expect_ok(module.types.integer(32))
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = test.expect_ok(module.types.function(i32, none[0..<0]))
+    var body = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("_main"))), signature, module.types)
+    let slot = body.slot(4, 4)
+    let cell = body.slot(8, 8)
+    body.store(body.constant(i32, 60), slot, alignment: 4, atomic: .release)
+    _ = body.atomic_update(hlcc_core.atomic_add, i32, slot, body.constant(i32, 7), alignment: 4, ordering: .relaxed)
+    _ = body.atomic_replace(i32, slot, body.constant(i32, 67), body.constant(i32, 1), alignment: 4, ordering: .acquire_release, otherwise: .acquire)
+    _ = body.atomic_update(hlcc_core.atomic_exchange, module.types.pointer(), cell, body.frame_address(), alignment: 8)
+    _ = body.return_address()
+    body.ret(body.load(i32, slot, alignment: 4, atomic: .sequential))
+    _ = module.add(consume body)
+    let backend = LlvmBackend()
+    let artifact = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(has(artifact.bytes, "store atomic i32 60, ptr %") && has(artifact.bytes, " release, align 4") && has(artifact.bytes, "atomicrmw add ptr %") && has(artifact.bytes, "i32 7 monotonic, align 4"))
+    assert(has(artifact.bytes, "cmpxchg ptr %") && has(artifact.bytes, "i32 67, i32 1 acq_rel acquire, align 4") && has(artifact.bytes, "atomicrmw xchg ptr %"))
+    assert(has(artifact.bytes, "load atomic i32, ptr %") && has(artifact.bytes, "seq_cst, align 4") && has(artifact.bytes, "@llvm.frameaddress.p0(i32 0)") && has(artifact.bytes, "@llvm.returnaddress(i32 0)"))
+    for level in 0..<2 { _ = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, optimization: u32(level * 2)))) }
+}
+@test func tarkwa_backend_emits_assembly_with_operands() {
+    var symbols = hlcc_core.interner()
+    var module = hlcc_core.module(hlcc_core.Target(platform: .macos_arm64))
+    let i64 = test.expect_ok(module.types.integer(64))
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = test.expect_ok(module.types.function(i64, none[0..<0]))
+    var body = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("_main"))), signature, module.types)
+    let sum = body.slot(8, 8)
+    let cell = body.slot(8, 8)
+    body.store(body.constant(i64, 5), sum, alignment: 8)
+    let template = body.keep_text(core.string_bytes("add %0, %0, %2\n\tstr %0, %1\n\tmov %x3, $1"))
+    let clobbers = body.keep_text(core.string_bytes("cc\u{0}x9\u{0}"))
+    let name = body.keep_text(core.string_bytes("x10"))
+    let operands: [hlcc_core.AssemblyOperand; 4] = [
+        hlcc_core.AssemblyOperand(flags: hlcc_core.assembly_output | hlcc_core.assembly_also_input, value: sum, ty: i64),
+        hlcc_core.AssemblyOperand(kind: hlcc_core.assembly_memory, flags: hlcc_core.assembly_output, value: cell, ty: i64),
+        hlcc_core.AssemblyOperand(kind: hlcc_core.assembly_immediate, value: body.constant(i64, 62), ty: i64),
+        hlcc_core.AssemblyOperand(kind: hlcc_core.assembly_named, value: body.constant(i64, 1), ty: i64, name_first: u32(truncating: name), name_count: 3)]
+    body.assembly(template, clobbers, operands[0..<4])
+    body.ret(body.load(i64, cell, alignment: 8))
+    _ = module.add(consume body)
+    let backend = LlvmBackend()
+    let artifact = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(has(artifact.bytes, "call i64 asm sideeffect \"add $0, $0, $2\\0A\\09str $0, $1\\0A\\09mov ${3:x}, $$1\""))
+    assert(has(artifact.bytes, "\"=r,=*m,i,{x10},0,~{cc},~{x9}\"") && has(artifact.bytes, "ptr elementtype(i64)"))
+    let listing = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .assembly, optimization: 2)))
+    assert(has(listing.bytes, "#62") && has(listing.bytes, "mov\tx10, $1") == false && has(listing.bytes, "str\tx"))
+    var jumping = hlcc_core.module(hlcc_core.Target(platform: .macos_arm64))
+    let i32 = test.expect_ok(jumping.types.integer(32))
+    let narrow = test.expect_ok(jumping.types.function(i32, none[0..<0]))
+    var leap = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("_leap"))), narrow, jumping.types)
+    let on = leap.block()
+    let away = leap.block()
+    let branch = leap.keep_text(core.string_bytes("cbz %w0, %l1"))
+    let flags = leap.keep_text(core.string_bytes("cc\u{0}"))
+    let inputs: [hlcc_core.AssemblyOperand; 1] = [hlcc_core.AssemblyOperand(value: leap.constant(i32, 0), ty: i32)]
+    let targets: [hlcc_core.BlockId; 1] = [away]
+    leap.assembly_branch(branch, flags, inputs[0..<1], next: on, labels: targets[0..<1])
+    leap.begin(on)
+    leap.ret(leap.constant(i32, 1))
+    leap.begin(away)
+    leap.ret(leap.constant(i32, 67))
+    _ = jumping.add(consume leap)
+    let jumped = test.expect_ok(backend.emit(jumping, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(has(jumped.bytes, "callbr void asm sideeffect \"cbz ${0:w}, ${1:l}\", \"r,!i,~{cc}\"(i32 0)") && has(jumped.bytes, "to label %"))
+    _ = test.expect_ok(backend.emit(jumping, symbols, hlcc_core.EmitOptions(kind: .object, optimization: 2)))
+}
+@test func keta_backend_emits_vectors() {
+    var symbols = hlcc_core.interner()
+    var module = hlcc_core.module(hlcc_core.Target(platform: .linux_arm64))
+    let i8 = test.expect_ok(module.types.integer(8))
+    let i32 = test.expect_ok(module.types.integer(32))
+    let i64 = test.expect_ok(module.types.integer(64))
+    let bytes = test.expect_ok(module.types.vector(i8, 16))
+    let words = test.expect_ok(module.types.vector(i64, 2))
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = test.expect_ok(module.types.function(i32, none[0..<0]))
+    var body = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("main"))), signature, module.types)
+    let place = body.slot(16, 16)
+    let seven = body.splat(bytes, body.constant(i8, 7))
+    let loaded = body.load(bytes, place, alignment: 16)
+    let mixed = body.binary(.bit_xor, bytes, loaded, body.constant(bytes, 67))
+    let shifted = body.binary(.shift_right, bytes, mixed, seven, signed: false)
+    let mask = body.compare_lanes(.less, bytes, shifted, seven, signed: true)
+    let looked = body.table_lookup(bytes, mask, shifted)
+    let product = body.polynomial_multiply(bytes, looked, seven)
+    body.store(body.reinterpret(words, product), place, alignment: 16)
+    body.ret(body.constant(i32, 67))
+    _ = module.add(consume body)
+    let backend = LlvmBackend()
+    let artifact = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(has(artifact.bytes, "load <16 x i8>, ptr %") && has(artifact.bytes, "xor <16 x i8> %") && has(artifact.bytes, "splat (i8 67)") || has(artifact.bytes, "i8 67, i8 67"))
+    assert(has(artifact.bytes, "lshr <16 x i8>") && has(artifact.bytes, "icmp slt <16 x i8>") && has(artifact.bytes, "sext <16 x i1>"))
+    assert(has(artifact.bytes, "@llvm.aarch64.neon.tbl1.v16i8(<16 x i8>") && has(artifact.bytes, "@llvm.aarch64.neon.pmul.v16i8(<16 x i8>") && has(artifact.bytes, "bitcast <16 x i8> %"))
+    assert(has(artifact.bytes, "store <2 x i64>"))
+    for level in 0..<2 { _ = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, optimization: u32(level * 2)))) }
+    var code = hlcc_core.CodeOptions()
+    code.general_registers_only = true
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, code: code))).code == .unsupported)
+}
+@test func ohrid_backend_emits_wide_vectors_and_float_lanes() {
+    var symbols = hlcc_core.interner()
+    let text: StaticString = "function ankara fn(ptr, ptr) -> void {\nb1(%1: ptr, %2: ptr):\n  %3 = load f32x4 %1 align 16\n  %4 = load f32x4 %2 align 16\n  %5 = float_add f32x4 %3, %4\n  %6 = float_negate f32x4 %5\n  %7 = constant f32x4 1073741824\n  %8 = float_multiply f32x4 %6, %7\n  store %8, %1 align 16\n  %10 = load i64x4 %2 align 32\n  %11 = add wrapping i64x4 %10, %10\n  store %11, %2 align 32\n  return\n}\n"
+    let module = test.expect_ok(hlcc_core.parse_module(core.string_bytes(text), hlcc_core.Target(platform: .linux_arm64), &symbols))
+    let backend = LlvmBackend()
+    let artifact = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(has(artifact.bytes, "fadd <4 x float> %") && has(artifact.bytes, "fneg <4 x float> %") && has(artifact.bytes, "fmul <4 x float> %"))
+    assert(has(artifact.bytes, "splat (float 2.000000e+00)") || has(artifact.bytes, "float 2.000000e+00, float 2.000000e+00"))
+    assert(has(artifact.bytes, "add <4 x i64> %") && has(artifact.bytes, "store <4 x i64> %"))
+    for level in 0..<2 { _ = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, optimization: u32(level * 2)))) }
+}
+@test func elmina_backend_applies_kernel_code_options() {
+    var symbols = hlcc_core.interner()
+    var module = hlcc_core.module(hlcc_core.Target(platform: .linux_arm64))
+    let i32 = test.expect_ok(module.types.integer(32))
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = test.expect_ok(module.types.function(i32, none[0..<0]))
+    var plain = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("plain"))), signature, module.types)
+    let pauth = plain.keep_text(core.string_bytes("pacia x0, x1"))
+    let empty: [hlcc_core.AssemblyOperand; 0] = []
+    plain.assembly(pauth, plain.keep_text(core.string_bytes("")), empty[0..<0])
+    plain.ret(plain.constant(i32, 67))
+    _ = module.add(consume plain)
+    var own = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("own"))), signature, module.types)
+    own.patchable = true
+    own.no_shadow_stack = true
+    own.zero_call_used = 1
+    own.ret(own.constant(i32, 1))
+    _ = module.add(consume own)
+    var code = hlcc_core.CodeOptions()
+    code.position_independent = 0
+    code.branch_targets = true
+    code.sign_return = 2
+    code.guard_register = 1
+    code.guard_offset = 1752
+    code.stack_protector = 2
+    code.patchable_entry = 4
+    code.patchable_prefix = 2
+    code.zero_call_used = 3
+    code.shadow_call_stack = true
+    code.reserved_platform_register = true
+    code.assembler_arch = test.expect_ok(symbols.intern(core.string_bytes("armv8.5-a")))
+    let backend = LlvmBackend()
+    let ir = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir, code: code)))
+    assert(has(ir.bytes, "\"branch-target-enforcement\"") && has(ir.bytes, "\"sign-return-address\"=\"all\"") && has(ir.bytes, "\"sign-return-address-key\"=\"a_key\""))
+    assert(has(ir.bytes, "\"patchable-function-entry\"=\"2\"") && has(ir.bytes, "\"patchable-function-prefix\"=\"2\"") && has(ir.bytes, "\"zero-call-used-regs\"=\"used-gpr\""))
+    assert(has(ir.bytes, "shadowcallstack") && has(ir.bytes, "!\"stack-protector-guard\", !\"sysreg\"") && has(ir.bytes, "!\"stack-protector-guard-reg\", !\"sp_el0\""))
+    assert(has(ir.bytes, "!\"stack-protector-guard-offset\", i32 1752"))
+    assert(has(ir.bytes, "!\"branch-target-enforcement\", i32"))
+    assert(has(ir.bytes, "!\"sign-return-address-all\", i32"))
+    assert(has(ir.bytes, ".arch armv8.5-a\\0Apacia x0, x1"))
+    assert(!has(ir.bytes, "\"patchable-function-entry\"=\"0\""))
+    let object = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, optimization: 2, code: code)))
+    assert(object.bytes.count() > 67)
+    code.assembler_arch = hlcc_core.SymbolId()
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, code: code))).code == .backend_failure)
+}
+
+@test func cape_coast_backend_instruments_for_the_kernel_sanitizers() {
+    var symbols = hlcc_core.interner()
+    var module = hlcc_core.module(hlcc_core.Target(platform: .linux_arm64))
+    let i32 = test.expect_ok(module.types.integer(32))
+    let taking: [hlcc_core.TypeId; 1] = [module.types.pointer()]
+    let signature = test.expect_ok(module.types.function(i32, taking[0..<1]))
+    let names: [StaticString; 3] = ["checked", "unchecked", "untouched"]
+    let left: [u8; 3] = [0, hlcc_core.sanitize_address, hlcc_core.sanitize_all]
+    for index in 0..<3 {
+        var body = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes(names[index]))), signature, module.types)
+        body.unsanitized = left[index]
+        let loaded = body.load(i32, body.parameter(body.entry(), 0), alignment: 4)
+        body.ret(body.binary(.add, i32, loaded, body.constant(i32, 67), overflow: .wrapping))
+        _ = module.add(consume body)
+    }
+    var code = hlcc_core.CodeOptions()
+    code.sanitize = hlcc_core.sanitize_address | hlcc_core.sanitize_coverage
+    code.sanitizer_parameters.given = u32(1) << u32(13)
+    code.sanitizer_parameters.values[13] = 0xdfff800000000000
+    configure_sanitizers(code)
+    let backend = LlvmBackend()
+    let ir = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir, optimization: 2, code: code)))
+    assert(has(ir.bytes, "@__asan_report_load4_noabort") && !has(ir.bytes, "@__asan_report_load4("))
+    assert(has(ir.bytes, "-2305983746702049280") && has(ir.bytes, "@__sanitizer_cov_trace_pc"))
+    assert(has(ir.bytes, "disable_sanitizer_instrumentation") && has(ir.bytes, "sanitize_address"))
+    var reports = 0
+    var traced = 0
+    var at = 0
+    let bytes = ir.bytes.span()
+    let report = core.string_bytes("call void @__asan_report_load4_noabort")
+    let trace = core.string_bytes("call void @__sanitizer_cov_trace_pc")
+    while at < bytes.count {
+        if at + report.count <= bytes.count && core.bytes_equal(bytes[at..<at + report.count], report) { reports += 1 }
+        if at + trace.count <= bytes.count && core.bytes_equal(bytes[at..<at + trace.count], trace) { traced += 1 }
+        at += 1
+    }
+    assert(reports == 1 && traced == 2)
+    let object = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, code: code)))
+    assert(object.bytes.count() > 67)
+}
+
+@test func wenchi_backend_asks_for_frame_sizes() {
+    var symbols = hlcc_core.interner()
+    var module = hlcc_core.module(hlcc_core.Target(platform: .linux_arm64))
+    let i32 = test.expect_ok(module.types.integer(32))
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = test.expect_ok(module.types.function(i32, none[0..<0]))
+    var body = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("roomy"))), signature, module.types)
+    let big = body.slot(4096, 16)
+    body.store(body.constant(i32, 67), big, alignment: 4)
+    body.ret(body.load(i32, big, alignment: 4, volatile: true))
+    _ = module.add(consume body)
+    var code = hlcc_core.CodeOptions()
+    code.frame_limit = 2048
+    let backend = LlvmBackend()
+    let ir = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir, code: code)))
+    assert(has(ir.bytes, "\"warn-stack-size\"=\"2048\""))
+    _ = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, code: code)))
+    code.frame_limit_fatal = true
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, code: code))).code == .backend_failure)
+}
+
+@test func axim_backend_reports_calls_left_to_error_functions() {
+    var symbols = hlcc_core.interner()
+    var module = hlcc_core.module(hlcc_core.Target(platform: .linux_arm64))
+    let i32 = test.expect_ok(module.types.integer(32))
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = test.expect_ok(module.types.function(i32, none[0..<0]))
+    let quiet = test.expect_ok(module.types.function(module.types.void(), none[0..<0]))
+    var kofi = hlcc_core.declaration(test.expect_ok(symbols.intern(core.string_bytes("kofi"))), quiet)
+    kofi.complains = 1
+    kofi.complaint = test.expect_ok(symbols.intern(core.string_bytes("kofi must not be called")))
+    let fatal = module.add(consume kofi)
+    var yaw = hlcc_core.declaration(test.expect_ok(symbols.intern(core.string_bytes("yaw"))), quiet)
+    yaw.complains = 2
+    yaw.complaint = test.expect_ok(symbols.intern(core.string_bytes("yaw is old")))
+    let warned = module.add(consume yaw)
+    let nothing: [hlcc_core.ValueId; 0] = []
+    var esi = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("esi"))), signature, module.types)
+    _ = esi.call(warned, module.types.void(), nothing[0..<0])
+    esi.ret(esi.constant(i32, 67))
+    _ = module.add(consume esi)
+    var code = hlcc_core.CodeOptions()
+    let backend = LlvmBackend()
+    let ir = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir, code: code)))
+    assert(has(ir.bytes, "\"dontcall-error\"=\"kofi must not be called\"") && has(ir.bytes, "\"dontcall-warn\"=\"yaw is old\""))
+    _ = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, code: code)))
+    code.attribute_warnings = 2
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, code: code))).code == .backend_failure)
+    code.attribute_warnings = 0
+    let unasked = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir, code: code)))
+    assert(!has(unasked.bytes, "dontcall-warn") && has(unasked.bytes, "dontcall-error"))
+    var called = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("ama"))), signature, module.types)
+    _ = called.call(fatal, module.types.void(), nothing[0..<0])
+    called.ret(called.constant(i32, 1))
+    _ = module.add(consume called)
+    code.attribute_warnings = 1
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .object, code: code))).code == .backend_failure)
+}
+
+func dispatching(_ symbols: inout hlcc_core.Interner, first: i64, stride: i64, checked: Bool) -> hlcc_core.Module {
+    var module = hlcc_core.module(hlcc_core.Target(platform: .macos_arm64))
+    let i32 = test.expect_ok(module.types.integer(32))
+    let one: [hlcc_core.TypeId; 1] = [i32]
+    let signature = test.expect_ok(module.types.function(i32, one[0..<1]))
+    var body = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("_choose"))), signature, module.types)
+    let choose = body.block_taking(one[0..<1])
+    let other = body.block()
+    var arms = core.buffer<hlcc_core.Arm>(capacity: 3)
+    for item in 0..<3 { arms.append(hlcc_core.Arm(value: first + i64(item) * stride, target: body.block())) }
+    let given: [hlcc_core.ValueId; 1] = [body.parameter(body.entry(), 0)]
+    body.jump_with(choose, given[0..<1])
+    body.begin(choose)
+    body.dispatch(body.parameter(choose, 0), other, arms.span())
+    body.begin(other)
+    if checked { body.ret(body.constant(i32, 1)) } else { body.unreachable() }
+    for item in 0..<3 {
+        body.begin(arms[item].target)
+        body.ret(body.constant(i32, 65 + i64(item)))
+    }
+    _ = module.add(consume body)
+    return consume module
+}
+@test func bolgatanga_backend_jumps_through_a_table_for_a_dispatch() {
+    var symbols = hlcc_core.interner()
+    let backend = LlvmBackend()
+    let close = dispatching(&symbols, first: -1, stride: 1, checked: false)
+    let table = test.expect_ok(backend.emit(close, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(has(table.bytes, "private unnamed_addr constant [3 x ptr] [ptr blockaddress(@") && has(table.bytes, "indirectbr ptr %") && !has(table.bytes, "switch i32"))
+    assert(has(table.bytes, "sub i32 %") && has(table.bytes, ", -1"))
+    let gaps = dispatching(&symbols, first: 4, stride: 2, checked: false)
+    let wider = test.expect_ok(backend.emit(gaps, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(has(wider.bytes, "constant [5 x ptr]") && has(wider.bytes, "indirectbr ptr %"))
+    let owed = dispatching(&symbols, first: 1, stride: 1, checked: true)
+    let compared = test.expect_ok(backend.emit(owed, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(has(compared.bytes, "switch i32") && !has(compared.bytes, "indirectbr"))
+    let far = dispatching(&symbols, first: 1, stride: 6700, checked: false)
+    let sparse = test.expect_ok(backend.emit(far, symbols, hlcc_core.EmitOptions(kind: .llvm_ir)))
+    assert(has(sparse.bytes, "switch i32") && !has(sparse.bytes, "indirectbr"))
+    for level in 0..<2 {
+        _ = test.expect_ok(backend.emit(close, symbols, hlcc_core.EmitOptions(kind: .object, optimization: u32(level * 2))))
+        _ = test.expect_ok(backend.emit(gaps, symbols, hlcc_core.EmitOptions(kind: .object, optimization: u32(level * 2))))
+    }
+}

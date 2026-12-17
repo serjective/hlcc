@@ -1,0 +1,22 @@
+import core
+import test
+
+func hex20(_ digest: [u8; 20]) -> core.Buffer<u8> {
+    var text = core.buffer<u8>(capacity: 40)
+    let digits = core.string_bytes("0123456789abcdef")
+    for i in 0..<20 {
+        text.append(digits[Int(digest[i] >> 4)])
+        text.append(digits[Int(digest[i] & 0x0f)])
+    }
+    return consume text
+}
+
+@test func cape_three_points_sha1_matches_the_standard_vectors() {
+    assert(core.bytes_equal(hex20(sha1(core.string_bytes("abc"))).span(), core.string_bytes("a9993e364706816aba3e25717850c26c9cd0d89d")))
+    assert(core.bytes_equal(hex20(sha1(core.string_bytes(""))).span(), core.string_bytes("da39a3ee5e6b4b0d3255bfef95601890afd80709")))
+    assert(core.bytes_equal(hex20(sha1(core.string_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))).span(),
+        core.string_bytes("84983e441c3bd26ebaae4aa1f95129e5e54670f1")))
+    var many = core.buffer<u8>(capacity: 64)
+    for _ in 0..<64 { many.append(97) }
+    assert(core.bytes_equal(hex20(sha1(many.span())).span(), core.string_bytes("0098ba824b5c16427bd7a1122a5a442a25ec644d")))
+}

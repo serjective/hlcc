@@ -1,0 +1,158 @@
+import core
+import hlcc_core
+
+const library_copy: u64 = 128
+// 1 for memcpy, 2 for memset, 3 for fma, 4 for fmaf, 0 for any other function.
+func library_kind(_ module: borrowing hlcc_core.Module, _ function: Int, _ copies: hlcc_core.SymbolId, _ fills: hlcc_core.SymbolId,
+    _ fuses: hlcc_core.SymbolId, _ fuses_single: hlcc_core.SymbolId) -> Int {
+    if function < 0 || function >= module.functions.count() || !module.functions[function].is_declaration() { return 0 }
+    let name = module.functions[function].name
+    if name.index == 0 { return 0 }
+    if name == copies { return 1 }
+    if name == fills { return 2 }
+    if name == fuses { return 3 }
+    if name == fuses_single { return 4 }
+    return 0
+}
+
+func number_handed(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ value: Int) -> Optional<u64> {
+    var at = value
+    for _ in 0..<3 {
+        if at <= 0 || at > f.instructions.count() { return .none }
+        let made = f.instructions[at - 1]
+        if made.opcode == .constant {
+            let number = made.immediate()
+            if number < 0 || !module.types.is_integer(made.ty) { return .none }
+            let bits = module.types.bits(f.instructions[value - 1].ty, module.target)
+            if bits < 64 && u64(truncating: number) >= (u64(1) << u64(bits)) { return .none }
+            return .some(u64(truncating: number))
+        }
+        if made.opcode != .extend && made.opcode != .truncate { return .none }
+        let bits = module.types.bits(made.ty, module.target)
+        if bits == 0 || bits > 64 { return .none }
+        at = Int(made.a)
+        if at <= 0 || at > f.instructions.count() { return .none }
+        if made.opcode == .truncate {
+            guard case .some(let inner) = number_handed(f, module, at) else { return .none }
+            if bits < 64 && inner >= (u64(1) << u64(bits)) { return .none }
+            return .some(inner)
+        }
+    }
+    return .none
+}
+
+func library_calls(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<Optional<hlcc_core.MirFunction>, hlcc_core.Diagnostic> {
+    let copies = symbols.find(core.string_bytes("memcpy"))
+    let fills = symbols.find(core.string_bytes("memset"))
+    let fuses = symbols.find(core.string_bytes("fma"))
+    let fuses_single = symbols.find(core.string_bytes("fmaf"))
+    if copies.index == 0 && fills.index == 0 && fuses.index == 0 && fuses_single.index == 0 { return .ok(.none) }
+    if f.name == copies || f.name == fills || f.name == fuses || f.name == fuses_single { return .ok(.none) }
+    let count = f.instructions.count()
+    let pointer = module.types.pointer()
+    let wide = module.types.integer(64)?
+    let byte = module.types.integer(8)?
+    var kinds = core.buffer_repeating<u8>(0, count: count)
+    var any = false
+    for index in 0..<count {
+        let made = f.instructions[index]
+        if made.opcode != .call { continue }
+        let kind = library_kind(module, Int(made.a) - 1, copies, fills, fuses, fuses_single)
+        if kind == 0 { continue }
+        guard case .some(let list) = f.list(Int(made.b)) else { continue }
+        if list.count != 3 { continue }
+        if kind >= 3 {
+            var wanted = module.types.float(64)?
+            if kind == 4 { wanted = module.types.float(32)? }
+            var fits = made.ty == wanted
+            for position in 0..<3 {
+                let given = Int(f.pool[list.first + position])
+                if given == 0 || given > count || f.instructions[given - 1].ty != wanted { fits = false }
+            }
+            if fits { kinds[index] = 3; any = true }
+            continue
+        }
+        let to = Int(f.pool[list.first])
+        let what = Int(f.pool[list.first + 1])
+        let size = Int(f.pool[list.first + 2])
+        if to == 0 || to > count || what == 0 || what > count || size == 0 || size > count { continue }
+        if f.instructions[to - 1].ty != pointer || f.instructions[size - 1].ty != wide { continue }
+        guard case .some(let bytes) = number_handed(f, module, size) else { continue }
+        if bytes > library_copy { continue }
+        if kind == 1 && f.instructions[what - 1].ty != pointer { continue }
+        if kind == 2 && (!module.types.is_integer(f.instructions[what - 1].ty) || module.types.bits(f.instructions[what - 1].ty, module.target) < 8) { continue }
+        if module.types.is_value(made.ty) && made.ty != pointer { continue }
+        kinds[index] = u8(kind)
+        any = true
+    }
+    if !any { return .ok(.none) }
+    var out = hlcc_core.shell_of(f)
+    for word in f.pool.span() { out.pool.append(word) }
+    var types = core.buffer<hlcc_core.TypeId>(capacity: 8)
+    var blocks = core.buffer<u32>(capacity: f.blocks.count() + 1)
+    blocks.append(0)
+    for block in 0..<f.blocks.count() {
+        types.clear()
+        let old = f.blocks[block]
+        for at in Int(old.first)..<Int(old.first) + f.parameter_count(old) { types.append(f.instructions[at].ty) }
+        blocks.append(out.block_taking(types.span()).index)
+    }
+    var names = core.buffer_repeating<u32>(0, count: count + 1)
+    let order = standing_order(f)
+    for turn in 0..<order.count() {
+        let block = Int(order[turn])
+        let old = f.blocks[block]
+        let began = out.instructions.count()
+        for at in Int(old.first)..<Int(old.first) + Int(old.count) {
+            let made = f.instructions[at]
+            var place = hlcc_core.Place()
+            if f.traced && at < f.places.count() { place = f.places[at] }
+            if kinds[at] == 0 {
+                carry(&out, f, at, names, blocks, 0, place)
+                names[at + 1] = u32(out.instructions.count())
+                continue
+            }
+            guard case .some(let list) = f.list(Int(made.b)) else {
+                return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu lost the arguments of a library call, in function '{}'", subject: f.name))
+            }
+            if kinds[at] == 3 {
+                let pair = u32(out.pool.count())
+                out.pool.append(names[Int(f.pool[list.first + 1])])
+                out.pool.append(names[Int(f.pool[list.first + 2])])
+                names[at + 1] = put_made(&out, hlcc_core.Instruction(opcode: .float_fused, ty: made.ty, a: names[Int(f.pool[list.first])], b: pair, span: made.span), place)
+                continue
+            }
+            let to = names[Int(f.pool[list.first])]
+            var what = names[Int(f.pool[list.first + 1])]
+            var size = names[Int(f.pool[list.first + 2])]
+            if case .some(let bytes) = number_handed(f, module, Int(f.pool[list.first + 2])) {
+                size = put_made(&out, hlcc_core.Instruction(opcode: .constant, ty: wide, a: u32(truncating: bytes), b: u32(truncating: bytes >> 32), span: made.span), place)
+            }
+            if kinds[at] == 2 {
+                let given = f.instructions[Int(f.pool[list.first + 1]) - 1].ty
+                if case .some(let number) = number_handed(f, module, Int(f.pool[list.first + 1])) {
+                    what = put_made(&out, hlcc_core.Instruction(opcode: .constant, ty: byte, a: u32(truncating: number & 0xff), span: made.span), place)
+                } else if given != byte { what = put_made(&out, hlcc_core.Instruction(opcode: .truncate, ty: byte, a: what, span: made.span), place) }
+            }
+            let shape = u32(out.pool.count())
+            out.pool.append(what)
+            out.pool.append(size)
+            out.pool.append(1)
+            var opcode = hlcc_core.Opcode.copy
+            if kinds[at] == 2 { opcode = .fill }
+            _ = put_made(&out, hlcc_core.Instruction(opcode: opcode, a: to, b: shape, span: made.span), place)
+            names[at + 1] = to
+        }
+        out.blocks[block].first = u32(began)
+        out.blocks[block].count = u32(out.instructions.count() - began)
+        out.blocks[block].begun = true
+    }
+    for position in 0..<out.variables.count() {
+        let variable = out.variables[position]
+        var storage = variable.storage.index
+        if storage != 0 && Int(storage) <= count { storage = names[Int(storage)] }
+        out.variables[position] = hlcc_core.DebugVariable(name: variable.name, ty: variable.ty, place: variable.place,
+            storage: hlcc_core.ValueId(index: storage), argument: variable.argument, scope: variable.scope)
+    }
+    return .ok(.some(consume out))
+}

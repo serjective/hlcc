@@ -1,0 +1,155 @@
+import core
+import raw
+import sync
+
+// Even RELR words give addresses. An odd word's upper 63 bits select the next 63 slots.
+// Empty bitmaps pad a table that shrank after relayout.
+
+let section_relr: u32 = 19
+let dt_relrsz: u64 = 35
+let dt_relr: u64 = 36
+let dt_relrent: u64 = 37
+
+struct RelrBits {
+    let words: *mut u64
+    let count: Int
+    let low: u64
+    func mark(_ place: u64) {
+        if place < self.low || (place - self.low) % 8 != 0 { core.panic("RELR place outside its range or misaligned") }
+        let index = Int((place - self.low) / 8)
+        if index / 64 >= self.count { core.panic("RELR place outside its range") }
+        unsafe {
+            let cell = raw.cast<u64, sync.Atomic<u64>>(raw.offset(self.words, by: index / 64))
+            _ = (*cell).fetch_or(u64(1) << u64(index % 64), ordering: .relaxed)
+        }
+    }
+}
+unsafe extension RelrBits: Send {}
+unsafe extension RelrBits: Sync {}
+
+func bits_from(_ bits: borrowing core.Buffer<u64>, _ at: Int) -> u64 {
+    let word = at / 64
+    if word >= bits.count() { return 0 }
+    let shift = at % 64
+    var value = bits[word] >> u64(shift)
+    if shift != 0 && word + 1 < bits.count() { value = value | (bits[word + 1] << u64(64 - shift)) }
+    return value
+}
+
+func relr_encode(_ bits: borrowing core.Buffer<u64>, low: u64) -> core.Buffer<u64> {
+    var out = core.buffer<u64>(capacity: 64)
+    let total = bits.count() * 64
+    var at = 0
+    while at < total {
+        let rest = bits_from(bits, at)
+        if rest == 0 {
+            at = (at / 64 + 1) * 64
+            continue
+        }
+        at += core.trailing_zeros(rest)
+        out.append(low + u64(at) * 8)
+        var next = at + 1
+        while next < total {
+            let map = bits_from(bits, next) & 0x7fff_ffff_ffff_ffff
+            if map == 0 { break }
+            out.append((map << 1) | 1)
+            next += 63
+        }
+        at = next
+    }
+    return consume out
+}
+
+func relr_decode(_ table: borrowing core.Buffer<u64>) -> core.Buffer<u64> {
+    var places = core.buffer<u64>(capacity: table.count())
+    var next: u64 = 0
+    for i in 0..<table.count() {
+        let word = table[i]
+        if word & 1 == 0 {
+            places.append(word)
+            next = word + 8
+            continue
+        }
+        for bit in 1..<64 {
+            if (word >> u64(bit)) & 1 != 0 { places.append(next + u64(bit - 1) * 8) }
+        }
+        next += 63 * 8
+    }
+    return consume places
+}
+
+extension Link {
+    func packs_relative(_ file: Int, _ section: Int, _ number: Int, _ kind: u32, _ offset: u64) -> Bool {
+        if !self.pack_relative || !self.position_independent() || !reloc_is_word(self.machine, kind) { return false }
+        let row = self.files[file].object.sections[section]
+        if row.alignment < 8 || offset % 8 != 0 || self.files[file].places[section].frames || row.flags & flag_write == 0 { return false }
+        return self.dynamic_need(file, number, kind, row.flags) == 1
+    }
+
+    func packs_relative_entry(_ id: SymId) -> Bool {
+        return self.pack_relative && self.position_independent() && !self.preemptible(id) && self.got_needs_relocation(id)
+    }
+
+    func mark_relr_file(_ f: Int, _ bits: RelrBits) {
+        if !self.files[f].live || self.files[f].shared { return }
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        for s in 0..<self.files[f].places.count() {
+            let slot = self.files[f].sections_at + s
+            if self.dyn.relr_count[slot] == 0 { continue }
+            let place = self.files[f].places[s]
+            let row = self.files[f].object.sections[s]
+            let out = self.outputs[Int(place.section) - 1]
+            let table = self.files[f].object.sections[Int(row.relocations)]
+            for r in 0..<Int(table.size) / elf_rela_size {
+                let at = Int(table.offset) + r * elf_rela_size
+                let info = le64(bytes, at + 8)
+                let offset = le64(bytes, at)
+                let number = Int(info >> 32)
+                if number >= self.files[f].object.symbol_count || offset > row.size || row.size - offset < 8 { continue }
+                if self.packs_relative(f, s, number, u32(truncating: info), offset) { bits.mark(out.address + place.offset + offset) }
+            }
+        }
+    }
+
+    func encode_relr(_ workers: borrowing Pool) -> core.Buffer<u64> {
+        var low: u64 = 0
+        var high: u64 = 0
+        var any = false
+        for i in 0..<self.outputs.count() {
+            let out = self.outputs[i]
+            if out.flags & flag_alloc == 0 || out.flags & flag_write == 0 || out.size == 0 { continue }
+            if !any || out.address < low { low = out.address }
+            if !any || out.address + out.size > high { high = out.address + out.size }
+            any = true
+        }
+        low = low & ~7
+        let words = Int((high - low) / 512) + 1
+        var bits = core.buffer_zeroed<u64>(count: words)
+        var marks = RelrBits(words: nil, count: 0, low: low)
+        unsafe { marks = RelrBits(words: &bits[0], count: words, low: low) }
+        if self.dyn.relr_count.count() != 0 {
+            let mark = { [link = borrow self, to = marks] (begin: Int, end: Int, worker: Int) -> () in
+                for f in begin..<end { link.pointee.mark_relr_file(f, to) }
+                return ()
+            }
+            each(workers, count: self.files.count(), grain: 8, mark)
+        }
+        if self.got_section != 0 {
+            let got = self.outputs[Int(self.got_section) - 1].address + self.got_start
+            for i in 0..<self.got.count() { if self.packs_relative_entry(self.got[i]) { marks.mark(got + u64(i * 8)) } }
+        }
+        return relr_encode(bits, low: low)
+    }
+
+    func write_relr(_ image: ImageBytes) {
+        if self.dyn.relr.section == 0 { return }
+        let at = self.reserved_offset(self.dyn.relr)
+        let room = Int(self.outputs[Int(self.dyn.relr.section) - 1].size - self.dyn.relr.base) / 8
+        for i in 0..<room {
+            var word: u64 = 1
+            if i < self.dyn.relr_table.count() { word = self.dyn.relr_table[i] }
+            image.field64(at + i * 8, word)
+        }
+    }
+}

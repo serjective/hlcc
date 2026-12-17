@@ -1,0 +1,226 @@
+import core
+import sync
+import test
+
+func mach_fixture(_ b: ReadSpan<u8>) -> Result<MachObject, Problem> {
+    unsafe { return mach_object(mach_view(b), limits: LinkLimits()) }
+}
+@test func labone_bounded_commands_and_symbols() {
+    var b = core.buffer_zeroed<u8>(count: 76)
+    put32(&b, 0, 0xfeedfacf); put32(&b, 4, 0x0100000c); put32(&b, 12, 1)
+    put32(&b, 16, 1); put32(&b, 20, 24)
+    put32(&b, 32, 2); put32(&b, 36, 24)
+    put32(&b, 40, 56); put32(&b, 44, 1)
+    put32(&b, 48, 72); put32(&b, 52, 4)
+    b[60] = 1; b[72] = 95; b[73] = 97
+    let good = test.expect_ok(mach_fixture(b.span()))
+    assert(good.symbols.count() == 1 && good.symbols[0].external() && !good.symbols[0].defined())
+    for n in 0..<76 {
+        let view = b.span()
+        assert(test.expect_err(mach_fixture(view[0..<n])).code == .malformed_input)
+    }
+    put32(&b, 52, 2)
+    assert(test.expect_err(mach_fixture(b.span())).code == .malformed_input)
+    put32(&b, 52, 4)
+    put32(&b, 56, 4)
+    assert(test.expect_err(mach_fixture(b.span())).code == .malformed_input)
+    put32(&b, 36, 0xfffffff8)
+    assert(test.expect_err(mach_fixture(b.span())).code == .malformed_input)
+}
+@test func labone_universal_selection() {
+    var file = core.buffer_zeroed<u8>(count: 68)
+    put32(&file, 0, 0xbebafeca); put32(&file, 4, 0x01000000)
+    put32(&file, 8, 0x0c000001); put32(&file, 16, 0x40000000)
+    put32(&file, 20, 0x04000000); put32(&file, 24, 0x06000000)
+    file[64] = 67
+    unsafe {
+        let selected = test.expect_ok(mach_slice(mach_view(file.span())))
+        assert(selected.count == 4 && selected.span()[0] == 67)
+    }
+    file[23] = 5
+    unsafe { assert(test.expect_err(mach_slice(mach_view(file.span()))).code == .malformed_input) }
+}
+@test func labone_bsd_names_and_padding() {
+    var ar = archive_start(b"!<arch>\n")
+    archive_member(&ar, "#1/12", core.static_bytes(b"__.SYMDEF\0\0\0index"))
+    archive_member(&ar, "#1/8", core.static_bytes(b"ho.o\0\0\0\0data"))
+    let listed = test.expect_ok(read_archive(ar.span(), limits: LinkLimits(), darwin: true))
+    assert(listed.members.count() == 1 && listed.members[0].size == 4)
+    assert(option_is(listed.member_name(ar.span(), 0), "ho.o"))
+    assert(test.expect_err(read_archive(ar.span(), limits: LinkLimits())).code == .unsupported_input)
+}
+@test func labone_exact_export_lines() {
+    let args = core.freeze(core.buffer<core.Array<u8>>(capacity: 0))
+    var plan = test.expect_ok(mach_options(args, 0))
+    _ = test.expect_ok(plan.parse_exports(mach_text(" \t# * comment\r\n\n _ho \r\n\t_home")))
+    assert(plan.exports.count() == 2)
+    assert(option_is(plan.exports[0].span(), "_ho") && option_is(plan.exports[1].span(), "_home"))
+    let wildcard = test.expect_err(plan.parse_exports(mach_text(" _a[\0")))
+    assert(wildcard.code == .unsupported_input && wildcard.number == 3)
+    let nul = test.expect_err(plan.parse_exports(mach_text("\r\n  _b\0?")))
+    assert(nul.code == .malformed_input && nul.number == 6)
+}
+@test func labone_export_trie_prefix_and_invalid_edges() {
+    var rows = core.buffer<MachExport>(capacity: 3)
+    rows.append(MachExport(name: mach_text("_ho"), address: 67, flags: 0))
+    rows.append(MachExport(name: mach_text("_home"), address: 670, flags: 0))
+    rows.append(MachExport(name: mach_text("_osu"), address: 12, flags: 4))
+    let names = rows.span()
+    let sorted = mach_merge_exports(names[1..<3], names[0..<1])
+    for i in 0..<3 { assert(rows[i].address == sorted[i].address) }
+    var buf = core.buffer<u8>(capacity: 80)
+    _ = test.expect_ok(mach_node(&buf, 0, rows.span(), 0, 3, 0, 0))
+    for row in rows.span() { assert(test.expect_ok(mach_exported(buf.span(), row.name.span()))) }
+    assert(!test.expect_ok(mach_exported(buf.span(), core.string_bytes("_hom"))))
+    assert(test.expect_err(mach_exported(core.static_bytes(b"\0\x01a\0\xff"), core.string_bytes("a"))).code == .malformed_input)
+}
+@test func labone_tapi_arch_and_embedded_reexport() {
+    let input = mach_text("--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/A'\nreexported-libraries:\n - targets: [arm64e-macos]\n   libraries: [/B]\n--- !tapi-tbd\ntbd-version: 4\ntargets: [arm64-macos]\ninstall-name: /B\nexports:\n - targets: [x86_64-macos]\n   symbols: [_other]\n - targets: [arm64-macos]\n   symbols: [_accra]\n...")
+    let stub = test.expect_ok(mach_tapi(input, weak: false))
+    assert(option_is(stub.name.span(), "/A") && stub.exports.count() == 1 && option_is(stub.exports[0].span(), "_accra"))
+    assert(test.expect_err(mach_tapi(mach_text("--- !tapi-tbd\ntbd-version: 4\ntargets: ["), weak: false)).code == .malformed_input)
+}
+@test func labone_ranlib_offsets() {
+    var bytes = core.buffer_zeroed<u8>(count: 20)
+    put32(&bytes, 0, 8)
+    put32(&bytes, 8, 100)
+    put32(&bytes, 12, 4)
+    bytes[16] = 95; bytes[17] = 104; bytes[18] = 111
+    var members = core.buffer<ArchiveMember>(capacity: 1)
+    members.append(ArchiveMember(header: 100, name: 0, name_length: 0, offset: 160, size: 0))
+    let ar = Archive(index_bytes: 20, thin: false, members: consume members)
+    var offers = core.buffer_repeating<MachOffer>(MachOffer(name: mach_nil(), file: 0), count: 1)
+    unsafe {
+        let index = test.expect_ok(mach_ranlib(mach_view(bytes.span()), ar, 0))
+        assert(test.expect_err(mach_ranlib(mach_view(bytes.span()), ar, LinkLimits().symbols)).code == .input_limit)
+        _ = test.expect_ok(mach_index(index, ar, 67, slots_of(&offers)))
+        assert(offers.count() == 1 && offers[0].file == 67 && option_is(offers[0].name.span(), "_ho"))
+        put32(&bytes, 8, 160)
+        assert(test.expect_err(mach_index(index, ar, 0, slots_of(&offers))).code == .malformed_input)
+        put32(&bytes, 8, 100); put32(&bytes, 4, 4)
+        assert(test.expect_err(mach_index(index, ar, 0, slots_of(&offers))).code == .malformed_input)
+    }
+}
+@test func labone_parallel_wide_indexes() {
+    var bytes = core.buffer_zeroed<u8>(count: 70)
+    put64(&bytes, 0, 48)
+    put64(&bytes, 16, 200)
+    put64(&bytes, 24, 2); put64(&bytes, 32, 200)
+    put64(&bytes, 40, 4); put64(&bytes, 48, 100)
+    put64(&bytes, 56, 6)
+    bytes[64] = 65; bytes[66] = 66; bytes[68] = 67
+    var archives = core.buffer<MachArchive>(capacity: 2)
+    for i in 0..<2 {
+        var members = core.buffer<ArchiveMember>(capacity: 2)
+        members.append(ArchiveMember(header: 100, name: 0, name_length: 0, offset: 160, size: 0))
+        members.append(ArchiveMember(header: 200, name: 0, name_length: 0, offset: 260, size: 0))
+        let ar = Archive(index_bytes: 70, wide: true, thin: false, members: consume members)
+        unsafe { archives.append(MachArchive(bytes: mach_view(bytes.span()), members: consume ar, first: i * 2)) }
+    }
+    let offers = test.expect_ok(mach_offers(archives, pool(threads: 2)))
+    assert(offers.count() == 6)
+    for i in 0..<2 {
+        assert(offers[i * 3].file == i * 2 + 1 && offers[i * 3 + 1].file == i * 2 + 1)
+        assert(offers[i * 3 + 2].file == i * 2 && option_is(offers[i * 3 + 2].name.span(), "C"))
+    }
+}
+@test func labone_packed_versions() {
+    assert(mach_version(core.string_bytes("14")) == 0xe0000)
+    assert(mach_version(core.string_bytes("26.5.67")) == 0x1a0543)
+    assert(mach_version(core.string_bytes("14..1")) == 0xffffffff)
+    assert(mach_version(core.string_bytes("14.256")) == 0xffffffff)
+    assert(mach_version(core.string_bytes("65536")) == 0xffffffff)
+    assert(mach_version(core.string_bytes("14.0.1.2")) == 0xffffffff)
+}
+
+@test func labone_archive_order_survives_parallel_insertion() {
+    var offers = core.buffer<MachOffer>(capacity: 1024)
+    for i in 0..<1024 {
+        offers.append(MachOffer(name: if i % 2 == 0 { mach_text("_kofi") } else { mach_text("_akua") },
+            file: (1023 - i) + 67))
+    }
+    var index = MachIndex(offers: consume offers, table: core.buffer<sync.Atomic<u32>>(capacity: 0))
+    for threads in [1, 4, 8] {
+        index.build(pool(threads: threads))
+        assert(index.offers[index.lookup(mach_text("_akua")) - 1].file == 67)
+        assert(index.offers[index.lookup(mach_text("_kofi")) - 1].file == 68)
+        assert(index.lookup(mach_text("_other")) == 0)
+    }
+}
+@test func labone_parallel_symbol_ranges() {
+    var symbols = MachNlist(rows: core.buffer<MachNlistEntry>(capacity: 1025),
+        paths: core.buffer<core.Buffer<u8>>(capacity: 0))
+    for i in 0..<1025 { symbols.add(mach_text("_osu"), 15, 3, 67, 4096 + i) }
+    symbols.add(mach_nil(), 0x64, 0, 0, 0)
+    symbols.add(mach_text("_osu"), 0x24, 3, 0, 4096, shared: 2)
+    assert(symbols.size == 2 + 1025 * 5)
+    let edit = MachEdit(sym: 8, strings: 8 + 16 * 1027)
+    var bytes = core.buffer_zeroed<u8>(count: edit.strings + symbols.size)
+    unsafe { symbols.write(ImageBytes(base: &bytes[0], count: bytes.count()), edit, pool(threads: 4)) }
+    let b = bytes.span()
+    for i in [0, 511, 512, 1023, 1024] {
+        let p = edit.sym + i * 16
+        let n = Int(le32(b, p))
+        assert(n == 2 + i * 5 && b[p + 4] == 15 && b[p + 5] == 3)
+        assert(le16(b, p + 6) == 67 && le64(b, p + 8) == u64(4096 + i))
+        let str = edit.strings + n
+        assert(option_is(b[str..<str + 4], "_osu") && b[str + 4] == 0)
+    }
+    assert(le32(b, edit.sym + 1025 * 16) == 0)
+    assert(le32(b, edit.sym + 1026 * 16) == 2)
+}
+
+@test func labone_function_order_across_radix_buckets() {
+    var addresses = core.buffer_repeating<u32>(0x10003, count: 32768)
+    addresses[0] = 0xffff0003
+    addresses[1] = 0xffffffff
+    addresses[2] = 0x10002
+    addresses[3] = 3
+    addresses[4] = 0x20003
+    mach_sort_functions(&addresses)
+    assert(addresses[0] == 3 && addresses[1] == 0x10002)
+    assert(addresses[2] == 0x10003 && addresses[32764] == 0x10003)
+    assert(addresses[32765] == 0x20003 && addresses[32766] == 0xffff0003 && addresses[32767] == 0xffffffff)
+}
+
+@test func labone_trace_enqueues_a_cycle_only_once() {
+    var trace = MachTrace(heads: core.buffer_repeating<i32>(-1, count: 3), pending: core.buffer<i32>(capacity: 2))
+    trace.heads[1] = 0
+    trace.heads[2] = 67
+    trace.reach(0)
+    trace.reach(1)
+    trace.reach(2)
+    trace.reach(1)
+    assert(trace.pending.count() == 2 && trace.pending[0] == 0 && trace.pending[1] == 67)
+    assert(trace.heads[0] == -2 && trace.heads[1] == -2 && trace.heads[2] == -2)
+}
+
+@test func labone_llvm_metadata_is_not_code() {
+    let code = MachSection(name: mach_text("__bitcode"), segment: mach_text("__LLVM"),
+        addr: 0, size: 8, offset: 0, align: 1, rel: 0, count: 0, flags: 0)
+    let other = MachSection(name: mach_text("__other"), segment: mach_text("__LLVM"),
+        addr: 0, size: 8, offset: 0, align: 1, rel: 0, count: 0, flags: 0)
+    assert(code.metadata() && !other.metadata())
+
+    var b = core.buffer_zeroed<u8>(count: 252)
+    put32(&b, 0, 0xfeedfacf); put32(&b, 4, 0x0100000c); put32(&b, 12, 1)
+    put32(&b, 16, 2); put32(&b, 20, 176)
+    put32(&b, 32, 0x19); put32(&b, 36, 152); put32(&b, 96, 1)
+    let name = core.string_bytes("__llvm_addrsig")
+    let seg = core.string_bytes("__DATA")
+    for i in 0..<name.count { b[104 + i] = name[i] }
+    for i in 0..<seg.count { b[120 + i] = seg[i] }
+    put32(&b, 144, 8); put32(&b, 152, 208); put32(&b, 160, 216); put32(&b, 164, 2)
+    put32(&b, 184, 2); put32(&b, 188, 24); put32(&b, 192, 232); put32(&b, 196, 1)
+    put32(&b, 200, 248); put32(&b, 204, 4)
+    put32(&b, 220, 0x0e000000); put32(&b, 228, 0x0e000000)
+    b[236] = 1; b[248] = 95; b[249] = 97
+    let obj = test.expect_ok(mach_fixture(b.span()))
+    assert(obj.sections[0].metadata())
+    for invalid in [0x0e000001, 0x2e000000, 0x06000000] {
+        put32(&b, 228, u64(invalid))
+        assert(test.expect_err(mach_fixture(b.span())).code == .malformed_input)
+    }
+    put32(&b, 228, 0x0e000000); put32(&b, 224, 1)
+    assert(test.expect_err(mach_fixture(b.span())).code == .malformed_input)
+}

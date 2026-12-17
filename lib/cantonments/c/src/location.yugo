@@ -1,0 +1,154 @@
+import core
+import hlcc_core
+
+// Each inclusion gets a fresh position range, even for a file already loaded. A position
+// identifies both the spelling and the inclusion.
+public struct SourceLocation: core.Equatable, core.Format { public let position: u32 = 0 }
+enum RangeKind: u8, core.Equatable { case file; case scratch; case expansion }
+struct LocationRange {
+    let base: u32
+    let length: u32
+    let kind: RangeKind
+    let file: hlcc_core.FileId = hlcc_core.FileId()
+    let origin: u32 = 0
+    let first: u32 = 0
+}
+
+public struct ResolvedLocation: core.Equatable, core.Format {
+    public let file: hlcc_core.FileId
+    public let offset: u32
+    public let included_from: SourceLocation
+    public let scratch: Bool = false
+}
+public struct Locations {
+    var ranges: core.Buffer<LocationRange>
+    var spellings: core.Buffer<u32>
+    var next: u32 = 1
+    mutating func reserve(_ count: Int) -> Result<u32, hlcc_core.Diagnostic> {
+        if count < 0 || count > 0xffff_fffe - Int(self.next) {
+            return .err(hlcc_core.Diagnostic(code: .source_limit, message: "source location space exhausted"))
+        }
+        let base = self.next
+        self.next = base + u32(count)
+        return .ok(base)
+    }
+
+    public mutating func enter(_ file: hlcc_core.FileId, length: Int, included_from: SourceLocation = SourceLocation())
+        -> Result<u32, hlcc_core.Diagnostic> {
+        if length < 0 { return .err(hlcc_core.Diagnostic(code: .source_limit, message: "source location space exhausted")) }
+        let base = self.reserve(length + 1)?
+        self.ranges.append(LocationRange(base: base, length: u32(length), kind: .file, file: file, origin: included_from.position))
+        return .ok(base)
+    }
+
+    public mutating func enter_scratch(offset: Int, length: Int) -> Result<u32, hlcc_core.Diagnostic> {
+        if length < 0 || offset < 0 || offset > 0xffff_ffff {
+            return .err(hlcc_core.Diagnostic(code: .source_limit, message: "source location space exhausted"))
+        }
+        let base = self.reserve(length + 1)?
+        self.ranges.append(LocationRange(base: base, length: u32(length), kind: .scratch, origin: u32(offset)))
+        return .ok(base)
+    }
+
+    public mutating func enter_expansion(site: SourceLocation, spelling: ReadSpan<u32>) -> Result<u32, hlcc_core.Diagnostic> {
+        if self.spellings.count() > 0xffff_ffff - spelling.count {
+            return .err(hlcc_core.Diagnostic(code: .source_limit, message: "source location space exhausted"))
+        }
+        let base = self.reserve(spelling.count)?
+        self.ranges.append(LocationRange(base: base, length: u32(spelling.count), kind: .expansion, origin: site.position,
+            first: u32(self.spellings.count())))
+        for position in spelling { self.spellings.append(position) }
+        return .ok(base)
+    }
+
+    func find(_ position: u32) -> Int {
+        if position == 0 || position >= self.next || self.ranges.count() == 0 { return -1 }
+        var low = 0
+        var high = self.ranges.count()
+        while low + 1 < high {
+            let middle = low + (high - low) / 2
+            if self.ranges[middle].base <= position { low = middle } else { high = middle }
+        }
+        return low
+    }
+
+    public func spelling(_ location: SourceLocation) -> SourceLocation {
+        var position = location.position
+        while true {
+            let index = self.find(position)
+            if index < 0 { return SourceLocation() }
+            let range = self.ranges[index]
+            if range.kind != .expansion { return SourceLocation(position: position) }
+            position = self.spellings[Int(range.first) + Int(position - range.base)]
+        }
+    }
+
+    public func expansion_site(_ location: SourceLocation) -> SourceLocation {
+        let index = self.find(location.position)
+        if index < 0 || self.ranges[index].kind != .expansion { return SourceLocation() }
+        return SourceLocation(position: self.ranges[index].origin)
+    }
+
+    public func presumed(_ location: SourceLocation) -> SourceLocation {
+        var position = location.position
+        while true {
+            let index = self.find(position)
+            if index < 0 { return SourceLocation() }
+            if self.ranges[index].kind != .expansion { return SourceLocation(position: position) }
+            position = self.ranges[index].origin
+        }
+    }
+
+    func find_near(_ position: u32, _ hint: inout Int) -> Int {
+        if hint >= 0 && hint < self.ranges.count() {
+            let near = self.ranges[hint]
+            if near.base <= position && position - near.base <= near.length { return hint }
+        }
+        let index = self.find(position)
+        if index >= 0 && self.ranges[index].kind != .expansion { hint = index }
+        return index
+    }
+
+    public func resolve_near(_ location: SourceLocation, _ hint: inout Int) -> Optional<ResolvedLocation> {
+        var position = location.position
+        while true {
+            let index = self.find_near(position, &hint)
+            if index < 0 { return .none }
+            let range = self.ranges[index]
+            if range.kind == .expansion {
+                position = self.spellings[Int(range.first) + Int(position - range.base)]
+                continue
+            }
+            if range.kind == .scratch {
+                return .some(ResolvedLocation(file: hlcc_core.FileId(), offset: range.origin + (position - range.base),
+                    included_from: SourceLocation(), scratch: true))
+            }
+            return .some(ResolvedLocation(file: range.file, offset: position - range.base,
+                included_from: SourceLocation(position: range.origin)))
+        }
+    }
+
+    public func resolve(_ location: SourceLocation) -> Optional<ResolvedLocation> {
+        let spelled = self.spelling(location)
+        let index = self.find(spelled.position)
+        if index < 0 { return .none }
+        let range = self.ranges[index]
+        if range.kind == .scratch {
+            return .some(ResolvedLocation(file: hlcc_core.FileId(), offset: range.origin + (spelled.position - range.base),
+                included_from: SourceLocation(), scratch: true))
+        }
+        return .some(ResolvedLocation(file: range.file, offset: spelled.position - range.base,
+            included_from: SourceLocation(position: range.origin)))
+    }
+
+    public func span(_ location: SourceLocation, length: u32) -> hlcc_core.Span {
+        let shown = self.presumed(location)
+        let index = self.find(shown.position)
+        if index < 0 || self.ranges[index].kind != .file { return hlcc_core.Span() }
+        let offset = shown.position - self.ranges[index].base
+        return hlcc_core.Span(file: self.ranges[index].file, begin: offset, end: offset + length)
+    }
+}
+public func locations() -> Locations {
+    return Locations(ranges: core.buffer<LocationRange>(capacity: 16), spellings: core.buffer<u32>(capacity: 64))
+}

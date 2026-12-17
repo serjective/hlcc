@@ -1,0 +1,154 @@
+import core
+
+@verify
+func slot_capacity(_ names: Int, _ distinct: Int) -> Int
+    requires 0 <= names && names <= 0xffff_ffff
+    ensures 1024 <= result && result <= 0x8_0000_0000
+    ensures (result & (result - 1)) == 0
+    ensures result == 1024 || (if 0 <= distinct && distinct < names {
+        MathInt(result) < MathInt(distinct) * 6
+    } else { MathInt(result) < MathInt(names) * 4 })
+    ensures (0 <= distinct && distinct < names) ==> MathInt(result) >= MathInt(distinct) * 3
+    ensures (distinct < 0 || distinct >= names) ==> MathInt(result) >= MathInt(names) * 2
+{
+    var target = names * 2
+    if distinct >= 0 && distinct < names { target = distinct * 3 }
+    var slots = 1024
+    while slots < target
+        invariant 1024 <= slots && slots <= 0x8_0000_0000
+        invariant slots == 1024 || MathInt(slots) < MathInt(target) * 2
+        invariant (slots & (slots - 1)) == 0
+        decreases 0x8_0000_0000 - MathInt(slots)
+    {
+        slots = slots * 2
+    }
+    return slots
+}
+
+@verify
+@inline(.always) func first_probe(_ hash: u64, _ mask: Int) -> Int
+    requires mask >= 0
+    ensures 0 <= result && result <= mask
+    ensures u64(result) == (hash & u64(mask))
+{
+    return Int(hash & u64(mask))
+}
+
+@verify
+@inline(.always) func next_probe(_ position: Int, _ mask: Int, _ remaining: inout Int) -> Int
+    requires 0 <= position && position <= mask && mask < 0x8_0000_0000
+    requires (mask & (mask + 1)) == 0
+    requires 0 < remaining && remaining <= mask + 1
+    modifies remaining
+    ensures remaining == old(remaining) - 1
+    ensures 0 <= result && result <= mask
+    ensures MathInt(result) == probe_at(MathInt(position), MathInt(mask) + 1, 1)
+{
+    remaining -= 1
+    return (position + 1) & mask
+}
+
+@verify
+@inline(.always) func probe_count(_ slots: Int, _ limit: Int) -> Int
+    requires 0 < slots
+    ensures 0 <= result && result <= slots
+    ensures result == (if limit < 0 || limit > slots { slots } else { limit })
+{
+    if limit < 0 || limit > slots { return slots }
+    return limit
+}
+
+extension InputBytes {
+    @verify
+    @inline(.always) func symbol_name(_ at: u32, _ length: u32) -> ReadSpan<u8> from self
+        requires 0 <= self.count && raw_readable(self.base, 0, self.count)
+        requires MathInt(at) + MathInt(length) <= MathInt(self.count)
+        ensures snapshot(result) == raw_bytes(self.base, MathInt(at), MathInt(length))
+    {
+        let bytes = self.span()
+        return bytes[Int(at)..<Int(at) + Int(length)]
+    }
+}
+
+@verify
+@inline(.always) func matches_header(_ stored_hash: u64, _ stored_pool: u32,
+                                      _ hash: u64, _ pool: u32) -> Bool
+    ensures result == (stored_hash == hash && stored_pool == pool)
+{
+    return stored_hash == hash && stored_pool == pool
+}
+
+@verify
+@inline(.always) func name_matches(_ input: borrowing InputBytes, _ at: u32,
+                                   _ length: u32, _ name: ReadSpan<u8>) -> Bool
+    requires 0 <= input.count && raw_readable(input.base, 0, input.count)
+    requires MathInt(at) + MathInt(length) <= MathInt(input.count)
+    ensures result == (raw_bytes(input.base, MathInt(at), MathInt(length)) == snapshot(name))
+{
+    return core.bytes_equal(input.symbol_name(at, length), name)
+}
+
+spec func probe_at(_ first: MathInt, _ slots: MathInt, _ step: MathInt) -> MathInt {
+    if first + step < slots { return first + step }
+    return first + step - slots
+}
+spec func probe_distance(_ first: MathInt, _ slots: MathInt, _ at: MathInt) -> MathInt {
+    if at >= first { return at - first }
+    return slots - first + at
+}
+
+proof func probe_cycle(_ first: MathInt, _ slots: MathInt, _ step: MathInt)
+    requires 0 <= first && first < slots && 0 <= step && step < slots
+    ensures probe_at(first, slots, 0) == first && probe_at(first, slots, slots) == first
+    ensures 0 <= probe_at(first, slots, step) && probe_at(first, slots, step) < slots
+    ensures probe_distance(first, slots, probe_at(first, slots, step)) == step
+    ensures probe_at(first, slots, step + 1) == probe_at(probe_at(first, slots, step), slots, 1)
+{}
+
+proof func probe_coverage(_ first: MathInt, _ slots: MathInt, _ at: MathInt)
+    requires 0 <= first && first < slots && 0 <= at && at < slots
+    ensures 0 <= probe_distance(first, slots, at) && probe_distance(first, slots, at) < slots
+    ensures probe_at(first, slots, probe_distance(first, slots, at)) == at
+{}
+
+// One fixed key. An occupied slot can be skipped only if it names another
+// key. A lost exchange supplies the winner's ID for the same comparison.
+// Published rows must remain immutable until all searches have finished.
+struct ProbeSlot {
+    let id: SymId
+    let matches: Bool
+}
+
+spec func passed_slots(_ table: Seq<ProbeSlot>, _ first: MathInt, _ steps: MathInt) -> Bool {
+    return forall (i: MathInt) { 0 <= i && i < table.count &&
+        probe_distance(first, table.count, i) < steps ==>
+        table[i].id.index != 0 && !table[i].matches }
+}
+
+proof func pass_collision(_ table: Seq<ProbeSlot>, _ first: MathInt, _ steps: MathInt)
+    requires 0 <= first && first < table.count && 0 <= steps && steps < table.count
+    ensures passed_slots(table, first, steps) &&
+        table[probe_at(first, table.count, steps)].id.index != 0 &&
+        !table[probe_at(first, table.count, steps)].matches ==>
+        passed_slots(table, first, steps + 1)
+{
+    probe_cycle(first, table.count, steps)
+}
+
+proof func probe_winner(_ table: Seq<ProbeSlot>, _ first: MathInt,
+                        _ winner: MathInt, _ steps: MathInt)
+    requires 0 <= first && first < table.count
+    requires 0 <= winner && winner < table.count
+    requires 0 <= steps && steps <= table.count
+    requires table[winner].id.index != 0 && table[winner].matches
+    requires passed_slots(table, first, probe_distance(first, table.count, winner))
+    requires passed_slots(table, first, steps)
+    ensures steps <= probe_distance(first, table.count, winner)
+    ensures steps < table.count
+    ensures table[probe_at(first, table.count, steps)].id.index != 0
+    ensures table[probe_at(first, table.count, steps)].matches ==>
+        probe_at(first, table.count, steps) == winner
+{
+    probe_coverage(first, table.count, winner)
+    if steps < table.count { probe_cycle(first, table.count, steps) }
+}

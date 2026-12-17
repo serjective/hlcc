@@ -1,0 +1,171 @@
+name: Build HLCC
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  HLCC_PACKAGE_NAME: hlcc-macos-arm64
+
+jobs:
+  build:
+    name: macOS arm64 / Release
+    runs-on: macos-26
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out HLCC
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check out Yugo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: serjective/yugo
+          # An empty repository variable selects Yugo's default branch.
+          ref: ${{ vars.YUGO_REF }}
+          path: build/yugo-source
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          brew install cmake ninja llvm@22 lld@22 python@3.13
+          echo "LLVM_PREFIX=$(brew --prefix llvm@22)" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+          echo 'CC=/usr/bin/clang' >> "$GITHUB_ENV"
+          echo 'CXX=/usr/bin/clang++' >> "$GITHUB_ENV"
+          echo "$(brew --prefix python@3.13)/libexec/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld@22)/bin" >> "$GITHUB_PATH"
+
+      - name: Build and select an isolated Yugo snapshot
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '26.0'
+        run: |
+          revision=$(git -C build/yugo-source rev-parse HEAD)
+          echo "YUGO_REVISION=$revision" >> "$GITHUB_ENV"
+          python3 -B scripts/bootstrap.py --source build/yugo-source \
+            --revision "$revision" --select --jobs 2 \
+            --llvm-config "$LLVM_PREFIX/bin/llvm-config" || {
+              tail -n 100 build/logs/*-bootstrap.log
+              exit 1
+            }
+          echo "$GITHUB_WORKSPACE/build/toolchains/$revision/native" >> "$GITHUB_PATH"
+
+      - name: Build HLCC and HLD
+        run: |
+          yugoc build --release --frozen --jobs 2 --progress=plain \
+            --option "llvm-library=$LLVM_PREFIX/lib/libLLVM.dylib"
+
+      - name: Test the compiler and linkers
+        run: |
+          yugoc test --release --frozen --jobs 2 \
+            --option "llvm-library=$LLVM_PREFIX/lib/libLLVM.dylib" \
+            core_O0 core_O2 c_O0 c_O2 backend_O0 backend_O2 \
+            osu_arm64_O0 osu_arm64_O2 osu_opt_O0 osu_opt_O2 osu_O0 osu_O2 \
+            hld_O0 hld_O2 cli_contract hld_link hld_macho
+
+      - name: Archive executables and documentation
+        run: |
+          stage="build/stage/$HLCC_PACKAGE_NAME"
+          mkdir -p "$stage/bin" build/artifacts
+          # Published products are symlinks into Yugo's local build cache.
+          cp -L build/release/hlcc build/release/hld build/release/ld64.hld "$stage/bin/"
+          ln -s hlcc "$stage/bin/hlcc-cc"
+          cp -R README.md assets docs_public "$stage/"
+          {
+            echo "HLCC commit: $GITHUB_SHA"
+            echo "Yugo commit: $YUGO_REVISION"
+            echo "LLVM: $("$LLVM_PREFIX/bin/llvm-config" --version)"
+            echo 'Configuration: Release with borrow and overflow checks enabled'
+            echo 'Host: Apple Silicon, macOS 26 or newer with Xcode Command Line Tools'
+            echo 'HLCC requires Homebrew llvm@22. Add the extracted bin/ directory to PATH.'
+          } > "$stage/BUILD-INFO.txt"
+          COPYFILE_DISABLE=1 tar -czf "build/artifacts/$HLCC_PACKAGE_NAME.tar.gz" \
+            -C build/stage "$HLCC_PACKAGE_NAME"
+          cd build/artifacts
+          shasum -a 256 "$HLCC_PACKAGE_NAME.tar.gz" > "$HLCC_PACKAGE_NAME.tar.gz.sha256"
+
+      - name: Test the unpacked archive
+        run: |
+          cd build/artifacts
+          shasum -a 256 --check "$HLCC_PACKAGE_NAME.tar.gz.sha256"
+          tar -xzf "$HLCC_PACKAGE_NAME.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/$HLCC_PACKAGE_NAME"
+          bin/hlcc --version
+          bin/hlcc --self-check | grep -Fx 67
+          bin/hld --version | grep -F ELF
+          bin/ld64.hld --version | grep -F 'macOS Mach-O'
+          cat > smoke.c <<'C'
+          #include <stdio.h>
+          int main(void) { puts("Hello from Accra!"); return 0; }
+          C
+          for backend in llvm osu; do
+            bin/hlcc-cc --backend="$backend" -O2 -fuse-ld=hld smoke.c -o "smoke-$backend"
+            "./smoke-$backend" | grep -Fx 'Hello from Accra!'
+          done
+
+      - name: Upload build archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ env.HLCC_PACKAGE_NAME }}
+          path: |
+            build/artifacts/${{ env.HLCC_PACKAGE_NAME }}.tar.gz
+            build/artifacts/${{ env.HLCC_PACKAGE_NAME }}.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  release:
+    name: Prepare draft release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download this run's build archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ env.HLCC_PACKAGE_NAME }}
+          path: artifacts
+
+      - name: Verify archive checksum
+        working-directory: artifacts
+        run: sha256sum --check "$HLCC_PACKAGE_NAME.tar.gz.sha256"
+
+      - name: Attach files to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if is_draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft'); then
+            if [[ "$is_draft" != true ]]; then
+              echo '::error::This release is already published. Push a new version tag.'
+              exit 1
+            fi
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft \
+              --title "$RELEASE_TAG" --generate-notes
+          fi
+          gh release upload "$RELEASE_TAG" \
+            "artifacts/$HLCC_PACKAGE_NAME.tar.gz" \
+            "artifacts/$HLCC_PACKAGE_NAME.tar.gz.sha256" --clobber
+          gh release view "$RELEASE_TAG" --json url --jq '"Draft release: " + .url' \
+            >> "$GITHUB_STEP_SUMMARY"

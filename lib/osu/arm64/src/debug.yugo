@@ -1,0 +1,526 @@
+import core
+import hlcc_core
+import osu_core
+
+const scratch_far: u32 = 16
+const temporary_a: u32 = 17
+const temporary_b: u32 = 9
+const float_temporary: u32 = 16
+const general_first: u32 = 10
+const general_last: u32 = 15
+const float_first: u32 = 17
+const float_last: u32 = 31
+const indirect_result_register: u32 = 8
+const frame_limit: u64 = 0x00ff_fff0
+const shared_home: u32 = 0x8000_0000
+
+func unsupported(_ message: StaticString, span: hlcc_core.Span = hlcc_core.Span()) -> hlcc_core.Diagnostic {
+    return hlcc_core.Diagnostic(code: .unsupported, message: message, span: span)
+}
+
+struct Fixup {
+    let at: u32
+    let block: u32
+    let conditional: Bool = false
+    let short: Bool = false
+}
+struct TableEntry {
+    let at: u32
+    let block: u32
+    let table: u32
+}
+
+struct Passed {
+    let kind: u8
+    let at: u32
+    let size: u32
+}
+const passed_general: u8 = 0
+const passed_float: u8 = 1
+const passed_stack: u8 = 2
+const passed_pair: u8 = 3
+
+struct Assigner {
+    let apple: Bool
+    var general: u32 = 0
+    var float: u32 = 0
+    var stack: u32 = 0
+    mutating func next(_ bits: u32, _ is_float: Bool, variable: Bool) -> Passed {
+        var size: u32 = 3
+        if bits <= 8 { size = 0 } else if bits <= 16 { size = 1 } else if bits <= 32 { size = 2 } else if bits > 64 { size = 4 }
+        if !(variable && self.apple) {
+            if is_float && self.float < 8 { self.float += 1; return Passed(kind: passed_float, at: self.float - 1, size: size) }
+            if !is_float && self.general < 8 { self.general += 1; return Passed(kind: passed_general, at: self.general - 1, size: size) }
+        }
+        var room: u32 = 8
+        if size == 4 { room = 16 }
+        else if self.apple && !variable { room = u32(1) << size }
+        self.stack = (self.stack + room - 1) & ~(room - 1)
+        let at = self.stack
+        self.stack += room
+        return Passed(kind: passed_stack, at: at, size: size)
+    }
+
+    mutating func next_pair(variable: Bool) -> Passed {
+        if !(variable && self.apple) {
+            if !self.apple { self.general = (self.general + 1) & ~u32(1) }
+            if self.general <= 6 { self.general += 2; return Passed(kind: passed_pair, at: self.general - 2, size: 4) }
+            self.general = 8
+        }
+        self.stack = (self.stack + 15) & ~u32(0x0f)
+        let at = self.stack
+        self.stack += 16
+        return Passed(kind: passed_stack, at: at, size: 4)
+    }
+}
+public struct DebugCompiler {
+    var object: osu_core.Object
+    var code: core.Buffer<u8>
+    var text: osu_core.SectionId
+    var function_symbols: core.Buffer<osu_core.ObjectSymbolId>
+    var global_symbols: core.Buffer<osu_core.ObjectSymbolId>
+    let general_only: Bool
+    let alignment: u32
+    let frame_bound: u64
+    let complaints: u8
+    let frame_fatal: Bool
+    let prefix: StaticString
+    let elf: Bool
+    let pic: u8
+    let executable_only: Bool
+    let function_sections: Bool
+    let data_sections: Bool
+    var keeps_arguments: Bool = false
+    var bare: Bool = false
+    var asm_line: i64 = 1
+    var kept_general: u32 = 0
+    var kept_float: u32 = 0
+    var named_general: u32 = 0
+    var named_float: u32 = 0
+    let strict: Bool
+    let protection: u8
+    var protected: Bool = false
+    var guard_at: u32 = 0
+    var guard_symbol: osu_core.ObjectSymbolId = osu_core.ObjectSymbolId()
+    var guard_failed: osu_core.ObjectSymbolId = osu_core.ObjectSymbolId()
+    var warnings: core.Buffer<hlcc_core.Diagnostic>
+    let tracing: Bool
+    var debug_functions: core.Buffer<osu_core.DebugFunction>
+    var debug_rows: core.Buffer<osu_core.LineRow>
+    var debug_locals: core.Buffer<i64>
+    var debug_scopes: core.Buffer<u32>
+    var copy_symbol: osu_core.ObjectSymbolId = osu_core.ObjectSymbolId()
+    var fill_symbol: osu_core.ObjectSymbolId = osu_core.ObjectSymbolId()
+    var homes: core.Buffer<u32>
+    var block_at: core.Buffer<u32>
+    var fixups: core.Buffer<Fixup>
+    var entries: core.Buffer<TableEntry>
+    var local_calls: core.Buffer<TableEntry>
+    var current: u32 = 0
+    var frame: u32 = 0
+    var outgoing: u32 = 0
+    var base: u32 = 31
+    var dynamic: Bool = false
+    var main_text: osu_core.SectionId = osu_core.SectionId()
+    var unwinding: core.Buffer<TableEntry>
+    // Room for the arguments of a jump whose values must all be read
+    // before any parameter is written.
+    var edge_scratch: u32 = 0
+    var incoming: u32 = 0
+    var named_stack: u32 = 0
+    var remaining: core.Buffer<u32>
+    var kinds: core.Buffer<u8>
+    var support: [u32; 48] = [0; 48]
+    var escapes: core.Buffer<u8>
+    var held_in: core.Buffer<u8>
+    var unsaved: core.Buffer<u8>
+    var holds: [u32; 64] = [0; 64]
+    var pinned: u64 = 0
+    var turn: u32 = 0
+    var settled: Bool = false
+    var operands: core.Buffer<u32>
+    let optimized: Bool
+    var fixed: core.Buffer<u8>
+    var saved_pairs: u32 = 0
+    var reads: osu_core.Reads
+    var classes: core.Buffer<u8>
+    var early: core.Buffer<u8>
+    var changing: core.Buffer<u8>
+    var edge_state: core.Buffer<u8>
+    var edge_reads: core.Buffer<u32>
+    var folded: core.Buffer<u8>
+    var any_folded: Bool = false
+    var test_kind: u8 = 0
+    var test_condition: u32 = 0
+    var test_register: u32 = 0
+    var test_wide: Bool = false
+    var test_bit: u32 = 0
+    var bits_refused: Bool = false
+    var again_for_bits: Bool = false
+    var reach_base: u32 = 0
+    var reach_offset: i64 = 0
+    var reach_index: u32 = 0
+    var reach_indexed: Bool = false
+    var fold_value: core.Buffer<u32>
+    var fold_amount: core.Buffer<u32>
+    // Per value: 1 if its register is known to hold zeros above the value's width, 2 if the value's own top bit
+    // is known to be zero as well (then extending it either way changes nothing).
+    var clean: core.Buffer<u8>
+    var far: Bool = false
+    var began: u32 = 0
+    var leaf: Bool = false
+    var leaf_refused: Bool = false
+    var called: Bool = false
+    var again_for_leaf: Bool = false
+    var passing: Bool = false
+    var patched_section: u32 = 0
+    var patched_at: u32 = 0
+    var tails: Bool = false
+    var may_tail: Bool = false
+    var tail_done: Bool = false
+    var expected: Bool = false
+    var passing_refused: Bool = false
+    var unexpected: Bool = false
+    var sign: u8 = 0
+    var sign_b: Bool = false
+    var landing: Bool = false
+    var shadow: Bool = false
+    var zeroing: u8 = 0
+    var guard_register: u8 = 0
+    var guard_offset: i64 = 0
+    var patch_entry: u32 = 0
+    var patch_prefix: u32 = 0
+    var shadowed: Bool = false
+    var clearing: u8 = 0
+    var result_general: u32 = 0
+    var result_float: u32 = 0
+    var entry: u32 = 0
+    var lead: u32 = 0
+    var signed_at: u32 = 0xffff_ffff
+    var order: core.Buffer<u32>
+    var next_block: u32 = 0
+    var table_at: core.Buffer<u32>
+    var table_uses: core.Buffer<Fixup>
+    var landings: core.Buffer<Bool>
+    var table_least: i64 = 0
+    var table_span: u64 = 0
+    var stream: AsmFile
+    var made_sections: [u32; 11] = [0; 11]
+    var stream_used: Bool = false
+    var goto_count: u32 = 0
+
+    mutating func put(_ word: u32) { osu_core.put32(&self.code, word) }
+
+    mutating func enter_section(_ wanted: osu_core.SectionId) {
+        if wanted == self.text { return }
+        let written = core.replace(&self.code, core.buffer<u8>(capacity: 0))
+        self.object.sections[Int(self.text.index) - 1].bytes = consume written
+        self.text = wanted
+        self.code = core.replace(&self.object.sections[Int(wanted.index) - 1].bytes, core.buffer<u8>(capacity: 0))
+    }
+    func here() -> u32 { return u32(self.code.count()) }
+
+    mutating func materialize(_ register: u32, _ value: u64) {
+        var ones = 0
+        var zeros = 0
+        for piece in 0..<4 {
+            let part = (value >> u64(piece * 16)) & 0xffff
+            if part == 0xffff { ones += 1 }
+            if part == 0 { zeros += 1 }
+        }
+        let inverted = ones > zeros
+        var started = false
+        for piece in 0..<4 {
+            let part = u32(truncating: (value >> u64(piece * 16)) & 0xffff)
+            if inverted {
+                if part == 0xffff { continue }
+                if !started { self.put(enc_movn(true, register, part ^ 0xffff, u32(piece))); started = true }
+                else { self.put(enc_movk(true, register, part, u32(piece))) }
+            } else {
+                if part == 0 { continue }
+                if !started { self.put(enc_movz(true, register, part, u32(piece))); started = true }
+                else { self.put(enc_movk(true, register, part, u32(piece))) }
+            }
+        }
+        if !started {
+            if inverted { self.put(enc_movn(true, register, 0, 0)) } else { self.put(enc_movz(true, register, 0, 0)) }
+        }
+    }
+
+    mutating func add_offset(_ rd: u32, _ rn: u32, _ offset: u64) {
+        if offset < 0x1000 { self.put(enc_add_immediate(true, rd, rn, u32(offset))); return }
+        if offset < 0x0100_0000 {
+            self.put(enc_add_immediate(true, rd, rn, u32(offset >> 12), shifted: true))
+            if (offset & 0xfff) != 0 { self.put(enc_add_immediate(true, rd, rd, u32(offset & 0xfff))) }
+            return
+        }
+        self.materialize(scratch_far, offset)
+        self.put(enc_add_stack(rd, rn, scratch_far))
+    }
+
+    mutating func access(_ store: Bool, _ size: u32, _ register: u32, _ base: u32, _ offset: u64, float: Bool) {
+        if fits_scaled(offset, size) {
+            let units = u32(offset >> u64(size))
+            if store { self.put(enc_store(size, register, base, units, float: float)) }
+            else { self.put(enc_load(size, register, base, units, float: float)) }
+            return
+        }
+        self.materialize(scratch_far, offset)
+        if base == register_stack {
+            self.put(enc_add_stack(scratch_far, base, scratch_far))
+            if store { self.put(enc_store(size, register, scratch_far, 0, float: float)) }
+            else { self.put(enc_load(size, register, scratch_far, 0, float: float)) }
+            return
+        }
+        if store { self.put(enc_store_indexed(size, register, base, scratch_far, float: float)) }
+        else { self.put(enc_load_indexed(size, register, base, scratch_far, float: float)) }
+    }
+
+    mutating func function_symbol(_ id: u32, _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> osu_core.ObjectSymbolId {
+        let at = Int(id) - 1
+        if self.function_symbols[at].index == 0 {
+            self.function_symbols[at] = self.object.symbol(symbols.bytes(module.functions[at].name), prefix: core.string_bytes(self.prefix),
+                external: true, weak: module.functions[at].weak, hidden: module.functions[at].visibility == .hidden)
+        }
+        return self.function_symbols[at]
+    }
+    mutating func global_symbol(_ id: u32, _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> osu_core.ObjectSymbolId {
+        let at = Int(id) - 1
+        if self.global_symbols[at].index == 0 {
+            self.global_symbols[at] = self.object.symbol(symbols.bytes(module.globals[at].name), prefix: core.string_bytes(self.prefix),
+                external: true, weak: module.globals[at].weak, hidden: module.globals[at].visibility == .hidden)
+        }
+        return self.global_symbols[at]
+    }
+    mutating func library_symbol(_ name: StaticString) -> osu_core.ObjectSymbolId {
+        return self.object.symbol(core.string_bytes(name), prefix: core.string_bytes(self.prefix), external: true)
+    }
+
+    mutating func library_function(_ name: StaticString, _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> osu_core.ObjectSymbolId {
+        let wanted = symbols.find(core.string_bytes(name))
+        if wanted.index != 0 {
+            for index in 0..<module.functions.count() {
+                if module.functions[index].name == wanted { return self.function_symbol(u32(index) + 1, module, symbols) }
+            }
+        }
+        return self.library_symbol(name)
+    }
+
+    func reached_directly(defined: Bool, weak: Bool, local: Bool) -> Bool {
+        if !self.elf { return defined && !weak }
+        // What is defined elsewhere but hidden or protected is in the same
+        // linked image: no other definition can take its place.
+        if !defined { return !weak && (self.pic == 0 || local) }
+        return local || self.pic == 0 || self.executable_only
+    }
+
+    mutating func address(_ register: u32, _ symbol: osu_core.ObjectSymbolId, direct: Bool) {
+        if direct {
+            self.object.relocate(self.text, self.here(), symbol, .page21)
+            self.put(enc_adrp(register, 0))
+            self.object.relocate(self.text, self.here(), symbol, .page_offset)
+            self.put(enc_add_immediate(true, register, register, 0))
+            return
+        }
+        self.object.relocate(self.text, self.here(), symbol, .got_page21)
+        self.put(enc_adrp(register, 0))
+        self.object.relocate(self.text, self.here(), symbol, .got_page_offset)
+        self.put(enc_load(3, register, register, 0))
+    }
+
+    mutating func fetch(_ given: u32, _ register: u32, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module,
+        _ symbols: borrowing hlcc_core.Interner) {
+        let value = self.real(given)
+        let made = f.instructions[Int(value) - 1]
+        switch made.opcode {
+        case .constant: self.materialize(register, u64(truncating: made.immediate()))
+        case .slot: self.add_offset(register, self.base, u64(self.homes[Int(value)]))
+        case .global_address:
+            let global = module.globals[Int(made.a) - 1]
+            if global.thread_local { self.access(false, 3, register, self.base, u64(self.homes[Int(value)]), float: false) }
+            else {
+                let direct = self.reached_directly(defined: global.defined, weak: global.weak, local: global.linkage == .local || global.visibility != .usual)
+                self.address(register, self.global_symbol(made.a, module, symbols), direct: direct)
+            }
+        case .function_address:
+            let direct = self.reached_directly(defined: !module.functions[Int(made.a) - 1].is_declaration(), weak: module.functions[Int(made.a) - 1].weak,
+                local: module.functions[Int(made.a) - 1].linkage == .local || module.functions[Int(made.a) - 1].visibility != .usual)
+            self.address(register, self.function_symbol(made.a, module, symbols), direct: direct)
+        default: self.access(false, 3, register, self.base, u64(self.homes[Int(value)]), float: false)
+        }
+    }
+
+    mutating func fetch_float(_ value: u32, _ register: u32, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) {
+        let made = f.instructions[Int(value) - 1]
+        let vector = self.kinds[Int(value)] == kind_vector
+        if made.opcode == .constant && vector {
+            let pattern = u64(truncating: made.immediate())
+            if module.types.is_float(made.ty) {
+                self.materialize(scratch_far, quad_of_double(pattern, high: false))
+                self.put(enc_fmov_from_general(true, register, scratch_far))
+                self.materialize(scratch_far, quad_of_double(pattern, high: true))
+                self.put(enc_half_from_general(true, register, scratch_far))
+                return
+            }
+            self.materialize(scratch_far, pattern)
+            self.put(enc_duplicate(module.types.bits(made.ty, module.target) == 128, lane_size(made.ty, module), register, scratch_far))
+            return
+        }
+        if made.opcode == .constant {
+            self.materialize(scratch_far, u64(truncating: made.immediate()))
+            self.put(enc_fmov_from_general(module.types.bits(made.ty, module.target) == 64, register, scratch_far))
+            return
+        }
+        var size: u32 = 3
+        if vector { size = 4 }
+        self.access(false, size, register, self.base, u64(self.homes[Int(value)]), float: true)
+    }
+
+    mutating func keep(_ value: u32, _ register: u32) {
+        self.access(true, 3, register, self.base, u64(self.homes[Int(value)]), float: false)
+    }
+    mutating func keep_float(_ value: u32, _ register: u32) {
+        var size: u32 = 3
+        if self.kinds[Int(value)] == kind_vector { size = 4 }
+        self.access(true, size, register, self.base, u64(self.homes[Int(value)]), float: true)
+    }
+
+    mutating func load_wide(_ value: u32, _ low: u32, _ high: u32, _ f: borrowing hlcc_core.MirFunction) {
+        let made = f.instructions[Int(value) - 1]
+        if made.opcode == .constant {
+            self.materialize(low, u64(truncating: made.immediate()))
+            self.put(enc_sbfm(true, high, low, 63, 63))
+            return
+        }
+        self.access(false, 3, low, self.base, u64(self.homes[Int(value)]), float: false)
+        self.access(false, 3, high, self.base, u64(self.homes[Int(value)]) + 8, float: false)
+    }
+    mutating func keep_wide(_ value: u32, _ low: u32, _ high: u32) {
+        self.access(true, 3, low, self.base, u64(self.homes[Int(value)]), float: false)
+        self.access(true, 3, high, self.base, u64(self.homes[Int(value)]) + 8, float: false)
+    }
+
+    mutating func support_symbol(_ number: Int) -> osu_core.ObjectSymbolId {
+        if self.support[number] == 0 {
+            let names = support_names()
+            self.support[number] = self.object.symbol(core.string_bytes(names[number]), prefix: core.string_bytes(self.prefix), external: true).index
+        }
+        return osu_core.ObjectSymbolId(index: self.support[number])
+    }
+
+    mutating func load_bytes(_ register: u32, _ address: u32, _ bytes: u32, _ skip: u32) {
+        self.put(enc_load(0, register, address, skip))
+        for index in 1..<bytes {
+            self.put(enc_load(0, scratch_far, address, skip + index))
+            self.put(enc_orr_shifted(register, register, scratch_far, index * 8))
+        }
+    }
+    mutating func store_bytes(_ register: u32, _ address: u32, _ bytes: u32, _ skip: u32) {
+        self.put(enc_store(0, register, address, skip))
+        for index in 1..<bytes {
+            self.put(enc_ubfm(true, scratch_far, register, index * 8, 63))
+            self.put(enc_store(0, scratch_far, address, skip + index))
+        }
+    }
+
+    mutating func load_guard(_ register: u32) {
+        if self.guard_register != 0 {
+            let fields: [u32; 5] = [0x4208, 0x5e82, 0x4684, 0x6682, 0x5e83]
+            self.put(0xd530_0000 | (fields[Int(self.guard_register) - 1] << 5) | register)
+            self.access(false, 3, register, register, u64(truncating: self.guard_offset), float: false)
+            return
+        }
+        if self.guard_symbol.index == 0 { self.guard_symbol = self.library_symbol("__stack_chk_guard") }
+        self.address(register, self.guard_symbol, direct: self.elf && self.pic == 0)
+        self.put(enc_load(3, register, register, 0))
+    }
+
+    mutating func branch_to(_ block: u32) {
+        self.fixups.append(Fixup(at: self.here(), block: block))
+        self.put(enc_b(0))
+    }
+}
+const kind_general: u8 = 0
+const kind_wide: u8 = 3
+const kind_vector: u8 = 4
+const kind_none: u8 = 5
+func scalar_class(_ ty: hlcc_core.TypeId, _ module: borrowing hlcc_core.Module) -> u8 {
+    let kind = module.types.kind(ty)
+    let bits = module.types.bits(ty, module.target)
+    if kind == .pointer || (kind == .integer && bits <= 64) { return 0 }
+    if kind == .float && (bits == 16 || bits == 32) { return 1 }
+    if kind == .float && bits == 64 { return 2 }
+    if kind == .integer && bits == 128 { return kind_wide }
+    if (kind == .float && bits == 128) || (kind == .vector && bits <= 128) { return kind_vector }
+    return kind_none
+}
+func in_float_register(_ kind: u8) -> Bool { return kind == 1 || kind == 2 || kind == kind_vector }
+
+func quad_of_double(_ bits: u64, high: Bool) -> u64 {
+    let sign = bits & 0x8000_0000_0000_0000
+    var exponent = i64((bits >> 52) & 0x7ff)
+    var fraction = bits & 0x000f_ffff_ffff_ffff
+    if exponent == 0 && fraction == 0 {
+        if high { return sign }
+        return 0
+    }
+    if exponent == 0x7ff { exponent = 0x7fff }
+    else {
+        if exponent == 0 {
+            exponent = 1
+            while (fraction & 0x0010_0000_0000_0000) == 0 { fraction = fraction << 1; exponent -= 1 }
+            fraction = fraction & 0x000f_ffff_ffff_ffff
+        }
+        exponent = exponent - 1023 + 16383
+    }
+    if high { return sign | (u64(exponent) << 48) | (fraction >> 4) }
+    return (fraction & 0xf) << 60
+}
+
+func lane_size(_ ty: hlcc_core.TypeId, _ module: borrowing hlcc_core.Module) -> u32 {
+    let bits = module.types.bits(module.types.element(ty), module.target)
+    if bits <= 8 { return 0 }
+    if bits <= 16 { return 1 }
+    if bits <= 32 { return 2 }
+    return 3
+}
+const support_divide: Int = 0
+const support_divide_unsigned: Int = 1
+const support_remainder: Int = 2
+const support_remainder_unsigned: Int = 3
+const support_shift_left: Int = 4
+const support_shift_right: Int = 5
+const support_shift_right_unsigned: Int = 6
+const support_to_double: Int = 7
+const support_to_single: Int = 8
+const support_unsigned_to_double: Int = 9
+const support_unsigned_to_single: Int = 10
+const support_from_double: Int = 11
+const support_from_single: Int = 12
+const support_unsigned_from_double: Int = 13
+const support_unsigned_from_single: Int = 14
+const support_quad_add: Int = 15
+const support_quad_subtract: Int = 16
+const support_quad_multiply: Int = 17
+const support_quad_divide: Int = 18
+const support_quad_negate: Int = 19
+const support_quad_equal: Int = 20
+const support_quad_less: Int = 21
+const support_quad_less_equal: Int = 22
+const support_quad_greater: Int = 23
+const support_quad_greater_equal: Int = 24
+const support_quad_from_single: Int = 25
+const support_quad_from_double: Int = 26
+const support_quad_to_single: Int = 27
+const support_quad_to_double: Int = 28
+const support_quad_from_integer: Int = 29
+const support_quad_to_integer: Int = 35
+func support_names() -> [StaticString; 48] {
+    return ["__divti3", "__udivti3", "__modti3", "__umodti3", "__ashlti3", "__ashrti3", "__lshrti3", "__floattidf", "__floattisf",
+        "__floatuntidf", "__floatuntisf", "__fixdfti", "__fixsfti", "__fixunsdfti", "__fixunssfti",
+        "__addtf3", "__subtf3", "__multf3", "__divtf3", "__negtf2", "__eqtf2", "__lttf2", "__letf2", "__gttf2", "__getf2",
+        "__extendsftf2", "__extenddftf2", "__trunctfsf2", "__trunctfdf2",
+        "__floatsitf", "__floatditf", "__floattitf", "__floatunsitf", "__floatunditf", "__floatuntitf",
+        "__fixtfsi", "__fixtfdi", "__fixtfti", "__fixunstfsi", "__fixunstfdi", "__fixunstfti",
+        "", "", "", "", "", "", ""]
+}

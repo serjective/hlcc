@@ -1,0 +1,171 @@
+import core
+
+// Cortex-A53 erratum 843419 can corrupt an address when an ADRP in the last two slots of a 4
+// KiB page feeds a later load or store across the boundary. Branch to a veneer for the final
+// access.
+@inline(.always) func is_adrp(_ i: u32) -> Bool { return i & 0x9f00_0000 == 0x9000_0000 }
+@inline(.always) func is_load_store(_ i: u32) -> Bool { return i & 0x0a00_0000 == 0x0800_0000 }
+@inline(.always) func register_t(_ i: u32) -> u32 { return i & 0x1f }
+@inline(.always) func register_n(_ i: u32) -> u32 { return (i >> 5) & 0x1f }
+func is_st1_multiple_opcode(_ i: u32) -> Bool {
+    let opcode = i & 0x0000_f000
+    return opcode == 0x0000_2000 || opcode == 0x0000_6000 || opcode == 0x0000_7000 || opcode == 0x0000_a000
+}
+func is_st1_single_opcode(_ i: u32) -> Bool {
+    let opcode = i & 0x0040_e000
+    return opcode == 0 || opcode == 0x0000_4000 || opcode == 0x0000_8000
+}
+func is_st1_multiple_post(_ i: u32) -> Bool { return i & 0xbfe0_0000 == 0x0c80_0000 && is_st1_multiple_opcode(i) }
+func is_st1_single_post(_ i: u32) -> Bool { return i & 0xbfe0_0000 == 0x0d80_0000 && is_st1_single_opcode(i) }
+func is_st1(_ i: u32) -> Bool {
+    return (i & 0xbfff_0000 == 0x0c00_0000 && is_st1_multiple_opcode(i)) || is_st1_multiple_post(i) ||
+        (i & 0xbfff_0000 == 0x0d00_0000 && is_st1_single_opcode(i)) || is_st1_single_post(i)
+}
+func is_load_store_exclusive(_ i: u32) -> Bool { return i & 0x3f00_0000 == 0x0800_0000 }
+func is_load_exclusive(_ i: u32) -> Bool { return i & 0x3f40_0000 == 0x0840_0000 }
+func is_load_literal(_ i: u32) -> Bool { return i & 0x3b00_0000 == 0x1800_0000 }
+func is_store_pair_no_allocate(_ i: u32) -> Bool { return i & 0x3bc0_0000 == 0x2800_0000 }
+func is_store_pair_post(_ i: u32) -> Bool { return i & 0x3bc0_0000 == 0x2880_0000 }
+func is_store_pair_pre(_ i: u32) -> Bool { return i & 0x3bc0_0000 == 0x2980_0000 }
+func is_store_pair(_ i: u32) -> Bool { return is_store_pair_post(i) || i & 0x3bc0_0000 == 0x2900_0000 || is_store_pair_pre(i) }
+func is_immediate_post(_ i: u32) -> Bool { return i & 0x3b20_0c00 == 0x3800_0400 }
+func is_immediate_pre(_ i: u32) -> Bool { return i & 0x3b20_0c00 == 0x3800_0c00 }
+
+func is_unsigned_offset(_ i: u32) -> Bool { return i & 0x3b00_0000 == 0x3900_0000 }
+
+func is_single_register(_ i: u32) -> Bool {
+    return i & 0x3b00_0c00 == 0x3800_0000 || is_immediate_post(i) || i & 0x3b20_0c00 == 0x3800_0800 || is_immediate_pre(i) ||
+        i & 0x3b20_0c00 == 0x3820_0800 || is_unsigned_offset(i)
+}
+
+func is_load(_ i: u32) -> Bool {
+    if is_load_exclusive(i) || is_load_literal(i) { return true }
+    if !is_single_register(i) { return false }
+    let size = i >> 30
+    let vector = (i >> 26) & 1
+    let opc = (i >> 22) & 3
+    // Opcode zero is a store; so is 128-bit vector opcode 2; opcode 2 at size 3 is a prefetch.
+    return opc != 0 && !(size == 0 && vector == 1 && opc == 2) && !(size == 3 && vector == 0 && opc == 2)
+}
+func writes_register(_ i: u32, _ register: u32) -> Bool {
+    let writes_back = is_immediate_pre(i) || is_immediate_post(i) || is_store_pair_pre(i) || is_store_pair_post(i) ||
+        is_st1_single_post(i) || is_st1_multiple_post(i)
+    return (is_load(i) && register_t(i) == register) || (writes_back && register_n(i) == register)
+}
+func is_branch(_ i: u32) -> Bool {
+    return i & 0xfe00_0000 == 0xd600_0000 || i & 0xfe00_0000 == 0x5400_0000 || i & 0x7c00_0000 == 0x1400_0000 || i & 0x7c00_0000 == 0x3400_0000
+}
+func is_erratum_sequence(_ adrp: u32, _ second: u32, _ last: u32) -> Bool {
+    if !is_adrp(adrp) { return false }
+    let base = register_t(adrp)
+    return is_load_store(second) &&
+        (is_load_store_exclusive(second) || is_load_literal(second) || is_single_register(second) || is_store_pair(second) ||
+         is_store_pair_no_allocate(second) || is_st1(second)) &&
+        !writes_register(second, base) && is_unsigned_offset(last) && register_n(last) == base
+}
+
+public func erratum_843419_at(_ first: u32, _ second: u32, _ third: u32, _ fourth: u32, has_fourth: Bool) -> Int {
+    if is_erratum_sequence(first, second, third) { return 8 }
+    if has_fourth && !is_branch(third) && is_erratum_sequence(first, second, fourth) { return 12 }
+    return 0
+}
+
+struct ErratumFix {
+    let file: u32
+    let section: u32
+    let offset: u64
+}
+
+extension Link {
+    func is_code(_ file: Int, _ section: Int, _ offset: u64) -> Bool {
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        var best: u64 = 0
+        var found = false
+        var code = true
+        for s in 1..<self.files[file].object.first_global {
+            let entry = Int(self.files[file].object.symbols) + s * elf_symbol_size
+            if Int(self.files[file].object.symbol_section(bytes, s)) != section { continue }
+            let value = le64(bytes, entry + 8)
+            if value > offset || (found && value < best) { continue }
+            let name = Int(self.files[file].object.strings) + Int(le32(bytes, entry))
+            if bytes[name] != 36 || (bytes[name + 1] != 120 && bytes[name + 1] != 100) { continue }
+            if bytes[name + 2] != 0 && bytes[name + 2] != 46 { continue }
+            best = value
+            found = true
+            code = bytes[name + 1] == 120
+        }
+        return code
+    }
+
+    func file_erratum_sequences(_ f: Int) -> core.Buffer<ErratumFix> {
+        var fixes = core.buffer<ErratumFix>(capacity: 0)
+        if !self.files[f].live { return consume fixes }
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        for s in 0..<self.files[f].places.count() {
+            let place = self.files[f].places[s]
+            let row = self.files[f].object.sections[s]
+            if place.section == 0 || place.folded || place.pool != 0 || place.frames || row.kind != section_progbits || row.flags & flag_exec == 0 { continue }
+            let address = self.outputs[Int(place.section) - 1].address + place.offset
+            var offset: u64 = 0
+            if address & 0xfff <= 0xff8 { offset = 0xff8 - (address & 0xfff) } else if address & 0xfff <= 0xffc { offset = 0xffc - (address & 0xfff) } else { offset = 0x1000 + 0xff8 - (address & 0xfff) }
+            while offset < row.size && row.size - offset >= 12 {
+                if (address + offset) & 3 == 0 {
+                    let at = Int(row.offset + offset)
+                    var fourth: u32 = 0
+                    let has_fourth = row.size - offset >= 16
+                    if has_fourth { fourth = le32(bytes, at + 12) }
+                    let found = erratum_843419_at(le32(bytes, at), le32(bytes, at + 4), le32(bytes, at + 8), fourth, has_fourth: has_fourth)
+                    if found != 0 && self.is_code(f, s, offset) {
+                        fixes.append(ErratumFix(file: u32(f), section: u32(s), offset: offset + u64(found)))
+                    }
+                }
+                if (address + offset) & 0xfff == 0xff8 { offset += 4 } else { offset += 0xffc }
+            }
+        }
+        return consume fixes
+    }
+
+    mutating func find_erratum_sequences(_ workers: borrowing Pool) {
+        let files = self.files.count()
+        var found = core.buffer<core.Buffer<ErratumFix>>(capacity: files)
+        for _ in 0..<files { found.append(core.buffer<ErratumFix>(capacity: 0)) }
+        let slots = slots_of(&found)
+        let search = { [link = borrow self, to = slots] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { to.put(f, link.pointee.file_erratum_sequences(f)) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, search)
+        for f in 0..<files {
+            for i in 0..<found[f].count() { self.fixes.append(found[f][i]) }
+        }
+    }
+
+    mutating func apply_erratum_fixes(_ image: ImageBytes) {
+        if self.fixes.count() == 0 { return }
+        let veneers = self.outputs[Int(self.fix_section) - 1]
+        for i in 0..<self.fixes.count() {
+            let fix = self.fixes[i]
+            let place = self.files[Int(fix.file)].places[Int(fix.section)]
+            let section = self.outputs[Int(place.section) - 1]
+            let position = Int(section.offset + place.offset + fix.offset)
+            let address = section.address + place.offset + fix.offset
+            let veneer_position = Int(veneers.offset + self.fix_base) + i * 8
+            let veneer = veneers.address + self.fix_base + u64(i * 8)
+            var word: u32 = 0
+            for k in 0..<4 { word = word | (u32(image.get(position + k)) << u32(k * 8)) }
+            var there: Fit = .fits
+            var back: Fit = .fits
+            let to_veneer = aarch64_patch(aarch64_jump26, old: 0x1400_0000, RelocationInput(target: veneer, place: address), fit: &there)
+            let to_next = aarch64_patch(aarch64_jump26, old: 0x1400_0000, RelocationInput(target: address + 4, place: veneer + 4), fit: &back)
+            if there != .fits || back != .fits {
+                self.problems.append(Problem(code: .relocation_range, message: "erratum 843419 veneer is out of branch range", number: i64(aarch64_jump26), input: fix.file + 1))
+                continue
+            }
+            image.put32(veneer_position, word)
+            image.put32(veneer_position + 4, u32(truncating: to_next))
+            image.put32(position, u32(truncating: to_veneer))
+        }
+    }
+}

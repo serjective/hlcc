@@ -1,0 +1,26 @@
+import core
+import test
+import hlcc_core
+
+@test func accra_each_standard_adds_and_removes_features() {
+    let c89 = Dialect(standard: .c89)
+    let c99 = Dialect(standard: .c99)
+    let c11 = Dialect(standard: .c11)
+    let c17 = Dialect(standard: .c17)
+    let c23 = Dialect(standard: .c23)
+    assert(c89.rank() < c99.rank() && c99.rank() < c11.rank() && c11.rank() < c17.rank() && c17.rank() < c23.rank())
+    assert(c89.implicit_int() && !c99.implicit_int() && !c89.line_comments() && c99.line_comments())
+    assert(!c89.long_long() && c99.long_long() && !c89.variable_length_arrays() && c99.variable_length_arrays())
+    assert(!c99.generic_selection() && c11.generic_selection() && !c99.unicode_literals() && c11.unicode_literals())
+    assert(c17.trigraphs() && !c23.trigraphs() && c17.old_style_definitions() && !c23.old_style_definitions())
+    assert(!c17.plain_keywords() && c23.plain_keywords() && !c17.digit_separators() && c23.digit_separators())
+    assert(!c17.bit_precise_integers() && c23.bit_precise_integers() && !c17.attributes() && c23.attributes())
+    assert(c89.version_macro() == 0 && c99.version_macro() == 199901 && c11.version_macro() == 201112)
+    assert(c17.version_macro() == 201710 && c23.version_macro() == 202311)
+}
+@test func gnu_dialects_reach_forward() {
+    let old = Dialect(standard: .c89, gnu: true)
+    assert(old.implicit_int() && old.long_long() && old.line_comments() && old.mixed_declarations() && old.static_assertions())
+    assert(!old.plain_keywords() && old.binary_literals() && !Dialect(standard: .c17).binary_literals() && old.version_macro() == 0)
+    assert(!Dialect(standard: .c89).long_long() && Dialect(standard: .c23, gnu: true).plain_keywords())
+}

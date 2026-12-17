@@ -1,0 +1,43 @@
+import core
+import io
+import system
+import text
+func number(_ data: borrowing core.Array<core.Array<u8>>, _ index: Int) -> Int {
+    guard case .ok(let view) = text.validate(data[index].span()) else { return -1 }
+    guard case .ok(let value) = text.parse_integer<Int>(view) else { return -1 }
+    return value
+}
+
+@inline(.never)
+func heap_work(_ phase: Int, _ count: Int) -> i64 {
+    var values = core.buffer<i32>(capacity: count)
+    for i in 0..<count { values.append(i32(i + phase)) }
+    var sum: i64 = 0
+    for v in values.span() { sum += i64(v) }
+    return sum
+}
+@inline(.never)
+func region_work(_ phase: Int, _ count: Int) -> i64 {
+    scratch {
+        var values = region.vector<i32>(capacity: count)
+        for i in 0..<count { values.append(i32(i + phase)) }
+        var sum: i64 = 0
+        for v in values.span() { sum += i64(v) }
+        return sum
+    }
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else { return 2 }
+    if args.count() != 4 { return 2 }
+    let mode = number(args, 1)
+    let count = number(args, 2)
+    let rounds = number(args, 3)
+    if mode < 0 || mode > 1 || count < 0 || count > 4096 || rounds < 1 || rounds > 10000000 { return 2 }
+    var total: i64 = 0
+    for pass in 0..<rounds {
+        total += if mode == 0 { heap_work(pass % 67, count) } else { region_work(pass % 67, count) }
+    }
+    core.release_scratch()
+    print(total)
+    return 0
+}

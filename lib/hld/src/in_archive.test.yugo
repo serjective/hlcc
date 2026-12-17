@@ -1,0 +1,103 @@
+import core
+import test
+
+func archive_member(_ out: inout core.Buffer<u8>, _ name: StaticString, _ contents: ReadSpan<u8>, stored: Bool = true) {
+    let label = core.string_bytes(name)
+    for byte in label { out.append(byte) }
+    for _ in label.count..<48 { out.append(32) }
+    var digits = core.buffer<u8>(capacity: 10)
+    var value = contents.count
+    while true {
+        digits.append(u8(48 + value % 10))
+        value = value / 10
+        if value == 0 { break }
+    }
+    for i in 0..<digits.count() { out.append(digits[digits.count() - 1 - i]) }
+    for _ in digits.count()..<10 { out.append(32) }
+    out.append(96); out.append(10)
+    if stored {
+        for byte in contents { out.append(byte) }
+        if contents.count % 2 == 1 { out.append(10) }
+    }
+}
+func archive_start(_ magic: StaticBytes) -> core.Buffer<u8> {
+    var out = core.buffer<u8>(capacity: 512)
+    for byte in core.static_bytes(magic) { out.append(byte) }
+    return consume out
+}
+
+func sekondi_archive() -> core.Buffer<u8> {
+    var out = archive_start(b"!<arch>\n")
+    archive_member(&out, "/", core.static_bytes(b"\0\0\0\0"))
+    archive_member(&out, "//", core.static_bytes(b"a_rather_long_member_name_for_takoradi.o/\n"))
+    archive_member(&out, "kofi.o/", core.static_bytes(b"sixty-seven"))
+    archive_member(&out, "/0", core.static_bytes(b"long"))
+    archive_member(&out, "ama.o/", core.static_bytes(b"67"))
+    return consume out
+}
+func archive_message_is(_ problem: borrowing Problem, _ expected: StaticString) -> Bool {
+    return core.bytes_equal(core.string_bytes(problem.message), core.string_bytes(expected))
+}
+
+@test func sekondi_members_are_listed_in_order() {
+    let bytes = sekondi_archive()
+    let view = bytes.span()
+    assert(is_archive(view) && !is_archive(core.string_bytes("!<arch")))
+    let archive = test.expect_ok(read_archive(view, limits: LinkLimits()))
+    assert(!archive.thin && archive.members.count() == 3)
+    assert(core.bytes_equal(archive.member_name(view, 0), core.string_bytes("kofi.o")))
+    assert(core.bytes_equal(archive.member_name(view, 1), core.string_bytes("a_rather_long_member_name_for_takoradi.o")))
+    assert(core.bytes_equal(archive.member_name(view, 2), core.string_bytes("ama.o")))
+    let first = archive.members[0]
+    assert(first.size == 11 && core.bytes_equal(view[Int(first.offset)..<Int(first.offset) + 11], core.string_bytes("sixty-seven")))
+    let last = archive.members[2]
+    assert(last.size == 2 && view[Int(last.offset)] == 54 && view[Int(last.offset) + 1] == 55)
+}
+@test func edirne_thin_archives_name_files_without_storing_them() {
+    var out = archive_start(b"!<thin>\n")
+    archive_member(&out, "//", core.static_bytes(b"build/objects/kumasi.o/\n"))
+    archive_member(&out, "/0", core.static_bytes(b"sixty-seven bytes are elsewhere"), stored: false)
+    archive_member(&out, "yaa.o/", core.static_bytes(b"67"), stored: false)
+    let view = out.span()
+    let archive = test.expect_ok(read_archive(view, limits: LinkLimits()))
+    assert(archive.thin && archive.members.count() == 2)
+    assert(core.bytes_equal(archive.member_name(view, 0), core.string_bytes("build/objects/kumasi.o")))
+    assert(archive.members[0].size == 31 && archive.members[1].size == 2)
+    assert(core.bytes_equal(archive.member_name(view, 1), core.string_bytes("yaa.o")))
+}
+@test func bursa_truncated_archives_never_trap() {
+    let bytes = sekondi_archive()
+    let view = bytes.span()
+    var accepted = 0
+    for length in 0..<view.count {
+        if case .ok(_) = read_archive(view[0..<length], limits: LinkLimits()) { accepted += 1 }
+    }
+    assert(accepted >= 5 && accepted <= 8)
+    assert(archive_message_is(test.expect_err(read_archive(view[0..<40], limits: LinkLimits())), "archive member header is cut short"))
+    assert(archive_message_is(test.expect_err(read_archive(view[0..<70], limits: LinkLimits())), "archive member lies outside the file"))
+    assert(archive_message_is(test.expect_err(read_archive(core.string_bytes("\u{7f}ELF plus"), limits: LinkLimits())), "file does not start with the archive magic"))
+}
+@test func ho_malformed_headers_are_reported() {
+    let limits = LinkLimits()
+    var bytes = sekondi_archive()
+    bytes[8 + 58] = 67
+    assert(archive_message_is(test.expect_err(read_archive(bytes.span(), limits: limits)), "archive member header does not end with its marker"))
+    bytes = sekondi_archive(); bytes[8 + 48] = 120
+    assert(archive_message_is(test.expect_err(read_archive(bytes.span(), limits: limits)), "archive member size is not a number"))
+    var out = archive_start(b"!<arch>\n")
+    archive_member(&out, "/67", core.static_bytes(b"no table"))
+    assert(archive_message_is(test.expect_err(read_archive(out.span(), limits: limits)), "archive member name is not in the long-name table"))
+    out = archive_start(b"!<arch>\n")
+    archive_member(&out, "//", core.static_bytes(b"unterminated"))
+    archive_member(&out, "/0", core.static_bytes(b"x"))
+    assert(archive_message_is(test.expect_err(read_archive(out.span(), limits: limits)), "long archive member name is not terminated"))
+    out = archive_start(b"!<arch>\n")
+    archive_member(&out, "nameless", core.static_bytes(b"x"))
+    assert(archive_message_is(test.expect_err(read_archive(out.span(), limits: limits)), "archive member name is not terminated"))
+    out = archive_start(b"!<arch>\n")
+    archive_member(&out, "#1/20", core.static_bytes(b"x"))
+    let bsd = test.expect_err(read_archive(out.span(), limits: limits))
+    assert(bsd.code == .unsupported_input && archive_message_is(bsd, "BSD archive member names"))
+    let many = test.expect_err(read_archive(sekondi_archive().span(), limits: LinkLimits(members: 2)))
+    assert(many.code == .input_limit && archive_message_is(many, "archive has more members than the limit"))
+}

@@ -1,0 +1,131 @@
+import core
+import hlcc_core
+
+extension Collect {
+    public mutating func declare(_ name: hlcc_core.SymbolId, _ loc: u32, _ ty: QualType, _ storage: StorageClass,
+        is_typedef: Bool, is_thread: Bool = false) -> DeclId {
+        let file_scope = self.scopes.depth() == 0
+        let is_function = self.types.kind(ty) == .function
+        if is_thread && is_function { self.fail("function '{}' cannot be thread_local", loc, subject: name) }
+        if is_thread && !file_scope && storage != .local && storage != .external {
+            self.fail("thread_local variable '{}' in a function must be static or extern", loc, subject: name)
+        }
+        var kind = BindingKind.variable
+        if is_typedef { kind = .typedef } else if is_function { kind = .function }
+        let previous = self.scopes.lookup(.ordinary, name)
+        if previous.index != 0 && self.scopes.binding_depth(previous) == self.scopes.depth() {
+            return self.redeclare(previous, name, loc, ty, kind, storage, file_scope, is_thread)
+        }
+        if kind == .typedef {
+            _ = self.scopes.declare(.ordinary, Binding(symbol: name, kind: .typedef, ty: ty))
+            return DeclId()
+        }
+        if !file_scope && kind == .variable && storage != .external && previous.index != 0 && self.scopes.binding(previous).kind == .variable {
+            self.warn("this declaration of '{}' hides an earlier one", loc, hlcc_core.warning_shadow, subject: name)
+        }
+        if !is_function && storage != .external && !self.types.is_complete(ty) && self.types.kind(ty) != .unsized_array &&
+            !(file_scope && self.types.kind(ty) == .record) {
+            self.fail("variable '{}' has an incomplete type", loc, subject: name)
+        }
+        if !is_function && self.types.is_variably_sized(ty) && (file_scope || storage == .local || storage == .external) {
+            self.fail("a variable length array cannot be static or extern", loc, subject: name)
+        }
+        var flags: u8 = 0
+        if file_scope { flags = decl_file_scope }
+        if is_thread && !is_function { flags = flags | decl_thread_local }
+        var row_kind = DeclKind.variable
+        if is_function { row_kind = .function }
+        let made = self.ast.decl(DeclRow(kind: row_kind, storage: storage, flags: flags, name: name, ty: ty, loc: loc))
+        _ = self.scopes.declare(.ordinary, Binding(symbol: name, kind: kind, ty: ty, payload: made.index))
+        if file_scope { self.ast.top.append(made.index) }
+        return made
+    }
+
+    mutating func redeclare(_ previous: BindingId, _ name: hlcc_core.SymbolId, _ loc: u32, _ ty: QualType,
+        _ kind: BindingKind, _ storage: StorageClass, _ file_scope: Bool, _ is_thread: Bool) -> DeclId {
+        let existing = self.scopes.binding(previous)
+        if existing.kind != kind {
+            self.fail("'{}' is redeclared as a different kind of name", loc, subject: name)
+            return DeclId()
+        }
+        if kind == .typedef {
+            if existing.ty != ty { self.fail("typedef '{}' is redeclared with a different type", loc, subject: name) }
+            return DeclId()
+        }
+        if !file_scope && kind == .variable && storage != .external {
+            self.fail("'{}' is declared twice in this scope", loc, subject: name)
+            return DeclId(index: existing.payload)
+        }
+        if !self.types.compatible(existing.ty, ty) {
+            self.fail("'{}' is redeclared with a different type", loc, subject: name)
+            return DeclId(index: existing.payload)
+        }
+        if kind == .variable && (self.ast.decls[Int(existing.payload) - 1].flags & decl_thread_local != 0) != is_thread {
+            self.fail("'{}' is thread_local in one declaration and not in another", loc, subject: name)
+        }
+        let old = self.types.kind(existing.ty)
+        if (old == .unsized_array && self.types.kind(ty) == .array) ||
+            (old == .function && !self.types.has_prototype(existing.ty) && self.types.has_prototype(ty)) {
+            _ = self.scopes.revise(previous, ty, existing.payload)
+            self.ast.decls[Int(existing.payload) - 1].ty = ty
+        }
+        if self.dialect.attributes() && existing.ty != ty {
+            let added = self.types.properties(ty)
+            if added != 0 {
+                let at = Int(existing.payload) - 1
+                switch self.types.adding_properties(self.ast.decls[at].ty, added) {
+                case .ok(let combined):
+                    _ = self.scopes.revise(previous, combined, existing.payload)
+                    self.ast.decls[at].ty = combined
+                case .err(let problem): self.fail_with(problem, loc)
+                }
+            }
+        }
+        if file_scope && kind == .variable && storage == .none && self.ast.decls[Int(existing.payload) - 1].storage == .external {
+            self.ast.decls[Int(existing.payload) - 1].storage = .none
+        }
+        return DeclId(index: existing.payload)
+    }
+
+    public mutating func implicit_function(_ name: hlcc_core.SymbolId, _ loc: u32, _ fixed: Int) {
+        if self.scopes.lookup(.ordinary, name).index != 0 { return }
+        let none: [QualType; 0] = []
+        var made = self.types.function(self.types.int(), none[0..<0], variadic: false, prototype: false)
+        if fixed != 0 {
+            guard case .ok(let text) = self.types.pointer(self.types.char().with(qualifier_const)) else { return }
+            guard case .ok(let anything) = self.types.pointer(self.types.void()) else { return }
+            var parameters = core.buffer<QualType>(capacity: 3)
+            if fixed >= 2 { parameters.append(anything) }
+            if fixed == 3 { parameters.append(self.types.unsigned_long()) }
+            parameters.append(text)
+            made = self.types.function(self.types.int(), parameters.span(), variadic: true, prototype: true)
+        }
+        self.warn("function '{}' is called without having been declared", loc, hlcc_core.warning_implicit_function_declaration, subject: name)
+        if case .ok(let ty) = made { _ = self.declare(name, loc, ty, .external, is_typedef: false) }
+    }
+
+    public mutating func rebind_parameter(_ parameter: DeclId) {
+        if parameter.index == 0 { return }
+        let row = self.ast.decls[Int(parameter.index) - 1]
+        _ = self.scopes.declare(.ordinary, Binding(symbol: row.name, kind: .variable, ty: row.ty, payload: parameter.index))
+    }
+
+    public mutating func length_variable(_ length: ExprId, _ loc: u32) -> DeclId {
+        let converted = self.convert(length, self.types.unsigned_long(), loc)
+        return self.ast.decl(DeclRow(kind: .variable, storage: .automatic, flags: decl_defined, name: hlcc_core.SymbolId(),
+            ty: self.types.unsigned_long(), loc: loc, a: converted.index))
+    }
+
+    public mutating func with_length(_ hidden: DeclId, _ expression: ExprId) -> ExprId {
+        let row = self.ast.decls[Int(hidden.index) - 1]
+        self.temporaries += 1
+        let target = self.node(.declaration, row.ty, row.loc, hidden.index, lvalue: true)
+        let set = self.node(.assign, row.ty, row.loc, target.index, row.a)
+        return self.node(.comma, self.type_of(expression), row.loc, set.index, expression.index)
+    }
+    public mutating func parameter(_ name: hlcc_core.SymbolId, _ loc: u32, _ ty: QualType) -> DeclId {
+        let made = self.ast.decl(DeclRow(kind: .parameter, name: name, ty: ty, loc: loc))
+        _ = self.scopes.declare(.ordinary, Binding(symbol: name, kind: .variable, ty: ty, payload: made.index))
+        return made
+    }
+}

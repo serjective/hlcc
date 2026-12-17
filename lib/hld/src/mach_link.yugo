@@ -1,0 +1,369 @@
+import core
+import io
+import raw
+import sync
+import system
+
+// A decoded input keeps the read-only mapping that backs every slice.
+// Each slot transfers its sole owner to the coordinating thread at join.
+enum MachContent {
+    case object
+    case archive(Archive)
+    case library(MachLibrary)
+}
+enum MachMapped {
+    case loaded(core.Buffer<u8>, system.FileMapping, InputBytes, MachContent)
+}
+// FileMapping owns a thread-independent mapping through a raw pointer.
+// Only private read-only mappings cross threads here, with no aliases
+// outside the slot until the join.
+unsafe extension MachMapped: Send {}
+
+func mach_content(_ data: InputBytes, weak: Bool) -> Result<MachContent, Problem> {
+    let b = data.span()
+    if starts_with(b, "---") { return .ok(.library(mach_tapi(data, weak: weak)?)) }
+    if is_archive(b) {
+        let ar = read_archive(b, limits: LinkLimits(), darwin: true)?
+        if ar.thin { return .err(unsupported("thin archive in Mach-O link")) }
+        return .ok(.archive(consume ar))
+    }
+    if b.count >= 16 && le32(b, 0) == 0xfeedfacf && le32(b, 12) == 6 {
+        let lib = mach_object(data, limits: LinkLimits())?
+        return .ok(.library(MachLibrary(name: lib.install, current: lib.current, compat: lib.compat,
+            weak: weak, trie: lib.trie, exports: core.buffer<InputBytes>(capacity: 0))))
+    }
+    return .ok(.object)
+}
+func mach_open(_ plan: borrowing MachLinkPlan, _ i: Int) -> Result<MachMapped, Problem> uses system.Files {
+    let request = plan.inputs[i]
+    let path = mach_find(plan, request)
+    if path.count() == 0 { return .err(Problem(code: .malformed_input, message: "library or framework not found", input: u32(i + 1))) }
+    guard case .ok(let opened) = system.Files.open(path.span(), mode: .read, allocator: core.system_allocator()) else {
+        return .err(Problem(code: .malformed_input, message: "cannot open Mach-O input", input: u32(i + 1)))
+    }
+    guard case .ok(let facts) = opened.metadata() else { return .err(malformed("cannot measure input")) }
+    if facts.size > LinkLimits().input_bytes { return .err(Problem(code: .input_limit, message: "input exceeds size limit")) }
+    guard case .ok(let mapping) = opened.map(offset: 0, size: facts.size, mode: .private_copy, protection: .read) else {
+        return .err(malformed("cannot map input"))
+    }
+    var bytes = mach_nil()
+    unsafe { bytes = input_bytes(raw.as_const(mapping.data()), count: facts.size) }
+    let data = mach_slice(bytes)?
+    let content = mach_content(data, weak: request.weak)?
+    return .ok(.loaded(consume path, consume mapping, data, consume content))
+}
+
+struct MachSymbolRange {
+    let file: Int
+    let begin: Int
+    let end: Int
+}
+func mach_symbol_ranges(_ ranges: inout core.Buffer<MachSymbolRange>, _ file: Int, _ count: Int) {
+    var begin = 0
+    while begin < count {
+        let end = core.min(begin + 1024, count)
+        ranges.append(MachSymbolRange(file: file, begin: begin, end: end))
+        begin = end
+    }
+}
+
+// The archive and symbol tables are frozen during their respective
+// lookups. Apply the results in list order, including duplicate requests.
+func mach_list_lookups<F: ?Owned & Call<(InputBytes) -> Int> & Sync>(
+    _ pool: borrowing Pool, _ names: borrowing core.Buffer<InputBytes>, _ lookup: borrowing F) -> core.Buffer<Int> {
+    var ids = core.buffer_zeroed<Int>(count: names.count())
+    let find = { [input = borrow names, search = borrow lookup, out = slots_of(&ids)] (a: Int, end: Int, w: Int) -> () in
+        for i in a..<end { out.put(i, search.pointee(input.pointee[i])) }
+        return ()
+    }
+    each(pool, count: names.count(), grain: 256, find)
+    return consume ids
+}
+
+struct MachTarget {
+    var file: Int = -1
+    var number: Int = -1
+    var library: Int = 0
+    var got: Int = -1
+    var stub: Int = -1
+    var address: Int = 0
+    var section: Int = 0
+    var weak: Bool = false
+    var listed: Bool = false
+    var needed: Bool = false
+    var referenced: Bool = false
+    var out_index: Int = -1
+}
+struct MachOutput {
+    let name: InputBytes
+    let segment: Int
+    let flags: u32
+    var alignment: Int
+    var size: Int = 0
+    var start: Int = 0
+    var number: Int = 0
+}
+struct MachLink {
+    var plan: MachLinkPlan
+    var files: core.Buffer<InputFile>
+    var objects: core.Buffer<MachObject>
+    var libs: core.Buffer<MachLibrary>
+    var names: SymbolTable
+    var refs: core.Buffer<Int>
+    var targets: core.Buffer<MachTarget>
+    var entries: core.Buffer<Int>
+    var roots: core.Buffer<u32>
+    var outputs: core.Buffer<MachOutput>
+    var got: core.Buffer<Int>
+    var stubs: core.Buffer<Int>
+    var atoms: core.Buffer<MachAtom>
+    var rels: core.Buffer<MachRel>
+    var requests: core.Buffer<u32>
+    var pointers: core.Buffer<u32>
+    var batches: core.Buffer<Int>
+    var fdes: core.Buffer<u32>
+    var times: core.Buffer<PhaseTime>
+    var entry: Int = 0
+    var pagezero: Int = 0
+    var unwinds: Int = 0
+    var lsdas: Int = 0
+    var unwind: Int = -1
+    var got_sec: Int = -1
+    var stub_sec: Int = -1
+    var tls: Int = -1
+    var header: Int = 0
+    var linkedit: Int = 0
+    var boundaries: [Int; 5] = [0; 5]
+    var file_ends: [Int; 5] = [0; 5]
+    var thread_vars: Bool = false
+    mutating func mark(_ phase: StaticString) {
+        if self.plan.timed { unsafe { self.times.append(PhaseTime(name: phase, nanoseconds: sync.monotonic_nanoseconds())) } }
+    }
+    mutating func add(_ b: InputBytes, _ origin: u32, _ member: InputBytes, lazy: Bool) {
+        self.files.append(InputFile(bytes: b, object: unread_object(), lazy: lazy, origin: origin,
+            member: member, live: !lazy, places: core.buffer<Placement>(capacity: 0)))
+    }
+    mutating func add_library(_ lib: MachLibrary) {
+        for prior in borrow self.libs.span() {
+            if core.bytes_equal(prior.pointee.name.span(), lib.name.span()) { return }
+        }
+        self.libs.append(consume lib)
+    }
+    mutating func register(_ loaded: MachMapped, _ i: Int, _ files: inout CliFiles,
+        _ archives: inout core.Buffer<MachArchive>, _ indexed: inout core.Buffer<Bool>) -> Result<(), Problem> {
+        switch consume loaded {
+        case .loaded(let path, let mapping, let data, let content):
+            files.maps.append(consume mapping)
+            files.paths.append(consume path)
+            switch consume content {
+            case .object:
+                if self.files.count() == LinkLimits().members { return .err(Problem(code: .input_limit, message: "too many Mach-O inputs")) }
+                self.add(data, u32(i + 1), mach_nil(), lazy: false)
+                indexed.append(false)
+            case .library(let lib): self.add_library(consume lib)
+            case .archive(let ar):
+                let lazy = !self.plan.inputs[i].force && !self.plan.all_load
+                let use_index = lazy && ar.darwin_index != 0
+                let first = self.files.count()
+                let required = first + ar.members.count()
+                if required > LinkLimits().members { return .err(Problem(code: .input_limit, message: "too many Mach-O inputs")) }
+                if required > self.files.capacity() && !self.files.try_reserve(capacity: core.max(required, self.files.capacity() * 2)) {
+                    return .err(Problem(code: .input_limit, message: "cannot allocate Mach-O inputs"))
+                }
+                for m in ar.members.span() {
+                    let part = data.part(Int(m.offset), Int(m.size))
+                    self.add(part, u32(i + 1), data.part(Int(m.name), Int(m.name_length)), lazy: lazy)
+                    indexed.append(use_index)
+                }
+                if use_index { archives.append(MachArchive(bytes: data, members: consume ar, first: first)) }
+            }
+        }
+        if self.libs.count() > 253 { return .err(Problem(code: .input_limit, message: "too many dylibs for two-level namespace")) }
+        return .ok(())
+    }
+    mutating func load(_ files: inout CliFiles, _ archives: inout core.Buffer<MachArchive>, _ indexed: inout core.Buffer<Bool>,
+        _ workers: borrowing Pool) -> Result<(), Problem> uses system.Files {
+        self.plan.read_exports(&files)?
+        let count = self.plan.inputs.count()
+        if workers.width() == 1 {
+            for i in 0..<count {
+                let input = mach_open(self.plan, i)?
+                self.register(consume input, i, &files, &archives, &indexed)?
+            }
+            return .ok(())
+        }
+        let batch = core.min(count, 512)
+        var results = core.buffer<Result<MachMapped, Problem>>(capacity: batch)
+        for _ in 0..<batch { results.append(.err(malformed("unread input"))) }
+        let fs = system.Files.share()
+        var begin = 0
+        while begin < count {
+            let n = core.min(batch, count - begin)
+            let slots = slots_of(&results)
+            let open = { [plan = borrow self.plan, handler = fs, out = slots, base = begin] (a: Int, end: Int, worker: Int) -> () in
+                provide system.Files = handler {
+                    for i in a..<end { out.put(i, mach_open(plan.pointee, base + i)) }
+                }
+                return ()
+            }
+            each(workers, count: n, grain: 1, open)
+            for i in 0..<n {
+                let input = core.replace(&results[i], .err(malformed("taken")))?
+                self.register(consume input, begin + i, &files, &archives, &indexed)?
+            }
+            begin += n
+        }
+        return .ok(())
+    }
+    mutating func parse(_ pool: borrowing Pool) -> Result<(), Problem> {
+        let n = self.files.count()
+        if n == 0 { return .err(malformed("no Mach-O objects")) }
+        var total = 0
+        var locals = 0
+        var ranges = core.buffer<MachSymbolRange>(capacity: n)
+        for f in 0..<n {
+            self.objects[f].first = total
+            if !self.files[f].live { continue }
+            mach_symbol_ranges(&ranges, f, self.objects[f].symbols.count())
+            total += self.objects[f].symbols.count()
+            locals += self.objects[f].locals
+        }
+        if !self.names.reserve(total - locals) {
+            return .err(Problem(code: .input_limit, message: "too many Mach-O symbols"))
+        }
+        self.refs = core.buffer_zeroed<Int>(count: total)
+        let ids = slots_of(&self.refs)
+        let intern = { [jobs = borrow ranges, objs = borrow self.objects, files = borrow self.files, names = borrow self.names, out = ids]
+            (a: Int, end: Int, w: Int) -> () in
+            for j in a..<end {
+                let range = jobs.pointee[j]
+                let f = range.file
+                let first = objs.pointee[f].first
+                for i in range.begin..<range.end {
+                    let sym = objs.pointee[f].symbols[i]
+                    if !sym.external() { continue }
+                    let id = names.pointee.intern(file: u32(f), at: sym.at, length: u32(sym.name.count), worker: w, files.pointee)
+                    out.put(first + i, Int(id.index))
+                }
+            }
+            return ()
+        }
+        each(pool, count: ranges.count(), grain: 1, intern)
+        let globals = self.names.count()
+        self.targets = core.buffer<MachTarget>(capacity: globals + 1 + locals)
+        for _ in 0..<(globals + 1) { self.targets.append(MachTarget()) }
+        self.entries = core.buffer<Int>(capacity: globals)
+        return .ok(())
+    }
+    func lookup(_ name: InputBytes) -> Int { return Int(self.names.find(name.span(), self.files).index) }
+    func name(_ id: Int) -> ReadSpan<u8> from self { return self.names.name_of(SymId(index: u32(id)), self.files) }
+    func target(_ f: Int, _ i: Int) -> Int { return self.refs[self.objects[f].first + i] }
+    func visible(_ id: Int) -> Bool {
+        return self.plan.export_lists.count() == 0 || self.targets[id].listed
+    }
+    func missing(_ id: Int) -> Problem { return Problem(code: .undefined_symbol, message: "undefined symbol", symbol: u32(id)) }
+    mutating func resolve(_ pool: borrowing Pool) -> Result<(), Problem> {
+        if !self.plan.dylib {
+            self.entry = self.lookup(self.plan.entry)
+            if self.entry == 0 { return .err(Problem(code: .undefined_symbol, message: "entry symbol not found")) }
+            self.pagezero = 0x100000000
+            if self.plan.dead { self.roots.append(u32(self.entry)) }
+        }
+        // Record roots while visiting each symbol. Keep IDs so that
+        // references to a weak definition follow the final winner.
+        let export_all = self.plan.dead && self.plan.export_lists.count() == 0 && (self.plan.dylib || self.plan.export_all)
+        for f in 0..<self.files.count() {
+            if !self.files[f].live { continue }
+            for i in 0..<self.objects[f].symbols.count() {
+                let sym = self.objects[f].symbols[i]
+                let keep = self.plan.dead && sym.desc & 0x20 != 0
+                if !sym.external() {
+                    if keep { self.roots.append(u32(self.targets.count())) }
+                    self.refs[self.objects[f].first + i] = self.targets.count()
+                    self.targets.append(MachTarget(file: f, number: i))
+                    continue
+                }
+                let id = self.target(f, i)
+                if keep || (export_all && sym.kind & 0x10 == 0) { self.roots.append(u32(id)) }
+                let old = self.targets[id]
+                if !old.needed { self.entries.append(id); self.targets[id].needed = true; self.targets[id].weak = true }
+                if !sym.defined() {
+                    if sym.desc & 0x40 == 0 { self.targets[id].weak = false }
+                    continue
+                }
+                if old.file != -1 {
+                    let prev = self.objects[old.file].symbols[old.number]
+                    if sym.weak() { self.objects[f].loses_weak = true; continue }
+                    if prev.weak() { self.objects[old.file].loses_weak = true }
+                    if sym.common() && !prev.weak() && (!prev.common() || prev.value >= sym.value) { continue }
+                    if !prev.weak() && !prev.common() {
+                        return .err(Problem(code: .duplicate_symbol, message: "duplicate symbol", input: self.files[f].origin, symbol: u32(id)))
+                    }
+                }
+                self.targets[id].file = f; self.targets[id].number = i
+            }
+        }
+        if self.entry != 0 {
+            let t = self.targets[self.entry]
+            if t.file < 0 { return .err(self.missing(self.entry)) }
+            let sym = self.objects[t.file].symbols[t.number]
+            if sym.section < 0 { return .err(malformed("entry does not refer to executable code")) }
+            let sec = self.objects[t.file].sections[sym.section]
+            if !option_is(sec.segment.span(), "__TEXT") || sec.flags & 0x80000400 == 0 ||
+                sym.value >= sec.addr + sec.size || sym.value & 3 != 0 {
+                return .err(malformed("invalid arm64 entry point"))
+            }
+        }
+        for i in 0..<self.libs.count() {
+            for j in 0..<self.libs[i].exports.count() {
+                let id = self.lookup(self.libs[i].exports[j])
+                if id > 0 && self.targets[id].file < 0 && self.targets[id].library == 0 { self.targets[id].library = i + 1 }
+            }
+        }
+        for i in 0..<self.entries.count() {
+            let id = self.entries[i]
+            if self.targets[id].file >= 0 { continue }
+            if option_is(self.name(id), "___dso_handle") || option_is(self.name(id), "__mh_execute_header") ||
+                option_is(self.name(id), "__mh_dylib_header") {
+                self.targets[id].file = -2; self.targets[id].address = self.pagezero; self.targets[id].section = 1
+                continue
+            }
+            for j in 0..<self.libs.count() {
+                if self.targets[id].library != 0 && self.targets[id].library <= j + 1 { break }
+                if try_mach_export(self.libs[j].trie, self.name(id))? { self.targets[id].library = j + 1; break }
+            }
+        }
+        let find = { [link = borrow self] (name: InputBytes) -> Int in return link.pointee.lookup(name) }
+        let listed = mach_list_lookups(pool, self.plan.exports, find)
+        for id in listed.span() {
+            if id == 0 { return .err(Problem(code: .undefined_symbol, message: "listed export not found")) }
+            let t = self.targets[id]
+            if t.file < 0 { return .err(self.missing(id)) }
+            if self.objects[t.file].symbols[t.number].kind & 0x10 != 0 {
+                return .err(Problem(code: .malformed_input, message: "cannot export private symbol", symbol: u32(id)))
+            }
+            self.targets[id].listed = true
+            if self.plan.dead { self.roots.append(u32(id)) }
+        }
+        for name in self.plan.forced.span() {
+            let id = self.lookup(name)
+            if id == 0 { return .err(Problem(code: .undefined_symbol, message: "forced symbol not found")) }
+            if self.targets[id].file == -1 && self.targets[id].library == 0 { return .err(self.missing(id)) }
+            self.targets[id].referenced = true
+            if self.plan.dead { self.roots.append(u32(id)) }
+        }
+        return .ok(())
+    }
+}
+func try_mach_export(_ trie: InputBytes, _ name: ReadSpan<u8>) -> Result<Bool, Problem> {
+    return mach_exported(trie.span(), name)
+}
+func mach_link(_ plan: MachLinkPlan) -> MachLink {
+    return MachLink(plan: consume plan, files: core.buffer<InputFile>(capacity: 32), objects: core.buffer<MachObject>(capacity: 0),
+        libs: core.buffer<MachLibrary>(capacity: 8), names: symbol_table(), refs: core.buffer<Int>(capacity: 0),
+        targets: core.buffer<MachTarget>(capacity: 0), entries: core.buffer<Int>(capacity: 0), roots: core.buffer<u32>(capacity: 0),
+        outputs: core.buffer<MachOutput>(capacity: 32), got: core.buffer<Int>(capacity: 64),
+        stubs: core.buffer<Int>(capacity: 64), atoms: core.buffer<MachAtom>(capacity: 0), rels: core.buffer<MachRel>(capacity: 0),
+        requests: core.buffer<u32>(capacity: 0), pointers: core.buffer<u32>(capacity: 0),
+        batches: core.buffer<Int>(capacity: 16), fdes: core.buffer<u32>(capacity: 0), times: core.buffer<PhaseTime>(capacity: 16))
+}

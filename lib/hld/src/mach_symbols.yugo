@@ -1,0 +1,315 @@
+import core
+import system
+
+struct MachNlistEntry {
+    let name: InputBytes
+    let offset: Int
+    let fields: u32
+    let address: Int
+}
+struct MachNlist {
+    var rows: core.Buffer<MachNlistEntry>
+    var paths: core.Buffer<core.Buffer<u8>>
+    var size: Int = 2
+    mutating func add(_ name: InputBytes, _ kind: u8, _ section: Int, _ desc: Int, _ address: Int, shared: Int = 0) {
+        let fields = u32(kind) | (u32(section) << 8) | (u32(desc) << 16)
+        // The first row owns the string. Reusing its offset for the
+        // ordinary symbol avoids duplicate writes by parallel emitters.
+        if shared != 0 {
+            self.rows.append(MachNlistEntry(name: mach_nil(), offset: shared, fields: fields, address: address))
+            return
+        }
+        self.rows.append(MachNlistEntry(name: name, offset: if name.count == 0 { 0 } else { self.size },
+            fields: fields, address: address))
+        if name.count != 0 { self.size += name.count + 1 }
+    }
+    func write(_ image: ImageBytes, _ edit: MachEdit, _ workers: borrowing Pool) {
+        let emit = { [rows = borrow self.rows, out = image, entries = edit.sym, strings = edit.strings]
+            (begin: Int, end: Int, w: Int) -> () in
+            for i in begin..<end {
+                let row = rows.pointee[i]
+                let at = entries + i * 16
+                out.put32(at, u32(row.offset))
+                out.put32(at + 4, row.fields)
+                out.put64(at + 8, u64(truncating: row.address))
+                if row.name.count != 0 { out.put_bytes(strings + row.offset, row.name.span()) }
+            }
+            return ()
+        }
+        each(workers, count: self.rows.count(), grain: 512, emit)
+    }
+}
+func mach_sort_run(_ run: inout core.Buffer<MachExport>) {
+    var earlier = { [] (a: borrowing MachExport, b: borrowing MachExport) -> Bool in return mach_before(a.name, b.name) }
+    core.sort(run.mutable_span(), &earlier)
+}
+func mach_merge_exports(_ left: ReadSpan<MachExport>, _ right: ReadSpan<MachExport>) -> core.Buffer<MachExport> {
+    var result = core.buffer<MachExport>(capacity: left.count + right.count)
+    var i = 0
+    var j = 0
+    while i < left.count || j < right.count {
+        if i == left.count || (j < right.count && mach_before(right[j].name, left[i].name)) {
+            result.append(right[j]); j += 1
+        } else {
+            result.append(left[i]); i += 1
+        }
+    }
+    return consume result
+}
+
+func mach_sort_exports(_ rows: inout core.Buffer<MachExport>, _ workers: borrowing Pool) {
+    let max_runs = core.min(workers.width(), rows.count() / 8192)
+    var count = 1
+    while count * 2 <= max_runs { count *= 2 }
+    if count == 1 { mach_sort_run(&rows); return }
+    var runs = core.buffer<core.Buffer<MachExport>>(capacity: count)
+    for _ in 0..<count { runs.append(core.buffer<MachExport>(capacity: 0)) }
+    let sort = { [input = borrow rows, output = slots_of(&runs), n = count] (a: Int, end: Int, worker: Int) -> () in
+        let total = input.pointee.count()
+        for i in a..<end {
+            let lo = total * i / n
+            let hi = total * (i + 1) / n
+            var run = core.buffer<MachExport>(capacity: hi - lo)
+            for j in lo..<hi { run.append(input.pointee[j]) }
+            mach_sort_run(&run)
+            output.put(i, consume run)
+        }
+        return ()
+    }
+    each(workers, count: count, grain: 1, sort)
+    rows = core.buffer<MachExport>(capacity: 0)
+    while count > 1 {
+        count /= 2
+        var merged = core.buffer<core.Buffer<MachExport>>(capacity: count)
+        for _ in 0..<count { merged.append(core.buffer<MachExport>(capacity: 0)) }
+        let merge = { [input = borrow runs, output = slots_of(&merged)] (a: Int, end: Int, worker: Int) -> () in
+            for i in a..<end {
+                output.put(i, mach_merge_exports(input.pointee[2 * i].span(), input.pointee[2 * i + 1].span()))
+            }
+            return ()
+        }
+        each(workers, count: count, grain: 1, merge)
+        runs = consume merged
+    }
+    rows = core.replace(&runs[0], core.buffer<MachExport>(capacity: 0))
+}
+
+func mach_sort_functions(_ values: inout core.Buffer<u32>) {
+    var ordered = true
+    for i in 1..<values.count() {
+        if values[i] < values[i - 1] { ordered = false; break }
+    }
+    if ordered { return }
+    if values.count() < 32768 {
+        var smaller = { [] (a: borrowing u32, b: borrowing u32) -> Bool in return a < b }
+        core.sort(values.mutable_span(), &smaller)
+        return
+    }
+    var temp = core.buffer_zeroed<u32>(count: values.count())
+    for pass in 0..<2 {
+        let shift = u32(pass * 16)
+        var offsets = core.buffer_zeroed<Int>(count: 65536)
+        for value in values.span() { offsets[Int((value >> shift) & 0xffff)] += 1 }
+        var start = 0
+        for i in 0..<offsets.count() {
+            let count = offsets[i]
+            offsets[i] = start
+            start += count
+        }
+        for value in values.span() {
+            let key = Int((value >> shift) & 0xffff)
+            temp[offsets[key]] = value
+            offsets[key] += 1
+        }
+        temp = core.replace(&values, consume temp)
+    }
+}
+
+struct MachLocalSymbols {
+    var functions: core.Buffer<u32>
+    var locals: core.Buffer<u32>
+    var sorted: core.Buffer<Int>
+    var debug: Bool = false
+}
+func mach_locals() -> MachLocalSymbols {
+    return MachLocalSymbols(functions: core.buffer<u32>(capacity: 0), locals: core.buffer<u32>(capacity: 0),
+        sorted: core.buffer<Int>(capacity: 0))
+}
+extension MachLink {
+    func local_symbols(_ f: Int) -> MachLocalSymbols {
+        var result = mach_locals()
+        if !self.plan.remove_debug {
+            for sec in self.objects[f].sections.span() {
+                if option_is(sec.name.span(), "__debug_info") { result.debug = true; break }
+            }
+        }
+        for i in 0..<self.objects[f].symbols.count() {
+            let id = self.target(f, i)
+            let t = self.targets[id]
+            if t.file != f || t.number != i || t.section == 0 { continue }
+            let sym = self.objects[f].symbols[i]
+            if sym.section >= 0 && self.objects[f].sections[sym.section].flags & 0x80000400 != 0 {
+                result.functions.append(u32(t.address - self.pagezero))
+            }
+            if starts_with(sym.name.span(), "ltmp") { continue }
+            if result.debug && sym.section >= 0 { result.sorted.append(id) }
+            if !sym.external() || sym.kind & 0x10 != 0 || !self.visible(id) { result.locals.append(u32(id)) }
+        }
+        if result.sorted.count() > 1 {
+            var before = { [link = borrow self] (a: borrowing Int, b: borrowing Int) -> Bool in
+                return link.pointee.targets[a].address < link.pointee.targets[b].address
+            }
+            core.sort(result.sorted.mutable_span(), &before)
+        }
+        return consume result
+    }
+    func debug_map(_ files: borrowing CliFiles, _ f: Int, _ syms: inout MachNlist,
+        _ offsets: inout core.Buffer<Int>, _ sorted: borrowing core.Buffer<Int>) uses system.Files {
+        let file = Int(self.files[f].origin) - 1
+        var name = cli_full_path(files.paths[file].span())
+        if self.files[f].member.count != 0 {
+            name.append(40); mach_add(&name, self.files[f].member.span()); name.append(41)
+        }
+        // The path is the only non-static name outside the input mappings.
+        // Retain its allocation until the parallel emit pass has joined.
+        syms.paths.append(consume name)
+        var path = mach_nil()
+        unsafe { path = mach_view(syms.paths[syms.paths.count() - 1].span()) }
+        let path_offset = syms.size
+        syms.add(path, 0x64, 0, 0, 0)
+        syms.add(path, 0x66, 0, 1, 0, shared: path_offset)
+        for i in 0..<sorted.count() {
+            let t = self.targets[sorted[i]]
+            let sym = self.objects[f].symbols[t.number]
+            if sym.name.count != 0 { offsets[sorted[i]] = syms.size }
+            let sec = self.objects[f].sections[sym.section]
+            if sec.flags & 0x80000400 != 0 {
+                var end = self.absolute(sec) + sec.output_size()
+                if i + 1 < sorted.count() { end = core.min(end, self.targets[sorted[i + 1]].address) }
+                syms.add(sym.name, 0x24, t.section, 0, t.address)
+                syms.add(mach_nil(), 0x24, 0, 0, end - t.address)
+            } else { syms.add(sym.name, 0x26, t.section, 0, t.address) }
+        }
+        syms.add(mach_nil(), 0x64, 1, 0, 0)
+    }
+    func collect_locals(_ workers: borrowing Pool, _ files: borrowing CliFiles, _ syms: inout MachNlist,
+        _ offsets: inout core.Buffer<Int>, _ functions: inout core.Buffer<u32>) uses system.Files {
+        var batches = core.buffer<MachLocalSymbols>(capacity: self.objects.count())
+        for _ in 0..<self.objects.count() { batches.append(mach_locals()) }
+        let slots = slots_of(&batches)
+        let collect = { [link = borrow self, out = slots] (a: Int, end: Int, w: Int) -> () in
+            for f in a..<end {
+                if link.pointee.files[f].live { out.put(f, link.pointee.local_symbols(f)) }
+            }
+            return ()
+        }
+        each(workers, count: self.objects.count(), grain: 1, collect)
+        for f in 0..<batches.count() {
+            if batches[f].debug {
+                if offsets.count() == 0 { offsets = core.buffer_zeroed<Int>(count: self.targets.count()) }
+                self.debug_map(files, f, &syms, &offsets, batches[f].sorted)
+            }
+            for addr in batches[f].functions.span() { functions.append(addr) }
+            for key in batches[f].locals.span() {
+                let id = Int(key)
+                let t = self.targets[id]
+                let sym = self.objects[f].symbols[t.number]
+                syms.add(sym.name, 0x0e, t.section, 0, t.address, shared: if offsets.count() == 0 { 0 } else { offsets[id] })
+            }
+        }
+    }
+    mutating func link_edit(_ workers: borrowing Pool, _ files: borrowing CliFiles, _ bytes: inout core.Buffer<u8>,
+        _ fixes: inout core.Buffer<MachFix>, _ syms: inout MachNlist) -> Result<MachEdit, Problem> uses system.Files {
+        let base = self.linkedit
+        var e = MachEdit(fix: base)
+        if self.plan.chains { self.chains(&bytes, &fixes)? }
+        else { e.bind = base + self.opcodes(&bytes, &fixes)? }
+        self.mark("dynamic fixups")
+        e.exports = base + bytes.count()
+        var exports = core.buffer<MachExport>(capacity: 256)
+        var functions = core.buffer<u32>(capacity: self.targets.count() / 2)
+        var offsets = core.buffer<Int>(capacity: 0)
+        self.collect_locals(workers, files, &syms, &offsets, &functions)
+        self.mark("debug map")
+        e.locals = syms.rows.count()
+        if !self.plan.dylib {
+            let name = mach_text("__mh_execute_header")
+            syms.add(name, 0x0f, 1, 0x10, self.pagezero)
+            exports.append(MachExport(name: name, address: 0, flags: 0))
+        }
+        for i in 0..<self.entries.count() {
+            let id = self.entries[i]
+            let t = self.targets[id]
+            if t.file < 0 { continue }
+            let sym = self.objects[t.file].symbols[t.number]
+            if !self.visible(id) || sym.kind & 0x10 != 0 || (sym.section >= 0 && t.section == 0) { continue }
+            var flags = 0
+            if sym.weak() { e.weak_defs = true; flags = 0x04 }
+            if sym.section >= 0 && self.objects[t.file].sections[sym.section].flags & 0xff == 19 { flags = flags | 0x01 }
+            if t.section == 0 { flags = flags | 0x02 }
+            syms.add(sym.name, if t.section == 0 { 0x03 } else { 0x0f }, t.section, Int(sym.desc & 0xb0),
+                t.address, shared: if offsets.count() == 0 { 0 } else { offsets[id] })
+            if self.plan.dylib || self.plan.export_all || t.listed || id == self.entry || sym.weak() {
+                let value = if t.section == 0 { t.address } else { t.address - self.pagezero }
+                exports.append(MachExport(name: sym.name, address: value, flags: flags))
+            }
+        }
+        e.defs = syms.rows.count() - e.locals
+        for i in 0..<self.entries.count() {
+            let id = self.entries[i]
+            let t = self.targets[id]
+            if t.file != -1 || !t.referenced { continue }
+            self.targets[id].out_index = syms.rows.count()
+            if t.weak { e.weak_refs = true }
+            var name = mach_nil()
+            unsafe { name = mach_view(self.name(id)) }
+            syms.add(name, 0x01, 0, (t.library << 8) | (if t.weak { 0x40 } else { 0 }), 0)
+            e.imports += 1
+        }
+        self.mark("symbol table")
+        if exports.count() > 0 {
+            mach_sort_exports(&exports, workers)
+            self.mark("sort exports")
+            mach_node(&bytes, e.exports - base, exports.span(), 0, exports.count(), 0, 0)?
+        } else { mach_u32(&bytes, 0) }
+        mach_pad(&bytes, 8)
+        self.mark("export trie")
+        e.functions = base + bytes.count()
+        mach_sort_functions(&functions)
+        var previous = 0
+        for value in functions.span() {
+            let addr = Int(value)
+            if addr > previous { mach_var(&bytes, addr - previous); previous = addr }
+        }
+        bytes.append(0); mach_pad(&bytes, 8)
+        e.dic = base + bytes.count()
+        for f in 0..<self.objects.count() {
+            if !self.files[f].live { continue }
+            let b = self.files[f].bytes.span()
+            for j in 0..<(self.objects[f].dic_size / 8) {
+                let pos = self.objects[f].dic + j * 8
+                let addr = Int(le32(b, pos))
+                var found = false
+                for sec in self.objects[f].sections.span() {
+                    if sec.output >= 0 && addr >= sec.addr && addr < sec.addr + sec.size {
+                        if addr + Int(le16(b, pos + 4)) > sec.addr + sec.size { return .err(malformed("data-in-code entry crosses sections")) }
+                        let moved = self.moved(sec, addr - sec.addr)
+                        if moved < 0 { found = true; break }
+                        mach_u32(&bytes, self.absolute(sec) - self.pagezero + moved)
+                        mach_u32(&bytes, Int(le32(b, pos + 4))); found = true; break
+                    }
+                }
+                if !found { return .err(malformed("data-in-code outside section")) }
+            }
+        }
+        e.dic_size = base + bytes.count() - e.dic
+        e.sym = base + bytes.count()
+        e.indirect = e.sym + syms.rows.count() * 16
+        e.strings = mach_up(e.indirect + (self.stubs.count() + self.got.count()) * 4, 8)
+        e.signature = mach_up(e.strings + syms.size, 16)
+        e.strings_size = e.signature - e.strings
+        e.size = e.signature + self.signature_size(e.signature)
+        if e.size > 0xffffffff { return .err(Problem(code: .input_limit, message: "Mach-O link-edit data too large")) }
+        return .ok(e)
+    }
+}

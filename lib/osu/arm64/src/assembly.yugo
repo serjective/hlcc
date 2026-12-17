@@ -1,0 +1,339 @@
+import core
+import hlcc_core
+import osu_core
+
+func sort_keys(_ keys: inout core.Buffer<u64>) {
+    var gap = keys.count() / 2
+    while gap > 0 {
+        for index in gap..<keys.count() {
+            let moved = keys[index]
+            var at = index
+            while at >= gap && keys[at - gap] > moved {
+                keys[at] = keys[at - gap]
+                at -= gap
+            }
+            keys[at] = moved
+        }
+        gap /= 2
+    }
+}
+func section_directive(_ kind: osu_core.SectionKind) -> StaticString {
+    switch kind {
+    case .text: return "\t.section __TEXT,__text,regular,pure_instructions\n"
+    case .constants: return "\t.section __TEXT,__const\n"
+    case .relocated: return "\t.section __DATA,__const\n"
+    case .data: return "\t.section __DATA,__data\n"
+    case .starters: return "\t.section __DATA,__mod_init_func,mod_init_funcs\n"
+    case .finishers: return "\t.section __DATA,__mod_term_func,mod_term_funcs\n"
+    case .thread_variables: return "\t.section __DATA,__thread_vars,thread_local_variables\n"
+    case .thread_data: return "\t.section __DATA,__thread_data,thread_local_regular\n"
+    case .unwind: return "\t.section __LD,__compact_unwind,regular,debug\n"
+    case .debug: return "\t.section __DWARF,__debug_info,regular,debug\n"
+    case .zeroed, .thread_zeroed: return ""
+    }
+}
+func relocation_suffix(_ kind: osu_core.RelocationKind) -> StaticString {
+    switch kind {
+    case .absolute64, .branch26, .jump26, .absolute32, .relative32, .relative64, .descriptor_page21, .descriptor_load, .descriptor_add, .descriptor_call, .near19, .near14, .address21, .load19: return ""
+    case .page21: return "@PAGE"
+    case .page_offset, .offset_access1, .offset_access2, .offset_access4, .offset_access8, .offset_access16: return "@PAGEOFF"
+    case .got_page21: return "@GOTPAGE"
+    case .got_page_offset: return "@GOTPAGEOFF"
+    case .thread_page21: return "@TLVPPAGE"
+    case .thread_page_offset: return "@TLVPPAGEOFF"
+    }
+}
+
+func relocation_prefix(_ kind: osu_core.RelocationKind) -> StaticString {
+    switch kind {
+    case .absolute64, .branch26, .jump26, .absolute32, .relative32, .relative64, .page21, .descriptor_call, .thread_page21, .thread_page_offset, .near19, .near14, .address21, .load19: return ""
+    case .page_offset, .offset_access1, .offset_access2, .offset_access4, .offset_access8, .offset_access16: return ":lo12:"
+    case .got_page21: return ":got:"
+    case .got_page_offset: return ":got_lo12:"
+    case .descriptor_page21: return ":tlsdesc:"
+    case .descriptor_load, .descriptor_add: return ":tlsdesc_lo12:"
+    }
+}
+
+func elf_flags(_ kind: osu_core.SectionKind) -> StaticString {
+    switch kind {
+    case .text: return ",\"ax\",%progbits"
+    case .constants, .unwind: return ",\"a\",%progbits"
+    case .relocated, .data: return ",\"aw\",%progbits"
+    case .starters: return ",\"aw\",%init_array"
+    case .finishers: return ",\"aw\",%fini_array"
+    case .thread_data: return ",\"awT\",%progbits"
+    case .zeroed: return ",\"aw\",%nobits"
+    case .thread_zeroed: return ",\"awT\",%nobits"
+    case .debug, .thread_variables: return ",\"\",%progbits"
+    }
+}
+func put_elf_section(_ out: inout core.Buffer<u8>, _ object: borrowing osu_core.Object, _ index: Int) {
+    put_text(&out, "\t.section ")
+    if object.sections[index].name_count != 0 { for byte in object.section_name(index) { out.append(byte) } }
+    else { put_text(&out, osu_core.elf_section_name(object.sections[index].kind)) }
+    put_text(&out, elf_flags(object.sections[index].kind))
+    out.append(10)
+}
+
+func put_elf_symbol(_ out: inout core.Buffer<u8>, _ object: borrowing osu_core.Object, _ symbol: u32) {
+    let described = object.symbols[Int(symbol) - 1]
+    if described.weak { put_text(&out, "\t.weak "); put_symbol_name(&out, object, symbol); out.append(10) }
+    else if described.external { put_text(&out, "\t.globl "); put_symbol_name(&out, object, symbol); out.append(10) }
+    if described.hidden { put_text(&out, "\t.hidden "); put_symbol_name(&out, object, symbol); out.append(10) }
+    if described.protected { put_text(&out, "\t.protected "); put_symbol_name(&out, object, symbol); out.append(10) }
+    if described.sort != .unknown {
+        put_text(&out, "\t.type ")
+        put_symbol_name(&out, object, symbol)
+        if described.sort == .function { put_text(&out, ", %function\n") } else if described.sort == .thread { put_text(&out, ", %tls_object\n") } else { put_text(&out, ", %object\n") }
+    }
+    if described.size != 0 {
+        put_text(&out, "\t.size ")
+        put_symbol_name(&out, object, symbol)
+        put_text(&out, ", ")
+        put_number(&out, described.size)
+        out.append(10)
+    }
+}
+func power_of(_ alignment: u32) -> u64 {
+    var power: u64 = 0
+    while power < 15 && (u32(1) << u32(power)) < alignment { power += 1 }
+    return power
+}
+func put_symbol_name(_ out: inout core.Buffer<u8>, _ object: borrowing osu_core.Object, _ symbol: u32) {
+    for byte in object.name(object.symbols[Int(symbol) - 1]) { out.append(byte) }
+}
+
+func put_symbol_directives(_ out: inout core.Buffer<u8>, _ object: borrowing osu_core.Object, _ symbol: u32) {
+    let described = object.symbols[Int(symbol) - 1]
+    if described.external { put_text(&out, "\t.globl "); put_symbol_name(&out, object, symbol); out.append(10) }
+    if described.weak { put_text(&out, "\t.weak_definition "); put_symbol_name(&out, object, symbol); out.append(10) }
+    if described.hidden { put_text(&out, "\t.private_extern "); put_symbol_name(&out, object, symbol); out.append(10) }
+    if described.kept { put_text(&out, "\t.no_dead_strip "); put_symbol_name(&out, object, symbol); out.append(10) }
+}
+
+func print_zeroed(_ out: inout core.Buffer<u8>, _ object: borrowing osu_core.Object, _ index: Int, _ symbols: borrowing core.Buffer<u64>, elf: Bool) {
+    let size = object.sections[index].size()
+    if elf {
+        put_elf_section(&out, object, index)
+        put_text(&out, "\t.p2align ")
+        put_number(&out, power_of(object.sections[index].alignment))
+        out.append(10)
+        var at: u64 = 0
+        for position in 0..<symbols.count() {
+            let offset = symbols[position] >> 32
+            if offset > at { put_text(&out, "\t.zero "); put_number(&out, offset - at); out.append(10); at = offset }
+            put_elf_symbol(&out, object, u32(truncating: symbols[position]))
+            put_symbol_name(&out, object, u32(truncating: symbols[position]))
+            put_text(&out, ":\n")
+        }
+        if size > at { put_text(&out, "\t.zero "); put_number(&out, size - at); out.append(10) }
+        return
+    }
+    var first = true
+    for position in 0..<symbols.count() {
+        let symbol = u32(truncating: symbols[position])
+        let offset = symbols[position] >> 32
+        if position > 0 && (symbols[position - 1] >> 32) == offset {
+            put_symbol_directives(&out, object, symbol)
+            put_symbol_name(&out, object, symbol)
+            put_text(&out, " = ")
+            put_symbol_name(&out, object, u32(truncating: symbols[position - 1]))
+            out.append(10)
+            continue
+        }
+        var end = size
+        for later in position + 1..<symbols.count() {
+            if (symbols[later] >> 32) != offset { end = symbols[later] >> 32; break }
+        }
+        put_symbol_directives(&out, object, symbol)
+        if object.sections[index].kind == .thread_zeroed { put_text(&out, "\t.tbss ") } else { put_text(&out, "\t.zerofill __DATA,__bss,") }
+        put_symbol_name(&out, object, symbol)
+        put_text(&out, ", ")
+        put_number(&out, end - offset)
+        put_text(&out, ", ")
+        if first { put_number(&out, power_of(object.sections[index].alignment)) } else { put_number(&out, 0) }
+        out.append(10)
+        first = false
+    }
+}
+func print_section(_ out: inout core.Buffer<u8>, _ object: borrowing osu_core.Object, _ index: Int, _ symbols: borrowing core.Buffer<u64>,
+    _ relocations: borrowing core.Buffer<u64>, _ unknown: inout Int, elf: Bool) {
+    if elf { put_elf_section(&out, object, index) }
+    else if object.sections[index].name_count != 0 {
+        put_text(&out, "\t.section ")
+        for byte in object.section_name(index) { out.append(byte) }
+        var commas = 0
+        for byte in object.section_name(index) { if byte == b',' { commas += 1 } }
+        if object.sections[index].kind == .text && commas < 2 { put_text(&out, ",regular,pure_instructions") }
+        if object.sections[index].kind == .debug && commas < 2 { put_text(&out, ",regular,debug") }
+        out.append(10)
+    } else { put_text(&out, section_directive(object.sections[index].kind)) }
+    put_text(&out, "\t.p2align ")
+    put_number(&out, power_of(object.sections[index].alignment))
+    out.append(10)
+    let code = object.sections[index].kind == .text
+    let size = object.sections[index].bytes.count()
+    var operand = core.buffer<u8>(capacity: 64)
+    var position = 0
+    var symbol_at = 0
+    var relocation_at = 0
+    var in_table = false
+    var marked = 0
+    while position <= size {
+        while symbol_at < symbols.count() && Int(symbols[symbol_at] >> 32) == position {
+            let symbol = u32(truncating: symbols[symbol_at])
+            if elf { put_elf_symbol(&out, object, symbol) } else { put_symbol_directives(&out, object, symbol) }
+            put_symbol_name(&out, object, symbol)
+            put_text(&out, ":\n")
+            symbol_at += 1
+        }
+        if position == size {
+            if in_table && !elf { put_text(&out, "\t.end_data_region\n") }
+            break
+        }
+        var limit = size
+        if symbol_at < symbols.count() { limit = core.min(limit, Int(symbols[symbol_at] >> 32)) }
+        var relocated = false
+        if relocation_at < relocations.count() {
+            let at = Int(relocations[relocation_at] >> 32)
+            if at == position { relocated = true } else { limit = core.min(limit, at) }
+        }
+        for range in object.string_ranges.span() {
+            if Int(range.section.index) == index + 1 && Int(range.first) > position { limit = core.min(limit, Int(range.first)) }
+        }
+        if code && (position & 3) != 0 { limit = core.min(limit, (position | 3) + 1) }
+        operand.clear()
+        var described = osu_core.RelocationKind.branch26
+        var addend: i64 = 0
+        if relocated {
+            let relocation = object.relocations[Int(u32(truncating: relocations[relocation_at]))]
+            relocation_at += 1
+            described = relocation.kind
+            addend = relocation.addend
+            if elf {
+                put_text(&operand, relocation_prefix(relocation.kind))
+                put_symbol_name(&operand, object, relocation.symbol.index)
+            } else {
+                put_symbol_name(&operand, object, relocation.symbol.index)
+                put_text(&operand, relocation_suffix(relocation.kind))
+            }
+        }
+        if relocated && (described == .absolute32 || described == .relative32) && position + 4 <= size {
+            put_text(&out, "\t.long ")
+            for byte in operand.span() { out.append(byte) }
+            if addend > 0 { out.append(b'+'); put_number(&out, u64(addend)) }
+            if addend < 0 { out.append(b'-'); put_number(&out, u64(0 - addend)) }
+            if described == .relative32 { put_text(&out, " - .") }
+            out.append(10)
+            position += 4
+            continue
+        }
+        if elf && relocated && described == .descriptor_call {
+            put_text(&out, "\t.tlsdesccall ")
+            for byte in operand.span() { out.append(byte) }
+            out.append(10)
+            operand.clear()
+        }
+        var string_end = 0
+        for range in object.string_ranges.span() {
+            if Int(range.section.index) == index + 1 && position >= Int(range.first) && position < Int(range.end) { string_end = core.min(Int(range.end), limit) }
+        }
+        if string_end > position {
+            put_text(&out, "\t.ascii \"")
+            while position < string_end {
+                let byte = object.sections[index].bytes[position]
+                if byte == 34 || byte == 92 { out.append(92); out.append(byte) }
+                else if byte >= 32 && byte < 127 { out.append(byte) }
+                else {
+                    out.append(92)
+                    out.append(48 + (byte >> 6))
+                    out.append(48 + ((byte >> 3) & 7))
+                    out.append(48 + (byte & 7))
+                }
+                position += 1
+            }
+            put_text(&out, "\"\n")
+            continue
+        }
+        if relocated && (described == .absolute64 || described == .relative64) && position + 8 <= size {
+            put_text(&out, "\t.quad ")
+            for byte in operand.span() { out.append(byte) }
+            if addend > 0 { out.append(b'+'); put_number(&out, u64(addend)) }
+            if addend < 0 { out.append(b'-'); put_number(&out, u64(0 - addend)) }
+            if described == .relative64 { put_text(&out, " - .") }
+            out.append(10)
+            position += 8
+            continue
+        }
+        var table = false
+        for range in object.data_ranges.span() {
+            if Int(range.section.index) == index + 1 && position >= Int(range.first) && position < Int(range.end) { table = true }
+        }
+        if code && table && position + 4 <= limit {
+            if !elf && (!in_table || marked == 0xfffc) { if in_table { put_text(&out, "\t.end_data_region\n") }; put_text(&out, "\t.data_region jt32\n"); marked = 0 }
+            in_table = true
+            marked += 4
+            put_text(&out, "\t.long ")
+            put_hex(&out, u64(osu_core.word_at(object.sections[index].bytes, position)))
+            out.append(10)
+            position += 4
+            continue
+        }
+        if in_table { if !elf { put_text(&out, "\t.end_data_region\n") }; in_table = false }
+        if code && (position & 3) == 0 && position + 4 <= limit {
+            out.append(9)
+            var written = false
+            for range in object.written_ranges.span() {
+                if Int(range.section.index) == index + 1 && position >= Int(range.first) && position < Int(range.end) { written = true }
+            }
+            if !disassemble(osu_core.word_at(object.sections[index].bytes, position), &out, operand: operand.span()) && !written { unknown += 1 }
+            out.append(10)
+            position += 4
+            continue
+        }
+        put_text(&out, "\t.byte ")
+        var written = 0
+        while position < limit && written < 16 {
+            if written != 0 { out.append(b',') }
+            put_number(&out, u64(object.sections[index].bytes[position]))
+            position += 1
+            written += 1
+        }
+        out.append(10)
+    }
+}
+
+public func print_assembly(_ object: borrowing osu_core.Object, _ unknown: inout Int) -> core.Buffer<u8> {
+    let elf = object.target.object_format() == .elf
+    var out = core.buffer<u8>(capacity: 4096)
+    for index in 0..<object.sections.count() {
+        var symbols = core.buffer<u64>(capacity: 64)
+        var number: u32 = 0
+        for symbol in object.symbols.span() {
+            number += 1
+            if Int(symbol.section.index) == index + 1 { symbols.append((symbol.offset << 32) | u64(number)) }
+        }
+        sort_keys(&symbols)
+        var relocations = core.buffer<u64>(capacity: 64)
+        var position: u64 = 0
+        for relocation in object.relocations.span() {
+            if Int(relocation.section.index) == index + 1 { relocations.append((u64(relocation.offset) << 32) | position) }
+            position += 1
+        }
+        sort_keys(&relocations)
+        if osu_core.takes_no_file_room(object.sections[index].kind) { print_zeroed(&out, object, index, symbols, elf: elf) }
+        else { print_section(&out, object, index, symbols, relocations, &unknown, elf: elf) }
+    }
+    var number: u32 = 0
+    for symbol in object.symbols.span() {
+        number += 1
+        if symbol.section.index == 0 && symbol.weak {
+            if elf { put_text(&out, "\t.weak ") } else { put_text(&out, "\t.weak_reference ") }
+            put_symbol_name(&out, object, number)
+            out.append(10)
+        }
+    }
+    if elf { put_text(&out, "\t.section .note.GNU-stack,\"\",%progbits\n") } else { put_text(&out, ".subsections_via_symbols\n") }
+    return consume out
+}

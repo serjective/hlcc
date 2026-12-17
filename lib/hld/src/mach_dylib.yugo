@@ -1,0 +1,156 @@
+import core
+
+struct MachLibrary {
+    let name: InputBytes
+    let current: u32
+    let compat: u32
+    let weak: Bool
+    let trie: InputBytes
+    var exports: core.Buffer<InputBytes>
+}
+
+struct Tapi {
+    let source: InputBytes
+    var at: Int = 0
+    var bad: Bool = false
+    mutating func token() -> InputBytes {
+        let b = self.source.span()
+        while self.at < b.count && (b[self.at] <= 32 || b[self.at] == 44) { self.at += 1 }
+        if self.at == b.count { return mach_nil() }
+        let start = self.at
+        let c = b[start]
+        self.at += 1
+        if c == 39 || c == 34 {
+            while self.at < b.count && b[self.at] != c {
+                if b[self.at] == 10 || (c == 34 && b[self.at] == 92) { self.bad = true }
+                self.at += 1
+            }
+            if self.at == b.count { self.bad = true; return mach_nil() }
+            self.at += 1
+            return self.source.part(start + 1, self.at - start - 2)
+        }
+        if c != 91 && c != 93 {
+            while self.at < b.count {
+                let ch = b[self.at]
+                if ch <= 32 || ch == 44 || ch == 91 || ch == 93 { break }
+                self.at += 1
+            }
+        }
+        return self.source.part(start, self.at - start)
+    }
+}
+func mach_tapi(_ input: InputBytes, weak: Bool) -> Result<MachLibrary, Problem> {
+    var lexer = Tapi(source: input)
+    var name = mach_nil()
+    var current: u32 = 0x10000
+    var compat: u32 = 0x10000
+    var exports = core.buffer<InputBytes>(capacity: input.count / 64)
+    var reexports = core.buffer<InputBytes>(capacity: 12)
+    var doc = 0
+    var active = false
+    var arm = false
+    var matched = false
+    var groups = false
+    var list = false
+    var version = false
+    let bad = malformed("invalid TAPI v4 text stub")
+    while lexer.at < input.count {
+        let token = lexer.token()
+        if token.count == 0 { break }
+        let key = token.span()
+        if option_is(key, "---") {
+            if !option_is(lexer.token().span(), "!tapi-tbd") { return .err(unsupported("expected TAPI v4")) }
+            doc += 1; active = false; groups = false; arm = false; list = false; version = false
+            continue
+        }
+        if option_is(key, "...") || option_is(key, "-") { continue }
+        if option_is(key, "tbd-version:") {
+            if !option_is(lexer.token().span(), "4") { return .err(unsupported("expected TAPI version 4")) }
+            version = true; continue
+        }
+        if option_is(key, "install-name:") {
+            let value = lexer.token()
+            if doc == 0 || !version || value.count == 0 { return .err(bad) }
+            if doc == 1 {
+                if !arm { return .err(unsupported("text stub lacks arm64 macOS exports")) }
+                name = value; active = true
+            } else if arm {
+                for dependency in reexports.span() {
+                    if core.bytes_equal(dependency.span(), value.span()) { active = true; break }
+                }
+            }
+            continue
+        }
+        if option_is(key, "current-version:") || option_is(key, "compatibility-version:") {
+            let v = mach_version(lexer.token().span())
+            if v == 0xffffffff { return .err(bad) }
+            if doc == 1 { if key[1] == 117 { current = v } else { compat = v } }
+            continue
+        }
+        if option_is(key, "exports:") || option_is(key, "reexports:") || option_is(key, "reexported-libraries:") ||
+            option_is(key, "parent-umbrella:") || option_is(key, "allowable-clients:") {
+            groups = true; list = !option_is(key, "parent-umbrella:") && !option_is(key, "allowable-clients:"); continue
+        }
+        if option_is(key, "umbrella:") || option_is(key, "swift-abi-version:") { _ = lexer.token(); continue }
+        let targets = option_is(key, "targets:")
+        let symbols = option_is(key, "symbols:") || option_is(key, "weak-symbols:") || option_is(key, "thread-local-symbols:")
+        let libraries = option_is(key, "libraries:")
+        if !targets && !symbols && !libraries && !starts_with(key, "objc-") && !option_is(key, "clients:") &&
+            !option_is(key, "flags:") { return .err(unsupported("unsupported TAPI field", lexer.at)) }
+        if !option_is(lexer.token().span(), "[") { return .err(bad) }
+        if targets { matched = false }
+        while true {
+            let item = lexer.token()
+            if item.count == 0 { return .err(bad) }
+            if option_is(item.span(), "]") { break }
+            if targets {
+                if option_is(item.span(), "arm64-macos") || option_is(item.span(), "arm64e-macos") { matched = true }
+            } else if active && matched && list {
+                if libraries { reexports.append(item) }
+                if symbols && !starts_with(item.span(), "$ld$") { exports.append(item) }
+            }
+        }
+        if targets && !groups { arm = matched }
+    }
+    if lexer.bad || name.count == 0 { return .err(bad) }
+    return .ok(MachLibrary(name: name, current: current, compat: compat, weak: weak, trie: mach_nil(), exports: consume exports))
+}
+
+func mach_uleb(_ b: ReadSpan<u8>, _ at: inout Int) -> Int {
+    var value = 0
+    var shift = 0
+    while at < b.count && shift < 35 {
+        let c = b[at]; at += 1
+        value = value | (Int(c & 0x7f) << shift)
+        if c < 0x80 { return value }
+        shift += 7
+    }
+    return -1
+}
+func mach_exported(_ b: ReadSpan<u8>, _ name: ReadSpan<u8>) -> Result<Bool, Problem> {
+    if b.count == 0 { return .ok(false) }
+    var p = 0
+    var consumed = 0
+    let bad = malformed("invalid export trie")
+    while true {
+        let terminal = mach_uleb(b, &p)
+        if terminal < 0 || p + terminal >= b.count { return .err(bad) }
+        if consumed == name.count { return .ok(terminal != 0) }
+        p += terminal
+        let children = Int(b[p]); p += 1
+        var found = false
+        for _ in 0..<children {
+            let start = p
+            p = zero_byte_at(b, start, b.count)
+            if p == start || p == b.count { return .err(bad) }
+            let len = p - start
+            p += 1
+            let next = mach_uleb(b, &p)
+            if next < 0 || next >= b.count { return .err(bad) }
+            if consumed + len <= name.count && core.bytes_equal(name[consumed..<consumed + len], b[start..<start + len]) {
+                p = next; consumed += len; found = true; break
+            }
+        }
+        if !found { return .ok(false) }
+    }
+}

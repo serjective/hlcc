@@ -1,0 +1,102 @@
+import core
+import test
+
+func encoded(_ places: borrowing core.Buffer<u64>, low: u64, words: Int) -> core.Buffer<u64> {
+    var bits = core.buffer_zeroed<u64>(count: words)
+    var marks = RelrBits(words: nil, count: 0, low: low)
+    unsafe { marks = RelrBits(words: &bits[0], count: words, low: low) }
+    for i in 0..<places.count() { marks.mark(places[i]) }
+    return relr_encode(bits, low: low)
+}
+
+@test func kpando_relative_places_pack_into_addresses_and_bitmaps() {
+    let low: u64 = 0x40_0000
+    var places = core.buffer<u64>(capacity: 200)
+    for i in 0..<67 { places.append(low + 8 + u64(i) * 8) }
+    places.append(low + 0x1_0000)
+    for i in 0..<20 { places.append(low + 0x2_0000 + u64(i) * 16) }
+    let table = encoded(places, low: low, words: 300)
+    assert(table[0] == low + 8)
+    assert(table[1] == 0xffff_ffff_ffff_ffff)
+    assert(table[2] == 15)
+    assert(table[3] == low + 0x1_0000)
+    assert(table[4] == low + 0x2_0000)
+    assert(table.count() == 6 && table[5] & 1 == 1)
+    let back = relr_decode(table)
+    assert(back.count() == places.count())
+    for i in 0..<back.count() { assert(back[i] == places[i]) }
+    let none = core.buffer<u64>(capacity: 0)
+    assert(encoded(none, low: low, words: 4).count() == 0)
+}
+
+func relr_program() -> core.Buffer<u8> {
+    var made = fixture()
+    let text = made.add(".text", kind: section_progbits, flags: 6, core.static_bytes(b"\x00\x00\x00\x90\x00\x00\x40\xf9\xc0\x03\x5f\xd6"), alignment: 4)
+    let data = made.add(".data.rel.ro", kind: section_progbits, flags: 3,
+        core.static_bytes(b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"), alignment: 8)
+    let kente = made.add(".data", kind: section_progbits, flags: 3, core.static_bytes(b"kente\0\0\0"), alignment: 8)
+    let strings = made.add(".strtab", kind: section_strtab, core.static_bytes(b"\0main\0kente\0"))
+    var symbols = core.buffer<u8>(capacity: 72)
+    symbol_entry(&symbols, name: 0, info: 0, section: 0, value: 0, size: 0)
+    symbol_entry(&symbols, name: 1, info: 18, section: u16(text), value: 0, size: 12)
+    symbol_entry(&symbols, name: 6, info: 17, section: u16(kente), value: 0, size: 8)
+    let table = made.add(".symtab", kind: section_symtab, symbols.span(), link: strings, info: 1, entry_size: 24)
+    var code = core.buffer<u8>(capacity: 48)
+    rela_entry(&code, offset: 0, kind: aarch64_adr_got_page, symbol: 2, addend: 0)
+    rela_entry(&code, offset: 4, kind: aarch64_ld64_got_lo12_nc, symbol: 2, addend: 0)
+    _ = made.add(".rela.text", kind: section_rela, flags: 64, code.span(), link: table, info: text, entry_size: 24)
+    var addresses = core.buffer<u8>(capacity: 72)
+    rela_entry(&addresses, offset: 0, kind: aarch64_abs64, symbol: 1, addend: 0)
+    rela_entry(&addresses, offset: 8, kind: aarch64_abs64, symbol: 2, addend: 67)
+    rela_entry(&addresses, offset: 20, kind: aarch64_abs64, symbol: 2, addend: 0)
+    _ = made.add(".rela.data.rel.ro", kind: section_rela, flags: 64, addresses.span(), link: table, info: data, entry_size: 24)
+    return made.finish(machine: elf_machine_aarch64)
+}
+@test func koforidua_relative_relocations_are_packed_where_their_places_are_aligned() {
+    let object = relr_program()
+    var linked = link()
+    linked.strip = true
+    linked.pie = true
+    linked.pack_relative = true
+    _ = test.expect_ok(linked.add_object(handle(object)))
+    let image = test.expect_some(linked.link_executable(entry: named("main"), pool(threads: 2)))
+    let bytes = image.span()
+    assert(linked.problems.count() == 0 && linked.dyn.relr_total == 3)
+    let main = test.expect_some(linked.address_of(named("main")))
+    let kente = test.expect_some(linked.address_of(named("kente")))
+    let data = linked.outputs[output_named(linked, ".data.rel.ro")]
+    let got = linked.outputs[output_named(linked, ".got")]
+    let relr = linked.outputs[output_named(linked, ".relr.dyn")]
+    assert(relr.kind == section_relr && relr.entry_size == 8 && relr.size % 8 == 0)
+    var words = core.buffer<u64>(capacity: 4)
+    for i in 0..<Int(relr.size) / 8 { words.append(le64(bytes, Int(relr.offset) + i * 8)) }
+    let places = relr_decode(words)
+    assert(places.count() == 3)
+    var seen_got = false
+    for i in 0..<places.count() {
+        let place = places[i]
+        let at = Int(place - data.address + data.offset)
+        if place == data.address { assert(le64(bytes, at) == main) }
+        else if place == data.address + 8 { assert(le64(bytes, at) == kente + 67) }
+        else {
+            assert(place >= got.address && place < got.address + got.size)
+            assert(le64(bytes, Int(place - got.address + got.offset)) == kente)
+            seen_got = true
+        }
+    }
+    assert(seen_got)
+    let rela = linked.outputs[output_named(linked, ".rela.dyn")]
+    assert(rela.size == 24 && le64(bytes, Int(rela.offset)) == data.address + 20)
+    assert(u32(truncating: le64(bytes, Int(rela.offset) + 8)) == aarch64_relative && le64(bytes, Int(rela.offset) + 16) == kente)
+    assert(test.expect_some(dynamic_value(linked, bytes, dt_relr)) == relr.address)
+    assert(test.expect_some(dynamic_value(linked, bytes, dt_relrsz)) == relr.size)
+    assert(test.expect_some(dynamic_value(linked, bytes, dt_relrent)) == 8)
+    var plain = link()
+    plain.strip = true
+    plain.pie = true
+    _ = test.expect_ok(plain.add_object(handle(object)))
+    let whole = test.expect_some(plain.link_executable(entry: named("main"), pool(threads: 2)))
+    let all = whole.span()
+    assert(output_named(plain, ".relr.dyn") < 0 && plain.outputs[output_named(plain, ".rela.dyn")].size == 4 * 24)
+    test.expect_none(dynamic_value(plain, all, dt_relr))
+}

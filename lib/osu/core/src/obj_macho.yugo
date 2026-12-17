@@ -1,0 +1,307 @@
+import core
+import hlcc_core
+
+const macho_magic: u32 = 0xfeed_facf
+const macho_cpu_arm64: u32 = 0x0100_000c
+const macho_object_file: u32 = 1
+const macho_subsections_via_symbols: u32 = 0x2000
+const macho_segment_command: u32 = 0x19
+const macho_symtab_command: u32 = 0x2
+const macho_dysymtab_command: u32 = 0xb
+const macho_build_version_command: u32 = 0x32
+const macho_data_in_code_command: u32 = 0x29
+const macho_jump_table32: u32 = 4
+const macho_longest_data: u32 = 0xfffc
+const macho_platform_macos: u32 = 1
+const macho_minimum_system: u32 = 0x000e_0000
+const macho_section_instructions: u32 = 0x8000_0400
+const macho_section_zero_fill: u32 = 0x1
+const macho_type_section: u8 = 0x0e
+const macho_type_external: u8 = 0x01
+const macho_type_private_external: u8 = 0x10
+const macho_weak_definition: u16 = 0x0080
+const macho_weak_reference: u16 = 0x0040
+const macho_no_dead_strip: u16 = 0x0020
+
+func put_name16(_ bytes: inout core.Buffer<u8>, _ name: StaticString) {
+    var written = 0
+    for byte in core.string_bytes(name) { bytes.append(byte); written += 1 }
+    while written < 16 { bytes.append(0); written += 1 }
+}
+func macho_section_name(_ kind: SectionKind) -> StaticString {
+    switch kind {
+    case .text: return "__text"
+    case .constants: return "__const"
+    case .relocated: return "__const"
+    case .data: return "__data"
+    case .zeroed: return "__bss"
+    case .starters: return "__mod_init_func"
+    case .thread_variables: return "__thread_vars"
+    case .thread_data: return "__thread_data"
+    case .thread_zeroed: return "__thread_bss"
+    case .unwind: return "__compact_unwind"
+    case .debug: return "__debug_info"
+    case .finishers: return "__mod_term_func"
+    }
+}
+
+func macho_section_flags(_ kind: SectionKind) -> u32 {
+    switch kind {
+    case .text: return macho_section_instructions
+    case .zeroed: return macho_section_zero_fill
+    case .starters: return 0x9
+    case .finishers: return 0xa
+    case .thread_data: return 0x11
+    case .thread_zeroed: return 0x12
+    case .thread_variables: return 0x13
+    case .unwind, .debug: return 0x0200_0000
+    case .constants, .relocated, .data: return 0
+    }
+}
+
+func put_part16(_ bytes: inout core.Buffer<u8>, _ name: ReadSpan<u8>, _ part: Int) {
+    var written = 0
+    var seen = 0
+    for byte in name {
+        if byte == b',' { seen += 1; continue }
+        if seen == part && written < 16 { bytes.append(byte); written += 1 }
+    }
+    while written < 16 { bytes.append(0); written += 1 }
+}
+func macho_segment_name(_ kind: SectionKind) -> StaticString {
+    switch kind {
+    case .text, .constants: return "__TEXT"
+    case .relocated, .data, .zeroed, .starters, .finishers, .thread_variables, .thread_data, .thread_zeroed: return "__DATA"
+    case .unwind: return "__LD"
+    case .debug: return "__DWARF"
+    }
+}
+func log2_of(_ alignment: u32) -> u32 {
+    var power: u32 = 0
+    while power < 15 && (u32(1) << power) < alignment { power += 1 }
+    return power
+}
+
+func macho_relocation_word(_ kind: RelocationKind, _ symbol: u32) -> u32 {
+    var sort: u32 = 0
+    var relative: u32 = 0
+    var length: u32 = 2
+    switch kind {
+    case .absolute64: sort = 0; length = 3
+    case .branch26: sort = 2; relative = 1
+    case .page21: sort = 3; relative = 1
+    case .page_offset: sort = 4
+    case .got_page21: sort = 5; relative = 1
+    case .got_page_offset: sort = 6
+    case .thread_page21: sort = 8; relative = 1
+    case .thread_page_offset: sort = 9
+    case .jump26: sort = 2; relative = 1
+    case .offset_access1, .offset_access2, .offset_access4, .offset_access8, .offset_access16: sort = 4
+    case .absolute32, .relative32, .relative64, .descriptor_page21, .descriptor_load, .descriptor_add, .descriptor_call, .near19, .near14, .address21, .load19: sort = 0
+    }
+    return (symbol & 0x00ff_ffff) | (relative << 24) | (length << 25) | (u32(1) << 27) | (sort << 28)
+}
+
+func names_sections(_ object: borrowing Object, _ relocation: ObjectRelocation) -> Bool {
+    let kind = object.sections[Int(relocation.section.index) - 1].kind
+    if relocation.kind != .absolute64 || (kind != .unwind && kind != .debug) { return false }
+    return object.symbols[Int(relocation.symbol.index) - 1].section.index != 0
+}
+public func write_macho(_ object: borrowing Object) -> Result<core.Buffer<u8>, hlcc_core.Diagnostic> {
+    for relocation in object.relocations.span() {
+        let kind = relocation.kind
+        if kind == .absolute32 || kind == .relative32 || kind == .relative64 || kind == .descriptor_page21 || kind == .descriptor_load || kind == .descriptor_add || kind == .descriptor_call {
+            return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "a relocation of the object is one Mach-O does not have"))
+        }
+    }
+    let section_count = object.sections.count()
+    if section_count > 255 { return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "a Mach-O object has at most 255 sections")) }
+    var order = core.buffer<u32>(capacity: object.symbols.count())
+    var number_of = core.buffer_repeating<u32>(0, count: object.symbols.count() + 1)
+    var counts: [u32; 3] = [0; 3]
+    for group in 0..<3 {
+        var index: u32 = 0
+        for symbol in object.symbols.span() {
+            index += 1
+            var belongs = 0
+            if symbol.section.index == 0 { belongs = 2 } else if symbol.external { belongs = 1 }
+            if belongs != group { continue }
+            number_of[Int(index)] = u32(order.count())
+            order.append(index)
+            counts[group] += 1
+        }
+    }
+    var data_entries: u64 = 0
+    for range in object.data_ranges.span() { data_entries += u64((range.end - range.first + macho_longest_data - 1) / macho_longest_data) }
+    var header_size = 32 + 72 + 80 * section_count + 24 + 24 + 80
+    if data_entries != 0 { header_size += 16 }
+    var addresses = core.buffer_repeating<u64>(0, count: section_count)
+    var offsets = core.buffer_repeating<u64>(0, count: section_count)
+    var address: u64 = 0
+    var file_size: u64 = 0
+    for pass in 0..<2 {
+        for index in 0..<section_count {
+            let zeroed = takes_no_file_room(object.sections[index].kind)
+            if zeroed != (pass == 1) { continue }
+            let mask = u64(object.sections[index].alignment) - 1
+            address = (address + mask) & ~mask
+            addresses[index] = address
+            if !zeroed { offsets[index] = u64(header_size) + address }
+            address += object.sections[index].size()
+            if !zeroed { file_size = address }
+        }
+    }
+    var relocation_counts = core.buffer_repeating<u32>(0, count: section_count)
+    for relocation in object.relocations.span() { relocation_counts[Int(relocation.section.index) - 1] += 1 }
+    var relocation_offsets = core.buffer_repeating<u64>(0, count: section_count)
+    var cursor = (u64(header_size) + file_size + 7) & ~u64(7)
+    for index in 0..<section_count {
+        relocation_offsets[index] = cursor
+        cursor += u64(relocation_counts[index]) * 8
+    }
+    let data_offset = cursor
+    cursor += data_entries * 8
+    let symbol_offset = cursor
+    let string_offset = symbol_offset + u64(order.count()) * 16
+    var strings = core.buffer<u8>(capacity: object.names.count() + object.symbols.count() + 8)
+    strings.append(0)
+    var string_at = core.buffer<u32>(capacity: order.count())
+    for index in order.span() {
+        string_at.append(u32(strings.count()))
+        for byte in object.name(object.symbols[Int(index) - 1]) { strings.append(byte) }
+        strings.append(0)
+    }
+    while (strings.count() & 7) != 0 { strings.append(0) }
+    if string_offset + u64(strings.count()) > 0xffff_ffff { return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "the object file is larger than Mach-O's offsets reach")) }
+
+    var out = core.buffer<u8>(capacity: Int(string_offset) + strings.count())
+    put32(&out, macho_magic)
+    put32(&out, macho_cpu_arm64)
+    put32(&out, 0)
+    put32(&out, macho_object_file)
+    if data_entries != 0 { put32(&out, 5) } else { put32(&out, 4) }
+    put32(&out, u32(header_size - 32))
+    put32(&out, macho_subsections_via_symbols)
+    put32(&out, 0)
+    put32(&out, macho_segment_command)
+    put32(&out, u32(72 + 80 * section_count))
+    put_name16(&out, "")
+    put64(&out, 0)
+    put64(&out, address)
+    put64(&out, u64(header_size))
+    put64(&out, file_size)
+    put32(&out, 7)
+    put32(&out, 7)
+    put32(&out, u32(section_count))
+    put32(&out, 0)
+    for index in 0..<section_count {
+        let kind = object.sections[index].kind
+        if object.sections[index].name_count != 0 {
+            put_part16(&out, object.section_name(index), 1)
+            put_part16(&out, object.section_name(index), 0)
+        } else {
+            put_name16(&out, macho_section_name(kind))
+            put_name16(&out, macho_segment_name(kind))
+        }
+        put64(&out, addresses[index])
+        put64(&out, object.sections[index].size())
+        put32(&out, u32(offsets[index]))
+        put32(&out, log2_of(object.sections[index].alignment))
+        if relocation_counts[index] == 0 { put32(&out, 0) } else { put32(&out, u32(relocation_offsets[index])) }
+        put32(&out, relocation_counts[index])
+        put32(&out, macho_section_flags(kind))
+        put32(&out, 0)
+        put32(&out, 0)
+        put32(&out, 0)
+    }
+    put32(&out, macho_build_version_command)
+    put32(&out, 24)
+    put32(&out, macho_platform_macos)
+    put32(&out, macho_minimum_system)
+    put32(&out, 0)
+    put32(&out, 0)
+    put32(&out, macho_symtab_command)
+    put32(&out, 24)
+    put32(&out, u32(symbol_offset))
+    put32(&out, u32(order.count()))
+    put32(&out, u32(string_offset))
+    put32(&out, u32(strings.count()))
+    put32(&out, macho_dysymtab_command)
+    put32(&out, 80)
+    put32(&out, 0)
+    put32(&out, counts[0])
+    put32(&out, counts[0])
+    put32(&out, counts[1])
+    put32(&out, counts[0] + counts[1])
+    put32(&out, counts[2])
+    for _ in 0..<12 { put32(&out, 0) }
+    if data_entries != 0 {
+        put32(&out, macho_data_in_code_command)
+        put32(&out, 16)
+        put32(&out, u32(data_offset))
+        put32(&out, u32(data_entries * 8))
+    }
+    for index in 0..<section_count {
+        if takes_no_file_room(object.sections[index].kind) { continue }
+        while u64(out.count()) < offsets[index] { out.append(0) }
+        for byte in object.sections[index].bytes.span() { out.append(byte) }
+    }
+    for relocation in object.relocations.span() {
+        if relocation.kind != .absolute64 { continue }
+        var at = Int(offsets[Int(relocation.section.index) - 1]) + Int(relocation.offset)
+        var rest = u64(truncating: relocation.addend)
+        if names_sections(object, relocation) {
+            let target = object.symbols[Int(relocation.symbol.index) - 1]
+            rest = rest &+ addresses[Int(target.section.index) - 1] &+ target.offset
+        }
+        for _ in 0..<8 {
+            out[at] = u8(truncating: rest)
+            rest = rest >> 8
+            at += 1
+        }
+    }
+    while u64(out.count()) < ((u64(header_size) + file_size + 7) & ~u64(7)) { out.append(0) }
+    for index in 0..<section_count {
+        for relocation in object.relocations.span() {
+            if Int(relocation.section.index) - 1 != index { continue }
+            put32(&out, relocation.offset)
+            if names_sections(object, relocation) {
+                let section = object.symbols[Int(relocation.symbol.index) - 1].section.index
+                put32(&out, macho_relocation_word(relocation.kind, section) & ~(u32(1) << 27))
+            } else { put32(&out, macho_relocation_word(relocation.kind, number_of[Int(relocation.symbol.index)])) }
+        }
+    }
+    for range in object.data_ranges.span() {
+        var first = range.first
+        while first < range.end {
+            let length = core.min(range.end - first, macho_longest_data)
+            put32(&out, u32(truncating: addresses[Int(range.section.index) - 1]) + first)
+            put16(&out, u16(length))
+            put16(&out, u16(macho_jump_table32))
+            first += length
+        }
+    }
+    var position = 0
+    for index in order.span() {
+        let symbol = object.symbols[Int(index) - 1]
+        put32(&out, string_at[position])
+        position += 1
+        var sort: u8 = 0
+        var description: u16 = 0
+        var value: u64 = 0
+        if symbol.section.index != 0 {
+            sort = macho_type_section
+            value = addresses[Int(symbol.section.index) - 1] + symbol.offset
+            if symbol.weak { description = macho_weak_definition }
+            if symbol.kept { description = description | macho_no_dead_strip }
+        } else if symbol.weak { description = macho_weak_reference }
+        if symbol.external || symbol.section.index == 0 { sort = sort | macho_type_external }
+        if symbol.hidden && symbol.section.index != 0 { sort = sort | macho_type_private_external }
+        out.append(sort)
+        out.append(u8(symbol.section.index))
+        put16(&out, description)
+        put64(&out, value)
+    }
+    for byte in strings.span() { out.append(byte) }
+    return .ok(consume out)
+}

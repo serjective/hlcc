@@ -1,0 +1,103 @@
+import core
+import test
+import hlcc_core
+
+func reads_of(_ f: borrowing hlcc_core.MirFunction) -> Reads {
+    var found = reads(capacity: f.instructions.count())
+    for index in 0..<f.instructions.count() {
+        found.first.append(u32(found.values.count()))
+        let made = f.instructions[index]
+        if made.opcode == .add || made.opcode == .subtract || made.opcode == .compare {
+            found.values.append(made.a)
+            found.values.append(made.b)
+        } else if made.opcode == .jump {
+            if case .some(let list) = f.list(Int(made.b)) { for place in 0..<list.count { found.values.append(f.pool[list.first + place]) } }
+        } else if made.opcode == .branch {
+            found.values.append(made.a)
+            if case .some(let then) = f.edge(Int(made.b)) {
+                for place in 0..<then.count { found.values.append(f.pool[then.first + place]) }
+                if case .some(let otherwise) = f.edge(then.first + then.count) { for place in 0..<otherwise.count { found.values.append(f.pool[otherwise.first + place]) } }
+            }
+        } else if made.opcode == .ret && made.a != 0 { found.values.append(made.a) }
+    }
+    found.first.append(u32(found.values.count()))
+    return consume found
+}
+
+func classes_of(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> core.Buffer<u8> {
+    var classes = core.buffer_repeating<u8>(class_none, count: f.instructions.count() + 1)
+    for index in 0..<f.instructions.count() {
+        if module.types.is_value(f.instructions[index].ty) && f.instructions[index].opcode != .constant { classes[index + 1] = class_general }
+    }
+    return consume classes
+}
+func parsed(_ text: StaticString, _ symbols: inout hlcc_core.Interner) -> hlcc_core.Module {
+    let module = test.expect_ok(hlcc_core.parse_module(core.string_bytes(text), hlcc_core.Target(platform: .macos_arm64), &symbols))
+    test.expect_ok(hlcc_core.verify(module, symbols))
+    return consume module
+}
+let loop_text: StaticString = "function main fn() -> i32 {\nb1():\n  %1 = constant i32 0\n  %2 = constant i32 1\n  jump b2(%1, %2)\nb2(%4: i32, %5: i32):\n  %6 = constant i32 12\n  %7 = compare less signed %5, %6\n  branch %7, b3(), b4()\nb3():\n  %9 = add undefined signed i32 %4, %5\n  %10 = constant i32 1\n  %11 = add undefined signed i32 %5, %10\n  jump b2(%9, %11)\nb4():\n  return %4\n}\n"
+@test func jamestown_a_loop_variable_and_its_next_value_share_a_register() {
+    var symbols = hlcc_core.interner()
+    let module = parsed(loop_text, &symbols)
+    let found = reads_of(module.functions[0])
+    let classes = classes_of(module.functions[0], module)
+    let early = core.buffer_repeating<u8>(0, count: module.functions[0].instructions.count() + 1)
+    let given = assign_registers(module.functions[0], found, classes, early, general: 10, float: 8, preferred: core.buffer<u8>(capacity: 0), changing: core.buffer<u8>(capacity: 0), passing: 0, pinned: core.buffer<u8>(capacity: 0))
+    assert(given.sound)
+    assert(given.register[4] != 0 && given.register[4] == given.register[9])
+    assert(given.register[5] != 0 && given.register[5] == given.register[11])
+    assert(given.register[4] != given.register[5])
+    assert(given.register[7] != given.register[4] && given.register[7] != given.register[5])
+    assert(given.general == 0x7 && given.float == 0)
+}
+@test func korle_bu_a_value_written_early_shares_nothing_it_reads() {
+    var symbols = hlcc_core.interner()
+    let module = parsed(loop_text, &symbols)
+    let found = reads_of(module.functions[0])
+    let classes = classes_of(module.functions[0], module)
+    var early = core.buffer_repeating<u8>(0, count: module.functions[0].instructions.count() + 1)
+    early[9] = 1
+    early[11] = 1
+    let given = assign_registers(module.functions[0], found, classes, early, general: 10, float: 8, preferred: core.buffer<u8>(capacity: 0), changing: core.buffer<u8>(capacity: 0), passing: 0, pinned: core.buffer<u8>(capacity: 0))
+    assert(given.sound)
+    assert(given.register[9] != given.register[4] && given.register[9] != given.register[5])
+    assert(given.register[11] != given.register[5] && given.register[11] != given.register[9])
+}
+@test func chorkor_with_too_few_registers_the_least_used_values_go_without() {
+    var symbols = hlcc_core.interner()
+    let module = parsed(loop_text, &symbols)
+    let found = reads_of(module.functions[0])
+    let classes = classes_of(module.functions[0], module)
+    let early = core.buffer_repeating<u8>(0, count: module.functions[0].instructions.count() + 1)
+    let given = assign_registers(module.functions[0], found, classes, early, general: 2, float: 0, preferred: core.buffer<u8>(capacity: 0), changing: core.buffer<u8>(capacity: 0), passing: 0, pinned: core.buffer<u8>(capacity: 0))
+    assert(given.sound)
+    var without = 0
+    for value in 1..<module.functions[0].instructions.count() + 1 {
+        assert(given.register[value] <= 2)
+        if classes[value] != class_none && given.register[value] == 0 { without += 1 }
+    }
+    assert(without >= 1)
+    assert(given.register[5] != 0)
+    let none = assign_registers(module.functions[0], found, classes, early, general: 0, float: 0, preferred: core.buffer<u8>(capacity: 0), changing: core.buffer<u8>(capacity: 0), passing: 0, pinned: core.buffer<u8>(capacity: 0))
+    assert(none.sound && none.general == 0)
+    for value in 1..<module.functions[0].instructions.count() + 1 { assert(none.register[value] == 0) }
+}
+@test func teshie_the_check_finds_two_live_values_in_one_register() {
+    var symbols = hlcc_core.interner()
+    let module = parsed(loop_text, &symbols)
+    let found = reads_of(module.functions[0])
+    let classes = classes_of(module.functions[0], module)
+    let early = core.buffer_repeating<u8>(0, count: module.functions[0].instructions.count() + 1)
+    let live = liveness(module.functions[0], found, classes)
+    assert(live.fits)
+    let given = assign_registers(module.functions[0], found, classes, early, general: 10, float: 8, preferred: core.buffer<u8>(capacity: 0), changing: core.buffer<u8>(capacity: 0), passing: 0, pinned: core.buffer<u8>(capacity: 0))
+    assert(registers_hold(module.functions[0], found, classes, early, live, given.register))
+    var wrong = core.buffer_repeating<u8>(0, count: given.register.count())
+    for value in 0..<given.register.count() { wrong[value] = given.register[value] }
+    wrong[5] = wrong[4]
+    assert(!registers_hold(module.functions[0], found, classes, early, live, wrong))
+    for value in 0..<given.register.count() { wrong[value] = given.register[value] }
+    wrong[7] = wrong[4]
+    assert(!registers_hold(module.functions[0], found, classes, early, live, wrong))
+}

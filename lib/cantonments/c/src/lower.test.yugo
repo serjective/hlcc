@@ -1,0 +1,1261 @@
+import core
+import test
+import text
+import hlcc_core
+
+struct Compiled {
+    var context: hlcc_core.Compilation
+    var errors: Int
+    var verified: Bool
+}
+
+func compiled(_ source: StaticString, choices: u8 = 0, checks: u16 = 0) -> Compiled {
+    return compiled_bytes(core.string_bytes(source), choices: choices, checks: checks)
+}
+
+func compiled_bytes(_ source: ReadSpan<u8>, choices: u8 = 0, checks: u16 = 0, standard: hlcc_core.Standard = .c17) -> Compiled {
+    var platform: hlcc_core.Platform = .macos_arm64
+    if choices & 0x20 != 0 { platform = .linux_arm64 }
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: platform))
+    var bytes = core.buffer<u8>(capacity: 256)
+    for byte in source { bytes.append(byte) }
+    let length = bytes.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("kumasi.c")), consume bytes))
+    let dialect = Dialect(standard: standard)
+    var engine = preprocessor(dialect)
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    let table = test.expect_ok(keywords(&context.symbols))
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    _ = engine.run(context.sources, &context.symbols, &context.diagnostics)
+    let tokens = parse_tokens(engine, context.sources, context.symbols, table)
+    var unit = parser(consume tokens, dialect, hlcc_core.Target(platform: platform))
+    if choices & 0x04 != 0 { unit.collect.types.char_signed = false }
+    if choices & 0xc0 == 0x40 { unit.collect.strict_flex_arrays = 3 }
+    if choices & 0xc0 == 0x80 { unit.collect.strict_flex_arrays = 1 }
+    if choices & 0xc0 == 0xc0 { unit.collect.strict_flex_arrays = 2 }
+    unit.translation_unit(context.symbols)
+    report_problems(unit, engine.locations, &context.diagnostics)
+    var verified = false
+    if !context.diagnostics.has_errors() {
+        var lowered = lowering()
+        lowered.wrapping = choices & 1 != 0
+        if choices & 2 != 0 { lowered.visibility = 1 }
+        if choices & 0x08 != 0 { lowered.filling = 1 }
+        if choices & 0x10 != 0 { lowered.filling = 2 }
+        lowered.checks = checks
+        lowered.unit(unit.collect, &context.mir, &context.symbols)
+        resolve_checks(lowered, &context.mir, engine.locations, context.sources, &context.symbols)
+        report_lowering(lowered, engine.locations, &context.diagnostics)
+        if !context.diagnostics.has_errors() {
+            switch hlcc_core.verify(context.mir, context.symbols) {
+            case .ok(_): verified = true
+            case .err(let problem):
+                print(problem.message)
+                var listing = core.buffer<u8>(capacity: 1024)
+                hlcc_core.print_module(context.mir, context.symbols, &listing)
+                if case .ok(let view) = text.validate(listing.span()) { print(view) }
+            }
+        }
+    }
+    let errors = context.diagnostics.error_count()
+    return Compiled(context: consume context, errors: errors, verified: verified)
+}
+
+func called<const N: Int>(_ program: borrowing Compiled, _ name: StaticString, _ arguments: [i64; N]) -> Result<i64, hlcc_core.Diagnostic> {
+    let wanted = program.context.symbols.find(core.string_bytes(name))
+    var entry: u32 = 0
+    var number: u32 = 0
+    for function in borrow program.context.mir.functions {
+        number += 1
+        if function.pointee.name == wanted { entry = number }
+    }
+    var passed = core.buffer<u64>(capacity: N)
+    for argument in arguments { passed.append(u64(truncating: argument)) }
+    return hlcc_core.interpret(program.context.mir, program.context.symbols, entry: hlcc_core.FunctionId(index: entry),
+        arguments: passed.span())
+}
+
+func returns<const N: Int>(_ source: StaticString, _ name: StaticString, _ arguments: [i64; N], _ expected: i64) -> Bool {
+    let program = compiled(source)
+    if program.errors != 0 || !program.verified { print(program.errors); return false }
+    switch called(program, name, arguments) {
+    case .ok(let value):
+        if value != expected { print(value) }
+        return value == expected
+    case .err(let problem):
+        print(problem.message)
+        return false
+    }
+}
+let none: [i64; 0] = []
+
+@test func sarajevo_arithmetic_and_conversions_execute() {
+    assert(returns("int f(int a, int b) { return a * b + (a - b) / 2 % 5; }", "f", [9, 4], 38))
+    assert(returns("int f(int a, int b) { return (a << 3 | b) ^ (a & ~b) >> 1; }", "f", [5, 3], (5 << 3 | 3) ^ ((5 & ~3) >> 1)))
+    let narrow = "int f(int x) { char c = x; unsigned char u = x; short s = x; return c + u + s; }"
+    assert(returns(narrow, "f", [300], 388) && returns(narrow, "f", [200], 344) && returns(narrow, "f", [-1], 253))
+    assert(returns("long f(int x) { return x; }", "f", [-67], -67) && returns("long f(unsigned x) { return x; }", "f", [-67], 4294967229))
+    assert(returns("int f(unsigned a) { return a - 1 > a; }", "f", [0], 1))
+    assert(returns("int f(int a) { unsigned u = 1; return a < u; }", "f", [-1], 0))
+    assert(returns("int f(int a) { long u = 1; return a < u; }", "f", [-1], 1))
+    assert(returns("int f(int a) { return -a + ~a + !a; }", "f", [5], -11) && returns("int f(int a) { return !a; }", "f", [0], 1))
+    assert(returns("int f(int x) { _Bool b = x; return b + 66; }", "f", [256], 67))
+    assert(returns("int f(unsigned char c) { return c >> 1; }", "f", [255], 127) && returns("int f(signed char c) { return c >> 1; }", "f", [-2], -1))
+    assert(returns("unsigned long f(void) { return sizeof(long) + sizeof(char[3]); }", "f", none, 11))
+}
+@test func drina_control_flow_executes() {
+    assert(returns("int f(int n) { int s = 0; int i = 1; while (i <= n) { s += i; i++; } return s; }", "f", [67], 2278))
+    assert(returns("int f(int n) { int s = 0; for (int i = 0; i < n; i++) { if (i % 2) continue; if (i > 20) break; s += i; } return s; }", "f", [100], 110))
+    assert(returns("int f(int n) { int c = 0; do { c++; n /= 2; } while (n); return c; }", "f", [67], 7))
+    assert(returns("int f(int a, int b) { if (a > b) return a; else if (a == b) return 0; return b; }", "f", [3, 67], 67))
+    assert(returns("int f(int a) { return a > 10 ? a - 10 : a < 0 ? -a : a; }", "f", [-67], 67))
+    let lazy = "int f(int a) { int n = 0; if (a && ++n) { } if (a || ++n) { } return n; }"
+    assert(returns(lazy, "f", [0], 1) && returns(lazy, "f", [1], 1))
+    assert(returns("int f(int a, int b) { return (a && b) + (a || b) * 10; }", "f", [0, 5], 10))
+    assert(returns("int f(int n) { int s = 0; for (int i = 0; i < n; i++) for (int j = 0; j < i; j++) s += j; return s; }", "f", [6], 20))
+    assert(returns("int f(void) { int a = 1, b = (a += 2, a * 2); return a + b; }", "f", none, 9))
+    assert(returns("void g(int *p) { if (*p > 5) return; *p = 67; } int f(int x) { g(&x); return x; }", "f", [3], 67))
+    assert(returns("int main(void) { int a = 1; a++; }", "main", none, 0))
+    assert(returns("int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }", "fib", [15], 610))
+}
+@test func mostar_objects_pointers_and_arrays_execute() {
+    assert(returns("int f(int n) { int a[10]; for (int i = 0; i < 10; i++) a[i] = i * i; int s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }", "f", [10], 285))
+    assert(returns("int f(void) { int a[4]; int *p = a; *p++ = 60; *p = 7; p--; return p[0] + p[1] + (int)(&a[3] - a); }", "f", none, 70))
+    assert(returns("long f(void) { int a; int *p = &a; return (long)(p + 1) - (long)p; }", "f", none, 4))
+    assert(returns("int f(void) { int a = 60; int *p = &a; int **q = &p; **q += 7; return a; }", "f", none, 67))
+    assert(returns("struct point { int x, y; }; int f(void) { struct point a; struct point b; a.x = 60; a.y = 7; b = a; a.x = 0; return b.x + b.y; }", "f", none, 67))
+    assert(returns("struct node { int value; struct node *next; }; int sum(struct node *at) { int t = 0; while (at != 0) { t += at->value; at = at->next; } return t; } int f(void) { struct node c, b, a; c.value = 60; c.next = 0; b.value = 6; b.next = &c; a.value = 1; a.next = &b; return sum(&a); }", "f", none, 67))
+    assert(returns("int at(int i) { const char *s = \"kofi\"; return s[i]; }", "at", [1], 111))
+    assert(returns("unsigned long len(const char *s) { unsigned long n = 0; while (s[n] != '\\0') n++; return n; } int f(void) { return (int)len(\"kumasi\"); }", "f", none, 6))
+    assert(returns("int twice(int x) { return 2 * x; } int apply(int (*g)(int), int x) { return g(x); } int f(void) { int (*h)(int) = twice; return apply(h, 33) + (*h)(0) + 1; }", "f", none, 67))
+    assert(returns("int f(void) { char c = 100; c += 100; unsigned char u = 250; u += 10; int s = 1; s <<= 4; s %= 7; s -= 10; return c * 1000 + u * 10 + s; }", "f", none, -56 * 1000 + 4 * 10 + -8))
+    assert(returns("int f(void) { int a = 5; int b = a++; int c = ++a; int d = a--; int e = --a; return a * 10000 + b * 1000 + c * 100 + d * 10 + e; }", "f", none, 50000 + 5000 + 700 + 70 + 5))
+}
+@test func tamale_globals_execute() {
+    assert(returns("int count = 60; int f(void) { count += 7; return count; }", "f", none, 67))
+    assert(returns("static long total; int limit = 3 + 4; void add(int x) { total += x; } int f(void) { add(60); add(limit); return (int)total; }", "f", none, 67))
+    assert(returns("const char *name = \"ama\"; int f(void) { return name[0] + name[2] - name[1]; }", "f", none, 97 + 97 - 109))
+    assert(returns("int table[4]; int f(void) { table[2] = 67; int *p = table; return p[2] + table[0]; }", "f", none, 67))
+    assert(returns("struct pair { int a; long b; } both; int f(void) { both.b = 60; both.a = 7; struct pair *p = &both; return p->a + (int)p->b; }", "f", none, 67))
+    assert(returns("int *where = 0; int f(void) { return where == 0; }", "f", none, 1))
+    assert(returns("char letter = 'C'; unsigned char wide = 300; short small = -1; int f(void) { return letter + wide + small; }", "f", none, 67 + 44 - 1))
+}
+@test func trabzon_undefined_behaviour_is_caught_when_executed() {
+    let program = compiled("int add(int a) { return a + 1; } int div(int a, int b) { return a / b; } int idx(int i) { int a[2]; a[0] = 1; a[1] = 2; return a[i]; } int deref(int *p) { return *p; } int shl(int a, int n) { return a << n; }")
+    assert(program.errors == 0 && program.verified)
+    assert(test.expect_err(called(program, "add", [2147483647])).code == .undefined_behavior)
+    assert(test.expect_ok(called(program, "add", [66])) == 67)
+    assert(test.expect_err(called(program, "div", [1, 0])).code == .undefined_behavior)
+    assert(test.expect_err(called(program, "div", [-2147483648, -1])).code == .undefined_behavior)
+    assert(test.expect_err(called(program, "idx", [2])).code == .undefined_behavior && test.expect_ok(called(program, "idx", [1])) == 2)
+    assert(test.expect_err(called(program, "deref", [0])).code == .undefined_behavior)
+    assert(test.expect_err(called(program, "shl", [1, 32])).code == .undefined_behavior)
+}
+@test func konya_what_is_not_lowered_yet_is_reported() {
+    assert(compiled("int printf(const char *, ...); int f(void) { return printf(\"x\", 1, 2.5); }").errors == 0)
+}
+@test func edirne_switch_and_goto_execute() {
+    let pick = "int f(int x) { int r = 0; switch (x) { case 1: r = 10; break; case 2: r = 20; case 3: r += 5; break; case -4: return 67; default: r = 99; } return r; }"
+    assert(returns(pick, "f", [1], 10) && returns(pick, "f", [2], 25) && returns(pick, "f", [3], 5) && returns(pick, "f", [-4], 67) && returns(pick, "f", [50], 99))
+    let skip = "int f(int x) { int r = 1; switch (x) { r = 100; case 7: r = 2; } return r; }"
+    assert(returns(skip, "f", [7], 2) && returns(skip, "f", [8], 1))
+    assert(returns("int f(long x) { switch (x) { case 4294967296: return 1; case 0: return 2; } return 3; }", "f", [4294967296], 1))
+    assert(returns("int f(unsigned char x) { switch (x) { case 255: return 1; } return 0; }", "f", [-1], 1))
+    assert(returns("int f(int n) { int s = 0; for (int i = 0; i < n; i++) { switch (i % 3) { case 0: continue; case 1: s += 10; break; default: s += 1; } s += 100; } return s; }", "f", [6], 2 * 110 + 2 * 101))
+    let duff = "int f(int count) { int n = (count + 3) / 4; int s = 0; switch (count % 4) { case 0: do { s++; case 3: s++; case 2: s++; case 1: s++; } while (--n > 0); } return s; }"
+    assert(returns(duff, "f", [10], 10) && returns(duff, "f", [67], 67) && returns(duff, "f", [8], 8))
+    assert(returns("int f(int n) { int s = 0; int i = 0; top: if (i >= n) goto out; s += i; i++; goto top; out: return s; }", "f", [10], 45))
+    assert(returns("int f(int n) { for (int i = 0; i < 10; i++) for (int j = 0; j < 10; j++) if (i * j == n) goto found; return -1; found: return 67; }", "f", [42], 67))
+    assert(returns("int f(int x) { switch (x) { case 1: switch (x + 1) { case 2: return 5; default: break; } return 6; } return 7; }", "f", [1], 5))
+}
+@test func gaziantep_initializers_execute() {
+    assert(returns("int f(int i) { int v[5] = { 1, 2, [3] = 60 }; return v[0] + v[1] + v[2] + v[3] + v[4] + i; }", "f", [4], 67))
+    assert(returns("struct point { int x, y; }; int f(int a) { struct point p = { a, .y = 7 }; struct point q = p; struct point r[2] = { { 1 }, q }; return r[1].x + r[1].y + r[0].y; }", "f", [60], 67))
+    assert(returns("int f(void) { char t[] = \"kumasi\"; char pad[8] = \"ab\"; return t[5] + (int)sizeof t + pad[1] + pad[7]; }", "f", none, 105 + 7 + 98))
+    assert(returns("int table[] = { 10, 20, 30, [5] = 7 }; int f(void) { return table[1] + table[2] + table[4] + table[5] + (int)(sizeof table / sizeof table[0]); }", "f", none, 63))
+    assert(returns("struct item { const char *name; int cost; }; struct item menu[] = { { \"waakye\", 20 }, { \"kenkey\", 15 }, { \"banku\", 32 } }; int f(void) { int s = 0; for (int i = 0; i < 3; i++) s += menu[i].cost; return s + menu[2].name[0] - 'b'; }", "f", none, 67))
+    assert(returns("int a = 60; int v[3] = { 1, 2, 7 }; int *p = &a; int *q = v + 2; int *r = &v[1]; int f(void) { return *p + *q + (int)(q - r) - 1; }", "f", none, 67))
+    assert(returns("struct s { int x; int y; } t = { 1, 66 }; int *u = &t.y; int f(void) { return *u + t.x; }", "f", none, 67))
+    assert(returns("int two(int x) { return x * 2; } int inc(int x) { return x + 1; } int (*ops[])(int) = { two, inc }; int f(int x) { return ops[1](ops[0](x)); }", "f", [33], 67))
+    assert(returns("char word[] = \"accra\"; char grid[2][3] = { \"ab\", \"cd\" }; const char *tail = \"tamale\" + 3; int f(void) { return word[4] + grid[1][0] + grid[1][2] + tail[0] - 'a'; }", "f", none, 97 + 99 + 0))
+    assert(returns("struct node { int v; struct node *next; }; struct node last = { 7, 0 }; struct node head = { 60, &last }; struct node self = { 0, &self }; int f(void) { return head.v + head.next->v + (self.next == &self) - 1; }", "f", none, 67))
+    assert(returns("int next(void) { static int n = 64; n++; return n; } int f(void) { next(); next(); return next(); }", "f", none, 67))
+    assert(returns("int f(void) { static int v[3] = { 60, 7 }; static const char *s = \"x\"; int n = 3; { static int n = 4; v[2] += n; } return v[0] + v[1] + v[2] - 4 + (s[0] == 'x') - 1 + n - 3; }", "f", none, 67))
+}
+@test func samsun_floating_point_executes() {
+    assert(returns("int f(int a) { double d = a; d = d * 1.5 + 0.25; return (int)(d * 4); }", "f", [11], 67))
+    assert(returns("int f(int a) { float g = a; g /= 4; g += 0.5f; return (int)(g * 100); }", "f", [3], 125))
+    assert(returns("double half(double x) { return x / 2; } float third(float x) { return x / 3; } int f(int a) { return (int)half(a) + (int)third(a); }", "f", [81], 67))
+    assert(returns("int f(int a) { double d = a; return (d < 2.5) + (d <= 3) * 2 + (d == 3.0) * 4 + (d != 3) * 8 + (d > 2) * 16 + (d >= 3.5) * 32; }", "f", [3], 2 + 4 + 16))
+    assert(returns("int f(int a) { double d = a; int n = 0; if (d) n += 1; if (!d) n += 2; if (d && a) n += 4; while (d > 0) { d -= 1.5; n += 8; } return n; }", "f", [3], 1 + 4 + 16))
+    assert(returns("int f(void) { double d = -2.75; unsigned u = 4000000000u; double w = u; float g = 16777217; return (int)d + (w > 3.9e9) + (g == 16777216.0f) + (int)(char)65.9; }", "f", none, -2 + 1 + 1 + 65))
+    assert(returns("int f(int a) { double d = a; d++; ++d; d--; float g = 1; g++; _Bool b = 0.5; return (int)d + (int)g + b; }", "f", [63], 67))
+    assert(returns("double scale = 1.5; float bias = -0.5f; double table[] = { 1, 2.5, 1e2 }; int f(void) { return (int)(scale * table[1] * 8 + bias * 2 + table[2] / 2.5 - 2); }", "f", none, 67))
+    assert(returns("int f(int a) { long big = 9007199254740993; double d = big; return (long)d == 9007199254740992; }", "f", [0], 1))
+    assert(returns("int f(void) { double d = 0x1.8p1 + 1e1 - .5; int i = 7; i *= 1.5; i += 0.9; return (int)(d * 4) + i + 7; }", "f", none, 50 + 10 + 7))
+}
+@test func antalya_structs_cross_calls_by_value() {
+    assert(returns("struct one { int x; }; int get(struct one v) { return v.x; } struct one make(int x) { struct one v = { x }; return v; } int f(int a) { return get(make(a)) + make(7).x; }", "f", [60], 67))
+    assert(returns("struct pair { long a, b; }; struct pair swap(struct pair p) { struct pair r = { p.b, p.a }; return r; } long f(long a) { struct pair p = { a, 7 }; struct pair q = swap(p); return q.a * 100 + q.b + p.a - a; }", "f", [60], 760))
+    assert(returns("struct odd { char c[3]; }; struct twelve { int a, b, c; }; struct odd o(struct odd v) { v.c[2] += 1; return v; } struct twelve t(struct twelve v) { v.c += v.a; return v; } int f(void) { struct odd x = { { 1, 2, 3 } }; struct twelve y = { 10, 20, 30 }; x = o(x); y = t(y); return x.c[0] + x.c[1] + x.c[2] + y.a + y.b + y.c; }", "f", none, 1 + 2 + 4 + 10 + 20 + 40))
+    assert(returns("struct vec { double x, y, z; }; struct vec scale(struct vec v, double k) { struct vec r = { v.x * k, v.y * k, v.z * k }; return r; } double dot(struct vec a, struct vec b) { return a.x * b.x + a.y * b.y + a.z * b.z; } int f(void) { struct vec v = { 1, 2, 3 }; return (int)dot(scale(v, 2), v) + (int)scale(v, 13).z; }", "f", none, 28 + 39))
+    assert(returns("struct big { long v[5]; }; struct big fill(long s) { struct big b; for (int i = 0; i < 5; i++) b.v[i] = s + i; return b; } long sum(struct big b) { long t = 0; for (int i = 0; i < 5; i++) { t += b.v[i]; b.v[i] = 0; } return t; } long f(void) { struct big b = fill(10); long once = sum(b); return once + sum(b) - once + sum(fill(1)) - 15 + 7; }", "f", none, 67))
+    assert(returns("struct big { long v[5]; }; void wipe(struct big b) { b.v[0] = 0; } struct pair { int a, b; }; void wipe2(struct pair p) { p.a = 0; } int f(void) { struct big b = { { 60 } }; struct pair p = { 7, 0 }; wipe(b); wipe2(p); return (int)b.v[0] + p.a; }", "f", none, 67))
+    assert(returns("struct pair { long a, b; }; long last(long a, long b, long c, long d, long e, long g, long h, struct pair p, int z) { return a + h + p.a - p.b + z; } long f(void) { struct pair p = { 70, 11 }; return last(1, 0, 0, 0, 0, 0, 2, p, 5); }", "f", none, 67))
+    assert(returns("struct pair { int a, b; }; struct pair mk(int a, int b) { struct pair p = { a, b }; return p; } int f(int c) { struct pair (*g)(int, int) = mk; struct pair x = mk(1, 2), y = mk(60, 7); struct pair z = c ? x : y; return z.a + z.b + g(0, 0).a + (c ? mk(5, 5) : mk(0, 0)).b; }", "f", [0], 67))
+    assert(returns("struct pair { int a, b; }; struct pair none(void) { } struct pair id(struct pair p) { return p; } int f(void) { struct pair p = { 60, 7 }, q; q = id(id(p)); return q.a + q.b; }", "f", none, 67))
+}
+@test func ankara_variadic_functions_read_their_arguments() {
+    let sum = "int sum(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); int t = 0; for (int i = 0; i < n; i++) t += __builtin_va_arg(ap, int); __builtin_va_end(ap); return t; } int f(void) { return sum(4, 10, 20, 30, 7) + sum(0) + sum(1, -1) + 1; }"
+    assert(returns(sum, "f", none, 67))
+    let mixed = "typedef __builtin_va_list va_list; long total(int n, va_list ap) { long t = 0; while (n-- > 0) t += __builtin_va_arg(ap, long); return t; } double mix(const char *kinds, ...) { va_list ap, again; __builtin_va_start(ap, kinds); __builtin_va_copy(again, ap); double t = 0; for (const char *k = kinds; *k; k++) { if (*k == 'd') t += __builtin_va_arg(ap, double); else if (*k == 'p') t += *__builtin_va_arg(ap, int *); else t += __builtin_va_arg(ap, int); } t += __builtin_va_arg(again, int); __builtin_va_end(ap); return t; } long wrap(int n, ...) { va_list ap; __builtin_va_start(ap, n); long t = total(n, ap); __builtin_va_end(ap); return t; } int f(void) { int seven = 7; float half = 0.5f; char c = 2; return (int)mix(\"idpdi\", 10, 2.5, &seven, half, c) + 10 + (int)wrap(3, 10L, 20L, 5L); }"
+    assert(returns(mixed, "f", none, 22 + 10 + 10 + 35))
+    assert(compiled("int f(int n) { __builtin_va_list ap; __builtin_va_start(ap, n); return 0; }").errors == 1)
+    assert(compiled("int f(int n, ...) { int ap; __builtin_va_start(ap, n); return 0; }").errors == 1)
+}
+@test func kete_krachi_wide_variable_arguments() {
+    let source = "int f(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); __int128 x = __builtin_va_arg(ap, __int128); int y = __builtin_va_arg(ap, int); __builtin_va_end(ap); return (int)x + y; }"
+    let apple = compiled(source)
+    let linux = compiled(source, choices: 32)
+    assert(apple.errors == 0 && apple.verified && linux.errors == 0 && linux.verified)
+}
+@test func bolgatanga_asm_labels_name_the_symbol() {
+    let program = compiled("int visible(int x) __asm(\"_renamed\"); int visible(int x) { return x + 7; } int shared __asm(\"_other\") = 60; int f(void) { return visible(shared); }")
+    assert(program.errors == 0 && program.verified)
+    assert(test.expect_ok(called(program, "f", none)) == 67 && test.expect_ok(called(program, "renamed", [60])) == 67)
+    var listing = core.buffer<u8>(capacity: 512)
+    hlcc_core.print_module(program.context.mir, program.context.symbols, &listing)
+    let wanted = core.string_bytes("global other size 4")
+    var found = false
+    let text = listing.span()
+    for start in 0..<core.max(text.count - wanted.count + 1, 0) {
+        if core.bytes_equal(text[start..<start + wanted.count], wanted) { found = true }
+    }
+    assert(found)
+    assert(compiled("int f(void) __asm(\"plain\"); int g(void) { return f(); }").errors == 1)
+}
+@test func wa_only_what_is_used_is_lowered() {
+    let program = compiled("_Float16 half(_Float16); int printf(const char *, ...); extern int elsewhere; int unused(); int kept(void); int f(void) { return 67; }")
+    assert(program.errors == 0 && program.verified && program.context.mir.functions.count() == 1 && program.context.mir.globals.count() == 0)
+    let used = compiled("_Float16 half(_Float16); float f(float x) { return half(x); }")
+    assert(used.errors == 0 && used.verified && used.context.mir.functions.count() == 2)
+}
+@test func binary16_storage_arithmetic_and_conversions() {
+    assert(returns("int f(void) { union { _Float16 h; unsigned short bits; } x; x.h = -1.5f; return x.bits; }", "f", none, 0xbe00))
+    assert(returns("_Float16 twice(_Float16 x) { return x + x; } int f(int n) { _Float16 x = n; return (int)twice(x); }", "f", [2049], 4096))
+    assert(returns("static _Float16 x = 1.00048828125; int f(void) { return sizeof x == 2 && (double)x == 1.0; }", "f", none, 1))
+}
+@test func binary16_aggregate_fits_one_linux_stack_slot() {
+    let program = compiled(#"""
+struct triple { _Float16 a, b, c; };
+int sum(double a, double b, double c, double d, double e, double f, double g, struct triple t, double z) {
+    return a + b + c + d + e + f + g + t.a + t.b + t.c + z;
+}
+int f(void) { struct triple t = { 10, 20, 8 }; return sum(1, 2, 3, 4, 5, 6, 7, t, 1); }
+"""#, choices: 0x20)
+    assert(program.errors == 0 && program.verified)
+    assert(test.expect_ok(called(program, "f", none)) == 67)
+}
+@test func parity_uses_operand_width_and_evaluates_once() {
+    assert(returns("_Static_assert(__builtin_parity(0) == 0 && __builtin_parity(7) == 1, \"parity\"); int f(unsigned x) { int p = __builtin_parity(x++); return x * 10 + p; }", "f", [7], 81))
+    assert(returns("int f(void) { return __builtin_parityl(1UL << 63) + 2 * __builtin_parityll(0x8000000000000001ULL); }", "f", none, 1))
+}
+@test func sunyani_bit_fields_execute() {
+    assert(returns("struct f { unsigned a : 3, b : 5; int c : 7; long d : 40; unsigned e : 1; }; int f(int x) { struct f v; v.a = x; v.b = x; v.c = x; v.d = x; v.e = x; return v.a + v.b * 10 + v.c * 1000 + (v.d == x) * 100000 + v.e * 1000000; }", "f", [77], 5 + 13 * 10 + (-51) * 1000 + 100000 + 1000000))
+    assert(returns("struct f { int a : 4; unsigned b : 4; int c : 4; }; int f(void) { struct f v = { 7, 15, -8 }; v.b = 0; v.a += 1; v.c--; return v.a * 100 + v.b * 10 + v.c; }", "f", none, -8 * 100 + 0 + 7))
+    assert(returns("struct f { unsigned a : 3; }; int f(void) { struct f v; v.a = 7; int once = (v.a = 9); v.a++; int post = v.a++; return once * 100 + post * 10 + v.a + (v.a - 5 < 0) * 1000; }", "f", none, 100 + 2 * 10 + 3 + 1000))
+    assert(returns("struct f { unsigned char a : 2; _Bool on : 1; unsigned short s : 9; } g = { 3, 1, 300 }; struct f h = { .s = 511 }; int f(void) { struct f *p = &g; p->on = 0; p->a ^= 1; return p->a + g.on * 10 + g.s + h.s + h.a + (int)sizeof g; }", "f", none, 2 + 0 + 300 + 511 + 0 + 2))
+    assert(returns("union u { unsigned whole; struct { unsigned low : 8, mid : 16, high : 8; } part; }; int f(void) { union u v; v.whole = 0x12345678; v.part.mid = 0xabcd; return (v.whole == 0x12abcd78) + v.part.high + v.part.low; }", "f", none, 1 + 0x12 + 0x78))
+    assert(returns("struct f { long a : 33; unsigned long b : 31; }; long f(long x) { struct f v; v.a = x; v.b = x; return v.a + (long)v.b; }", "f", [-1], -1 + 2147483647))
+}
+@test func nkawkaw_inline_definitions_are_not_external() {
+    let program = compiled("inline int twice(int x) { return 2 * x; } inline int never(int x) { return x; } static int hidden(int x) { return x; } inline int shown(int x) { return x + 1; } extern inline int shown(int x); int f(int x) { return twice(x) + shown(6); }")
+    assert(program.errors == 0 && program.verified && test.expect_ok(called(program, "f", [30])) == 67)
+    var listing = core.buffer<u8>(capacity: 512)
+    hlcc_core.print_module(program.context.mir, program.context.symbols, &listing)
+    let text = listing.span()
+    var found: [Bool; 4] = [false, false, false, false]
+    let wanted: [StaticString; 4] = ["local function twice", "function never", "function hidden", "\nfunction shown"]
+    for which in 0..<4 {
+        let word = core.string_bytes(wanted[which])
+        for start in 0..<core.max(text.count - word.count + 1, 0) {
+            if core.bytes_equal(text[start..<start + word.count], word) { found[which] = true }
+        }
+    }
+    assert(found[0] && !found[1] && !found[2] && found[3])
+}
+@test func ejura_a_struct_value_may_be_discarded() {
+    assert(returns("struct p { int x, y; }; struct p mk(int *n) { struct p v = { *n, 7 }; *n += 1; return v; } int f(int a) { struct p v = { a, 7 }; (void)v; v; (void)mk(&a); mk(&a), 0; return v.x + v.y + a - 62; }", "f", [60], 67))
+}
+@test func ho_pragma_pack_sets_member_alignment() {
+    let packed = "#pragma pack(push, 1)\nstruct a { char c; int i; short s; };\n#pragma pack(2)\nstruct b { char c; long l; };\n#pragma pack(pop)\nstruct c { char c; int i; };\n#pragma pack(4)\nstruct d { char c; long l; struct c inner; };\n#pragma pack()\nstruct e { char c; long l; };\n"
+    assert(returns("#pragma pack(1)\nstruct a { char c; int i; short s; };\n#pragma pack()\nint f(int x) { struct a v[2]; v[1].c = 1; v[1].i = x; v[1].s = 6; struct a *p = &v[1]; return (int)sizeof(struct a) * 1000 + p->i + p->s + p->c; }", "f", [60], 7067))
+    let program = compiled(packed)
+    assert(program.errors == 0)
+    assert(returns("#pragma pack(push, 1)\nstruct a { char c; int i; short s; };\n#pragma pack(2)\nstruct b { char c; long l; };\n#pragma pack(pop)\nstruct c { char c; int i; };\n#pragma pack(4)\nstruct d { char c; long l; struct c inner; };\n#pragma pack()\nstruct e { char c; long l; };\nint f(void) { struct d v; return (int)(sizeof(struct a) * 10000 + sizeof(struct b) * 1000 + sizeof(struct c) * 100 + sizeof(struct d) * 1 + sizeof(struct e) * 100000) + (int)((char *)&v.inner - (char *)&v) * 1000000; }", "f", none, 70000 + 10000 + 800 + 20 + 1600000 + 12000000))
+    assert(returns("#pragma pack(1)\nstruct a { char c; int i : 3; };\n#pragma pack()\nint f(void) { struct a v = { 1, -2 }; v.i += 1; return (int)sizeof v * 100 + v.c * 10 + v.i + 5; }", "f", none, 214))
+    assert(compiled("#pragma pack(3)\nint x;").errors == 0)
+    assert(returns("#pragma pack(1)\nstruct r { unsigned long flags : 48; unsigned long tag : 8; unsigned char vm; long lo, hi; };\n#pragma pack()\nint f(void) { struct r v; v.flags = 0xffffffffffff; v.tag = 0x41; v.vm = 2; v.lo = 1; return (int)sizeof v * 1000 + (int)v.tag + v.vm + (v.flags == 0xffffffffffff) + (int)v.lo - 1; }", "f", none, 24000 + 65 + 2 + 1))
+}
+@test func koforidua_enumerations_named_early_and_unsigned() {
+    assert(returns("enum fruit; struct basket { enum fruit *first; int (*weigh)(enum fruit); }; enum fruit { mango = 60, pawpaw }; int weigh(enum fruit f) { return f + 6; } int f(void) { enum fruit x = pawpaw; struct basket b = { &x, weigh }; return b.weigh(*b.first); }", "f", none, 67))
+    assert(compiled("enum fruit; enum fruit x;").errors >= 1 && compiled("enum fruit { a }; enum fruit { b };").errors >= 1)
+    assert(returns("enum code { big = 200 }; struct node { enum code code : 8; }; int f(void) { struct node n; n.code = big; enum code minus = -1; return (n.code == 200) * 60 + (minus > 0) * 7; }", "f", none, 67))
+    assert(returns("enum level { low = -1, high = 1 }; int f(void) { enum level x = low; return (x < 0) * 67; }", "f", none, 67))
+    assert(returns("enum code { big = 200 }; int f(void) { return (sizeof(enum code) == 4) * 60 + (sizeof(big) == 4) * 6 + (big - 201 < 0); }", "f", none, 67))
+}
+
+func compiled_c89(_ source: StaticString) -> Int {
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    var bytes = core.buffer<u8>(capacity: 256)
+    for byte in core.string_bytes(source) { bytes.append(byte) }
+    let length = bytes.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("tarkwa.c")), consume bytes))
+    let dialect = Dialect(standard: .c89)
+    var engine = preprocessor(dialect)
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    let table = test.expect_ok(keywords(&context.symbols))
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    _ = engine.run(context.sources, &context.symbols, &context.diagnostics)
+    let tokens = parse_tokens(engine, context.sources, context.symbols, table)
+    var unit = parser(consume tokens, dialect, hlcc_core.Target(platform: .macos_arm64))
+    unit.translation_unit(context.symbols)
+    report_problems(unit, engine.locations, &context.diagnostics)
+    if context.diagnostics.has_errors() { return context.diagnostics.error_count() }
+    var lowered = lowering()
+    lowered.unit(unit.collect, &context.mir, &context.symbols)
+    report_lowering(lowered, engine.locations, &context.diagnostics)
+    if context.diagnostics.has_errors() { return context.diagnostics.error_count() }
+    if case .err(_) = hlcc_core.verify(context.mir, context.symbols) { return -1 }
+    var entry: u32 = 0
+    var number: u32 = 0
+    let wanted = context.symbols.find(core.string_bytes("f"))
+    for function in borrow context.mir.functions {
+        number += 1
+        if function.pointee.name == wanted { entry = number }
+    }
+    let none: [u64; 0] = []
+    if case .ok(let value) = hlcc_core.interpret(context.mir, context.symbols, entry: hlcc_core.FunctionId(index: entry), arguments: none[0..<0]) {
+        return Int(value) + 1000
+    }
+    return -2
+}
+@test func tarkwa_c89_implicit_declarations() {
+    assert(compiled_c89("static n = 7; f() { return twice(30) + n; } twice(x) { return x * 2; }") == 1067)
+    assert(compiled("f(void) { return 0; }").errors >= 1 && compiled("int f(void) { return g(); }").errors >= 1)
+}
+@test func obuasi_torture_findings() {
+    assert(returns("struct x { signed int i : 7; unsigned int u : 7; }; int f(void) { struct x bit; bit.u = 61; bit.i = -13; return (bit.i % bit.u == -13) * 60 + (bit.i % (unsigned int)bit.u == -13U % 61) * 7; }", "f", none, 67))
+    assert(returns("int f(void) { int c = 3, d = 4; c -= c += d; return c + 67; }", "f", none, 67))
+    assert(returns("int f(int a) { return ({ int r = a; if (a > 0) goto done; r = 0; done: r + 7; }); }", "f", [60], 67))
+    assert(returns("static char text[] = \"abcdefg\"; static long where = 3 + (long)text - 1; static unsigned long plain = (unsigned long)&text[4]; int f(void) { return (*(char *)where == 'c') * 60 + (*(char *)plain == 'e') * 7; }", "f", none, 67))
+    assert(returns("struct late x; int open[]; struct late { int v;; int w; }; int f(void) { x.w = 60; open[0] = 7; return x.w + open[0]; }", "f", none, 67))
+    assert(compiled("struct never x; int f(void) { return 0; }").errors >= 1 && compiled("int f(void) { struct never y; return 0; }").errors >= 1)
+}
+@test func dunkwa_old_style_definitions() {
+    assert(returns("int add(a, b, c) long b; int a; { return a + (int)b + c; } int f() { return add(60, 4L, 3); }", "f", none, 67))
+    assert(returns("int mix(c, half, p, v) char c; float half; int *p; int v[]; { return (c == 1) + (sizeof(half) == 4) + (int)(half * 2) + *p + v[1]; } int f() { int n = 60; int v[2] = { 0, 4 }; return mix(257, 0.5, &n, v); }", "f", none, 67))
+    assert(returns("struct pair { long a, b; }; long sum(p, scale) struct pair p; double scale; { return (long)((p.a + p.b) * scale); } int f(void) { struct pair p = { 30, 37 }; return (int)sum(p, 1.0); }", "f", none, 67))
+    assert(compiled("int f(a) int b; { return a; }").errors >= 1 && compiled("int f(a) int a; int a; { return a; }").errors >= 1 && compiled("int f(a, a) { return a; }").errors >= 1)
+}
+@test func wa_initializer_extensions() {
+    assert(returns("int t[8] = { [1 ... 5] = 9, [3] = 4, [6 ... 7] = 1 }; int f(void) { int n = 2; int v[6] = { [0 ... 3] = n + 1, [2 ... 4] = n * 10 }; int s = 0; for (int i = 0; i < 8; i++) s += t[i]; return s + v[0] + v[1] + v[2] + v[4] + v[5] - 21; }", "f", none, 67))
+    assert(returns("struct p { int x, y; }; struct p ps[4] = { [1 ... 2] = { 30, 3 }, [3].y = 1 }; int f(void) { return ps[0].x + ps[1].x + ps[1].y + ps[2].x + ps[2].y + ps[3].y; }", "f", none, 67))
+    assert(compiled("int g(void); int f(void) { int v[4] = { [0 ... 3] = g() }; return v[0]; }").errors == 1 && compiled("int v[4] = { [2 ... 1] = 0 };").errors >= 1 && compiled("int v[4] = { [2 ... 4] = 0 };").errors >= 1)
+    assert(returns("int one(void) { return 1; } int six(void) { return 6; } int sixty(void) { return 60; } int (*const table[3])(void) = { [0 ... 2] = one, [2] = sixty, [1] = six }; const void *gone[2] = { [1] = &table, [1] = 0 }; int f(void) { return table[0]() + table[1]() + table[2]() + (gone[1] != 0); }", "f", none, 67))
+    assert(returns("union u { struct { char a, b; }; int whole; }; struct s { int k; union { int i; struct { short lo, hi; }; }; int z; }; union u one = { .b = 7, .a = 8 }; struct s two = { .hi = 2, .z = 50, .k = 0 }; int f(void) { struct s three = { 1, .lo = 1, 2 }; return one.a + one.b + two.hi + two.z + three.k + three.lo + three.hi + three.z - 4; }", "f", none, 67))
+    assert(returns("struct s { char a, b; char c[2]; }; struct v { struct s s; int n; }; struct s gs = ((struct s){ 1, 2, 3, 4 }); struct v gv = { (struct s){ 7, 8, { 9, 10 } }, 20 }; struct e {}; struct h { char a; struct e e; char b; } gh = { 1, (struct e){}, 2 }; int f(void) { struct s copy = (struct s)gs; return copy.a + copy.b + copy.c[0] + copy.c[1] + gv.s.a + gv.s.b + gv.s.c[0] + gv.s.c[1] + gv.n + gh.a + gh.b; }", "f", none, 67))
+}
+@test func bolgatanga_structs_among_variable_arguments() {
+    let source = "struct small { char a; short b; }; struct pair { long a; long b; }; struct big { long v[3]; }; struct reals { double v[4]; }; struct odd { char c[11]; }; long take(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); struct small s = __builtin_va_arg(ap, struct small); int between = __builtin_va_arg(ap, int); struct pair p = __builtin_va_arg(ap, struct pair); struct big b = __builtin_va_arg(ap, struct big); b.v[0] = 0; struct reals r = __builtin_va_arg(ap, struct reals); struct odd o = __builtin_va_arg(ap, struct odd); long last = __builtin_va_arg(ap, long); __builtin_va_end(ap); return s.a + s.b + between + p.a + p.b + b.v[1] + b.v[2] + (long)(r.v[0] + r.v[3]) + o.c[10] + last + __builtin_va_arg(ap, struct pair).a * 0; } int f(void) { struct small s = { 1, 2 }; struct pair p = { 3, 4 }; struct big b = { { 100, 5, 6 } }; struct reals r = { { 7.0, 0, 0, 8.0 } }; struct odd o = { { 0 } }; o.c[10] = 9; long got = take(1, s, 10, p, b, r, o, 11L, p); return (int)got + (int)b.v[0] - 99; }"
+    assert(returns(source, "f", none, 67))
+}
+@test func elmina_wide_and_unicode_literals() {
+    assert(returns("int f(void) { return (L'C' == 67) + (sizeof(L'a') == 4) + (sizeof(u'a') == 2) + (sizeof(U'a') == 4) + (L'\\xffffffff' < 0) + (U'\\xffffffff' > 0) + (u'\\u20ac' == 0x20AC) + 60; }", "f", none, 67))
+    assert(returns("int f(void) { int w[] = L\"a\u{e9}\" \"\\n\"; return (sizeof(w) == 16) + (w[1] == 0xE9) + (w[2] == 10) + (w[3] == 0) + 63; }", "f", none, 67))
+    assert(returns("int f(void) { static const unsigned short s[] = u\"\\U0001F600!\"; return (sizeof(s) == 8) + (s[0] == 0xD83D) + (s[1] == 0xDE00) + (s[2] == 33) + 63; }", "f", none, 67))
+    assert(returns("int f(void) { const unsigned int *p = U\"\u{20ac}\\x10FFFF\"; const char *n = u8\"\\u00e9\"; return (p[0] == 0x20AC) + (p[1] == 0x10FFFF) + (p[2] == 0) + ((unsigned char)n[0] == 0xC3) + ((unsigned char)n[1] == 0xA9) + (sizeof(u8\"ab\") == 3) + 61; }", "f", none, 67))
+    assert(compiled("int w[] = L\"a\" u\"b\";").errors >= 1 && compiled("char s[] = L\"a\";").errors >= 1 && compiled("int c = u'\\x10000';").errors == 1)
+}
+@test func assin_fosu_lenient_conversions() {
+    let dropped = compiled("int f(int i) { void *p; p = i ? 0 : (const void *) 0; const char *s = \"x\"; char *t = s; return t == p; }")
+    assert(dropped.errors == 0 && dropped.verified && dropped.context.diagnostics.entries.count() == 2)
+    assert(returns("int n; void bump(void) { n += 7; } int f(int x) { x ? bump() : (void)(n = 100); (x ? n += 60 : bump()); return n; }", "f", [1], 67))
+    let unrelated = compiled("int f(int *p, char *q) { p = q; unsigned char *u = \"x\"; return *u; }")
+    assert(unrelated.errors == 0 && unrelated.context.diagnostics.entries.count() == 2)
+    assert(compiled("int g(int); int f(void) { void (*p)(double) = g; return 0; }").errors == 1 && compiled("int f(int *p) { int n = p; char *q = n; return n + (q != 0); }").errors == 0)
+    assert(returns("void __attribute__((stdcall)) nothing(void) {} int __attribute__((cdecl)) f(void) { nothing(); return 67; }", "f", none, 67))
+    assert(returns("int g(void) { return 67; } int f(void) { void *p = g; int (__attribute__((noinline)) *q)(void) = g; return ((int (__attribute__((noinline)) *)(void))p)() + q() - 67; }", "f", none, 67))
+}
+@test func sunyani_declarations_inside_a_function_name_the_files() {
+    assert(returns("int f(void) { int twice(int); return twice(33) + 1; } int twice(int x) { return 2 * x; }", "f", none, 67))
+    assert(returns("int n = 60; int f(void) { extern int n; { extern int n; n += 3; } return n + 4; }", "f", none, 67))
+    assert(returns("int f(void) { extern int late; return late + 7; } int late = 60;", "f", none, 67))
+    let both = compiled("extern int x; int x; int f(void) { x += 67; return x; }")
+    assert(both.errors == 0 && both.verified && both.context.mir.globals.count() == 1 && both.context.mir.globals[0].defined)
+    assert(returns("extern int x; int x; int f(void) { x += 67; return x; }", "f", none, 67))
+}
+@test func nkawkaw_functions_without_a_prototype() {
+    assert(returns("int base() { return 60; } int add(); int f() { return add(base(), 3, 4L); } int add(int a, int b, long c) { return a + b + (int)c; }", "f", none, 67))
+    assert(returns("int scale(); int f(void) { char c = 7; float half = 0.5f; return scale(c, half); } int scale(int a, double b) { return (int)(a * b * 19) + 1; }", "f", none, 67))
+    assert(returns("struct pair { long a; long b; }; struct pair swap(); int f(void) { struct pair p = { 7, 60 }; struct pair (*g)() = swap; struct pair q = g(p); return (int)(q.a * 1 + q.b); } struct pair swap(struct pair p) { struct pair q = { p.b, p.a }; return q; }", "f", none, 67))
+}
+@test func prampram_labels_as_values() {
+    let machine = "int run(const unsigned char *code) { static const void *const table[] = { &&halt, &&push, &&add, &&twice }; int stack[8]; int top = 0; goto *table[*code++]; push: stack[top++] = *code++; goto *table[*code++]; add: top--; stack[top - 1] += stack[top]; goto *table[*code++]; twice: stack[top - 1] *= 2; goto *table[*code++]; halt: return stack[top - 1]; } int f(void) { unsigned char code[] = { 1, 30, 1, 3, 2, 3, 1, 1, 2, 0 }; return run(code); }"
+    assert(returns(machine, "f", none, 67))
+    let threaded = compiled(machine)
+    var dispatches = 0
+    var jumps_to_it = 0
+    for function in borrow threaded.context.mir.functions {
+        for instruction in function.pointee.instructions.span() {
+            if instruction.opcode == .dispatch { dispatches += 1 }
+            if instruction.opcode == .multiway { dispatches += 67 }
+            if instruction.opcode == .jump && function.pointee.parameter_count(function.pointee.blocks[Int(instruction.a) - 1]) == 1 { jumps_to_it += 1 }
+        }
+    }
+    assert(threaded.errors == 0 && threaded.verified && dispatches == 1 && jumps_to_it == 4)
+    assert(returns("int f(int x) { void *where = x ? &&yes : &&no; goto *where; yes: return 67; no: return 1; }", "f", [5], 67))
+    assert(compiled("int f(void) { goto *&&missing; }").errors == 1 && compiled("void *p = &&nowhere;").errors >= 1 && compiled("int f(int x) { goto *x; }").errors == 1)
+}
+@test func akosombo_extension_before_a_cast() {
+    assert(returns("typedef int (*fn)(int); int twice(int x) { return 2 * x; } int f(void *p) { fn g = (__extension__ (fn)(p)); return g(30) + (__extension__ 7); } int h(void) { return f(twice); }", "h", none, 67))
+}
+@test func techiman_func_names_the_function() {
+    assert(returns("int kumasi(void) { const char *n = __func__; return n[0] + n[5] + (int)sizeof __func__ + __FUNCTION__[1] - 'u'; } int unused(void) { return 0; }", "kumasi", none, 107 + 105 + 7))
+    let program = compiled("int a(void) { return 0; } int b(void) { return __func__[0]; } void c(void) { __sync_synchronize(); }")
+    assert(program.errors == 0 && program.verified && program.context.mir.globals.count() == 1 && test.expect_ok(called(program, "b", none)) == 98)
+    assert(compiled("const char *n = __func__;").errors == 1)
+}
+@test func obuasi_gnu_builtins() {
+    assert(returns("unsigned long f(unsigned long x) { return __builtin_bswap64(x) ^ (unsigned long)__builtin_bswap32((unsigned)x) ^ __builtin_bswap16((unsigned short)x); }", "f", [0x0102030405060708], 0x0807060504030201 ^ 0x08070605 ^ 0x0807))
+    let counts = "int f(unsigned long x) { return __builtin_popcountl(x) * 1000000 + __builtin_clzl(x) * 10000 + __builtin_ctzl(x) * 100 + __builtin_ffsl(x); }"
+    assert(returns(counts, "f", [0x00f0000000000100], 5 * 1000000 + 8 * 10000 + 8 * 100 + 9) && returns(counts, "f", [1], 1000000 + 63 * 10000 + 0 + 1))
+    assert(returns("int f(unsigned x) { return __builtin_popcount(x) * 10000 + __builtin_clz(x) * 100 + __builtin_ctz(x) + __builtin_ffs(0) + __builtin_ffs(x) * 1000000; }", "f", [0x80000008], 2 * 10000 + 0 + 3 + 4 * 1000000))
+    assert(returns("struct s { char c; long l; int v[4]; struct { short a, b; } in; }; int f(int x) { if (__builtin_expect(x > 5, 0)) return 1; return (int)(__builtin_offsetof(struct s, l) + __builtin_offsetof(struct s, v[2]) * 10 + __builtin_offsetof(struct s, in.b) * 100) + __builtin_constant_p(67) * 10000 + __builtin_constant_p(x) * 5 + __builtin_types_compatible_p(int, const int) * 100000 + __builtin_types_compatible_p(int, long) * 7 + __builtin_choose_expr(sizeof(long) == 8, 1000000, x); }", "f", [3], 8 + 24 * 10 + 34 * 100 + 10000 + 100000 + 1000000))
+    assert(returns("int f(int x) { double inf = __builtin_inf(); float nan = __builtin_nanf(\"\"); return (inf > 1e308) + (nan != nan) * 2 + (__builtin_huge_valf() == __builtin_inff()) * 4 + (int)__builtin_object_size(&x, 0) + 1 + (int)__builtin_object_size(&x, 2); }", "f", [0], 7))
+    let stops = compiled("int f(int x) { if (x) __builtin_unreachable(); return 67; } void g(void) { __builtin_trap(); }")
+    assert(stops.errors == 0 && stops.verified && test.expect_ok(called(stops, "f", [0])) == 67)
+    assert(test.expect_err(called(stops, "f", [1])).code == .undefined_behavior)
+    let library = compiled("unsigned long strlen(const char *); double f(double x, const char *s, char *d) { __builtin_memcpy(d, s, __builtin_strlen(s) + strlen(s)); return __builtin_fabs(x) + __builtin_sqrt(x); } double fabs(double);")
+    assert(library.errors == 0 && library.verified && library.context.mir.functions.count() == 5)
+    assert(compiled("int f(void) { return __builtin_clz(1, 2); }").errors == 1 && compiled("void *f(int n) { return __builtin_alloca(n, 1); }").errors == 1)
+}
+@test func nsawam_gnu_and_c11_language_extensions() {
+    assert(returns("#define max(a, b) ({ __typeof__(a) x = (a); __typeof(b) y = (b); x > y ? x : y; })\nint f(int n) { int calls = 0; long big = max(n++, 60L); int m = max(++calls, 7); return (int)big + m + (n - 4) + calls - 1 + (int)sizeof(max(1, 2L)) - 8; }", "f", [3], 67))
+    assert(returns("int f(int x) { int r = ({ int t = x * 2; if (t > 100) t = 100; t + 7; }); ({ r += 0; }); return r; }", "f", [30], 67))
+    assert(returns("struct p { int a, b; }; int f(int x) { struct p v = ({ struct p t = { x, 7 }; t; }); return v.a + v.b; }", "f", [60], 67))
+    assert(returns("struct s { char c; long l; }; int f(void) { return (int)(_Alignof(struct s) * 100 + __alignof__(short) * 10 + _Alignof(char)) + _Generic(1L, int: 1, long: 2, default: 3) * 1000 + _Generic((char)1, int: 1, default: 3) * 10000 + _Generic(\"s\", char *: 5, default: 9) * 100000; }", "f", none, 821 + 2000 + 30000 + 500000))
+    assert(returns("struct p { int a, b; }; int sum(const int *v, int n) { int s = 0; while (n--) s += v[n]; return s; } int take(struct p v) { return v.a - v.b; } int f(int x) { int *q = (int[]){ x, 2, 3 }; q[0] += 1; return sum((int[]){ 10, 20, x }, 3) + take((struct p){ .b = 1, .a = 9 }) + (int){ 5 } + q[0] - x + (int)sizeof((char[]){ 1, 2, 3 }) - 2; }", "f", [20], 50 + 8 + 5 + 1 + 1))
+    assert(returns("int *table = (int[]){ 60, 7 }; struct p { int a; const char *s; } *one = &(struct p){ 5, \"kofi\" }; int f(void) { table[0] += 0; return table[0] + table[1] + one->a - 5 + one->s[0] - 'k'; }", "f", none, 67))
+    assert(returns("int f(int n) { int s = 0; for (int i = 0; i < n; i++) { int *p = (int[]){ i, i }; s += p[0] + p[1]; } return s; }", "f", [4], 12))
+    let ranges = "int f(int c) { switch (c) { case 'a' ... 'z': return 1; case '0' ... '9': return 2; case -5 ... -1: return 3; case 200: return 4; default: return 0; } }"
+    assert(returns(ranges, "f", [109], 1) && returns(ranges, "f", [48], 2) && returns(ranges, "f", [-3], 3) && returns(ranges, "f", [200], 4) && returns(ranges, "f", [0], 0))
+    assert(compiled("int f(int c) { switch (c) { case 1 ... 9: return 1; case 5: return 2; } return 0; }").errors == 1 && compiled("int f(int c) { switch (c) { case -2 ... 2: return 1; case 0: return 2; } return 0; }").errors == 1)
+    assert(compiled("int x = ({ 1; });").errors >= 1 && compiled("int f(int c) { switch (c) { case 5 ... 1: return 1; } return 0; }").errors == 1)
+    assert(compiled("int f(void) { return _Generic(1.5f, int: 1, long: 2); }").errors == 1)
+    let long_ranges: StaticString = "int kind(long c) { switch (c) { case -1000000 ... -1: return 1; case 0 ... 9: return 2; case 10 ... 0x7fffffffffff: return 3; default: return 4; } }\nint f(void) { return kind(-1000000) * 1000 + kind(-1000001) * 100 + kind(9) * 10 + kind(10) + kind(0x7fffffffffff) + 61 - 1420; }"
+    assert(returns(long_ranges, "f", none, 67))
+}
+@test func koforidua_checked_arithmetic() {
+    let small = "int f(int a, int b) { int r = 0; unsigned u = 0; short s = 0; int lost = __builtin_add_overflow(a, b, &r) + __builtin_mul_overflow(a, b, &u) * 10 + __builtin_sub_overflow(a, b, &s) * 100; return lost; }"
+    assert(returns(small, "f", [3, 4], 100 * 0 + 0 + 0) && returns(small, "f", [2147483647, 1], 1 + 0 + 100) && returns(small, "f", [-3, 4], 0 + 10 + 0) && returns(small, "f", [70000, 70000], 0 + 10 + 0))
+    assert(returns("int f(int a, int b) { int r; __builtin_mul_overflow(a, b, &r); return r; }", "f", [6, 11], 66) && returns("int f(unsigned a, unsigned b) { unsigned r; return __builtin_sub_overflow(a, b, &r) * 10 + (r == 4294967295u); }", "f", [3, 4], 11))
+    let unsigned = "int f(unsigned long a, unsigned long b) { unsigned long r; return __builtin_add_overflow(a, b, &r) + __builtin_sub_overflow(a, b, &r) * 10 + __builtin_mul_overflow(a, b, &r) * 100; }"
+    assert(returns(unsigned, "f", [5, 3], 0) && returns(unsigned, "f", [-1, 1], 1) && returns(unsigned, "f", [3, 5], 10) && returns(unsigned, "f", [4294967296, 4294967296], 100) && returns(unsigned, "f", [0, -1], 10))
+    let signed = "int f(long a, long b) { long r; return __builtin_add_overflow(a, b, &r) + __builtin_sub_overflow(a, b, &r) * 10 + __builtin_mul_overflow(a, b, &r) * 100; }"
+    assert(returns(signed, "f", [5, -3], 0) && returns(signed, "f", [9223372036854775807, 1], 1) && returns(signed, "f", [-9223372036854775808, 1], 10))
+    assert(returns(signed, "f", [4294967296, 4294967296], 100) && returns(signed, "f", [-1, -9223372036854775808], 100 + 0 + 1) && returns(signed, "f", [0, -9223372036854775808], 10) && returns(signed, "f", [-1, 5], 0))
+    assert(returns("long f(long a, long b) { long r; __builtin_mul_overflow(a, b, &r); return r; }", "f", [-7, 9], -63) && returns("long f(long a, long b) { long r; __builtin_mul_overflow(a, b, &r); return r; }", "f", [0, 9], 0))
+    assert(compiled("int f(long a, unsigned long b) { long r; return __builtin_add_overflow(a, b, &r); }").verified && compiled("int f(double a, int b) { int r; return __builtin_add_overflow(a, b, &r); }").errors == 1)
+    assert(returns("int f(int x) { char r; int lost = __builtin_add_overflow((char)x, (_Bool)1, &r); return lost ? 0 : r; }", "f", [66], 67))
+    let wide = compiled("int f(__int128 a, unsigned __int128 b) { long r; __int128 i; unsigned __int128 u; return __builtin_add_overflow(a, b, &r) + __builtin_sub_overflow(b, a, &u) + __builtin_mul_overflow(a, b, &i); }")
+    assert(wide.errors == 0 && wide.verified)
+    let stores = compiled("void f(int x, volatile short *s, _Atomic(int) *p) { __builtin_add_overflow(x, 67, s); __builtin_mul_overflow(x, x, p); }")
+    assert(stores.errors == 0 && stores.verified)
+    var listing = core.buffer<u8>(capacity: 1024)
+    hlcc_core.print_module(stores.context.mir, stores.context.symbols, &listing)
+    assert(has(listing.span(), "align 2 volatile") && has(listing.span(), "align 4 sequential"))
+}
+@test func bawku_alloca_lasts_until_the_function_returns() {
+    assert(returns("int f(int n) { int *v = __builtin_alloca(n * sizeof(int)); char *text = __builtin_alloca(8); for (int i = 0; i < n; i++) v[i] = i * i; text[7] = 3; int s = 0; for (int i = 0; i < n; i++) s += v[i]; return s + text[7]; }", "f", [6], 58))
+    assert(returns("int f(int n) { int *each[8]; for (int i = 0; i < n; i++) { each[i] = __builtin_alloca(sizeof(int)); *each[i] = i + 1; } int s = 0; for (int i = 0; i < n; i++) s += *each[i]; return s; }", "f", [8], 36))
+    let program = compiled("int g(int n) { char *p = __builtin_alloca(n); return p[n]; }")
+    assert(program.errors == 0 && program.verified && test.expect_err(called(program, "g", [4])).code == .undefined_behavior)
+}
+@test func yendi_variable_length_arrays() {
+    assert(returns("int total(int n, int v[n]); int total(int n, int v[n]) { int s = 0; for (int i = 0; i < n; i++) s += v[i]; return s; } int first(int n, int v[static n], int w[*]); int f(void) { int v[4] = { 10, 20, 30, 7 }; return total(4, v); }", "f", none, 67))
+    assert(returns("int sum(int rows, int cols, int m[rows][cols]) { int s = 0; for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++) s += m[r][c]; return s + (int)sizeof m[0]; } int f(void) { int m[2][3] = { { 1, 2, 3 }, { 10, 20, 19 } }; return sum(2, 3, m); }", "f", none, 55 + 12))
+    assert(returns("int f(int n) { int v[n]; long w[n + 1]; for (int i = 0; i < n; i++) v[i] = i; w[n] = 60; n = 100; int s = (int)w[5]; for (int i = 0; i < 5; i++) s += v[i]; return s + (int)(sizeof v / sizeof v[0]) - 8 + (int)sizeof w / 8 - 6 + (int)_Alignof(w) - 8 + 5; }", "f", [5], 60 + 10 - 3 + 0 + 0 + 5))
+    assert(returns("int f(int r, int c) { int m[r][c]; int k = 0; for (int i = 0; i < r; i++) for (int j = 0; j < c; j++) m[i][j] = k++; int (*row)[c] = m + 1; return m[2][3] + row[1][0] + (int)sizeof m + (int)sizeof *row + (int)(&m[2] - &m[0]); }", "f", [3, 4], 11 + 8 + 48 + 16 + 2))
+    assert(returns("int f(int n) { typedef int row[n]; n = 0; row a, b; a[3] = 60; b[3] = 7; return a[3] + b[3] + (int)sizeof(row) - 16; }", "f", [4], 67))
+    assert(returns("int f(int n) { char text[n * 2]; int *p = (int *)__builtin_alloca(8); *p = 7; text[n * 2 - 1] = 60; return text[n * 2 - 1] + *p + (int)sizeof(int[n]) - 4 * n; }", "f", [9], 67))
+    let rounds = compiled("int f(int n) { long s = 0; for (int i = 0; i < n; i++) { char more[i * 0 + 512]; more[511] = 1; s += more[511]; if (i % 3 == 0) continue; if (i > 4000) break; } return (int)s; }")
+    assert(rounds.errors == 0 && rounds.verified)
+    let many: [u64; 1] = [60]
+    assert(test.expect_ok(hlcc_core.interpret(rounds.context.mir, rounds.context.symbols, entry: hlcc_core.FunctionId(index: 1),
+        arguments: many[0..<1], limits: hlcc_core.Limits(memory_bytes: 4096))) == 60)
+    assert(returns("int f(int n) { int s = 0; while (n-- > 0) { int v[n + 1]; v[n] = n; s += v[n]; switch (n) { case 3: { int w[n]; w[0] = 1; s += w[0]; break; } default: break; } } return s; }", "f", [6], 15 + 1))
+    let rejected: [StaticString; 5] = ["int n; int v[n];", "void f(int n) { static int v[n]; }", "void f(int n) { int v[n] = { 1 }; }", "struct s { int n; int v[n]; };", "void f(int n) { int v[n]; v = 0; }"]
+    for source in rejected { assert(compiled(source).errors >= 1) }
+    assert(compiled("void f(int n) { int v[n]; }", ).errors == 0)
+}
+@test func techiman_thread_local_objects() {
+    assert(returns("_Thread_local int ama = 60; static __thread long kojo[3] = { 1, 2, 4 }; extern _Thread_local int ama; int bump(void) { static _Thread_local int calls; return ++calls; } int f(void) { int *p = &ama; *p += (int)kojo[2]; bump(); bump(); return ama + bump(); }", "f", none, 67))
+    let listed = compiled("_Thread_local const char efia = 67; extern __thread int abena; int f(void) { extern _Thread_local int abena; return efia + abena; }")
+    assert(listed.errors == 0 && listed.verified)
+    assert(returns("int f(void) { int thread_local = 67; return thread_local; }", "f", none, 67))
+    let rejected: [StaticString; 9] = ["_Thread_local int a; int *p = &a;", "_Thread_local int a; int a;", "int a; extern _Thread_local int a;",
+        "void f(void) { _Thread_local int b; }", "void f(void) { register _Thread_local int c; }", "_Thread_local int g(void);",
+        "struct s { _Thread_local int m; };", "int h(_Thread_local int q);", "_Thread_local typedef int t;"]
+    for source in rejected { assert(compiled(source).errors >= 1) }
+}
+@test func saltpond_alignment_of_a_typedef_and_empty_assembly() {
+    assert(returns("typedef __attribute__((aligned(1))) unsigned int loose; typedef unsigned long wide __attribute__((aligned(1))); int f(void) { char raw[24] = { 0 }; *(loose *)(raw + 1) = 60; *(wide *)(raw + 9) = 7; loose copy = *(const loose *)(raw + 1); return (int)(copy + *(wide *)(raw + 9)) + (_Alignof(loose) == 1 && sizeof(loose) == 4 && sizeof(wide) == 8 ? 0 : 100) + (-1 < *(loose *)(raw + 17) ? 100 : 0); }", "f", none, 67))
+    assert(returns("int f(void) { typedef __attribute__((aligned(1))) unsigned short loose; struct { char c; unsigned char bytes[2]; } s = { 0, { 67, 0 } }; loose *p = (loose *)s.bytes; unsigned short *q = p; return *p + (q == p ? 0 : 1); }", "f", none, 67))
+    assert(returns("int f(void) { int x __attribute__((aligned(1))) = 67; return x + (int)_Alignof(x) - 4; }", "f", none, 67))
+    let arrays = compiled("typedef unsigned char byte; int f(void) { __attribute__((unused)) __attribute__((__aligned__(8 + 8))) byte a[17], b[7]; byte c[5]; return __alignof__(a) + __alignof__(b) + __alignof__(c); }")
+    var slots = core.buffer<u8>(capacity: 512)
+    hlcc_core.print_module(arrays.context.mir, arrays.context.symbols, &slots)
+    assert(arrays.errors == 0 && arrays.verified && test.expect_ok(called(arrays, "f", none)) == 33)
+    assert(has(slots.span(), "slot 17 align 16") && has(slots.span(), "slot 7 align 16") && has(slots.span(), "slot 5 align 1"))
+    assert(compiled("typedef int big __attribute__((aligned(64)));").errors == 1 && compiled("struct s { int a; }; typedef __attribute__((aligned(1))) struct s t;").errors == 1)
+    assert(compiled("typedef __attribute__((packed)) int t;").errors == 1 && compiled("int f(__attribute__((aligned(1))) int x);").errors == 1)
+    assert(returns("int f(int x) { __asm__(\"\" : \"+r\" (x)); __asm__ volatile(\"\" : : \"r\" (x) : \"memory\"); return x; }", "f", [67], 67))
+    assert(compiled("int f(int x) { __asm__(\"nop\"); return x; }").verified && compiled("int f(int x) { __asm__(\"\" : \"+r\" (x + 1)); return x; }").errors == 1)
+    assert(returns("__attribute__((optimize(\"no-tree-vectorize\"))) int f(void) { return 67; }", "f", none, 67))
+}
+
+func warned(_ source: StaticString, _ standard: hlcc_core.Standard = .c17, pedantic: Bool = false, also: StaticString = "",
+    unsigned_char: Bool = false) -> core.Buffer<u8> {
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    let names: [StaticString; 13] = ["all", "extra", "undef", "shadow", "vla", "declaration-after-statement", "strict-prototypes", "old-style-definition",
+        "missing-prototypes", "float-equal", "cast-qual", "no-cpp", "error=unused-label"]
+    for name in names { assert(context.diagnostics.policy.apply(core.string_bytes(name))) }
+    if pedantic { assert(context.diagnostics.policy.apply(core.string_bytes("pedantic"))) }
+    if core.string_bytes(also).count != 0 { assert(context.diagnostics.policy.apply(core.string_bytes(also))) }
+    var bytes = core.buffer<u8>(capacity: 256)
+    for byte in core.string_bytes(source) { bytes.append(byte) }
+    let length = bytes.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("wenchi.c")), consume bytes))
+    let dialect = Dialect(standard: standard, gnu: true)
+    var engine = preprocessor(dialect)
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    let table = test.expect_ok(keywords(&context.symbols))
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    _ = engine.run(context.sources, &context.symbols, &context.diagnostics)
+    let tokens = parse_tokens(engine, context.sources, context.symbols, table)
+    var unit = parser(consume tokens, dialect, hlcc_core.Target(platform: .macos_arm64))
+    if unsigned_char { unit.collect.types.char_signed = false }
+    unit.translation_unit(context.symbols)
+    report_user_problems(unit, engine, context.sources, &context.diagnostics)
+    var lowered = lowering()
+    lowered.unit(unit.collect, &context.mir, &context.symbols)
+    report_user_lowering(lowered, engine, &context.diagnostics)
+    var found = core.buffer<u8>(capacity: 128)
+    for entry in context.diagnostics.entries.span() {
+        if found.count() != 0 { found.append(32) }
+        if entry.promoted { found.append(33) }
+        for byte in core.string_bytes(hlcc_core.warning_name(entry.warning)) { found.append(byte) }
+    }
+    return consume found
+}
+func warns(_ source: StaticString, _ expected: StaticString, _ standard: hlcc_core.Standard = .c17) -> Bool {
+    let found = warned(source, standard)
+    if core.bytes_equal(found.span(), core.string_bytes(expected)) { return true }
+    if case .ok(let view) = text.validate(found.span()) { print(view) }
+    return false
+}
+@test func wenchi_named_warnings() {
+    assert(warns("int f(void);\nint f(void) { return 67; }", ""))
+    assert(warns("void f(const char *t, double *d) { char *a = t; unsigned char *b = (char *)t; int *c = d; (void)a; (void)b; (void)c; }\nvoid f(const char *t, double *d);",
+        "missing-prototypes discarded-qualifiers cast-qual pointer-sign incompatible-pointer-types"))
+    assert(warns("static int never(void) { return 1; }\nstatic int once(void) { return 1; }\nstatic inline int small(void) { return 1; }\nint g(int a, int b, int c __attribute__((unused)));\nint g(int a, int b, int c __attribute__((unused))) { int spare; int kept = a; __attribute__((unused)) int fine; int quiet; (void)quiet; again: return kept + once(); }",
+        "!unused-label unused-parameter unused-variable unused-function"))
+    assert(warns("int h(int a, unsigned b);\nint h(int a, unsigned b) { a + 1; if (a = 2) ; if ((a = 3)) { int b; b = 1; (void)b; } else ; return a < b || 1 < b || -1 < b || 1.5 == a; }",
+        "unused-value parentheses empty-body shadow empty-body sign-compare sign-compare float-equal"))
+    assert(warns("#if KOFI\n#endif\n#if defined(KOFI) || 0\n#endif\nint late();\nint old(a) int a; { return a; }\nint main() { int n = 2; n++; int v[n]; v[0] = 0; return v[0]; }",
+        "undef strict-prototypes old-style-definition missing-prototypes strict-prototypes old-style-definition declaration-after-statement vla"))
+    assert(warns("extern x;\nmain(void) { return called(1) + x; }", "implicit-int implicit-int implicit-function-declaration", .c89))
+    assert(warns("#define N 1\n#define N 2\n#pragma weak ama\n#warning akwaaba\nint x;", "macro-redefined unknown-pragmas"))
+    assert(warns("int reads(void);\nint reads(void) { int never; int set; int taken; int *p = &taken; int grown; set = 2; grown++; *p = 1; return never + set + taken + grown; }", "uninitialized"))
+    assert(warns("int say(const char *format, ...) __attribute__((format(printf, 1, 2)));\nvoid log_to(int level, const char *format, ...) __attribute__((__format__(__printf__, 2, 3)));\nint f(long big, double real, const char *name, unsigned long n);\nint f(long big, double real, const char *name, unsigned long n) { say(\"%d %ld %s %f %zu %c %5.2f %*d %p %%\", 1, big, name, real, n, 'x', real, 4, 2, (const void *)name); say(name, 1, 2); return say(\"plain\"); }",
+        ""))
+    assert(warns("int say(const char *format, ...) __attribute__((format(printf, 1, 2)));\nvoid log_to(int level, const char *format, ...) __attribute__((__format__(__printf__, 2, 3)));\nvoid g(long big, const char *name);\nvoid g(long big, const char *name) { say(\"%d %s\", big, 67); say(\"%d %d\", 1); say(\"%d\", 1, 2); say(\"%ld %f\", 1, 2); log_to(1, \"%s %y\", name); say(\"%*d\", name, 1); }",
+        "format format format format format format format format"))
+    assert(warns("void stop(void) __attribute__((noreturn));\n_Noreturn void halt(void);\nint falls(int x);\nint covered(int x);\nint stops(int x);\nint loops(int x);\nint halts(int x);\nint falls(int x) { if (x > 0) return 1; }\nint covered(int x) { if (x > 0) return 1; else return 2; }\nint stops(int x) { if (x > 0) return 1; stop(); }\nint loops(int x) { for (;;) { if (x++ > 9) return x; } }\nint halts(int x) { switch (x) { case 1: return 1; default: halt(); } }\nint main(void) { }",
+        "return-type"))
+    assert(warns("static __attribute__((unused)) int spare(int a) { return a; }\nstatic int idle(int a __attribute__((unused))) { return 1; }", "unused-function"))
+    assert(warns("int forever(int x);\nint once(int x);\nint forever(int x) { while ((unsigned char)1) { if (x++ > 9) return x; } }\nint once(int x) { do { if (x) return 1; } while (0); }", "return-type"))
+    assert(returns("int f(int x) { while (1) { if (x++ > 60) break; } if (0) x = 1; do { x += 3; } while (0); return x ? x + (1 ? 2 : 9) : 0; }", "f", [0], 67))
+}
+@test func nsawam_debug_places_and_variables() {
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    var bytes = core.buffer<u8>(capacity: 256)
+    for byte in core.string_bytes("struct node { int value; struct node *next; unsigned flag : 3; };\nint walk(struct node *first, int scale) {\n    int total = 0;\n    while (first) { total += first->value * scale;\n        first = first->next; }\n    return total;\n}\ndouble rates[2] = { 1.5, 2.5 };\nint bump(void) { static int calls; return ++calls; }\n") { bytes.append(byte) }
+    let length = bytes.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("nsawam.c")), consume bytes))
+    let dialect = Dialect(standard: .c17)
+    var engine = preprocessor(dialect)
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    let table = test.expect_ok(keywords(&context.symbols))
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    _ = engine.run(context.sources, &context.symbols, &context.diagnostics)
+    let tokens = parse_tokens(engine, context.sources, context.symbols, table)
+    var unit = parser(consume tokens, dialect, hlcc_core.Target(platform: .macos_arm64))
+    unit.translation_unit(context.symbols)
+    var lowered = lowering()
+    lowered.traced = true
+    lowered.unit(unit.collect, &context.mir, &context.symbols)
+    resolve_places(&context.mir, engine.locations, context.sources, &context.symbols, base_only: core.string_bytes(""))
+    assert(!context.diagnostics.has_errors())
+    test.expect_ok(hlcc_core.verify(context.mir, context.symbols))
+    let walk = context.mir.functions.at(0)
+    let file = context.symbols.find(core.string_bytes("nsawam.c"))
+    assert(walk.pointee.traced && walk.pointee.places.count() == walk.pointee.instructions.count() && walk.pointee.origin == hlcc_core.Place(file: file, line: 2, column: 5))
+    var lines: [Int; 9] = [0; 9]
+    for place in walk.pointee.places.span() {
+        assert(place.file == file && place.line >= 2 && place.line <= 7)
+        lines[Int(place.line)] += 1
+    }
+    assert(lines[3] != 0 && lines[4] != 0 && lines[5] != 0 && lines[6] != 0)
+    assert(walk.pointee.variables.count() == 3 && walk.pointee.variables[0].argument == 1 && walk.pointee.variables[1].argument == 2 && walk.pointee.variables[2].argument == 0)
+    assert(walk.pointee.variables[2].place.line == 3 && core.bytes_equal(context.symbols.bytes(walk.pointee.variables[2].name), core.string_bytes("total")))
+    let pointer = context.mir.debug_types[Int(walk.pointee.variables[0].ty) - 1]
+    assert(pointer.kind == .pointer && pointer.bits == 64)
+    let record = context.mir.debug_types[Int(pointer.inner) - 1]
+    assert(record.kind == .record && record.bits == 192 && record.count == 3)
+    let flag = context.mir.debug_members[Int(record.first) + 2]
+    assert(context.mir.debug_types[Int(context.mir.debug_members[Int(record.first) + 1].ty) - 1].kind == .pointer && flag.bits == 3 && flag.offset_bits == 128 && flag.unit_bits == 128)
+    let int_type = context.mir.debug_types[Int(walk.pointee.variables[1].ty) - 1]
+    assert(int_type.kind == .base && int_type.bits == 32 && int_type.encoding == 5)
+    assert(context.mir.debug_globals.count() == 2 && context.mir.debug_globals[0].place.line == 8 && context.mir.debug_globals[1].place.line == 9)
+    assert(core.bytes_equal(context.symbols.bytes(context.mir.debug_globals[0].name), core.string_bytes("rates")) && context.mir.debug_types[Int(context.mir.debug_globals[0].ty) - 1].kind == .array)
+    assert(compiled("int f(int x) { int y = x; return y; }").context.mir.functions.at(0).pointee.places.count() == 0)
+}
+
+func has(_ text: ReadSpan<u8>, _ wanted: StaticString) -> Bool {
+    let needle = core.string_bytes(wanted)
+    if needle.count > text.count { return false }
+    for start in 0..<(text.count - needle.count + 1) {
+        if core.bytes_equal(text[start..<start + needle.count], needle) { return true }
+    }
+    return false
+}
+@test func kpando_command_line_choices_and_more_extensions() {
+    let elvis = compiled("static int n; static int next(int v) { n++; return v; }\nint f(int a) { int r = next(a) ?: 67; return r * 10 + n; }\nconst char *g(const char *s) { return s ?: \"kwabena\"; }")
+    assert(elvis.errors == 0 && elvis.verified && test.expect_ok(called(elvis, "f", [0])) == 671 && test.expect_ok(called(elvis, "f", [5])) == 51)
+    let strict = compiled("int add(int a) { return a + 1; }\nint neg(int a) { return -a; }")
+    assert(test.expect_err(called(strict, "add", [2147483647])).code == .undefined_behavior)
+    let wrapping = compiled("int add(int a) { return a + 1; }\nint neg(int a) { return -a; }", choices: 1)
+    assert(wrapping.verified && test.expect_ok(called(wrapping, "add", [2147483647])) == -2147483648 && test.expect_ok(called(wrapping, "neg", [-2147483648])) == -2147483648)
+    let none: [i64; 0] = []
+    let signed = compiled("int f(void) { char c = (char)200; return c > 0; }")
+    let unsigned = compiled("int f(void) { char c = (char)200; return c > 0; }", choices: 4)
+    assert(test.expect_ok(called(signed, "f", none)) == 0 && test.expect_ok(called(unsigned, "f", none)) == 1)
+    let source: StaticString = "__attribute__((visibility(\"hidden\"))) int f(void) { return 1; }\nint g(void) { return 2; }\n__attribute__((__visibility__(\"default\"))) int h(void) { return 3; }\nextern int e(void);\nint (*p)(void) = e;\nstatic int s = 4;\nint v __attribute__((visibility(\"protected\"))) = 5;\nint *q = &s;\n__asm__(\".globl _esi\");"
+    let usual = compiled(source)
+    var listing = core.buffer<u8>(capacity: 512)
+    hlcc_core.print_module(usual.context.mir, usual.context.symbols, &listing)
+    assert(usual.verified && has(listing.span(), "function hidden f") && has(listing.span(), "function g") && has(listing.span(), "function h") && has(listing.span(), "protected global v"))
+    assert(has(listing.span(), "assembly | .globl _esi\n") && has(listing.span(), "declare e"))
+    let hidden = compiled(source, choices: 2)
+    listing.clear()
+    hlcc_core.print_module(hidden.context.mir, hidden.context.symbols, &listing)
+    assert(hidden.verified && has(listing.span(), "function hidden g") && has(listing.span(), "function h") && has(listing.span(), "hidden global p") && has(listing.span(), "declare e"))
+    assert(has(listing.span(), "local global s") && has(listing.span(), "protected global v"))
+    assert(compiled("__attribute__((visibility(\"secret\"))) int f(void);").errors == 1)
+}
+@test func nkawkaw_switch_fallthrough_and_pedantic_warnings() {
+    assert(warns("enum e { A, B, C = 67 };\nint f(enum e x);\nint f(enum e x) { switch (x) { case A: return 1; case C: break; } switch (x) { case A: default: break; } switch ((int)x) { case 0: break; } return 2; }", "switch"))
+    assert(warns("enum e { A, B, C = 67 };\nint f(enum e x);\nint f(enum e x) { switch (x) { case A ... B: return 1; case C: return 2; } return 3; }", ""))
+    assert(warns("void stop(void) __attribute__((noreturn));\nint f(int n);\nint f(int n) { switch (n) {\ncase 1: n++;\ncase 2: n++; /* fall through */\ncase 3: n++;\n  // FALLTHRU\ncase 4: n++; __attribute__((fallthrough));\ncase 5: n++;\ndefault: break;\ncase 6: stop();\ncase 7: if (n) return 1; else return 2;\ncase 8: for (;;) { if (n++ > 9) return 3; }\ncase 9: while (1) { if (n++ > 9) break; }\ncase 10: { n--; }\ncase 11: case 12: return 4; }\nreturn n; }",
+        "implicit-fallthrough implicit-fallthrough implicit-fallthrough"))
+    let found = warned("struct s {}; int z[0]; ;\nint f(int n);\nint f(int n) { void *p = &&out; switch (n) { case 1 ... 2: goto *p; } out: return (n ?: 2) + ({ n; }) + __extension__ ({ n ?: 3; }); }", .c17, pedantic: true)
+    if !core.bytes_equal(found.span(), core.string_bytes("pedantic pedantic pedantic pedantic pedantic pedantic pedantic")) {
+        if case .ok(let view) = text.validate(found.span()) { print(view) }
+        assert(false)
+    }
+    assert(warns("struct s {}; int z[0]; ;", ""))
+}
+@test func tamale_atomic_pointer_steps_and_sync_nand() {
+    let none: [i64; 0] = []
+    assert(returns("""
+        int f(void) {
+            int n = 13;
+            if (__sync_fetch_and_nand(&n, 6) != 13 || n != ~4) return 1;
+            if (__sync_nand_and_fetch(&n, 6) != ~2 || n != ~2) return 2;
+            int cells[5];
+            int *p = cells + 4;
+            if (__c11_atomic_fetch_sub(&p, 2, 5) != cells + 4 || p != cells + 2) return 3;
+            if (__atomic_fetch_sub(&p, sizeof(int), 5) != cells + 2 || p != cells + 1) return 4;
+            return 67;
+        }
+        """, "f", none, 67))
+    assert(compiled("int f(int *p) { return __sync_fetch_and_add(p, 1, 5); }").errors == 1)
+    assert(compiled("int f(int *p) { return __atomic_add_fetch(p, 1); }").errors == 1)
+    assert(compiled("int f(int *p) { return __atomic_compare_exchange_n(p, p, 1, 0, 5); }").errors == 1)
+}
+@test func obuasi_atomic_objects_and_builtins() {
+    let none: [i64; 0] = []
+    let objects = compiled("_Atomic int n = 10; _Atomic(long) wide; int cells[4]; _Atomic(int *) cursor = cells; int *_Atomic other;\nint f(void) { n++; ++n; n -= 1; n *= 3; n <<= 1; wide += n; int post = n++; int pre = --n; cursor += 2; other = cursor; return (int)wide + post - pre + (int)(other - cells) + n; }")
+    assert(objects.errors == 0 && objects.verified && test.expect_ok(called(objects, "f", none)) == 134)
+    var listing = core.buffer<u8>(capacity: 4096)
+    hlcc_core.print_module(objects.context.mir, objects.context.symbols, &listing)
+    assert(has(listing.span(), "atomic_replace i32") && has(listing.span(), "atomic_replace ptr") && has(listing.span(), "align 4 sequential") && has(listing.span(), "= load ptr"))
+    let builtins = compiled("int f(void) { int n = 10; int old = __atomic_fetch_add(&n, 5, 5); int now = __atomic_exchange_n(&n, 40, 4); int expected = 7;\n int stored = __atomic_compare_exchange_n(&n, &expected, 1, 0, 5, 0); int again = __atomic_compare_exchange_n(&n, &expected, 2, 1, 5, 5);\n __atomic_store_n(&n, __atomic_load_n(&n, 0) + __atomic_sub_fetch(&n, 1, 0), 5); return old + now * 2 + stored * 100 + expected + again * 1000 + n; }")
+    assert(builtins.errors == 0 && builtins.verified && test.expect_ok(called(builtins, "f", none)) == 10 + 30 + 40 + 1000 + 3)
+    let more = compiled("int f(void) { int n = 12; int a = __atomic_nand_fetch(&n, 4, 5); int b = __atomic_fetch_xor(&n, 1, 5); int c = __atomic_or_fetch(&n, 8, 5); int d = __atomic_and_fetch(&n, 10, 5);\n _Bool flag = 0; int was = __atomic_test_and_set(&flag, 5); int set = __atomic_test_and_set(&flag, 5); __atomic_clear(&flag, 5); int given = 67, taken = 0; __atomic_exchange(&n, &given, &taken, 5); __atomic_load(&n, &given, 5);\n int cells[4]; int *p = cells; int *q = __atomic_fetch_add(&p, 8, 5); int *r = __c11_atomic_fetch_add(&p, 1, 5); __atomic_thread_fence(5); __atomic_signal_fence(5);\n return (a == -5) + (b == -5) * 2 + (c == -4) * 4 + (d == 8) * 8 + (was == 0) * 16 + set * 32 + (flag == 0) * 64 + (taken == 8) * 128 + (given == 67) * 256 + (q == cells) * 512 + (r == cells + 2) * 1024 + (p == cells + 3) * 2048; }")
+    assert(more.errors == 0 && more.verified && test.expect_ok(called(more, "f", none)) == 3955)
+    let sync = compiled("int f(void) { int n = 10; int a = __sync_fetch_and_add(&n, 5); int b = __sync_sub_and_fetch(&n, 3); int c = __sync_val_compare_and_swap(&n, 12, 67); int d = __sync_bool_compare_and_swap(&n, 1, 2);\n int e = __sync_lock_test_and_set(&n, 3); __sync_lock_release(&n); __sync_synchronize(); return a + b + c + d * 100 + e + n; }")
+    assert(sync.errors == 0 && sync.verified && test.expect_ok(called(sync, "f", none)) == 10 + 12 + 12 + 67)
+    assert(returns("int f(void) { return __atomic_always_lock_free(8, 0) + __atomic_is_lock_free(16, 0) * 10; }", "f", none, 1))
+    assert(compiled("struct pair { long a, b; }; int f(struct pair *p, struct pair *q) { __atomic_load(p, q, 5); return 0; }").errors == 1)
+    assert(compiled("double f(double *p) { return __atomic_load_n(p, 5); }").errors == 1)
+    assert(compiled("int f(int *p) { return __atomic_load_n(p); }").errors == 1 && compiled("int f(_Bool *p) { return __atomic_fetch_add(p, 1, 5); }").errors == 1)
+    assert(compiled("_Atomic double d; double f(void) { return d; }").errors == 1)
+    assert(compiled("void *f(void) { return __builtin_frame_address(1); }").verified && compiled("void *f(void) { return __builtin_return_address(0); }").verified)
+    assert(compiled("void *f(void) { return __builtin_frame_address(64); }").errors == 1 && compiled("void *f(int n) { return __builtin_return_address(n); }").errors == 1)
+    assert(compiled("void *f(void) { return __builtin_extract_return_addr(__builtin_return_address(0)); }").verified)
+}
+@test func tarkwa_inline_assembly_with_operands() {
+    let program = compiled("long f(long a, long b, long *cell) { long sum; __asm__ volatile(\"add %0, %[x], %2\\n\\tadd %w[y], %w[y], #1\" : \"=&r\"(sum), [y] \"+r\"(b) : [x] \"r\"(a), \"0\"(b), \"m\"(*cell), \"i\"(67) : \"cc\", \"memory\"); return sum + b; }")
+    assert(program.errors == 0 && program.verified)
+    var listing = core.buffer<u8>(capacity: 2048)
+    hlcc_core.print_module(program.context.mir, program.context.symbols, &listing)
+    assert(has(listing.span(), "assembly \"add %0, %2, %2\\n add %w1, %w1, #1\", out register ") && has(listing.span(), ", in same ") && has(listing.span(), ", in memory ") && has(listing.span(), ", in immediate "))
+    let bound = compiled("long f(long a) { register long x __asm__(\"x9\") = a; register long y __asm__(\"x10\"); __asm__(\"mov x10, x9\" : \"=r\"(y) : \"r\"(x)); return y; }")
+    assert(bound.errors == 0 && bound.verified)
+    listing.clear()
+    hlcc_core.print_module(bound.context.mir, bound.context.symbols, &listing)
+    assert(has(listing.span(), "out named ") && has(listing.span(), "in named "))
+    assert(compiled("void f(void) { __asm__(\"\"); __asm__(\"\" ::: \"memory\"); __asm__ volatile(\"nop\"); }").verified)
+    assert(compiled("long f(long a) { __asm__(\"mov %[z], %0\" : \"=r\"(a)); return a; }").errors == 1)
+    assert(compiled("long f(long a) { __asm__(\"nop\" : \"r\"(a)); return a; }").errors == 1)
+    assert(compiled("long f(long a) { __asm__(\"nop\" : \"=r\"(a + 1)); return a; }").errors == 1)
+    assert(compiled("long f(long a) { __asm__(\"nop\" : : \"1\"(a)); return a; }").errors == 1)
+    assert(compiled("long f(long a) { __asm__(\"nop\" : : \"@\"(a)); return a; }").errors == 1)
+    assert(compiled("struct s { long v[4]; }; void f(struct s a) { __asm__(\"nop\" : : \"r\"(a)); }").errors == 1)
+    let jumping = compiled("int f(long v) { __asm__ goto(\"cbz %0, %l[zero]\\n\\ttbnz %0, #63, %l2\" : : \"r\"(v) : \"cc\" : zero, negative); return 1; zero: return 0; negative: return -1; }")
+    listing.clear()
+    hlcc_core.print_module(jumping.context.mir, jumping.context.symbols, &listing)
+    assert(jumping.errors == 0 && jumping.verified && has(listing.span(), "assembly_branch \"cbz %0, %l1\\n tbnz %0, #63, %l2\", in register ") && has(listing.span(), " then b"))
+    assert(compiled("int f(long v) { long o; __asm__ goto(\"nop\" : \"=r\"(o) : \"r\"(v) : : out); out: return (int)o; }").verified)
+    assert(compiled("long f(long a) { long x __asm__(\"x9\") = a; return x; }").errors == 1)
+}
+@test func bawku_weak_symbols_alignments_and_modes() {
+    let none: [i64; 0] = []
+    let weak = compiled("__attribute__((weak)) int f(void) { return 67; }\nextern int g(void) __attribute__((__weak__));\nint v __attribute__((weak)) = 5;\nextern int w __attribute__((weak));\nint h(void) { return (g ? g() : 0) + (&w ? w : 0) + v; }")
+    var listing = core.buffer<u8>(capacity: 2048)
+    hlcc_core.print_module(weak.context.mir, weak.context.symbols, &listing)
+    assert(weak.errors == 0 && weak.verified && has(listing.span(), "function weak f") && has(listing.span(), "declare weak g") && has(listing.span(), "weak global v") && has(listing.span(), "declare weak global w"))
+    let aligned = compiled("int big __attribute__((aligned(64))) = 67;\nstruct s { char c; long tail __attribute__((aligned(32))); };\ntypedef struct { char c; } padded __attribute__((aligned(16)));\nint f(void) { static char local __attribute__((aligned(128))); int here __attribute__((aligned(32))) = 1; return (int)sizeof(struct s) + (int)_Alignof(struct s) + (int)sizeof(padded) + here + (((unsigned long)&here & 31) == 0) + (((unsigned long)&local & 127) == 0) + (((unsigned long)&big & 63) == 0); }")
+    listing.clear()
+    hlcc_core.print_module(aligned.context.mir, aligned.context.symbols, &listing)
+    assert(aligned.errors == 0 && aligned.verified && has(listing.span(), "global big size 4 align 64") && test.expect_ok(called(aligned, "f", none)) == 64 + 32 + 16 + 1 + 3)
+    assert(returns("typedef int small __attribute__((__mode__(__QI__))); typedef unsigned int wide __attribute__((mode(DI))); typedef int word __attribute__((mode(word)));\nint f(void) { small s = (small)200; return (int)sizeof(small) + (int)sizeof(wide) * 10 + (int)sizeof(word) * 100 + (s < 0) * 1000 + ((wide)-1 > 0) * 10000; }", "f", none, 11881))
+    assert(compiled("typedef double d __attribute__((mode(DI)));").errors == 1 && compiled("typedef int t __attribute__((mode(TI)));").errors == 1)
+}
+@test func dunkwa_placement_attributes_and_cleanups() {
+    let none: [i64; 0] = []
+    let placed = compiled("__attribute__((section(\"__DATA,kofi\"), used)) static int kept = 67;\n__attribute__((constructor(101))) static void early(void) { }\n__attribute__((destructor)) static void late(void) { }\n__attribute__((noinline, section(\"__TEXT,ama\"))) int apart(int x) { return x; }\nstatic inline __attribute__((always_inline)) int within(int x) { return x; }\n__attribute__((naked)) long bare(long a) { __asm__(\"ret\"); }\nint f(void) { return within(apart(67)); }")
+    var listing = core.buffer<u8>(capacity: 4096)
+    hlcc_core.print_module(placed.context.mir, placed.context.symbols, &listing)
+    assert(placed.errors == 0 && placed.verified && has(listing.span(), "local kept constant") == false && has(listing.span(), "local kept section \"__DATA,kofi\" global kept"))
+    assert(has(listing.span(), "function outline section \"__TEXT,ama\" apart") && has(listing.span(), "local function inline within") && has(listing.span(), "function bare bare") && has(listing.span(), "at start early priority 101") && has(listing.span(), "at exit late priority 65535"))
+    assert(test.expect_ok(called(placed, "f", none)) == 67)
+    assert(compiled("int target(void) { return 1; }\nint other(void) __attribute__((alias(\"target\")));").errors == 1)
+    let chained = compiled("void *copy(void *d);\nvoid *move(void *d);\nvoid *__move(void *d) __attribute__((alias(\"move\")));\nvoid *copy(void *d) { return d; }\nvoid *move(void *d) __attribute__((alias(\"copy\")));\nint counter = 67;\nextern int other_counter __attribute__((alias(\"counter\")));\nextern int third_counter __attribute__((alias(\"other_counter\")));\n", choices: 32)
+    assert(chained.errors == 0 && chained.verified && chained.context.mir.aliases.count() == 4)
+    for alias in chained.context.mir.aliases.span() {
+        let name = chained.context.symbols.bytes(alias.name)
+        if core.bytes_equal(name, core.string_bytes("__move")) || core.bytes_equal(name, core.string_bytes("move")) {
+            assert(core.bytes_equal(chained.context.symbols.bytes(chained.context.mir.functions.at(Int(alias.function.index) - 1).pointee.name), core.string_bytes("copy")))
+        }
+    }
+    assert(compiled("void *a(void *d) __attribute__((alias(\"b\")));\nvoid *b(void *d) __attribute__((alias(\"a\")));\n", choices: 32).errors != 0)
+    assert(compiled("int x __attribute__((section(67)));").errors != 0 && compiled("void f(void) __attribute__((constructor(70000)));").errors != 0)
+    let cleaned = compiled("static int trail; static void note(int *v) { trail = trail * 10 + *v; }\nint f(int early) { __attribute__((cleanup(note))) int a = 1; { int b __attribute__((cleanup(note))) = 2; if (early) return trail; } for (int i = 3; i < 6; i++) { int c __attribute__((cleanup(note))) = i; if (i == 4) break; } return trail; }\nint g(int early) { int before = f(early); return trail * 100 + before; }")
+    assert(cleaned.errors == 0 && cleaned.verified && test.expect_ok(called(cleaned, "g", [1])) == 2100 && test.expect_ok(called(cleaned, "g", [0])) == 2341 * 100 + 234)
+    let leaving: StaticString = "static int seen;\nstatic void note(int *v) { seen = seen * 10 + *v; }\nint f(void) { int n = 0; again: { int a __attribute__((cleanup(note))) = 1; { int b __attribute__((cleanup(note))) = 2; if (n == 0) { n = 1; goto again; } if (n == 1) goto out; } } out: return seen == 2121 ? 67 : seen; }"
+    assert(returns(leaving, "f", none, 67))
+    assert(compiled("static void note(int *v) { } int f(void) { goto in; { int a __attribute__((cleanup(note))) = 1; in: return a; } }").errors == 1)
+    assert(compiled("static void note(int *v) { } int f(int c) { { int a __attribute__((cleanup(note))) = 1; in: if (c) return a; } c = 1; goto in; }").errors == 1)
+    assert(compiled("static void note(int *v) { } static int s __attribute__((cleanup(note)));").errors == 0 && compiled("int f(void) { int a __attribute__((cleanup(missing))) = 1; return a; }").errors == 1)
+}
+
+@test func takoradi_kernel_c_extensions() {
+    let none: [i64; 0] = []
+    assert(returns("#define ID __COUNTER__\n#define two(a) a + a\n#define max(x, y) ({ __auto_type _x = (x); __auto_type _y = (y); _x > _y ? _x : _y; })\nstruct s { long a; int b; };\nint f(void) { struct s v = { 60, 3 }; __auto_type c = v; const __auto_type p = &c; __auto_type d = 2.5; return (int)max(p->a, 9L) + max(c.b, 1) + (int)(d * 2) - 1 + two(ID); }", "f", none, 67))
+    assert(compiled("int f(void) { __auto_type x; return 0; }").errors >= 1 && compiled("int f(void) { __auto_type *p = 0; return 0; }").errors >= 1)
+    assert(returns("static int n; static void g(void) { n += 67; } static void h(int c) { if (c) return g(); return (void)0; } int f(void) { h(1); h(0); return n; }", "f", none, 67))
+    assert(compiled("void f(void) { return 1; }").errors == 1)
+    assert(returns("#define find(v, n) ({ __label__ out; int r = -1; for (int i = 0; i < n; i++) if (v[i] == 67) { r = i; goto out; } out: r; })\nint f(void) { int a[4] = { 1, 67, 3, 67 }, b[2] = { 5, 6 }; return find(a, 4) * 60 + find(b, 2) + 8; }", "f", none, 67))
+    assert(returns("typedef union { int *ip; const char *cp; long *lp; } any __attribute__((__transparent_union__));\nstatic long get(any x, int which) { return which == 0 ? *x.ip : which == 1 ? x.cp[0] : *x.lp; }\nint f(void) { int i = 60; long l = 5; return (int)(get(&i, 0) + get(\"\\002\", 1) + get(&l, 2)); }", "f", none, 67))
+    assert(compiled("typedef union { int *ip; long *lp; } any __attribute__((transparent_union)); void take(any x); void f(double *d) { take(d); }").errors == 1)
+    assert(returns("int tab[__builtin_constant_p(5) ? 3 : 1]; int g(int x) { return __builtin_constant_p(x) ? 1 : 60; } int f(void) { return g(2) + (__builtin_constant_p(7) ? 4 : 0) + (int)(sizeof(tab) / sizeof(int)) + __builtin_choose_expr(__builtin_constant_p(tab[0]), 9, 0); }", "f", none, 67))
+    assert(returns("_Static_assert(__builtin_ctz(40) == 3 && __builtin_clzll(1) == 63 && __builtin_popcount(0xff0f) == 12 && __builtin_ffs(8) == 4 && __builtin_bswap32(0x11223344) == 0x44332211, \"\");\nstruct node { int pad; long item[4]; };\nint f(int n) { return (int)__builtin_offsetof(struct node, item[n]) + (int)__builtin_offsetof(struct node, item[3]) + 3; }", "f", [3], 67))
+    assert(returns("struct spec { unsigned type:8; int width:24; unsigned flags:8; unsigned base:8; int precision:16; } __attribute__((packed));\nint f(void) { struct spec s = { 7, -5, 33, 16, -2 }; s.precision -= 3; s.base += 1; return sizeof(s) == 8 ? s.type + s.width + s.flags + s.base + s.precision + 20 : 0; }", "f", none, 67))
+    assert(returns("struct tail { int n; struct { char name[6]; short v; } items[]; };\nstatic const struct tail t = { 2, { { \"ab\", 60 }, { \"cd\", 5 }, {} } };\nstatic const char after[8] = \"AFTER\";\nint f(void) { int n = 0, sum = 0; while (t.items[n].name[0]) { sum += t.items[n].v; n++; } return sum + n + (after[0] != 'A'); }", "f", none, 67))
+    assert(returns("void g(void); static void (*const p)(void) = (g == (void (*)(void))0) ? 0 : g; static const void *poison = (char *)0x100 + 0x200; int f(void) { return '\\e' + \"\\e\"[0] + (poison == (void *)0x300) + 12; } void g(void) { }", "f", none, 67))
+    assert(returns("#define is_constexpr(x) (sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8)))\nint n; int big[7 ?: 64]; int small[(0 + 0) ?: 3];\nunion u { int i; long l; };\nint f(void) { union u v = (union u)60; return v.i + is_constexpr(5) * 4 + (int)(sizeof(big) / sizeof(int)) - 7 + (int)(sizeof(small) / sizeof(int)); }", "f", none, 67))
+    assert(compiled("union u { int i; long l; }; void f(double d) { union u v = (union u)d; }").errors == 1)
+    assert(returns("#define s1(x) #x\n#define s(x) s1(x)\n#define diag(x) _Pragma(s(GCC diagnostic x))\ndiag(push) int f(void) { return 67; } diag(pop)", "f", none, 67))
+    assert(returns("struct l { int a; }; _Static_assert(__builtin_types_compatible_p(const struct l[], struct l[4]) && !__builtin_types_compatible_p(int[3], int[4]) && !__builtin_types_compatible_p(const int *, int *), \"\");\nstruct g { int x; } gate; struct cfg { void *p; int n; };\nstatic const struct cfg t[] = { { (struct g *) { &gate }, (int) { 60 } + 1 } };\nint f(void) { unsigned clk = 27e5; return (t[0].p == &gate) + t[0].n + (int)(clk / 1000000) + (int)(0.3 * 10); }", "f", none, 67))
+    assert(returns("static int seen; static void note(int *v) { seen += *v; }\nint f(void) { int r = ({ __label__ out; int v = 0; { int a __attribute__((cleanup(note))) = 7; v = 60; goto out; } out: v; }); return r + seen; }", "f", none, 67))
+    assert(returns("struct h { int n; unsigned char vendor[8]; unsigned char product[16]; long tail[2]; };\nstruct t { char c; int x __attribute__((aligned(16))); };\nchar global[20];\nint f(struct h *p) { struct h v; return (int)__builtin_object_size(p->vendor, 1) + (int)__builtin_object_size(v.product, 0) + (int)__builtin_object_size(global, 0) + (int)(__builtin_object_size(p->tail, 1) + 1) + (int)__builtin_object_size(p, 2) + (int)__alignof__(((struct t *)0)->x) - 13; }", "f", [0], 67))
+    assert(returns("enum { NO_TAG = -1U, TAG_MIN = 1, TAG_MAX = NO_TAG - 1 }; enum big { B0 = 0x100000000L, B1 = B0 + 5 }; enum neg { N0 = -5, N1 = N0 * 2 };\nint f(void) { unsigned total = 64; return (total > TAG_MAX) * 100 + (TAG_MAX == 4294967294u) * 60 + (B1 == 4294967301L) * 17 + N1; }", "f", none, 67))
+    assert(compiled("typedef unsigned __int128 u128; u128 mul(unsigned long a, unsigned long b) { return (u128)a * b; } unsigned long hi(u128 v) { return (unsigned long)(v >> 64); } int cmp(__int128 a, __int128 b) { return a < b; }").verified)
+    assert(compiled("unsigned __int128 small = 67; __int128 other = (__int128)5;").verified)
+}
+
+@test func keta_wide_initializer_bytes() {
+    let program = compiled("__int128 big = (__int128)1 << 100; __int128 negative = -67; unsigned __int128 carry = (unsigned __int128)0xffffffffffffffffULL + 1;")
+    assert(program.errors == 0 && program.verified)
+    var listing = core.buffer<u8>(capacity: 512)
+    hlcc_core.print_module(program.context.mir, program.context.symbols, &listing)
+    assert(has(listing.span(), "global big size 16 align 16 = 00000000000000000000000010000000"))
+    assert(has(listing.span(), "global negative size 16 align 16 = bdffffffffffffffffffffffffffffff"))
+    assert(has(listing.span(), "global carry size 16 align 16 = 00000000000000000100000000000000"))
+}
+
+@test func keta_vectors() {
+    let types: StaticString = "typedef unsigned char u8x16 __attribute__((vector_size(16)));\ntypedef signed char s8x16 __attribute__((vector_size(16)));\ntypedef unsigned long u64x2 __attribute__((__vector_size__(16)));\ntypedef int s32x2 __attribute__((vector_size(8)));\n_Static_assert(sizeof(u8x16) == 16 && _Alignof(u64x2) == 16 && sizeof(s32x2) == 8, \"\");\n"
+    assert(compiled("typedef unsigned char u8x16 __attribute__((vector_size(16)));\ntypedef signed char s8x16 __attribute__((vector_size(16)));\nu8x16 g; u8x16 mix(u8x16 a, u8x16 b, int n) { u8x16 c = { 1, 2, 3 }; c ^= ((a ^ b) & (a + b)) | (a >> 3) | (b << n) | (u8x16)(a < b) | (u8x16)(-(s8x16)a); c[2] = a[1]; g = ~c * 3; return c; }").verified)
+    assert(compiled("typedef unsigned long u64x2 __attribute__((vector_size(16)));\ntypedef unsigned char u8x16 __attribute__((vector_size(16)));\nu64x2 f(u64x2 a) { return a - 1 == (u64x2)__builtin_hlcc_polynomial_multiply((u8x16)a, (u8x16)a); }\nu8x16 t(u8x16 a, u8x16 b) { return __builtin_hlcc_table_lookup(a, b); }").verified)
+    assert(parse_errors_in("typedef unsigned char u8x16 __attribute__((vector_size(16))); typedef unsigned long u64x2 __attribute__((vector_size(16))); u8x16 a; u64x2 b; void f(void) { a = a + b; }") >= 1)
+    assert(parse_errors_in("typedef unsigned char u8x16 __attribute__((vector_size(16))); u8x16 a; void f(void) { a = a / a; }") >= 1)
+    assert(parse_errors_in("typedef unsigned char u8x16 __attribute__((vector_size(16))); u8x16 a; int f(void) { return !a; }") >= 1)
+    assert(parse_errors_in("typedef unsigned char u8x16 __attribute__((vector_size(16))); u8x16 a; int f(void) { return (int)a; }") >= 1)
+    assert(parse_errors_in("typedef int odd __attribute__((vector_size(12)));") >= 1 && parse_errors_in("typedef long double real __attribute__((vector_size(16)));") >= 1)
+    assert(compiled("typedef float f32x4 __attribute__((vector_size(16)));\ntypedef double f64x2 __attribute__((vector_size(16)));\ntypedef int s32x4 __attribute__((vector_size(16)));\nf32x4 mix(f32x4 a, f32x4 b, float k) { f32x4 c = (a + b) * k - a / b; c[1] = -a[2]; return -c + 67; }\ns32x4 below(f32x4 a, f32x4 b) { return (a < b) | (a != b); }\nf64x2 half(f64x2 a) { return a / 2.0; }").verified)
+    assert(parse_errors_in("typedef float f32x4 __attribute__((vector_size(16))); f32x4 a; void f(void) { a = a & a; }") >= 1)
+    assert(parse_errors_in("typedef float f32x4 __attribute__((vector_size(16))); f32x4 a; void f(void) { a = ~a; }") >= 1)
+    assert(parse_errors_in("typedef float f32x4 __attribute__((vector_size(16))); f32x4 a; void f(void) { a = a << 1; }") >= 1)
+    assert(parse_errors_in("typedef unsigned char u8x16 __attribute__((vector_size(16))); struct pair { u8x16 v[2]; }; void take(struct pair p); void f(struct pair *p) { take(*p); }") >= 1)
+    _ = types
+}
+func parse_errors_in(_ source: StaticString) -> Int { return compiled(source).errors }
+
+@test func sunyani_kernel_code_options() {
+    let none: [i64; 0] = []
+    let reading: StaticString = "struct pair { int a; long b; };\nint f(void) { int x; unsigned char buffer[6]; struct pair p; int given = 7; unsigned total = (unsigned)x + (unsigned)p.a + (unsigned)p.b + (unsigned)given; for (int i = 0; i < 6; i++) total += buffer[i]; return (int)(total & 0xffff); }"
+    let zeroed = compiled(reading, choices: 8)
+    assert(zeroed.errors == 0 && zeroed.verified)
+    assert(test.expect_ok(called(zeroed, "f", none)) == 7)
+    let patterned = compiled(reading, choices: 16)
+    assert(patterned.errors == 0 && patterned.verified)
+    let expected = i64((0xFEFEFEFE &+ 0xFEFEFEFE &+ 0xFEFEFEFE &+ 6 * 0xFE &+ 7) & 0xffff)
+    assert(test.expect_ok(called(patterned, "f", none)) == expected)
+    let varying: StaticString = "int f(int n) { unsigned char a[n]; int t = 0; for (int i = 0; i < n; i++) t += a[i]; return t; }"
+    let three: [i64; 1] = [3]
+    let zero_varying = compiled(varying, choices: 8)
+    assert(zero_varying.errors == 0 && zero_varying.verified && test.expect_ok(called(zero_varying, "f", three)) == 0)
+    let pattern_varying = compiled(varying, choices: 16)
+    assert(pattern_varying.errors == 0 && pattern_varying.verified && test.expect_ok(called(pattern_varying, "f", three)) == 3 * 254)
+    let marked = compiled("__attribute__((patchable_function_entry(3, 1))) int a(void) { return 1; }\n__attribute__((patchable_function_entry(0))) int b(void) { return 2; }\n__attribute__((__no_sanitize__(\"shadow-call-stack\", \"address\"))) int c(void) { return 3; }\n__attribute__((zero_call_used_regs(\"used-gpr\"))) int d(void) { return 4; }\nint e(void) { return 5; }")
+    assert(marked.errors == 0 && marked.verified)
+    var seen = 0
+    for function in borrow marked.context.mir.functions {
+        let name = marked.context.symbols.bytes(function.pointee.name)
+        if core.bytes_equal(name, core.string_bytes("a")) { assert(function.pointee.patchable && function.pointee.patchable_entry == 3 && function.pointee.patchable_prefix == 1); seen += 1 }
+        if core.bytes_equal(name, core.string_bytes("b")) { assert(function.pointee.patchable && function.pointee.patchable_entry == 0); seen += 1 }
+        if core.bytes_equal(name, core.string_bytes("c")) { assert(function.pointee.no_shadow_stack && !function.pointee.patchable); seen += 1 }
+        if core.bytes_equal(name, core.string_bytes("d")) { assert(function.pointee.zero_call_used == 3 && !function.pointee.no_shadow_stack); seen += 1 }
+        if core.bytes_equal(name, core.string_bytes("e")) { assert(!function.pointee.patchable && !function.pointee.no_shadow_stack && function.pointee.zero_call_used == 0); seen += 1 }
+    }
+    assert(seen == 5)
+    assert(compiled("__attribute__((patchable_function_entry(2, 3))) int a(void) { return 1; }").errors == 1)
+    assert(compiled("__attribute__((zero_call_used_regs(\"some\"))) int a(void) { return 1; }").errors == 1)
+    assert(compiled("int f(int x) { __asm__ goto (\"\" : \"=r\"(x) : : : bar); return x; bar: return 0; }").verified)
+    assert(compiled("int f(int *x) { __asm__ goto (\".long (%l[bar]) - .\" : \"+m\"(*x) : : : bar); return *x; bar: return 0; }").verified)
+    assert(compiled("int f(int x) { __asm__ goto (\"\" : \"+r\"(x) : : : bar); return x; bar: return -x; }").verified)
+}
+
+@test func berekum_wide_integer_members_are_described() {
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .linux_arm64))
+    var bytes = core.buffer<u8>(capacity: 128)
+    for byte in core.string_bytes("struct state { unsigned __int128 vregs[2]; __int128 last; int fpsr; };\nstruct state saved;\n") { bytes.append(byte) }
+    let length = bytes.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("berekum.c")), consume bytes))
+    let dialect = Dialect(standard: .c17)
+    var engine = preprocessor(dialect)
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    let table = test.expect_ok(keywords(&context.symbols))
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    _ = engine.run(context.sources, &context.symbols, &context.diagnostics)
+    let tokens = parse_tokens(engine, context.sources, context.symbols, table)
+    var unit = parser(consume tokens, dialect, hlcc_core.Target(platform: .linux_arm64))
+    unit.translation_unit(context.symbols)
+    var lowered = lowering()
+    lowered.traced = true
+    lowered.unit(unit.collect, &context.mir, &context.symbols)
+    resolve_places(&context.mir, engine.locations, context.sources, &context.symbols, base_only: core.string_bytes(""))
+    assert(!context.diagnostics.has_errors())
+    test.expect_ok(hlcc_core.verify(context.mir, context.symbols))
+    var found = false
+    for ty in context.mir.debug_types.span() {
+        if ty.kind != .record { continue }
+        assert(ty.count == 3 && ty.bits == 512)
+        let last = context.mir.debug_members[Int(ty.first) + 1]
+        let wide = context.mir.debug_types[Int(last.ty) - 1]
+        assert(last.offset_bits == 256 && wide.kind == .base && wide.bits == 128 && wide.encoding == 5)
+        assert(core.bytes_equal(context.symbols.bytes(wide.name), core.string_bytes("__int128")))
+        found = true
+    }
+    assert(found)
+}
+
+@test func nsawam_debug_places_are_definitions() {
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    var bytes = core.buffer<u8>(capacity: 256)
+    for byte in core.string_bytes("struct elsewhere { int a; };\nint work(int x);\nextern int counter;\nstruct elsewhere shared;\n\nint counter = 67;\nint work(int x)\n{\n    return x + counter + shared.a;\n}\nstruct opaque *handle;\n") { bytes.append(byte) }
+    let length = bytes.count()
+    let id = test.expect_ok(context.add_source(test.expect_ok(text.string("kpong.c")), consume bytes))
+    let dialect = Dialect(standard: .c17)
+    var engine = preprocessor(dialect)
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    let table = test.expect_ok(keywords(&context.symbols))
+    let base = test.expect_ok(engine.locations.enter(id, length: length))
+    engine.enter(id, base: base, context.sources)
+    _ = engine.run(context.sources, &context.symbols, &context.diagnostics)
+    let tokens = parse_tokens(engine, context.sources, context.symbols, table)
+    var unit = parser(consume tokens, dialect, hlcc_core.Target(platform: .macos_arm64))
+    unit.translation_unit(context.symbols)
+    var lowered = lowering()
+    lowered.traced = true
+    lowered.unit(unit.collect, &context.mir, &context.symbols)
+    resolve_places(&context.mir, engine.locations, context.sources, &context.symbols, base_only: core.string_bytes("src/other.c"))
+    assert(!context.diagnostics.has_errors())
+    test.expect_ok(hlcc_core.verify(context.mir, context.symbols))
+    var described = false
+    for function in borrow context.mir.functions {
+        if core.bytes_equal(context.symbols.bytes(function.pointee.name), core.string_bytes("work")) { assert(function.pointee.origin.line == 7); described = true }
+    }
+    assert(described)
+    var counted = false
+    for global in context.mir.debug_globals.span() {
+        if core.bytes_equal(context.symbols.bytes(global.name), core.string_bytes("counter")) { assert(global.place.line == 6); counted = true }
+    }
+    assert(counted)
+    var records = 0
+    for ty in context.mir.debug_types.span() {
+        if ty.kind != .record { continue }
+        records += 1
+        assert(ty.declaration_only && ty.count == 0)
+        if core.bytes_equal(context.symbols.bytes(ty.name), core.string_bytes("elsewhere")) { assert(ty.place.line == 1) }
+    }
+    assert(records == 2)
+}
+
+@test func bolgatanga_unsanitized_functions() {
+    let source: StaticString = "__attribute__((no_sanitize_address)) int a(int *p) { return *p; }\n__attribute__((__no_address_safety_analysis__)) int b(int *p) { return *p; }\n__attribute__((no_sanitize_thread, no_sanitize_coverage)) int c(int *p) { return *p; }\n__attribute__((no_sanitize(\"kernel-hwaddress\", \"thread\"))) __attribute__((__no_sanitize__(\"undefined\"))) int d(int *p) { return *p; }\n__attribute__((disable_sanitizer_instrumentation)) int e(int *p) { return *p; }\n__attribute__((no_sanitize(\"coverage\", \"kernel-address\"))) int f(int *p) { return *p; }\nint g(int *p) { return *p + 67; }\n"
+    let marked = compiled(source)
+    assert(marked.errors == 0 && marked.verified)
+    let names: [StaticString; 7] = ["a", "b", "c", "d", "e", "f", "g"]
+    let address = hlcc_core.sanitize_address
+    let coverage = hlcc_core.sanitize_coverage | hlcc_core.sanitize_comparisons
+    let wanted: [u8; 7] = [address, address, hlcc_core.sanitize_thread | coverage, hlcc_core.sanitize_hwaddress | hlcc_core.sanitize_thread,
+        hlcc_core.sanitize_all, coverage | address, 0]
+    var seen = 0
+    for function in borrow marked.context.mir.functions {
+        let name = marked.context.symbols.bytes(function.pointee.name)
+        for index in 0..<7 {
+            if core.bytes_equal(name, core.string_bytes(names[index])) { assert(function.pointee.unsanitized == wanted[index]); seen += 1 }
+        }
+    }
+    assert(seen == 7)
+    assert(compiled("#if __has_attribute(no_sanitize_coverage) && __has_attribute(__disable_sanitizer_instrumentation__) && __has_attribute(no_sanitize_thread)\nint ok;\n#else\n#error missing\n#endif\n").errors == 0)
+}
+
+@test func kintampo_error_and_warning_attributes() {
+    let source: StaticString = "void kofi(void) __attribute__((error(\"kofi must not \" \"be called\")));\nvoid yaw(void) { }\nvoid yaw(void) __attribute__((__warning__(\"yaw is old\")));\nint esi(int n) {\n  extern void ama(void) __attribute__((__error__(\"BUILD_BUG_ON failed\")));\n  if (n == 67) { kofi(); ama(); }\n  yaw();\n  return n;\n}\n"
+    let marked = compiled(source)
+    assert(marked.errors == 0 && marked.verified)
+    let names: [StaticString; 4] = ["kofi", "yaw", "ama", "esi"]
+    let kinds: [u8; 4] = [1, 2, 1, 0]
+    let messages: [StaticString; 4] = ["kofi must not be called", "yaw is old", "BUILD_BUG_ON failed", ""]
+    var seen = 0
+    for function in borrow marked.context.mir.functions {
+        let name = marked.context.symbols.bytes(function.pointee.name)
+        for index in 0..<4 {
+            if !core.bytes_equal(name, core.string_bytes(names[index])) { continue }
+            assert(function.pointee.complains == kinds[index])
+            if kinds[index] != 0 { assert(core.bytes_equal(marked.context.symbols.bytes(function.pointee.complaint), core.string_bytes(messages[index]))) }
+            seen += 1
+        }
+    }
+    assert(seen == 4)
+    assert(compiled("int x __attribute__((error(\"no\")));\n").errors == 1)
+    assert(compiled("void f(void) __attribute__((warning));\n").errors != 0)
+    assert(compiled("#if __has_attribute(error) && __has_attribute(__warning__)\nint ok;\n#else\n#error missing\n#endif\n").errors == 0)
+}
+
+@test func techiman_program_register_variables() {
+    let read = compiled("register unsigned long current_stack_pointer __asm__(\"sp\");\nunsigned long here(void) { return current_stack_pointer; }\n")
+    assert(read.errors == 0 && read.verified)
+    let written = compiled("register unsigned long current_stack_pointer __asm__(\"sp\");\nvoid move(unsigned long to) { current_stack_pointer = to; }\n")
+    assert(written.errors == 1)
+    var messages = core.buffer<u8>(capacity: 256)
+    hlcc_core.render(written.context.diagnostics, written.context.sources, written.context.symbols, &messages)
+    let wanted = core.string_bytes("writing it is not supported")
+    let all = messages.span()
+    var found = false
+    for at in 0..<all.count {
+        if at + wanted.count <= all.count && core.bytes_equal(all[at..<at + wanted.count], wanted) { found = true }
+    }
+    assert(found)
+}
+
+@test func obuasi_for_declarations_last_the_loop() {
+    let one: [i64; 1] = [3]
+    let guarded = "static long trail;\nstatic void unlock(int **held) { trail = trail * 10 + 3; }\nint f(int n);\nint f(int n) {\n  trail = 0;\n  for (int *scope __attribute__((cleanup(unlock))) = (trail = 1, &n); scope; ({ goto done; }))\n    if (0) { done: break; } else\n      trail = trail * 10 + 2;\n  return (int)trail;\n}\n"
+    assert(returns(guarded, "f", one, 123))
+    let counted = "static long trail;\nstatic void mark(int *i) { trail = trail * 10 + 9; }\nint f(int n);\nint f(int n) {\n  trail = 0;\n  for (int i __attribute__((cleanup(mark))) = 0; i < n; i++) trail = trail * 10 + 1;\n  return (int)trail;\n}\n"
+    assert(returns(counted, "f", one, 1119))
+    let returned = "static long trail;\nstatic void mark(int *i) { trail = trail * 10 + 9; }\nstatic int g(int n) {\n  for (int i __attribute__((cleanup(mark))) = 0; ; i++) if (i == n) return (int)trail;\n}\nint f(int n);\nint f(int n) { trail = 7; int seen = g(n); return seen * 100 + (int)trail; }\n"
+    assert(returns(returned, "f", one, 779))
+    let sized = "int f(int n);\nint f(int n) {\n  int sum = 0;\n  for (int k = n, v[k + 1]; k > 0; k--) { v[k] = k * 2; sum += v[k]; }\n  return sum;\n}\n"
+    assert(returns(sized, "f", one, 12))
+}
+
+func flexible_sizes(_ choices: u8) -> i64 {
+    let source: StaticString = "struct one { int n; char tail[1]; } a;\nstruct zero { int n; char tail[0]; } b;\nstruct four { int n; char tail[4]; } c;\nstruct open { int n; char tail[]; } d;\nstruct last { char x; int n; } e;\nstatic long known(unsigned long size) { return size == (unsigned long)-1 ? 9 : (long)size; }\nlong f(void);\nlong f(void) { return known(__builtin_object_size(a.tail, 1)) * 10000 + known(__builtin_object_size(b.tail, 1)) * 1000 + known(__builtin_object_size(c.tail, 1)) * 100 + known(__builtin_object_size(d.tail, 1)) * 10 + known(__builtin_object_size(&e.n, 1)); }\n"
+    let program = compiled(source, choices: choices)
+    if program.errors != 0 || !program.verified { return -1 }
+    switch called(program, "f", none) {
+    case .ok(let value): return value
+    case .err(_): return -2
+    }
+}
+@test func sekondi_strict_flex_arrays() {
+    assert(flexible_sizes(0) == 99994)
+    assert(flexible_sizes(128) == 99494)
+    assert(flexible_sizes(192) == 19494)
+    assert(flexible_sizes(64) == 10494)
+}
+
+@test func techiman_packed_bit_field_layout() {
+    let one: [i64; 1] = [1]
+    assert(returns("struct __attribute__((packed)) z { char m0; int : 0; int m1 : 30; };\nstruct __attribute__((packed)) w { signed char m0; unsigned int m1; signed char m3; unsigned int : 0; unsigned int m4 : 27; };\nint f(int n);\nint f(int n) { return (int)sizeof(struct z) * 100 + (int)sizeof(struct w); }\n", "f", one, 812))
+    assert(returns("struct __attribute__((packed)) t { unsigned char a; unsigned int b : 15; unsigned char c : 2; };\nstruct u { unsigned char a; unsigned int b : 15; unsigned char c : 2; };\nint f(int n);\nint f(int n) { return (int)sizeof(struct t) * 10 + (int)sizeof(struct u); }\n", "f", one, 44))
+}
+
+@test func wenchi_bit_field_layouts_of_each_target() {
+    let none: [i64; 0] = []
+    let source: StaticString = "struct n0 { char c; int : 0; char d; };\nstruct v1 { char c; int : 4; };\nstruct __attribute__((packed)) p0 { char c; int : 0; char d; };\n#pragma pack(push, 2)\nstruct q2 { char c; long long : 0; char d; };\nstruct a { char c; int x __attribute__((aligned(8))); char d; };\nstruct c { char c; int x : 3 __attribute__((aligned(8))); char d; };\nstruct s { char x; unsigned b : 31; signed char c : 3; };\n#pragma pack(pop)\nunion un { char c; int : 0; };\ntypedef struct { short m0[3]; char m1; } t0;\nstruct t1 { unsigned m0 : 5; unsigned m1 : 18 __attribute__((aligned(2))); t0 m2; };\n#define L(T) (long)(sizeof(T) * 10 + _Alignof(T))\nlong f(void);\nlong f(void) {\n  struct s v = { 1, 0x7ffffffe, -3 };\n  v.b += 1;\n  return ((((L(struct n0) * 1000 + L(struct v1)) * 1000 + L(struct p0)) * 1000 + L(struct q2)) * 1000 + L(union un)) * 1000 + L(struct a);\n}\nlong g(void);\nlong g(void) {\n  struct s v = { 1, 0x7ffffffe, -3 };\n  v.b += 1;\n  return ((L(struct s) * 1000 + (long)__builtin_offsetof(struct c, d) * 100 + (long)__builtin_offsetof(struct t1, m2)) * 10 + (v.b == 0x7fffffff)) * 10 + (v.c + 5);\n}\n"
+    let macos = compiled(source)
+    let linux = compiled(source, choices: 32)
+    assert(macos.errors == 0 && macos.verified && linux.errors == 0 && linux.verified)
+    assert(test.expect_ok(called(macos, "f", none)) == 51021051091011082 && test.expect_ok(called(macos, "g", none)) == 6220612)
+    assert(test.expect_ok(called(linux, "f", none)) == 84044084168044082 && test.expect_ok(called(linux, "g", none)) == 6230812)
+}
+
+@test func nsawam_mode_on_enumerations() {
+    let none: [i64; 0] = []
+    let source: StaticString = "enum e { A, B = 200 } __attribute__((mode(byte)));\nenum g { C = -1, D = 100 } __attribute__((__mode__(__QI__)));\nstruct s { enum e st; unsigned char u; };\nint f(void);\nint f(void) { enum e x = (enum e)255; enum g y = (enum g)255; return (int)sizeof x * 10000 + (x > 0) * 1000 + (int)sizeof y * 100 + (y < 0) * 10 + (int)sizeof(struct s); }\n"
+    let macos = compiled(source)
+    let linux = compiled(source, choices: 32)
+    assert(macos.errors == 0 && linux.errors == 0)
+    assert(test.expect_ok(called(macos, "f", none)) == 10112 && test.expect_ok(called(linux, "f", none)) == 11112)
+    assert(compiled("enum k { K = 300 } __attribute__((mode(byte)));\n").errors != 0)
+}
+
+@test func tamale_exact_bit_fields() {
+    let one: [i64; 1] = [1]
+    assert(returns("struct __attribute__((packed)) t { unsigned char a; unsigned int b : 15; unsigned char c : 2; signed char d : 7; };\nlong f(int n);\nlong f(int n) {\n  struct t s;\n  unsigned char *p = (unsigned char *)&s;\n  for (int i = 0; i < 4; i++) p[i] = 0xa5;\n  s.a = 1; s.b = 0x7fff; s.c = 2; s.d = -3;\n  long bytes = ((long)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];\n  s.c += n; s.d--;\n  return bytes * 1000 + s.c * 100 + (s.d + 50);\n}\n", "f", one, 33521659346))
+    assert(returns("struct __attribute__((packed)) t { unsigned char a : 7; unsigned long long b : 64; long long c : 63; };\nstatic struct t g = { 0x55, 0xfedcba9876543210ull, -0x123456789abcdefll };\nlong f(int n);\nlong f(int n) {\n  struct t s = g; s.b += 0x10 * n; s.c = -s.c;\n  return (g.b == 0xfedcba9876543210ull) * 100000 + (g.c == -0x123456789abcdefll) * 10000 + (sizeof g == 17) * 1000\n    + (s.b == 0xfedcba9876543220ull) * 100 + (s.c == 0x123456789abcdefll) * 10 + (s.a == 0x55);\n}\n", "f", one, 111111))
+    assert(returns("struct __attribute__((packed)) t { unsigned char a; unsigned int b : 15; };\nlong f(int n);\nlong f(int n) {\n  struct t s = { 7, 1 }; s.b += 0x5554 * n;\n  return (long)sizeof s * 1000000 + s.a * 100000 + s.b;\n}\n", "f", one, 3721845))
+    let shared = compiled("struct t { char a; int b : 8; char c; };\nint get(struct t *m) { return m->b; }\nstruct u { int x : 3, y : 5; };\nint get_y(struct u *o) { return o->y; }\n")
+    assert(shared.errors == 0 && shared.verified)
+    var listing = core.buffer<u8>(capacity: 512)
+    hlcc_core.print_module(shared.context.mir, shared.context.symbols, &listing)
+    assert(count_text(listing.span(), "load i8") == 1 && count_text(listing.span(), "load i32") == 1)
+    assert(returns("struct t { char a; int b : 8; char c; };\nint f(int n);\nint f(int n) { struct t s = { 1, 2, 3 }; s.b = -7 * n; return s.a * 1000 + s.b * 10 + s.c; }\n", "f", one, 933))
+}
+
+@test func nkoranza_bool_assignments_and_bit_field_conditionals() {
+    let one: [i64; 1] = [1]
+    assert(returns("int f(int n);\nint f(int n) {\n  _Bool b = 1; b *= 78; int r = b;\n  b = 0; b |= 4; r = r * 10 + b;\n  b = 1; b++; r = r * 10 + b;\n  b = 1; b += 255; r = r * 10 + b;\n  struct { _Bool fb : 1; } s = { 0 }; s.fb |= 2; r = r * 10 + s.fb;\n  return r;\n}\n", "f", one, 11111))
+    assert(returns("struct bits { unsigned f12 : 12; } s = { 12 };\nint f(int n);\nint f(int n) {\n  long long v = n ? -129 : s.f12;\n  return (v == -129) * 10 + ((1 ? s.f12 : -1) - 13 < 0);\n}\n", "f", one, 11))
+}
+
+@test func akosombo_scopes_of_statement_expressions_and_switches() {
+    let one: [i64; 1] = [1]
+    let marks = "static long trail;\nstatic void mark(int *p) { trail = trail * 10 + *p; }\n"
+    let expression = "int f(int n);\nint f(int n) {\n  trail = 0;\n  int x = ({ int s __attribute__((cleanup(mark))) = 2; trail = trail * 10 + 1; s; });\n  trail = trail * 10 + 3;\n  return (int)trail + x - 2;\n}\n"
+    assert(returns_after(marks, expression, "f", one, 123))
+    let passed = "int f(int n);\nint f(int n) {\n  trail = 0;\n  if (n) goto out;\n  trail += ({ int s __attribute__((cleanup(mark))) = 2; s; });\nout:\n  return (int)trail + 9;\n}\n"
+    assert(returns_after(marks, passed, "f", one, 9))
+    let switched = "int f(int n);\nint f(int n) {\n  trail = 0;\n  for (int i = 0; i < 2; i++) {\n    int c __attribute__((cleanup(mark))) = 5;\n    switch (i) { case 0: continue; default: break; }\n    trail = trail * 10 + 7;\n  }\n  return (int)trail;\n}\n"
+    assert(returns_after(marks, switched, "f", one, 575))
+}
+func returns_after<const N: Int>(_ first: StaticString, _ second: StaticString, _ name: StaticString, _ arguments: [i64; N], _ expected: i64) -> Bool {
+    var whole = core.buffer<u8>(capacity: 1024)
+    for byte in core.string_bytes(first) { whole.append(byte) }
+    for byte in core.string_bytes(second) { whole.append(byte) }
+    let program = compiled_bytes(whole.span())
+    if program.errors != 0 || !program.verified { print(program.errors); return false }
+    switch called(program, name, arguments) {
+    case .ok(let value):
+        if value != expected { print(value) }
+        return value == expected
+    case .err(let problem):
+        print(problem.message)
+        return false
+    }
+}
+let check_handlers: StaticString = "static long hits;\nvoid __ubsan_handle_shift_out_of_bounds(void *data, void *lhs, void *rhs) { hits += 1; }\nvoid __ubsan_handle_divrem_overflow(void *data, void *lhs, void *rhs) { hits += 10; }\nvoid __ubsan_handle_out_of_bounds(void *data, void *index) { hits += 100 * (long)index; }\nvoid __ubsan_handle_load_invalid_value(void *data, void *value) { hits += 1000 * (long)value; }\nvoid __ubsan_handle_builtin_unreachable(void *data) { hits += 10000; }\n"
+func checked_returns<const N: Int>(_ source: StaticString, _ name: StaticString, _ arguments: [i64; N], _ expected: i64,
+    checks: u16, choices: u8 = 0, standard: hlcc_core.Standard = .c17) -> Bool {
+    var whole = core.buffer<u8>(capacity: 1024)
+    for byte in core.string_bytes(check_handlers) { whole.append(byte) }
+    for byte in core.string_bytes(source) { whole.append(byte) }
+    let program = compiled_bytes(whole.span(), choices: choices, checks: checks, standard: standard)
+    if program.errors != 0 || !program.verified { print(program.errors); return false }
+    switch called(program, name, arguments) {
+    case .ok(let value):
+        if value != expected { print(value) }
+        return value == expected
+    case .err(let problem):
+        print(problem.message)
+        return false
+    }
+}
+func count_text(_ text: ReadSpan<u8>, _ wanted: StaticString) -> Int {
+    let pattern = core.string_bytes(wanted)
+    var found = 0
+    var at = 0
+    while at + pattern.count <= text.count {
+        if core.bytes_equal(text[at..<at + pattern.count], pattern) { found += 1; at += pattern.count } else { at += 1 }
+    }
+    return found
+}
+@test func jasikan_wide_bit_precise_storage() {
+    let source = core.string_bytes("typedef unsigned _BitInt(65) U; struct Bits { U a:64; U b:64; }; struct Bits fields = { 67, 0xffffffffffffffffULL }; U data = 18446744073709551616uwb; U update(U n) { fields.b = n; return fields.a; }")
+    let program = compiled_bytes(source, standard: .c23)
+    assert(program.errors == 0 && program.verified)
+    var listing = core.buffer<u8>(capacity: 512)
+    hlcc_core.print_module(program.context.mir, program.context.symbols, &listing)
+    assert(has(listing.span(), "global fields size 16 align 16 = 4300000000000000ffffffffffffffff"))
+    assert(has(listing.span(), "global data size 16 align 16 = 00000000000000000100000000000000"))
+}
+
+@test func jasikan_bit_precise_shifts() {
+    let base = hlcc_core.check_shift_base
+    let exponent = hlcc_core.check_shift_exponent
+    let shifted = "long f(long v, long n) { hits = 0; _BitInt(9) x = v; x <<= n; return hits; }"
+    assert(checked_returns(shifted, "f", [1, 7], 0, checks: base | exponent, standard: .c23))
+    assert(checked_returns(shifted, "f", [1, 8], 1, checks: base, standard: .c23))
+    assert(checked_returns(shifted, "f", [2, 7], 1, checks: base, standard: .c23))
+    assert(checked_returns(shifted, "f", [-1, 0], 1, checks: base, standard: .c23))
+    assert(checked_returns(shifted, "f", [1, 9], 0, checks: base, standard: .c23))
+    assert(checked_returns(shifted, "f", [1, 9], 1, checks: exponent, standard: .c23))
+    assert(checked_returns(shifted, "f", [1, 65536], 1, checks: exponent, standard: .c23))
+    let right = "long g(long n) { hits = 0; unsigned _BitInt(1) x = 1; int v = x >> n; return hits; }"
+    assert(checked_returns(right, "g", [0], 0, checks: exponent, standard: .c23))
+    assert(checked_returns(right, "g", [1], 1, checks: exponent, standard: .c23))
+    assert(checked_returns(right, "g", [-256], 1, checks: exponent, standard: .c23))
+}
+@test func berekum_checks_for_undefined_behaviour() {
+    let all = hlcc_core.check_all
+    let one: [i64; 1] = [2]
+    let ok: [i64; 1] = [1]
+    let truth = "_Bool flag;\nlong f(int v);\nlong f(int v) { hits = 0; *(unsigned char *)&flag = (unsigned char)v; int seen = flag; return hits + seen; }\n"
+    assert(checked_returns(truth, "f", one, 2002, checks: all))
+    assert(checked_returns(truth, "f", ok, 1, checks: all))
+    assert(checked_returns(truth, "f", one, 2, checks: all ^ hlcc_core.check_bool))
+    let rows = "int m[2][3] = { { 1, 2, 3 }, { 4, 5, 6 } };\nlong g(int i);\nlong g(int i) { hits = 0; int v = m[0][i]; return hits * 10 + v; }\n"
+    let three: [i64; 1] = [3]
+    assert(checked_returns(rows, "g", three, 3004, checks: all))
+    assert(checked_returns(rows, "g", one, 3, checks: all))
+    let base = "long k(int a);\nlong k(int a) { hits = 0; int s = a << 31; return hits * 10 + (s != 0); }\n"
+    assert(checked_returns(base, "k", ok, 11, checks: all))
+    assert(checked_returns(base, "k", ok, 1, checks: all, choices: 1))
+    let fine = "long d(long a, long b);\nlong d(long a, long b) { hits = 0; return a / b + (a << 2) + a % b + hits; }\n"
+    let pair: [i64; 2] = [23, 5]
+    assert(checked_returns(fine, "d", pair, 4 + 92 + 3, checks: all))
+    let left = "__attribute__((no_sanitize(\"shift\"))) long e(int a);\nlong e(int a) { hits = 0; return (a << 31 != 0) + hits; }\n__attribute__((__no_sanitize_undefined__)) long u(int a);\nlong u(int a) { hits = 0; return (a << 31 != 0) + hits; }\n"
+    assert(checked_returns(left, "e", ok, 1, checks: all))
+    assert(checked_returns(left, "u", ok, 1, checks: all))
+    assert(compiled("unsigned __int128 s(unsigned __int128 a, unsigned __int128 n);\nunsigned __int128 s(unsigned __int128 a, unsigned __int128 n) { return (a << n) / n; }\n", checks: all).verified)
+}
+
+@test func yeji_check_data_and_flexible_arrays() {
+    let source: StaticString = "struct one { int n; int tail[1]; } t;\nint m[4];\nint get(int i);\nint get(int i) {\n  return m[i] + t.tail[i];\n}\nvoid never(void);\nvoid never(void) { __builtin_unreachable(); }\n"
+    let program = compiled(source, checks: hlcc_core.check_bounds | hlcc_core.check_unreachable)
+    assert(program.errors == 0 && program.verified)
+    var listing = core.buffer<u8>(capacity: 2048)
+    hlcc_core.print_module(program.context.mir, program.context.symbols, &listing)
+    assert(has(listing.span(), "0000000000000000050000000b000000"))
+    assert(has(listing.span(), "ffff000027696e74205b345d2700") && has(listing.span(), "00000b0027696e742700"))
+    assert(count_text(listing.span(), "call __ubsan_handle_out_of_bounds") == 1)
+    assert(has(listing.span(), "call __ubsan_handle_builtin_unreachable") && has(listing.span(), "declare __ubsan_handle_builtin_unreachable fn(ptr) -> void"))
+    assert(has(listing.span(), ".ubsan.file.1"))
+    let strict = compiled(source, checks: hlcc_core.check_bounds | hlcc_core.check_bounds_strict)
+    var strict_listing = core.buffer<u8>(capacity: 2048)
+    hlcc_core.print_module(strict.context.mir, strict.context.symbols, &strict_listing)
+    assert(count_text(strict_listing.span(), "call __ubsan_handle_out_of_bounds") == 2)
+    let level = compiled(source, choices: 192, checks: hlcc_core.check_bounds)
+    var level_listing = core.buffer<u8>(capacity: 2048)
+    hlcc_core.print_module(level.context.mir, level.context.symbols, &level_listing)
+    assert(count_text(level_listing.span(), "call __ubsan_handle_out_of_bounds") == 2)
+}
+
+@test func wa_constant_pointer_order() {
+    let none: [i64; 0] = []
+    assert(returns("#define is_signed_type(t) (((t)(-1)) < (t)1)\nstatic int a[4];\nstatic int flags[5] = { is_signed_type(void *), is_signed_type(int), is_signed_type(unsigned long), &a[1] < &a[3], (void *)0xffff000000000000ul > (void *)1 };\nint f(void) { return flags[0] * 10000 + flags[1] * 1000 + flags[2] * 100 + flags[3] * 10 + flags[4]; }", "f", none, 1011))
+    assert(compiled("static int a[4], b[4];\nstatic int x = &a[1] < &b[1];\n").errors == 1)
+}
+
+@test func ho_unevaluated_operands_read_nothing() {
+    assert(warns("struct raw { int a; char data[]; };\nint f(int n);\nint f(int n) { struct raw *entry; int size = sizeof(*entry) + _Alignof(entry->a); size += __builtin_offsetof(typeof(*entry), data); return size + n; }", ""))
+    assert(warns("int f(void);\nint f(void) { int x; return x + (int)sizeof x; }", "uninitialized"))
+    assert(warns("int f(void);\nint f(void) { int y; return sizeof y; }", ""))
+}
+
+@test func tema_declarations_and_clock_warnings() {
+    let undeclared = warned("int f(void) { return 67; }\nint g(void);\nint g(void) { return 1; }\nstatic int h(void) { return 2; }\nint k(void) { return h(); }\n", also: "missing-declarations")
+    assert(core.bytes_equal(undeclared.span(), core.string_bytes("missing-prototypes missing-declarations missing-prototypes missing-declarations")))
+    let clocked = warned("#define __DATE__ \"Dec  4 2026\"\n#define __TIME__ \"21:58:00\"\nconst char *when(void);\nconst char *when(void) { return __DATE__ \" \" __TIME__; }\n#define STAMP __TIME__\nconst char *stamp(void);\nconst char *stamp(void) { return STAMP; }\n", also: "date-time")
+    assert(core.bytes_equal(clocked.span(), core.string_bytes("date-time date-time date-time")))
+    let fatal = warned("#define __DATE__ \"Dec  4 2026\"\nconst char *when(void);\nconst char *when(void) { return __DATE__; }\n", also: "error=date-time")
+    assert(core.bytes_equal(fatal.span(), core.string_bytes("!date-time")))
+    assert(warned("#define __DATE__ \"Dec  4 2026\"\nconst char *when(void);\nconst char *when(void) { return __DATE__; }\n").count() == 0)
+}
+
+@test func yendi_character_pointers_differ_in_sign() {
+    let source: StaticString = "void take(unsigned char *p);\nvoid give(const char *p);\nvoid f(char *c, unsigned char *u, signed char *s);\nvoid f(char *c, unsigned char *u, signed char *s) { take(c); give(u); give((const char *)s); take(s); }\n"
+    for plain in 0..<2 {
+        let found = warned(source, unsigned_char: plain == 1)
+        assert(core.bytes_equal(found.span(), core.string_bytes("pointer-sign pointer-sign pointer-sign")))
+    }
+    assert(warns("void take(long long *p);\nvoid f(unsigned long *v);\nvoid f(unsigned long *v) { take((long long *)v); take(v); }\n", "incompatible-pointer-types"))
+}
+
+@test func navrongo_array_element_qualifiers() {
+    assert(warns("typedef unsigned long long u64;\nvoid take(u64 const h[][2]);\nvoid f(u64 (*p)[2], const u64 (*c)[2]);\nvoid f(u64 (*p)[2], const u64 (*c)[2]) { u64 (*back)[2] = c; take(p); (void)back; }\n", "discarded-qualifiers"))
+    assert(warns("typedef unsigned long long u64;\nvoid take(u64 const h[][2]);\nvoid f(u64 (*p)[3]);\nvoid f(u64 (*p)[3]) { take(p); }\n", "incompatible-pointer-types"))
+    assert(warns("void take(const int (*h)[2][4]);\nvoid f(int (*p)[2][4]);\nvoid f(int (*p)[2][4]) { take(p); }\n", ""))
+}
+
+@test func savelugu_volatile_reads_for_nothing() {
+    let source: StaticString = "void f(char *p) { ((volatile char *)p)[0]; }\nvoid g(volatile int *q) { *q; q[1]; }\nvoid h(volatile int *q, int n) { for (int i = 0; i < n; q[i]) i++; }\nvoid k(volatile int *q, int *plain) { (*q, *plain, q[2]); *plain; }\nint m(volatile int *q, int x) { return (*q, x); }\ntypedef struct { long counter; } atomic_long_t;\nstruct work { atomic_long_t data; char c; };\nvoid w(struct work *p) { ((volatile struct work *)p)->data; *(volatile struct work *)p; }\n"
+    let read = compiled(source)
+    assert(read.errors == 0 && read.verified)
+    var listing = core.buffer<u8>(capacity: 4096)
+    hlcc_core.print_module(read.context.mir, read.context.symbols, &listing)
+    var reads = 0
+    let wanted = core.string_bytes(" volatile")
+    let bytes = listing.span()
+    var at = 0
+    while at + wanted.count <= bytes.count {
+        if core.bytes_equal(bytes[at..<at + wanted.count], wanted) { reads += 1 }
+        at += 1
+    }
+    assert(reads == 10)
+}

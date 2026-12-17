@@ -1,0 +1,514 @@
+import core
+import io
+import system
+import text
+import hlcc_core
+import hlcc_llvm
+
+func main() -> Int {
+    let allocator = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: allocator) else { return 1 }
+    if args.count() != 5 && args.count() != 6 { return 2 }
+    guard case .ok(let target_text) = text.validate(args[1].span()) else { return 2 }
+    guard case .ok(let path) = text.validate(args[2].span()) else { return 2 }
+    guard case .ok(let level) = text.validate(args[3].span()) else { return 2 }
+    guard case .ok(let kind_text) = text.validate(args[4].span()) else { return 2 }
+    var optimization: u32 = 0
+    if text.equal(level, text.literal("2")) { optimization = 2 }
+    else if !text.equal(level, text.literal("0")) { return 2 }
+    var kind: hlcc_core.OutputKind = .object
+    if text.equal(kind_text, text.literal("ir")) { kind = .llvm_ir }
+    else if text.equal(kind_text, text.literal("asm")) { kind = .assembly }
+    else if !text.equal(kind_text, text.literal("obj")) { return 2 }
+    guard case .ok(let target) = hlcc_core.parse_target(target_text) else { return 2 }
+    var symbols = hlcc_core.interner()
+    guard case .ok(var module) = hlcc_core.demonstration(target, &symbols) else { return 1 }
+    if args.count() == 6 {
+        guard case .ok(let fixture) = text.validate(args[5].span()) else { return 2 }
+        if !text.equal(fixture, text.literal("abi")) { return 2 }
+        var built = hlcc_core.module(target)
+        switch control_suite(target, &symbols) {
+        case .ok(let suite): built = consume suite
+        case .err(let problem): print("suite construction failed: \(problem.message)"); return 1
+        }
+        let suite = consume built
+        module = consume suite
+        if !interpreter_agrees(module, symbols) { return 1 }
+    }
+    let backend = hlcc_llvm.LlvmBackend()
+    switch backend.emit(module, symbols, hlcc_core.EmitOptions(kind: kind, optimization: optimization)) {
+    case .err(let problem): print(hlcc_core.code_name(problem.code)); print(problem.message); return 1
+    case .ok(let artifact):
+        switch io.write_file(path, artifact.bytes.span(), mode: .truncate, allocator: allocator) {
+        case .ok(_): return 0
+        case .err(_): return 1
+        }
+    }
+}
+
+struct Case {
+    let function: u32
+    let a: i64
+    let b: i64
+    let c: i64
+    let expected: i64
+}
+
+func interpreter_agrees(_ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Bool {
+    let cases: [Case; 29] = [
+        Case(function: 1, a: 67, b: 0, c: 0, expected: 2278),
+        Case(function: 1, a: 0, b: 0, c: 0, expected: 0),
+        Case(function: 2, a: 10, b: 0, c: 0, expected: 3628800),
+        Case(function: 2, a: 20, b: 0, c: 0, expected: 2432902008176640000),
+        Case(function: 3, a: 2147483647, b: 1, c: 0, expected: -2147483648),
+        Case(function: 4, a: -1, b: 2, c: 0, expected: 2147483647),
+        Case(function: 5, a: -67, b: 7, c: 0, expected: -4),
+        Case(function: 5, a: 67, b: -7, c: 0, expected: 4),
+        Case(function: 6, a: -8, b: 1, c: 0, expected: -2147483648),
+        Case(function: 6, a: 67, b: 3, c: 0, expected: 0),
+        Case(function: 7, a: 255, b: 0, c: 0, expected: -1),
+        Case(function: 7, a: 300, b: 0, c: 0, expected: 44),
+        Case(function: 8, a: 1, b: 67, c: 68, expected: 67),
+        Case(function: 8, a: 0, b: 67, c: 68, expected: 68),
+        Case(function: 10, a: 3, b: 67, c: -5, expected: 67),
+        Case(function: 10, a: -9, b: -67, c: -5, expected: -5),
+        Case(function: 11, a: 10, b: 0, c: 0, expected: 285),
+        Case(function: 12, a: 0, b: 0, c: 0, expected: 1),
+        Case(function: 13, a: 2, b: 0, c: 0, expected: 1957),
+        Case(function: 13, a: 7, b: 0, c: 0, expected: 2026),
+        Case(function: 16, a: -67, b: 0, c: 0, expected: -67),
+        Case(function: 17, a: 2, b: 0, c: 0, expected: 20),
+        Case(function: 17, a: -1, b: 0, c: 0, expected: 30),
+        Case(function: 17, a: 67, b: 0, c: 0, expected: 0),
+        Case(function: 18, a: 0, b: 67, c: 0, expected: 134),
+        Case(function: 18, a: 1, b: 255, c: 0, expected: -1),
+        Case(function: 21, a: 7, b: 3, c: 0, expected: 12),
+        Case(function: 22, a: 60, b: 7, c: 0, expected: 67),
+        Case(function: 26, a: 67, b: 7, c: 0, expected: 9)]
+    let counts: [Int; 26] = [1, 1, 2, 2, 2, 2, 1, 3, 2, 3, 1, 0, 1, 0, 0, 1, 1, 2, 2, 1, 2, 2, 3, 1, 2, 2]
+    for item in cases {
+        let arguments: [u64; 3] = [u64(truncating: item.a), u64(truncating: item.b), u64(truncating: item.c)]
+        let count = counts[Int(item.function) - 1]
+        switch hlcc_core.interpret(module, symbols, entry: hlcc_core.FunctionId(index: item.function), arguments: arguments[0..<count]) {
+        case .err(let problem):
+            print("interpreter failed in suite function \(item.function): \(hlcc_core.code_name(problem.code)) \(problem.message)")
+            return false
+        case .ok(let actual):
+            if actual != item.expected {
+                print("interpreter disagrees in suite function \(item.function): got \(actual), expected \(item.expected)")
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func start(_ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner, _ name: StaticString,
+    _ ty: hlcc_core.TypeId, _ count: Int, linkage: hlcc_core.Linkage = .external)
+    -> Result<hlcc_core.MirFunction, hlcc_core.Diagnostic> {
+    let parameters: [hlcc_core.TypeId; 3] = [ty, ty, ty]
+    let signature = module.types.function(ty, parameters[0..<count])?
+    return .ok(hlcc_core.function(symbols.intern(core.string_bytes(name))?, signature, module.types, linkage: linkage))
+}
+func control_suite(_ target: hlcc_core.Target, _ symbols: inout hlcc_core.Interner)
+    -> Result<hlcc_core.Module, hlcc_core.Diagnostic> {
+    var result = hlcc_core.module(target)
+    let i8 = result.types.integer(8)?
+    let i32 = result.types.integer(32)?
+    let i64 = result.types.integer(64)?
+    let none: [hlcc_core.ValueId; 0] = []
+
+    var sum = start(&result, &symbols, "drina_sum", i32, 1)?
+    let head_types: [hlcc_core.TypeId; 2] = [i32, i32]
+    let head = sum.block_taking(head_types[0..<2])
+    let step = sum.block()
+    let exit_types: [hlcc_core.TypeId; 1] = [i32]
+    let exit = sum.block_taking(exit_types[0..<1])
+    let n = sum.parameter(sum.entry(), 0)
+    let initial: [hlcc_core.ValueId; 2] = [sum.constant(i32, 0), sum.constant(i32, 1)]
+    sum.jump_with(head, initial[0..<2])
+    sum.begin(head)
+    let total = sum.parameter(head, 0)
+    let counter = sum.parameter(head, 1)
+    let finished: [hlcc_core.ValueId; 1] = [total]
+    sum.branch_with(sum.compare(.less_equal, counter, n), step, none[0..<0], exit, finished[0..<1])
+    sum.begin(step)
+    let one = sum.constant(i32, 1)
+    let next: [hlcc_core.ValueId; 2] = [sum.binary(.add, i32, total, counter), sum.binary(.add, i32, counter, one)]
+    sum.jump_with(head, next[0..<2])
+    sum.begin(exit)
+    sum.ret(sum.parameter(exit, 0))
+    _ = result.add(consume sum)
+
+    var factorial = start(&result, &symbols, "kumasi_factorial", i64, 1)?
+    let base = factorial.block()
+    let recurse = factorial.block()
+    let m = factorial.parameter(factorial.entry(), 0)
+    let unit = factorial.constant(i64, 1)
+    factorial.branch(factorial.compare(.less_equal, m, unit), base, recurse)
+    factorial.begin(base)
+    factorial.ret(unit)
+    factorial.begin(recurse)
+    let smaller: [hlcc_core.ValueId; 1] = [factorial.binary(.subtract, i64, m, unit)]
+    let inner = factorial.call(hlcc_core.FunctionId(index: 2), i64, smaller[0..<1])
+    factorial.ret(factorial.binary(.multiply, i64, m, inner))
+    _ = result.add(consume factorial)
+
+    _ = result.add(binary_function(&result, &symbols, "edirne_wrap_add", i32, .add, .wrapping, true)?)
+    _ = result.add(binary_function(&result, &symbols, "mostar_unsigned_divide", i32, .divide, .undefined, false)?)
+    _ = result.add(binary_function(&result, &symbols, "ohrid_signed_remainder", i32, .remainder, .undefined, true)?)
+    var shifts = start(&result, &symbols, "izmir_shifts", i32, 2)?
+    let value = shifts.parameter(shifts.entry(), 0)
+    let amount = shifts.parameter(shifts.entry(), 1)
+    let arithmetic = shifts.binary(.shift_right, i32, value, amount, signed: true)
+    let logical = shifts.binary(.shift_right, i32, value, amount, signed: false)
+    shifts.ret(shifts.binary(.bit_xor, i32, arithmetic, logical))
+    _ = result.add(consume shifts)
+
+    var narrow = start(&result, &symbols, "trabzon_narrow", i32, 1)?
+    let byte = narrow.truncate(i8, narrow.parameter(narrow.entry(), 0))
+    narrow.ret(narrow.extend(i32, byte, signed: true))
+    _ = result.add(consume narrow)
+
+    var select = start(&result, &symbols, "kotor_select", i32, 3)?
+    let merged_types: [hlcc_core.TypeId; 1] = [i32]
+    let merged = select.block_taking(merged_types[0..<1])
+    let flag = select.parameter(select.entry(), 0)
+    let first: [hlcc_core.ValueId; 1] = [select.parameter(select.entry(), 1)]
+    let second: [hlcc_core.ValueId; 1] = [select.parameter(select.entry(), 2)]
+    let zero = select.constant(i32, 0)
+    select.branch_with(select.compare(.not_equal, flag, zero), merged, first[0..<1], merged, second[0..<1])
+    select.begin(merged)
+    select.ret(select.parameter(merged, 0))
+    _ = result.add(consume select)
+
+    var larger = start(&result, &symbols, "larger_of_two", i32, 2, linkage: .local)?
+    let left = larger.block()
+    let right = larger.block()
+    let x = larger.parameter(larger.entry(), 0)
+    let y = larger.parameter(larger.entry(), 1)
+    larger.branch(larger.compare(.greater, x, y), left, right)
+    larger.begin(left)
+    larger.ret(x)
+    larger.begin(right)
+    larger.ret(y)
+    _ = result.add(consume larger)
+    var largest = start(&result, &symbols, "accra_max3", i32, 3)?
+    let p = largest.parameter(largest.entry(), 0)
+    let q = largest.parameter(largest.entry(), 1)
+    let r = largest.parameter(largest.entry(), 2)
+    let pair: [hlcc_core.ValueId; 2] = [p, q]
+    let best: [hlcc_core.ValueId; 2] = [largest.call(hlcc_core.FunctionId(index: 9), i32, pair[0..<2]), r]
+    largest.ret(largest.call(hlcc_core.FunctionId(index: 9), i32, best[0..<2]))
+    _ = result.add(consume largest)
+    memory_suite(&result, &symbols)?
+    numeric_suite(&result, &symbols)?
+    aggregate_suite(&result, &symbols)?
+    return .ok(consume result)
+}
+func little_endian(_ output: inout core.Buffer<u8>, _ value: u32) {
+    for shift in 0..<4 { output.append(u8(truncating: value >> u32(shift * 8))) }
+}
+
+func memory_suite(_ result: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner)
+    -> Result<(), hlcc_core.Diagnostic> {
+    let i32 = result.types.integer(32)?
+    let i64 = result.types.integer(64)?
+    let pointer = result.types.pointer()
+    let no_types: [hlcc_core.TypeId; 0] = []
+    let no_bytes: [u8; 0] = []
+    var years = core.buffer<u8>(capacity: 16)
+    little_endian(&years, 1389)
+    little_endian(&years, 1453)
+    little_endian(&years, 1957)
+    little_endian(&years, 2026)
+    let table = result.add_global(symbols.intern(core.string_bytes("konya_years"))?, size: 16, alignment: 4,
+        bytes: years.span(), constant: true, linkage: .local)
+    let counter = result.add_global(symbols.intern(core.string_bytes("tamale_count"))?, size: 4, alignment: 4,
+        bytes: no_bytes[0..<0])
+    let name = result.add_global(symbols.intern(core.string_bytes("varna_text"))?, size: 5, alignment: 1,
+        bytes: core.string_bytes("Kofi\0"), constant: true, linkage: .local)
+    let second = result.add_global(symbols.intern(core.string_bytes("accra_second"))?, size: 8, alignment: 8,
+        bytes: no_bytes[0..<0], constant: true, linkage: .local)
+    let handler = result.add_global(symbols.intern(core.string_bytes("izmit_handler"))?, size: 8, alignment: 8,
+        bytes: no_bytes[0..<0], constant: true)
+    result.relocate(hlcc_core.Relocation(global: second, offset: 0, target: name.index, addend: 1))
+    result.relocate(hlcc_core.Relocation(global: handler, offset: 0, to_function: true, target: 7))
+
+    var squares = start(&result, &symbols, "bursa_squares", i64, 1)?
+    let fill_types: [hlcc_core.TypeId; 1] = [i64]
+    let fill = squares.block_taking(fill_types[0..<1])
+    let write = squares.block()
+    let between = squares.block()
+    let read_types: [hlcc_core.TypeId; 2] = [i64, i64]
+    let read = squares.block_taking(read_types[0..<2])
+    let add = squares.block()
+    let exit_types: [hlcc_core.TypeId; 1] = [i64]
+    let exit = squares.block_taking(exit_types[0..<1])
+    let n = squares.parameter(squares.entry(), 0)
+    let array = squares.slot(80, 8)
+    let zero: [hlcc_core.ValueId; 1] = [squares.constant(i64, 0)]
+    squares.jump_with(fill, zero[0..<1])
+    squares.begin(fill)
+    let i = squares.parameter(fill, 0)
+    squares.branch(squares.compare(.less, i, n), write, between)
+    squares.begin(write)
+    let eight = squares.constant(i64, 8)
+    let place = squares.offset(array, squares.binary(.multiply, i64, i, eight))
+    squares.store(squares.binary(.multiply, i64, i, i), place, alignment: 8)
+    let next: [hlcc_core.ValueId; 1] = [squares.binary(.add, i64, i, squares.constant(i64, 1))]
+    squares.jump_with(fill, next[0..<1])
+    squares.begin(between)
+    let initial: [hlcc_core.ValueId; 2] = [squares.constant(i64, 0), squares.constant(i64, 0)]
+    squares.jump_with(read, initial[0..<2])
+    squares.begin(read)
+    let j = squares.parameter(read, 0)
+    let total = squares.parameter(read, 1)
+    let none: [hlcc_core.ValueId; 0] = []
+    let done: [hlcc_core.ValueId; 1] = [total]
+    squares.branch_with(squares.compare(.less, j, n), add, none[0..<0], exit, done[0..<1])
+    squares.begin(add)
+    let width = squares.constant(i64, 8)
+    let item = squares.load(i64, squares.offset(array, squares.binary(.multiply, i64, j, width)), alignment: 8)
+    let again: [hlcc_core.ValueId; 2] = [squares.binary(.add, i64, j, squares.constant(i64, 1)),
+        squares.binary(.add, i64, total, item)]
+    squares.jump_with(read, again[0..<2])
+    squares.begin(exit)
+    squares.ret(squares.parameter(exit, 0))
+    _ = result.add(consume squares)
+
+    var bump = start(&result, &symbols, "tamale_next", i32, 0)?
+    let cell = bump.global_address(counter)
+    let raised = bump.binary(.add, i32, bump.load(i32, cell, alignment: 4), bump.constant(i32, 1), overflow: .wrapping)
+    bump.store(raised, cell, alignment: 4)
+    bump.ret(raised)
+    _ = result.add(consume bump)
+
+    var year = start(&result, &symbols, "konya_year", i32, 1)?
+    let masked = year.binary(.bit_and, i32, year.parameter(year.entry(), 0), year.constant(i32, 3))
+    let bytes = year.binary(.multiply, i64, year.extend(i64, masked, signed: false), year.constant(i64, 4))
+    year.ret(year.load(i32, year.offset(year.global_address(table), bytes), alignment: 4))
+    _ = result.add(consume year)
+
+    let returns_pointer = result.types.function(pointer, no_types[0..<0])?
+    var text = hlcc_core.function(symbols.intern(core.string_bytes("varna_name"))?, returns_pointer, result.types)
+    text.ret(text.global_address(name))
+    _ = result.add(consume text)
+    var tail = hlcc_core.function(symbols.intern(core.string_bytes("tema_second"))?, returns_pointer, result.types)
+    tail.ret(tail.load(pointer, tail.global_address(second), alignment: 8))
+    _ = result.add(consume tail)
+
+    var copy = start(&result, &symbols, "skopje_copy", i64, 1)?
+    let x = copy.parameter(copy.entry(), 0)
+    let from = copy.slot(16, 8)
+    let to = copy.slot(16, 8)
+    let half = copy.constant(i64, 8)
+    copy.store(x, from, alignment: 8)
+    copy.store(x, copy.offset(from, half), alignment: 8)
+    copy.copy(to, from, copy.constant(i64, 16), alignment: 8)
+    copy.ret(copy.load(i64, copy.offset(to, half), alignment: 8))
+    _ = result.add(consume copy)
+    return .ok(())
+}
+func binary_function(_ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner, _ name: StaticString,
+    _ ty: hlcc_core.TypeId, _ opcode: hlcc_core.Opcode, _ overflow: hlcc_core.Overflow, _ signed: Bool)
+    -> Result<hlcc_core.MirFunction, hlcc_core.Diagnostic> {
+    var body = start(&module, &symbols, name, ty, 2)?
+    let a = body.parameter(body.entry(), 0)
+    let b = body.parameter(body.entry(), 1)
+    body.ret(body.binary(opcode, ty, a, b, overflow: overflow, signed: signed))
+    return .ok(consume body)
+}
+
+func numeric_suite(_ result: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner)
+    -> Result<(), hlcc_core.Diagnostic> {
+    let i32 = result.types.integer(32)?
+    let i64 = result.types.integer(64)?
+    let f32 = result.types.float(32)?
+    let f64 = result.types.float(64)?
+    let pointer = result.types.pointer()
+
+    var classify = start(&result, &symbols, "izmir_classify", i32, 1)?
+    let one = classify.block()
+    let two = classify.block()
+    let minus = classify.block()
+    let other = classify.block()
+    let arms: [hlcc_core.Arm; 3] = [hlcc_core.Arm(value: 1, target: one), hlcc_core.Arm(value: 2, target: two),
+        hlcc_core.Arm(value: -1, target: minus)]
+    classify.multiway(classify.parameter(classify.entry(), 0), other, arms[0..<3])
+    classify.begin(one)
+    classify.ret(classify.constant(i32, 10))
+    classify.begin(two)
+    classify.ret(classify.constant(i32, 20))
+    classify.begin(minus)
+    classify.ret(classify.constant(i32, 30))
+    classify.begin(other)
+    classify.ret(classify.constant(i32, 0))
+    _ = result.add(consume classify)
+
+    let no_bytes: [u8; 0] = []
+    let table = result.add_global(symbols.intern(core.string_bytes("kumasi_table"))?, size: 16, alignment: 8,
+        bytes: no_bytes[0..<0], constant: true, linkage: .local)
+    result.relocate(hlcc_core.Relocation(global: table, offset: 0, to_function: true, target: 20))
+    result.relocate(hlcc_core.Relocation(global: table, offset: 8, to_function: true, target: 7))
+    let unary_types: [hlcc_core.TypeId; 1] = [i32]
+    let unary = result.types.function(i32, unary_types[0..<1])?
+    var dispatch = start(&result, &symbols, "kumasi_dispatch", i32, 2)?
+    let which = dispatch.parameter(dispatch.entry(), 0)
+    let argument: [hlcc_core.ValueId; 1] = [dispatch.parameter(dispatch.entry(), 1)]
+    let index = dispatch.binary(.bit_and, i32, which, dispatch.constant(i32, 1))
+    let bytes = dispatch.binary(.multiply, i64, dispatch.extend(i64, index, signed: false), dispatch.constant(i64, 8))
+    let callee = dispatch.load(pointer, dispatch.offset(dispatch.global_address(table), bytes), alignment: 8)
+    dispatch.ret(dispatch.call_indirect(callee, unary, i32, argument[0..<1]))
+    _ = result.add(consume dispatch)
+
+    let pair_types: [hlcc_core.TypeId; 2] = [f64, f64]
+    var mean = hlcc_core.function(symbols.intern(core.string_bytes("tuna_mean"))?, result.types.function(f64, pair_types[0..<2])?, result.types)
+    let a = mean.parameter(mean.entry(), 0)
+    let b = mean.parameter(mean.entry(), 1)
+    let two_bits: i64 = 0x4000_0000_0000_0000
+    mean.ret(mean.float_binary(.float_divide, f64, mean.float_binary(.float_add, f64, a, b), mean.constant(f64, two_bits)))
+    _ = result.add(consume mean)
+
+    var twice = start(&result, &symbols, "ama_twice", i32, 1)?
+    let x = twice.parameter(twice.entry(), 0)
+    twice.ret(twice.binary(.add, i32, x, x, overflow: .wrapping))
+    _ = result.add(consume twice)
+
+    var scale = start(&result, &symbols, "drina_scale", i32, 2)?
+    let low = scale.block()
+    let high = scale.block()
+    let n = scale.parameter(scale.entry(), 0)
+    let k = scale.parameter(scale.entry(), 1)
+    let scaled = scale.float_binary(.float_multiply, f32, scale.convert(.integer_to_float, f32, n),
+        scale.constant(f32, 0x3fc0_0000))
+    let whole = scale.convert(.float_to_integer, i32, scaled)
+    let limit = scale.constant(f64, 0x4004_0000_0000_0000)
+    scale.branch(scale.float_compare(.less, scale.convert(.integer_to_float, f64, k), limit), low, high)
+    scale.begin(low)
+    scale.ret(scale.binary(.add, i32, whole, scale.constant(i32, 1)))
+    scale.begin(high)
+    scale.ret(scale.binary(.add, i32, whole, scale.constant(i32, 2)))
+    _ = result.add(consume scale)
+    return .ok(())
+}
+
+func planned(_ module: inout hlcc_core.Module, _ plan: hlcc_core.ArgumentPlan, _ scalar: hlcc_core.TypeId,
+    _ types: inout core.Buffer<hlcc_core.TypeId>) -> Result<(), hlcc_core.Diagnostic> {
+    if !plan.supported { return .err(hlcc_core.Diagnostic(code: .unsupported, message: "argument plan is not supported")) }
+    let i64 = module.types.integer(64)?
+    let f64 = module.types.float(64)?
+    for _ in 0..<plan.integer_padding { types.append(i64) }
+    for _ in 0..<plan.float_padding { types.append(f64) }
+    switch plan.passing {
+    case .direct: types.append(scalar)
+    case .indirect: types.append(module.types.pointer())
+    case .ignored: return .ok(())
+    case .integer_pieces: for _ in 0..<plan.pieces { types.append(i64) }
+    case .float_pieces:
+        let piece = module.types.float(plan.piece_bits)?
+        for _ in 0..<plan.pieces { types.append(piece) }
+    }
+    return .ok(())
+}
+
+func aggregate_suite(_ result: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner)
+    -> Result<(), hlcc_core.Diagnostic> {
+    let i64 = result.types.integer(64)?
+    let f64 = result.types.float(64)?
+    let pointer = result.types.pointer()
+    let void = result.types.void()
+    let pair = hlcc_core.AbiType(kind: .aggregate, size: 16, alignment: 8)
+    let vec = hlcc_core.AbiType(kind: .aggregate, size: 24, alignment: 8, float_members: 3, float_bits: 64)
+    let big = hlcc_core.AbiType(kind: .aggregate, size: 32, alignment: 8)
+    let word = hlcc_core.AbiType(kind: .integer, size: 8, alignment: 8)
+
+    var planner = hlcc_core.call_planner(result.target)
+    var types = core.buffer<hlcc_core.TypeId>(capacity: 8)
+    planned(&result, planner.argument(pair), i64, &types)?
+    var pair_sum = hlcc_core.function(symbols.intern(core.string_bytes("ohrid_pair_sum"))?, result.types.function(i64, types.span())?, result.types)
+    let low = pair_sum.parameter(pair_sum.entry(), 0)
+    let high = pair_sum.parameter(pair_sum.entry(), 1)
+    pair_sum.ret(pair_sum.binary(.add, i64, low, high, overflow: .wrapping))
+    _ = result.add(consume pair_sum)
+
+    planner = hlcc_core.call_planner(result.target)
+    types.clear()
+    planned(&result, planner.argument(vec), f64, &types)?
+    var vec_sum = hlcc_core.function(symbols.intern(core.string_bytes("tuna_vec_sum"))?, result.types.function(f64, types.span())?, result.types)
+    let x = vec_sum.parameter(vec_sum.entry(), 0)
+    let y = vec_sum.parameter(vec_sum.entry(), 1)
+    let z = vec_sum.parameter(vec_sum.entry(), 2)
+    vec_sum.ret(vec_sum.float_binary(.float_add, f64, vec_sum.float_binary(.float_add, f64, x, y), z))
+    _ = result.add(consume vec_sum)
+
+    if hlcc_core.plan_result(result.target, big).passing != .indirect {
+        return .err(hlcc_core.Diagnostic(code: .unsupported, message: "expected an indirect result plan"))
+    }
+    let through: [hlcc_core.TypeId; 2] = [pointer, i64]
+    var make = hlcc_core.function(symbols.intern(core.string_bytes("konya_big"))?,
+        result.types.function(void, through[0..<2], indirect_result: true)?, result.types)
+    let step_types: [hlcc_core.TypeId; 1] = [i64]
+    let step = make.block_taking(step_types[0..<1])
+    let done = make.block()
+    let place = make.parameter(make.entry(), 0)
+    let seed = make.parameter(make.entry(), 1)
+    let start: [hlcc_core.ValueId; 1] = [make.constant(i64, 0)]
+    make.jump_with(step, start[0..<1])
+    make.begin(step)
+    let i = make.parameter(step, 0)
+    let eight = make.constant(i64, 8)
+    make.store(make.binary(.add, i64, seed, i, overflow: .wrapping), make.offset(place, make.binary(.multiply, i64, i, eight)), alignment: 8)
+    let next = make.binary(.add, i64, i, make.constant(i64, 1))
+    let again: [hlcc_core.ValueId; 1] = [next]
+    let none: [hlcc_core.ValueId; 0] = []
+    make.branch_with(make.compare(.less, next, make.constant(i64, 4)), step, again[0..<1], done, none[0..<0])
+    make.begin(done)
+    make.ret()
+    _ = result.add(consume make)
+
+    planner = hlcc_core.call_planner(result.target)
+    types.clear()
+    for _ in 0..<7 { planned(&result, planner.argument(word), i64, &types)? }
+    let pair_plan = planner.argument(pair)
+    planned(&result, pair_plan, i64, &types)?
+    planned(&result, planner.argument(big), i64, &types)?
+    if !pair_plan.on_stack || pair_plan.integer_padding != 1 || types.count() != 11 {
+        return .err(hlcc_core.Diagnostic(code: .unsupported, message: "unexpected plan for an aggregate after seven integers"))
+    }
+    var last = hlcc_core.function(symbols.intern(core.string_bytes("skopje_last"))?, result.types.function(i64, types.span())?, result.types)
+    let first = last.parameter(last.entry(), 8)
+    let second = last.parameter(last.entry(), 9)
+    let reference = last.parameter(last.entry(), 10)
+    let offset = last.constant(i64, 24)
+    let difference = last.binary(.subtract, i64, first, second, overflow: .wrapping)
+    last.ret(last.binary(.add, i64, difference, last.load(i64, last.offset(reference, offset), alignment: 8), overflow: .wrapping))
+    _ = result.add(consume last)
+
+    let returned = hlcc_core.plan_result(result.target, pair)
+    if returned.passing != .integer_pieces || returned.pieces != 2 {
+        return .err(hlcc_core.Diagnostic(code: .unsupported, message: "expected a two-register result plan"))
+    }
+    let operands: [hlcc_core.TypeId; 2] = [i64, i64]
+    var divide = hlcc_core.function(symbols.intern(core.string_bytes("ohrid_divide"))?,
+        result.types.function(i64, operands[0..<2], result_pieces: returned.pieces)?, result.types)
+    let a = divide.parameter(divide.entry(), 0)
+    let b = divide.parameter(divide.entry(), 1)
+    let both: [hlcc_core.ValueId; 2] = [divide.binary(.divide, i64, a, b), divide.binary(.remainder, i64, a, b)]
+    divide.ret_pieces(both[0..<2])
+    _ = result.add(consume divide)
+
+    let by_reference: [hlcc_core.TypeId; 1] = [pointer]
+    let total = result.add(hlcc_core.declaration(symbols.intern(core.string_bytes("c_big_total"))?,
+        result.types.function(i64, by_reference[0..<1])?))
+    let seeded: [hlcc_core.TypeId; 1] = [i64]
+    var caller = hlcc_core.function(symbols.intern(core.string_bytes("konya_total"))?, result.types.function(i64, seeded[0..<1])?, result.types)
+    let value = caller.parameter(caller.entry(), 0)
+    let storage = caller.slot(32, 8)
+    let filled: [hlcc_core.ValueId; 2] = [storage, value]
+    _ = caller.call(hlcc_core.FunctionId(index: 24), void, filled[0..<2])
+    let passed: [hlcc_core.ValueId; 1] = [storage]
+    caller.ret(caller.call(total, i64, passed[0..<1]))
+    _ = result.add(consume caller)
+    return .ok(())
+}

@@ -1,0 +1,31 @@
+function chosen_long fn(i64, i64, i64) -> i64 {
+b1(%1: i64, %2: i64, %3: i64):
+  %4 = compare less signed %1, %2
+  %5 = select i64 %4, %1, %3
+  return %5
+}
+function chosen_real fn(f64, f64, i32) -> f64 {
+b1(%1: f64, %2: f64, %3: i32):
+  %4 = constant i32 0
+  %5 = compare not_equal signed %3, %4
+  %6 = select f64 %5, %1, %2
+  return %6
+}
+function chosen_lanes fn(ptr, ptr, ptr) -> void {
+b1(%1: ptr, %2: ptr, %3: ptr):
+  %4 = load i32x4 %1 align 4
+  %5 = load i32x4 %2 align 4
+  %6 = compare greater signed %4, %5
+  %7 = select i32x4 %6, %4, %5
+  store %7, %3 align 4
+  return
+}
+function chosen_wide fn(ptr, ptr, ptr) -> void {
+b1(%1: ptr, %2: ptr, %3: ptr):
+  %4 = load i16x16 %1 align 2
+  %5 = load i16x16 %2 align 2
+  %6 = compare less unsigned %4, %5
+  %7 = select i16x16 %6, %4, %5
+  store %7, %3 align 2
+  return
+}

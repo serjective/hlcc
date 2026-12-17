@@ -1,0 +1,174 @@
+import core
+
+public const warning_incompatible_pointer_types: u8 = 1
+public const warning_discarded_qualifiers: u8 = 2
+public const warning_pointer_sign: u8 = 3
+public const warning_macro_redefined: u8 = 4
+public const warning_unknown_pragmas: u8 = 5
+public const warning_cpp: u8 = 6
+public const warning_implicit_function_declaration: u8 = 7
+public const warning_implicit_int: u8 = 8
+public const warning_unused_variable: u8 = 9
+public const warning_unused_parameter: u8 = 10
+public const warning_unused_function: u8 = 11
+public const warning_unused_label: u8 = 12
+public const warning_unused_value: u8 = 13
+public const warning_sign_compare: u8 = 14
+public const warning_parentheses: u8 = 15
+public const warning_undef: u8 = 16
+public const warning_empty_body: u8 = 17
+public const warning_shadow: u8 = 18
+public const warning_vla: u8 = 19
+public const warning_declaration_after_statement: u8 = 20
+public const warning_strict_prototypes: u8 = 21
+public const warning_old_style_definition: u8 = 22
+public const warning_missing_prototypes: u8 = 23
+public const warning_float_equal: u8 = 24
+public const warning_cast_qual: u8 = 25
+public const warning_return_type: u8 = 26
+public const warning_uninitialized: u8 = 27
+public const warning_format: u8 = 28
+public const warning_pedantic: u8 = 29
+public const warning_switch: u8 = 30
+public const warning_implicit_fallthrough: u8 = 31
+public const warning_int_conversion: u8 = 32
+public const warning_date_time: u8 = 33
+public const warning_missing_declarations: u8 = 34
+public const warning_frame_larger_than: u8 = 35
+public const warning_attribute_warning: u8 = 36
+public const warning_unused_result: u8 = 37
+public const warning_deprecated_declarations: u8 = 38
+public const warning_invalid_noreturn: u8 = 39
+public const warning_count: Int = 40
+
+struct WarningEntry {
+    let name: StaticString
+    let usual: Bool = false
+    let group: u8 = 0
+}
+func warning_entries() -> [WarningEntry; 40] {
+    return [WarningEntry(name: ""),
+        WarningEntry(name: "incompatible-pointer-types", usual: true), WarningEntry(name: "discarded-qualifiers", usual: true),
+        WarningEntry(name: "pointer-sign", usual: true), WarningEntry(name: "macro-redefined", usual: true),
+        WarningEntry(name: "unknown-pragmas", usual: true), WarningEntry(name: "cpp", usual: true),
+        WarningEntry(name: "implicit-function-declaration", usual: true), WarningEntry(name: "implicit-int", usual: true),
+        WarningEntry(name: "unused-variable", group: 1), WarningEntry(name: "unused-parameter", group: 2),
+        WarningEntry(name: "unused-function", group: 1), WarningEntry(name: "unused-label", group: 1),
+        WarningEntry(name: "unused-value", group: 1), WarningEntry(name: "sign-compare", group: 2),
+        WarningEntry(name: "parentheses", group: 1), WarningEntry(name: "undef"),
+        WarningEntry(name: "empty-body", group: 2), WarningEntry(name: "shadow"),
+        WarningEntry(name: "vla"), WarningEntry(name: "declaration-after-statement"),
+        WarningEntry(name: "strict-prototypes"), WarningEntry(name: "old-style-definition"),
+        WarningEntry(name: "missing-prototypes"), WarningEntry(name: "float-equal"), WarningEntry(name: "cast-qual"),
+        WarningEntry(name: "return-type", group: 1), WarningEntry(name: "uninitialized", group: 1), WarningEntry(name: "format", group: 1),
+        WarningEntry(name: "pedantic"), WarningEntry(name: "switch", group: 1), WarningEntry(name: "implicit-fallthrough", group: 2),
+        WarningEntry(name: "int-conversion", usual: true), WarningEntry(name: "date-time"), WarningEntry(name: "missing-declarations"),
+        WarningEntry(name: "frame-larger-than"), WarningEntry(name: "attribute-warning", usual: true),
+        WarningEntry(name: "unused-result", usual: true), WarningEntry(name: "deprecated-declarations", usual: true),
+        WarningEntry(name: "invalid-noreturn", usual: true)]
+}
+public func warning_name(_ warning: u8) -> StaticString {
+    if Int(warning) >= warning_count { return "" }
+    return warning_entries()[Int(warning)].name
+}
+
+public struct WarningPolicy {
+    var given: [u8; 40] = [0; 40]
+    // Per warning: 1 when it is an error (-Werror=name), 2 when it is never
+    // one (-Wno-error=name), 0 when -Werror decides.
+    var fatal: [u8; 40] = [0; 40]
+    public var silent: Bool = false
+    public var all_fatal: Bool = false
+    public var fallthrough_comments: Bool = true
+    public var frame_limit: u64 = 0
+    public func shows(_ warning: u8) -> Bool {
+        if self.silent { return false }
+        if Int(warning) >= warning_count || warning == 0 { return true }
+        return self.given[Int(warning)] != 0
+    }
+    public func is_error(_ warning: u8) -> Bool {
+        if Int(warning) >= warning_count || warning == 0 { return self.all_fatal }
+        if self.fatal[Int(warning)] == 1 { return true }
+        return self.all_fatal && self.fatal[Int(warning)] == 0
+    }
+    mutating func group(_ wanted: u8, _ on: Bool) {
+        let entries = warning_entries()
+        for index in 1..<warning_count {
+            if entries[index].group == wanted {
+                if on { self.given[index] = 1 } else { self.given[index] = 0 }
+            }
+        }
+    }
+    // Applies the text after "-W". False when it names nothing hlcc knows
+    // and asks for it to be given; turning off a warning hlcc never gives
+    // is always satisfied.
+    public mutating func apply(_ option: ReadSpan<u8>) -> Bool {
+        var name = option
+        var on = true
+        if name.count > 3 && core.bytes_equal(name[0..<3], core.string_bytes("no-")) {
+            on = false
+            name = name[3..<name.count]
+        }
+        if core.bytes_equal(name, core.string_bytes("error")) { self.all_fatal = on; return true }
+        if name.count > 6 && core.bytes_equal(name[0..<6], core.string_bytes("error=")) {
+            let found = warning_named(name[6..<name.count])
+            if found == 0 { return !on }
+            if on { self.given[Int(found)] = 1; self.fatal[Int(found)] = 1 } else { self.fatal[Int(found)] = 2 }
+            return true
+        }
+        if core.bytes_equal(name, core.string_bytes("all")) { self.group(1, on); return true }
+        let frame_at = core.string_bytes("frame-larger-than=").count
+        if on && name.count > frame_at && core.bytes_equal(name[0..<frame_at], core.string_bytes("frame-larger-than=")) {
+            var limit: u64 = 0
+            for byte in name[frame_at..<name.count] {
+                if byte < b'0' || byte > b'9' || limit > 1000000000 { return false }
+                limit = limit * 10 + u64(byte - b'0')
+            }
+            self.frame_limit = limit
+            self.given[Int(warning_frame_larger_than)] = 1
+            return true
+        }
+        if on && core.bytes_equal(name, core.string_bytes("frame-larger-than")) { return false }
+        // Levels 1 through 4 share one comment recognizer. Level 5 requires the attribute.
+        let level_at = core.string_bytes("implicit-fallthrough=").count
+        if on && name.count == level_at + 1 && core.bytes_equal(name[0..<level_at], core.string_bytes("implicit-fallthrough=")) &&
+            name[level_at] >= b'0' && name[level_at] <= b'5' {
+            let level = name[level_at] - b'0'
+            if level == 0 { self.given[Int(warning_implicit_fallthrough)] = 0 } else { self.given[Int(warning_implicit_fallthrough)] = 1 }
+            self.fallthrough_comments = level < 5
+            return true
+        }
+        if core.bytes_equal(name, core.string_bytes("unused")) {
+            let members: [u8; 4] = [warning_unused_variable, warning_unused_function, warning_unused_label, warning_unused_value]
+            for member in members {
+                if on { self.given[Int(member)] = 1 } else { self.given[Int(member)] = 0 }
+            }
+            if !on { self.given[Int(warning_unused_parameter)] = 0 }
+            return true
+        }
+        if core.bytes_equal(name, core.string_bytes("extra")) || name.count == 0 { self.group(2, on); return true }
+        let found = warning_named(name)
+        if found == 0 { return !on }
+        if on { self.given[Int(found)] = 1 } else { self.given[Int(found)] = 0 }
+        return true
+    }
+}
+
+func warning_named(_ name: ReadSpan<u8>) -> u8 {
+    let entries = warning_entries()
+    for index in 1..<warning_count {
+        if core.bytes_equal(name, core.string_bytes(entries[index].name)) { return u8(index) }
+    }
+    if core.bytes_equal(name, core.string_bytes("incompatible-pointer-types-discards-qualifiers")) { return warning_discarded_qualifiers }
+    if core.bytes_equal(name, core.string_bytes("#warnings")) { return warning_cpp }
+    return 0
+}
+
+public func warning_defaults() -> WarningPolicy {
+    var policy = WarningPolicy()
+    let entries = warning_entries()
+    for index in 1..<warning_count {
+        if entries[index].usual { policy.given[index] = 1 }
+    }
+    return policy
+}

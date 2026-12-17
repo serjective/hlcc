@@ -1,0 +1,111 @@
+import core
+
+public func float_layout(_ bits: u32) -> Result<Layout, Diagnostic> {
+    switch bits {
+    case 16: return .ok(Layout(size: 2, alignment: 2))
+    case 32: return .ok(Layout(size: 4, alignment: 4))
+    case 64: return .ok(Layout(size: 8, alignment: 8))
+    case 128: return .ok(Layout(size: 16, alignment: 16))
+    default: return .err(Diagnostic(code: .unsupported, message: "floating-point layout width is not implemented"))
+    }
+}
+public func pointer_layout(_ target: Target) -> Layout {
+    let bytes = u64(target.pointer_bits() / 8)
+    return Layout(size: bytes, alignment: u32(bytes))
+}
+@verify
+func layout_overflow() -> Diagnostic {
+    return Diagnostic(code: .unsupported, message: "object size exceeds the target's address space")
+}
+// Sizes stay below 2^63 so that every offset is a valid signed 64-bit value.
+const largest_object: u64 = 9223372036854775807
+
+spec func array_size(_ element: MathInt, _ count: MathInt) -> Optional<MathInt> {
+    return if element * count <= MathInt(largest_object) { .some(element * count) } else { .none }
+}
+spec func layout_size(_ layout: Result<Layout, Diagnostic>) -> Optional<MathInt> {
+    return switch layout { case .ok(let value): .some(MathInt(value.size)); case .err(_): .none }
+}
+spec func layout_alignment(_ layout: Result<Layout, Diagnostic>, _ otherwise: u32) -> u32 {
+    return switch layout { case .ok(let value): value.alignment; case .err(_): otherwise }
+}
+@verify
+public func array_layout(_ element: Layout, _ count: u64) -> Result<Layout, Diagnostic>
+    ensures layout_size(result) == array_size(MathInt(element.size), MathInt(count))
+    ensures layout_alignment(result, element.alignment) == element.alignment
+{
+    if element.size != 0 && count > largest_object / element.size { return .err(layout_overflow()) }
+    return .ok(Layout(size: element.size * count, alignment: element.alignment))
+}
+// Enumerating valid alignments keeps the solver in integer arithmetic for contracts using
+// this predicate.
+public spec func is_alignment(_ alignment: u32) -> Bool {
+    return alignment == 0x1 || alignment == 0x2 || alignment == 0x4 || alignment == 0x8 ||
+        alignment == 0x10 || alignment == 0x20 || alignment == 0x40 || alignment == 0x80 ||
+        alignment == 0x100 || alignment == 0x200 || alignment == 0x400 || alignment == 0x800 ||
+        alignment == 0x1000 || alignment == 0x2000 || alignment == 0x4000 || alignment == 0x8000 ||
+        alignment == 0x10000 || alignment == 0x20000 || alignment == 0x40000 || alignment == 0x80000 ||
+        alignment == 0x100000 || alignment == 0x200000 || alignment == 0x400000 || alignment == 0x800000 ||
+        alignment == 0x1000000 || alignment == 0x2000000 || alignment == 0x4000000 || alignment == 0x8000000 ||
+        alignment == 0x10000000 || alignment == 0x20000000 || alignment == 0x40000000 || alignment == 0x80000000
+}
+@verify
+public func power_of_two(_ alignment: u32) -> Bool
+    ensures result == is_alignment(alignment)
+{
+    return alignment != 0 && alignment & (alignment - 1) == 0
+}
+
+public spec func aligned_up(_ value: MathInt, _ alignment: MathInt) -> MathInt {
+    return if alignment > 0 { (value + alignment - 1) / alignment * alignment } else { value }
+}
+// Z3 does not relate a mask to a remainder; HOL4 proves it (proofs/LayoutScript.sml).
+@proof(hol4: "../proofs/LayoutScript.sml")
+proof func low_bits_are_remainder(_ value: u64, _ alignment: u32)
+    ensures is_alignment(alignment) ==>
+        MathInt(value & u64(alignment - 1)) == MathInt(value) % MathInt(alignment)
+proof func limit_is_aligned(_ alignment: u32)
+    requires is_alignment(alignment)
+    ensures (MathInt(largest_object) + 1) % MathInt(alignment) == 0
+{}
+proof func multiple_below(_ value: MathInt, _ multiple: MathInt, _ alignment: MathInt)
+    requires alignment > 0 && multiple % alignment == 0 && value >= multiple && multiple >= 0
+    ensures value / alignment * alignment >= multiple
+{}
+
+@verify
+func round_down(_ value: u64, _ alignment: u32) -> u64
+    requires is_alignment(alignment)
+    ensures MathInt(result) == MathInt(value) / MathInt(alignment) * MathInt(alignment)
+{
+    let mask = u64(alignment) - 1
+    proof {
+        assert(value & ~mask == value - (value & mask))
+        low_bits_are_remainder(value, alignment)
+    }
+    return value & ~mask
+}
+
+@verify
+public func round_up(_ value: u64, _ alignment: u32) -> Optional<u64>
+    requires is_alignment(alignment)
+    ensures aligned_up(MathInt(value), MathInt(alignment)) <= MathInt(largest_object) ==>
+        result == .some(u64(aligned_up(MathInt(value), MathInt(alignment))))
+    ensures aligned_up(MathInt(value), MathInt(alignment)) > MathInt(largest_object) ==> result == .none
+{
+    let mask = u64(alignment) - 1
+    if value > largest_object - mask {
+        proof {
+            limit_is_aligned(alignment)
+            multiple_below(MathInt(value) + MathInt(mask), MathInt(largest_object) + 1, MathInt(alignment))
+        }
+        return .none
+    }
+    return .some(round_down(value + mask, alignment))
+}
+public proof func aligned_up_is_least(_ value: MathInt, _ alignment: u32)
+    requires is_alignment(alignment) && value >= 0
+    ensures aligned_up(value, MathInt(alignment)) % MathInt(alignment) == 0
+    ensures aligned_up(value, MathInt(alignment)) >= value
+    ensures aligned_up(value, MathInt(alignment)) < value + MathInt(alignment)
+{}

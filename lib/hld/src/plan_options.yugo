@@ -1,0 +1,622 @@
+import core
+
+public struct ArgumentText {
+    public let argument: u32 = 0
+    public let from: u32 = 0
+}
+public enum PlanInputKind: core.Equatable { case file; case library }
+public struct PlanInput {
+    public let kind: PlanInputKind
+    public let text: ArgumentText
+    public let as_needed: Bool = false
+    public let static_only: Bool = false
+    public let whole_archive: Bool = false
+    public let lazy: Bool = false
+}
+
+struct InputState {
+    let as_needed: Bool
+    let static_only: Bool
+    let whole_archive: Bool
+}
+
+public struct LinkPlan {
+    public var inputs: core.Buffer<PlanInput>
+    public var search: core.Buffer<ArgumentText>
+    public var output: ArgumentText = ArgumentText()
+    public var entry: ArgumentText = ArgumentText()
+    public var build_id: Bool = false
+    public var relro: Bool = false
+    public var strip: Bool = false
+    public var relocatable: Bool = false
+    public var nmagic: Bool = false
+    public var strip_debug: Bool = false
+    public var build_id_sha1: Bool = false
+    public var build_id_md5: Bool = false
+    public var build_id_sha256: Bool = false
+    public var build_id_hex: ArgumentText = ArgumentText()
+    public var build_id_uuid: Bool = false
+    // --orphan-handling=: 0 place, 1 warn, 2 error.
+    public var orphan_handling: u8 = 0
+    public var discard_locals: Bool = false
+    public var fix_843419: Bool = false
+    public var version: Bool = false
+    public var time_phases: Bool = false
+    public var threads: Int = 0
+    public var pie: Bool = false
+    public var static_link: Bool = false
+    public var interpreter: ArgumentText = ArgumentText()
+    public var bind_now: Bool = false
+    public var export_dynamic: Bool = false
+    public var gc_sections: Bool = false
+    public var pack_relative: Bool = false
+    public var text_relocations: Bool = true
+    public var dynamic_flags: u64 = 0
+    public var dynamic_flags_1: u64 = 0
+    public var no_apply_dynamic: Bool = false
+    public var no_interpreter: Bool = false
+    public var eh_frame_hdr: Bool = false
+    public var sysroot: ArgumentText = ArgumentText()
+    public var shared: Bool = false
+    public var soname: ArgumentText = ArgumentText()
+    public var rpaths: core.Buffer<ArgumentText>
+    public var emit_relocs: Bool = false
+    public var map: ArgumentText = ArgumentText()
+    public var print_map: Bool = false
+    public var dependency_file: ArgumentText = ArgumentText()
+    public var defsyms: core.Buffer<ArgumentText>
+    public var new_tags: Bool = true
+    public var no_undefined: Bool = false
+    public var symbolic: u8 = 0
+    public var version_script: ArgumentText = ArgumentText()
+    public var optimize: Int = 0
+    public var no_undefined_version: Bool = false
+    public var script: ArgumentText = ArgumentText()
+    public var section_starts: core.Buffer<ArgumentText>
+    public var segment_starts: core.Buffer<ArgumentText>
+    public var segment_kinds: core.Buffer<u8>
+    public var filters: core.Buffer<ArgumentText>
+    public var auxiliaries: core.Buffer<Bool>
+    public var traced: core.Buffer<ArgumentText>
+    public var package_metadata: ArgumentText = ArgumentText()
+    public var unresolved_ignore: Bool = false
+    public var unresolved_warn: Bool = false
+    public var check_libraries: Bool = false
+    public var hash_style: u8 = 1
+    public var execute_only: Bool = false
+    public var help: Bool = false
+    public var stack_size: u64 = 0
+    public var separate_segments: u8 = 0
+    public var exec_stack: Bool = false
+    public var image_base: u64 = 0
+    public var image_base_given: Bool = false
+    public var max_page_size: u64 = 0
+    public var machine: u16 = 0
+    public var forced_features: u32 = 0
+    public var needed_levels: u32 = 0
+    public var x86_64_only: Bool = false
+    public var init_name: ArgumentText = ArgumentText()
+    public var fini_name: ArgumentText = ArgumentText()
+    public var exclude_libs: core.Buffer<ArgumentText>
+    public var dynamic_lists: core.Buffer<ArgumentText>
+    public var export_lists: core.Buffer<ArgumentText>
+    public var export_symbols: core.Buffer<ArgumentText>
+    public var undefined: core.Buffer<ArgumentText>
+    public var required: core.Buffer<ArgumentText>
+    public var wraps: core.Buffer<ArgumentText>
+    public var allow_multiple: Bool = false
+    public var discard_all: Bool = false
+    public var fatal_warnings: Bool = false
+    public var rpath_or_symbols: core.Buffer<ArgumentText>
+    public var demangle: Bool = true
+    public var trace: Bool = false
+    public var warn_common: Bool = false
+    public var dynamic_list_data: Bool = false
+    public var default_symver: Bool = false
+    public var no_section_header: Bool = false
+    public var icf: u8 = 0
+    public var print_icf_sections: Bool = false
+    public var gdb_index: Bool = false
+    public var verbose: Bool = false
+}
+
+public struct PlanError {
+    public let message: StaticString
+    public let argument: u32
+}
+func option_is(_ argument: ReadSpan<u8>, _ text: StaticString) -> Bool { return core.bytes_equal(argument, core.string_bytes(text)) }
+
+func option_value(_ argument: ReadSpan<u8>, _ prefix: StaticString) -> u32 {
+    let wanted = core.string_bytes(prefix)
+    if argument.count > wanted.count && core.bytes_equal(argument[0..<wanted.count], wanted) { return u32(wanted.count) }
+    return 0
+}
+
+func read_unresolved(_ text: ReadSpan<u8>, _ plan: inout LinkPlan) -> StaticString {
+    if option_is(text, "ignore-all") || option_is(text, "ignore-in-object-files") { plan.unresolved_ignore = true }
+    else if option_is(text, "report-all") || option_is(text, "ignore-in-shared-libs") { plan.unresolved_ignore = false }
+    else { return "--unresolved-symbols is none of ignore-all, report-all, ignore-in-object-files, ignore-in-shared-libs" }
+    return ""
+}
+
+func read_z_option(_ text: ReadSpan<u8>, _ plan: inout LinkPlan) -> StaticString {
+    if option_is(text, "relro") { plan.relro = true }
+    else if option_is(text, "norelro") { plan.relro = false }
+    else if option_is(text, "now") { plan.bind_now = true }
+    else if option_is(text, "defs") { plan.no_undefined = true }
+    else if option_is(text, "undefs") { plan.no_undefined = false }
+    else if option_is(text, "lazy") { plan.bind_now = false }
+    else if option_is(text, "pack-relative-relocs") { plan.pack_relative = true }
+    else if option_is(text, "nopack-relative-relocs") { plan.pack_relative = false }
+    else if option_is(text, "notext") || option_is(text, "textoff") { plan.text_relocations = true }
+    else if option_is(text, "text") { plan.text_relocations = false }
+    else if option_is(text, "origin") { plan.dynamic_flags = plan.dynamic_flags | 0x1; plan.dynamic_flags_1 = plan.dynamic_flags_1 | 0x80 }
+    else if option_is(text, "nodelete") { plan.dynamic_flags_1 = plan.dynamic_flags_1 | 0x8 }
+    else if option_is(text, "nodlopen") { plan.dynamic_flags_1 = plan.dynamic_flags_1 | 0x40 }
+    else if option_is(text, "initfirst") { plan.dynamic_flags_1 = plan.dynamic_flags_1 | 0x20 }
+    else if option_is(text, "interpose") { plan.dynamic_flags_1 = plan.dynamic_flags_1 | 0x400 }
+    else if option_is(text, "muldefs") { plan.allow_multiple = true }
+    else if option_is(text, "nodump") { plan.dynamic_flags_1 = plan.dynamic_flags_1 | 0x1000 }
+    else if option_is(text, "nodefaultlib") { plan.dynamic_flags_1 = plan.dynamic_flags_1 | 0x800 }
+    else if option_is(text, "global") { plan.dynamic_flags_1 = plan.dynamic_flags_1 | 0x2 }
+    else if option_is(text, "separate-code") { plan.separate_segments = 1 }
+    else if option_is(text, "separate-loadable-segments") { plan.separate_segments = 2 }
+    else if option_is(text, "noseparate-code") { plan.separate_segments = 0 }
+    else if option_value(text, "stack-size=") != 0 {
+        guard case .some(let size) = option_number(text[11..<text.count]) else { return "-z stack-size is not a number" }
+        plan.stack_size = size
+    }
+    else if option_is(text, "nosectionheader") { plan.no_section_header = true }
+    else if option_is(text, "sectionheader") { plan.no_section_header = false }
+    else if option_is(text, "ibt") { plan.forced_features = plan.forced_features | 0x1; plan.x86_64_only = true }
+    else if option_is(text, "shstk") { plan.forced_features = plan.forced_features | 0x2; plan.x86_64_only = true }
+    else if option_is(text, "x86-64-v2") { plan.needed_levels = plan.needed_levels | 0x2; plan.x86_64_only = true }
+    else if option_is(text, "x86-64-v3") { plan.needed_levels = plan.needed_levels | 0x4; plan.x86_64_only = true }
+    else if option_is(text, "x86-64-v4") { plan.needed_levels = plan.needed_levels | 0x8; plan.x86_64_only = true }
+    else if option_is(text, "ibtplt") { plan.x86_64_only = true }
+    else if option_is(text, "execstack") { plan.exec_stack = true }
+    else if option_is(text, "noexecstack") { plan.exec_stack = false }
+    else if option_value(text, "max-page-size=") != 0 {
+        guard case .some(let size) = option_number(text[14..<text.count]) else {
+            return "-z max-page-size is not a number"
+        }
+        if size < 0x1000 || size > 0x4000_0000 || size & (size - 1) != 0 {
+            return "-z max-page-size is not a power of two between 4 KiB and 1 GiB"
+        }
+        plan.max_page_size = size
+    }
+    else { return "unknown -z option" }
+    return ""
+}
+
+func option_number(_ text: ReadSpan<u8>) -> Optional<u64> {
+    var value: u64 = 0
+    var from = 0
+    var base: u64 = 10
+    if text.count > 2 && text[0] == 48 && (text[1] == 120 || text[1] == 88) { from = 2; base = 16 }
+    if from == text.count { return .none }
+    for k in from..<text.count {
+        var digit: u64 = 16
+        let byte = text[k]
+        if byte >= 48 && byte <= 57 { digit = u64(byte - 48) }
+        else if byte >= 97 && byte <= 102 { digit = u64(byte - 87) }
+        else if byte >= 65 && byte <= 70 { digit = u64(byte - 55) }
+        if digit >= base || value > (0xffff_ffff_ffff_ffff - digit) / base { return .none }
+        value = value * base + digit
+    }
+    return .some(value)
+}
+
+func option_value_is_address(_ argument: ReadSpan<u8>) -> Bool {
+    return option_value(argument, "-Ttext") != 0 || option_value(argument, "-Tdata") != 0 || option_value(argument, "-Tbss") != 0 ||
+        option_value(argument, "-Trodata-segment") != 0 || option_value(argument, "-Tldata-segment") != 0
+}
+
+public func response_arguments(_ text: ReadSpan<u8>) -> core.Buffer<core.Array<u8>> {
+    var found = core.buffer<core.Array<u8>>(capacity: 8)
+    var one = core.buffer<u8>(capacity: 64)
+    var started = false
+    var single = false
+    var double = false
+    var escaped = false
+    for byte in text {
+        if escaped {
+            one.append(byte)
+            escaped = false
+        } else if byte == 92 {
+            escaped = true
+            started = true
+        } else if single {
+            if byte == 39 { single = false } else { one.append(byte) }
+        } else if double {
+            if byte == 34 { double = false } else { one.append(byte) }
+        } else if byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 11 || byte == 12 {
+            if started {
+                found.append(core.freeze(core.replace(&one, core.buffer<u8>(capacity: 64))))
+                started = false
+            }
+        } else {
+            if byte == 39 { single = true } else if byte == 34 { double = true } else { one.append(byte) }
+            started = true
+        }
+    }
+    if started { found.append(core.freeze(consume one)) }
+    return consume found
+}
+
+func defines_symbol(_ text: ReadSpan<u8>) -> Bool {
+    for k in 0..<text.count { if text[k] == 61 { return k > 0 && k + 1 < text.count } }
+    return false
+}
+
+func one_dash_long_option(_ argument: ReadSpan<u8>) -> Bool {
+    if argument.count < 4 || argument[0] != 45 || argument[1] == 45 || argument[1] == 111 { return false }
+    var end = argument.count
+    for k in 1..<argument.count { if argument[k] == 61 { end = k; break } }
+    let name = argument[1..<end]
+    let names: [StaticString; 96] = ["entry", "script", "version-script", "defsym", "dependency-file", "sysroot", "dynamic-linker",
+        "pack-dyn-relocs", "hash-style", "build-id", "threads", "emit-relocs", "strip-all", "strip-debug", "as-needed", "no-as-needed",
+        "whole-archive", "no-whole-archive", "start-group", "end-group", "push-state", "pop-state", "relocatable", "nmagic", "print-map",
+        "no-undefined", "enable-new-dtags", "disable-new-dtags", "pic-executable", "no-pic-executable", "discard-locals", "version",
+        "time-phases", "eh-frame-hdr", "no-eh-frame-hdr", "undefined-version", "no-undefined-version", "apply-dynamic-relocs",
+        "no-apply-dynamic-relocs", "fix-cortex-a53-843419", "no-fix-cortex-a53-843419", "warn-rwx-segments", "no-warn-rwx-segments",
+        "pic-veneer", "fork", "no-fork", "init", "fini", "image-base", "trace", "exclude-libs", "dynamic-list",
+        "export-dynamic-symbol", "export-dynamic-symbol-list", "relax", "no-relax", "demangle", "no-demangle", "undefined",
+        "require-defined", "allow-multiple-definition", "discard-all", "fatal-warnings", "no-fatal-warnings", "library", "library-path", "wrap", "start-lib", "end-lib",
+        "execute-only", "no-execute-only", "help", "rosegment", "no-threads", "thread-count", "auxiliary", "filter", "trace-symbol", "package-metadata",
+        "unresolved-symbols", "warn-unresolved-symbols", "error-unresolved-symbols", "allow-shlib-undefined", "section-start", "no-allow-shlib-undefined",
+        "warn-common", "no-warn-common", "dynamic-list-data", "verbose", "default-symver", "icf", "no-icf", "gdb-index", "no-gdb-index", "print-icf-sections", "no-print-icf-sections"]
+    if end == argument.count && core.bytes_equal(name, core.string_bytes("dynamic-linker")) { return false }
+    for known in names { if core.bytes_equal(name, core.string_bytes(known)) { return true } }
+    return false
+}
+
+public func empty_plan() -> LinkPlan {
+    return LinkPlan(inputs: core.buffer<PlanInput>(capacity: 16), search: core.buffer<ArgumentText>(capacity: 16),
+        rpaths: core.buffer<ArgumentText>(capacity: 2), defsyms: core.buffer<ArgumentText>(capacity: 0),
+        section_starts: core.buffer<ArgumentText>(capacity: 0), segment_starts: core.buffer<ArgumentText>(capacity: 0),
+        segment_kinds: core.buffer<u8>(capacity: 0),
+        filters: core.buffer<ArgumentText>(capacity: 0), auxiliaries: core.buffer<Bool>(capacity: 0), traced: core.buffer<ArgumentText>(capacity: 0),
+        exclude_libs: core.buffer<ArgumentText>(capacity: 0), dynamic_lists: core.buffer<ArgumentText>(capacity: 0),
+        export_lists: core.buffer<ArgumentText>(capacity: 0), export_symbols: core.buffer<ArgumentText>(capacity: 0),
+        undefined: core.buffer<ArgumentText>(capacity: 0), required: core.buffer<ArgumentText>(capacity: 0),
+        wraps: core.buffer<ArgumentText>(capacity: 0), rpath_or_symbols: core.buffer<ArgumentText>(capacity: 0))
+}
+public func read_plan(_ arguments: borrowing core.Array<core.Array<u8>>, first: Int) -> Result<LinkPlan, PlanError> {
+    var plan = empty_plan()
+    var as_needed = false
+    var static_only = false
+    var whole_archive = false
+    var lazy = false
+    var saved = core.buffer<InputState>(capacity: 4)
+    var i = first
+    var spelled = core.buffer<u8>(capacity: 32)
+    while i < arguments.count() {
+        var argument = arguments[i].span()
+        let number = u32(i)
+        i += 1
+        if argument.count == 0 { return .err(PlanError(message: "empty argument", argument: number)) }
+        var dash: u32 = 0
+        if one_dash_long_option(argument) {
+            spelled.clear()
+            spelled.append(45)
+            for byte in argument { spelled.append(byte) }
+            argument = spelled.span()
+            dash = 1
+        }
+        if argument[0] != 45 || argument.count == 1 {
+            plan.inputs.append(PlanInput(kind: .file, text: ArgumentText(argument: number), as_needed: as_needed, static_only: static_only, whole_archive: whole_archive, lazy: lazy))
+            continue
+        }
+        if argument.count > 2 && argument[1] == 122 {
+            let wrong = read_z_option(argument[2..<argument.count], &plan)
+            if core.string_bytes(wrong).count != 0 { return .err(PlanError(message: wrong, argument: number)) }
+            continue
+        }
+        if option_is(argument, "-o") || option_is(argument, "-e") || option_is(argument, "--entry") || option_is(argument, "-L") ||
+            option_is(argument, "-l") || option_is(argument, "-m") || option_is(argument, "-z") || option_is(argument, "-plugin") ||
+            option_is(argument, "--plugin") || option_is(argument, "-dynamic-linker") || option_is(argument, "--dynamic-linker") ||
+            option_is(argument, "-soname") || option_is(argument, "-h") || option_is(argument, "-rpath") || option_is(argument, "--version-script") ||
+            option_is(argument, "-T") || option_is(argument, "--script") || option_is(argument, "--defsym") || option_is(argument, "-Map") ||
+            option_is(argument, "--dependency-file") || option_is(argument, "--init") || option_is(argument, "--fini") ||
+            option_is(argument, "--exclude-libs") || option_is(argument, "--dynamic-list") || option_is(argument, "--export-dynamic-symbol") ||
+            option_is(argument, "--export-dynamic-symbol-list") || option_is(argument, "-u") || option_is(argument, "--undefined") ||
+            option_is(argument, "--require-defined") || option_is(argument, "--soname") || option_is(argument, "--rpath") ||
+            option_is(argument, "--library") || option_is(argument, "--library-path") || option_is(argument, "-R") || option_is(argument, "--wrap") ||
+            option_is(argument, "--sysroot") || option_is(argument, "--auxiliary") || option_is(argument, "-f") ||
+            option_is(argument, "--filter") || option_is(argument, "-F") || option_is(argument, "-y") || option_is(argument, "--trace-symbol") ||
+            option_is(argument, "--unresolved-symbols") || option_is(argument, "--section-start") || option_is(argument, "-Ttext") ||
+            option_is(argument, "-Tdata") || option_is(argument, "-Tbss") {
+            if i >= arguments.count() { return .err(PlanError(message: "option needs a value", argument: number)) }
+            let value = ArgumentText(argument: u32(i))
+            let text = arguments[i].span()
+            i += 1
+            if option_is(argument, "-o") { plan.output = value }
+            else if option_is(argument, "-L") { plan.search.append(value) }
+            else if option_is(argument, "-l") { plan.inputs.append(PlanInput(kind: .library, text: value, as_needed: as_needed, static_only: static_only, whole_archive: whole_archive)) }
+            else if option_is(argument, "-dynamic-linker") || option_is(argument, "--dynamic-linker") { plan.interpreter = value }
+            else if option_is(argument, "-soname") || option_is(argument, "--soname") || option_is(argument, "-h") { plan.soname = value }
+            else if option_is(argument, "-rpath") || option_is(argument, "--rpath") { plan.rpaths.append(value) }
+            else if option_is(argument, "-R") { plan.rpath_or_symbols.append(value) }
+            else if option_is(argument, "-u") || option_is(argument, "--undefined") { plan.undefined.append(value) }
+            else if option_is(argument, "--require-defined") { plan.required.append(value) }
+            else if option_is(argument, "--wrap") { plan.wraps.append(value) }
+            else if option_is(argument, "--sysroot") { plan.sysroot = value }
+            else if option_is(argument, "--auxiliary") || option_is(argument, "-f") { plan.filters.append(value); plan.auxiliaries.append(true) }
+            else if option_is(argument, "--filter") || option_is(argument, "-F") { plan.filters.append(value); plan.auxiliaries.append(false) }
+            else if option_is(argument, "-y") || option_is(argument, "--trace-symbol") { plan.traced.append(value) }
+            else if option_is(argument, "--section-start") { plan.section_starts.append(value) }
+            else if option_is(argument, "-Ttext") { plan.segment_starts.append(value); plan.segment_kinds.append(1) }
+            else if option_is(argument, "-Tdata") { plan.segment_starts.append(value); plan.segment_kinds.append(2) }
+            else if option_is(argument, "-Tbss") { plan.segment_starts.append(value); plan.segment_kinds.append(3) }
+            else if option_is(argument, "--unresolved-symbols") {
+                let wrong = read_unresolved(text, &plan)
+                if core.string_bytes(wrong).count != 0 { return .err(PlanError(message: wrong, argument: value.argument)) }
+            }
+            else if option_is(argument, "--library") { plan.inputs.append(PlanInput(kind: .library, text: value, as_needed: as_needed, static_only: static_only, whole_archive: whole_archive)) }
+            else if option_is(argument, "--library-path") { plan.search.append(value) }
+            else if option_is(argument, "--version-script") { plan.version_script = value }
+            else if option_is(argument, "-Map") { plan.map = value }
+            else if option_is(argument, "--dependency-file") { plan.dependency_file = value }
+            else if option_is(argument, "--defsym") {
+                if !defines_symbol(text) { return .err(PlanError(message: "--defsym needs SYMBOL=EXPRESSION", argument: value.argument)) }
+                plan.defsyms.append(value)
+            }
+            else if option_is(argument, "-T") || option_is(argument, "--script") {
+                if plan.script.argument != 0 { return .err(PlanError(message: "only one linker script", argument: number)) }
+                plan.script = value
+            }
+            else if option_is(argument, "--exclude-libs") { plan.exclude_libs.append(value) }
+            else if option_is(argument, "--dynamic-list") { plan.dynamic_lists.append(value) }
+            else if option_is(argument, "--export-dynamic-symbol") { plan.export_symbols.append(value) }
+            else if option_is(argument, "--export-dynamic-symbol-list") { plan.export_lists.append(value) }
+            else if option_is(argument, "--init") { plan.init_name = value }
+            else if option_is(argument, "--fini") { plan.fini_name = value }
+            else if option_is(argument, "-m") {
+                plan.machine = machine_of_emulation(text)
+                if plan.machine == 0 { return .err(PlanError(message: "unsupported emulation", argument: value.argument)) }
+            } else if option_is(argument, "-z") {
+                let wrong = read_z_option(text, &plan)
+                if core.string_bytes(wrong).count != 0 { return .err(PlanError(message: wrong, argument: value.argument)) }
+            } else if option_is(argument, "-plugin") || option_is(argument, "--plugin") {
+            } else { plan.entry = value }
+            continue
+        }
+        if option_value(argument, "-L") != 0 { plan.search.append(ArgumentText(argument: number, from: 2)); continue }
+        if option_value(argument, "-l") != 0 {
+            plan.inputs.append(PlanInput(kind: .library, text: ArgumentText(argument: number, from: 2), as_needed: as_needed, static_only: static_only, whole_archive: whole_archive))
+            continue
+        }
+        if option_value(argument, "--dynamic-linker=") != 0 { plan.interpreter = ArgumentText(argument: number, from: 17 - dash); continue }
+        if option_value(argument, "--init=") != 0 { plan.init_name = ArgumentText(argument: number, from: 7 - dash); continue }
+        if option_value(argument, "--fini=") != 0 { plan.fini_name = ArgumentText(argument: number, from: 7 - dash); continue }
+        if option_value(argument, "--image-base=") != 0 {
+            guard case .some(let base) = option_number(argument[13..<argument.count]) else {
+                return .err(PlanError(message: "--image-base is not a number", argument: number))
+            }
+            plan.image_base = base
+            plan.image_base_given = true
+            continue
+        }
+        if option_is(argument, "--trace") || option_is(argument, "-t") { plan.trace = true; continue }
+        if option_value(argument, "--exclude-libs=") != 0 { plan.exclude_libs.append(ArgumentText(argument: number, from: 15 - dash)); continue }
+        if option_value(argument, "--dynamic-list=") != 0 { plan.dynamic_lists.append(ArgumentText(argument: number, from: 15 - dash)); continue }
+        if option_value(argument, "--export-dynamic-symbol-list=") != 0 { plan.export_lists.append(ArgumentText(argument: number, from: 29 - dash)); continue }
+        if option_value(argument, "--export-dynamic-symbol=") != 0 { plan.export_symbols.append(ArgumentText(argument: number, from: 24 - dash)); continue }
+        if option_is(argument, "--relax") || option_is(argument, "--no-relax") { continue }
+        if option_is(argument, "--demangle") { plan.demangle = true; continue }
+        if option_is(argument, "--no-demangle") { plan.demangle = false; continue }
+        if option_value(argument, "--sysroot=") != 0 { plan.sysroot = ArgumentText(argument: number, from: 10 - dash); continue }
+        if option_value(argument, "-soname=") != 0 { plan.soname = ArgumentText(argument: number, from: 8); continue }
+        if option_value(argument, "--version-script=") != 0 { plan.version_script = ArgumentText(argument: number, from: 17 - dash); continue }
+        if option_value(argument, "-Map=") != 0 { plan.map = ArgumentText(argument: number, from: 5); continue }
+        if option_value(argument, "--Map=") != 0 { plan.map = ArgumentText(argument: number, from: 6); continue }
+        if option_value(argument, "--dependency-file=") != 0 { plan.dependency_file = ArgumentText(argument: number, from: 18 - dash); continue }
+        if option_is(argument, "-M") || option_is(argument, "--print-map") { plan.print_map = true; continue }
+        if option_is(argument, "--emit-relocs") || option_is(argument, "-q") { plan.emit_relocs = true; continue }
+        if option_value(argument, "--defsym=") != 0 {
+            if !defines_symbol(argument[9..<argument.count]) { return .err(PlanError(message: "--defsym needs SYMBOL=EXPRESSION", argument: number)) }
+            plan.defsyms.append(ArgumentText(argument: number, from: 9 - dash))
+            continue
+        }
+        if option_value(argument, "--script=") != 0 || (option_value(argument, "-T") != 0 && !option_value_is_address(argument)) {
+            if plan.script.argument != 0 { return .err(PlanError(message: "only one linker script", argument: number)) }
+            var from: u32 = 2
+            if option_value(argument, "--script=") != 0 { from = 9 - dash }
+            plan.script = ArgumentText(argument: number, from: from)
+            continue
+        }
+        if option_value(argument, "--soname=") != 0 { plan.soname = ArgumentText(argument: number, from: 9); continue }
+        if option_value(argument, "-rpath=") != 0 { plan.rpaths.append(ArgumentText(argument: number, from: 7)); continue }
+        if option_value(argument, "--rpath=") != 0 { plan.rpaths.append(ArgumentText(argument: number, from: 8)); continue }
+        if option_is(argument, "-shared") || option_is(argument, "-Bshareable") || option_is(argument, "--shared") { plan.shared = true; continue }
+        if option_is(argument, "--enable-new-dtags") { plan.new_tags = true; continue }
+        if option_is(argument, "--disable-new-dtags") { plan.new_tags = false; continue }
+        if option_is(argument, "--no-undefined") { plan.no_undefined = true; continue }
+        if option_is(argument, "--no-undefined-version") { plan.no_undefined_version = true; continue }
+        if option_is(argument, "--undefined-version") { plan.no_undefined_version = false; continue }
+        if option_value(argument, "-O") != 0 {
+            var level = 0
+            for k in 2..<argument.count {
+                if argument[k] < 48 || argument[k] > 57 { return .err(PlanError(message: "optimization level is not a number", argument: number)) }
+                if level < 100 { level = level * 10 + Int(argument[k] - 48) }
+            }
+            plan.optimize = level
+            continue
+        }
+        if option_is(argument, "-Bsymbolic") { plan.symbolic = 1; continue }
+        if option_is(argument, "-Bno-symbolic") { plan.symbolic = 0; continue }
+        if option_is(argument, "-Bsymbolic-non-weak") { plan.symbolic = 3; continue }
+        if option_is(argument, "-Bsymbolic-non-weak-functions") { plan.symbolic = 4; continue }
+        if option_value(argument, "--unresolved-symbols=") != 0 {
+            let wrong = read_unresolved(argument[21..<argument.count], &plan)
+            if core.string_bytes(wrong).count != 0 { return .err(PlanError(message: wrong, argument: number)) }
+            continue
+        }
+        if option_value(argument, "--section-start=") != 0 { plan.section_starts.append(ArgumentText(argument: number, from: 16 - dash)); continue }
+        if option_value(argument, "-Ttext=") != 0 { plan.segment_starts.append(ArgumentText(argument: number, from: 7)); plan.segment_kinds.append(1); continue }
+        if option_value(argument, "-Tdata=") != 0 { plan.segment_starts.append(ArgumentText(argument: number, from: 7)); plan.segment_kinds.append(2); continue }
+        if option_value(argument, "-Tbss=") != 0 { plan.segment_starts.append(ArgumentText(argument: number, from: 6)); plan.segment_kinds.append(3); continue }
+        if option_is(argument, "--warn-unresolved-symbols") { plan.unresolved_warn = true; continue }
+        if option_is(argument, "--error-unresolved-symbols") { plan.unresolved_warn = false; continue }
+        if option_is(argument, "--allow-shlib-undefined") { plan.check_libraries = false; continue }
+        if option_is(argument, "--no-allow-shlib-undefined") { plan.check_libraries = true; continue }
+        if option_is(argument, "--start-lib") { lazy = true; continue }
+        if option_is(argument, "--end-lib") { lazy = false; continue }
+        if option_is(argument, "--execute-only") { plan.execute_only = true; continue }
+        if option_is(argument, "--no-execute-only") { plan.execute_only = false; continue }
+        if option_is(argument, "--help") { plan.help = true; continue }
+        if option_is(argument, "--rosegment") { continue }
+        if option_is(argument, "--no-threads") { plan.threads = 1; continue }
+        if option_is(argument, "--threads") { plan.threads = 0; continue }
+        if option_value(argument, "--auxiliary=") != 0 { plan.filters.append(ArgumentText(argument: number, from: 12 - dash)); plan.auxiliaries.append(true); continue }
+        if option_value(argument, "--filter=") != 0 { plan.filters.append(ArgumentText(argument: number, from: 9 - dash)); plan.auxiliaries.append(false); continue }
+        if option_value(argument, "--trace-symbol=") != 0 { plan.traced.append(ArgumentText(argument: number, from: 15 - dash)); continue }
+        if option_value(argument, "--package-metadata=") != 0 { plan.package_metadata = ArgumentText(argument: number, from: 19 - dash); continue }
+        if option_is(argument, "--allow-multiple-definition") { plan.allow_multiple = true; continue }
+        if option_is(argument, "--discard-all") || option_is(argument, "-x") { plan.discard_all = true; continue }
+        if option_is(argument, "--warn-common") { plan.warn_common = true; continue }
+        if option_is(argument, "--no-warn-common") { plan.warn_common = false; continue }
+        if option_is(argument, "--dynamic-list-data") { plan.dynamic_list_data = true; continue }
+        if option_is(argument, "--icf=all") { plan.icf = 1; continue }
+        if option_is(argument, "--icf=safe") { plan.icf = 2; continue }
+        if option_is(argument, "--icf=none") || option_is(argument, "--no-icf") { plan.icf = 0; continue }
+        if option_value(argument, "--icf=") != 0 { return .err(PlanError(message: "--icf is none of all, safe, none", argument: number)) }
+        if option_is(argument, "--print-icf-sections") { plan.print_icf_sections = true; continue }
+        if option_is(argument, "--no-print-icf-sections") { plan.print_icf_sections = false; continue }
+        if option_is(argument, "--gdb-index") { plan.gdb_index = true; continue }
+        if option_is(argument, "--no-gdb-index") { plan.gdb_index = false; continue }
+        if option_is(argument, "--verbose") { plan.verbose = true; continue }
+        if option_is(argument, "--default-symver") { plan.default_symver = true; continue }
+        if option_is(argument, "--fatal-warnings") { plan.fatal_warnings = true; continue }
+        if option_is(argument, "--no-fatal-warnings") { plan.fatal_warnings = false; continue }
+        if option_value(argument, "--undefined=") != 0 { plan.undefined.append(ArgumentText(argument: number, from: 12 - dash)); continue }
+        if option_value(argument, "--wrap=") != 0 { plan.wraps.append(ArgumentText(argument: number, from: 7 - dash)); continue }
+        if option_value(argument, "--require-defined=") != 0 { plan.required.append(ArgumentText(argument: number, from: 18 - dash)); continue }
+        if option_value(argument, "--library=") != 0 {
+            plan.inputs.append(PlanInput(kind: .library, text: ArgumentText(argument: number, from: 10 - dash), as_needed: as_needed, static_only: static_only, whole_archive: whole_archive))
+            continue
+        }
+        if option_value(argument, "--library-path=") != 0 { plan.search.append(ArgumentText(argument: number, from: 15 - dash)); continue }
+        if option_value(argument, "-R") != 0 { plan.rpath_or_symbols.append(ArgumentText(argument: number, from: 2)); continue }
+        if option_value(argument, "-u") != 0 { plan.undefined.append(ArgumentText(argument: number, from: 2)); continue }
+        if option_is(argument, "-Bsymbolic-functions") { plan.symbolic = 2; continue }
+        if option_value(argument, "--entry=") != 0 { plan.entry = ArgumentText(argument: number, from: 8 - dash); continue }
+        if option_value(argument, "-plugin-opt=") != 0 || option_value(argument, "--plugin-opt=") != 0 { continue }
+        if option_is(argument, "-nostdlib") || option_is(argument, "--nostdlib") { continue }
+        if option_value(argument, "-m") != 0 {
+            plan.machine = machine_of_emulation(argument[2..<argument.count])
+            if plan.machine == 0 { return .err(PlanError(message: "unsupported emulation", argument: number)) }
+            continue
+        }
+        if option_is(argument, "-static") || option_is(argument, "--static") { plan.static_link = true; static_only = true; continue }
+        if option_is(argument, "-Bstatic") || option_is(argument, "-dn") || option_is(argument, "-non_shared") { static_only = true; continue }
+        if option_is(argument, "-Bdynamic") || option_is(argument, "-dy") || option_is(argument, "-call_shared") { static_only = false; continue }
+        if option_is(argument, "--as-needed") { as_needed = true; continue }
+        if option_is(argument, "--no-as-needed") { as_needed = false; continue }
+        if option_is(argument, "--push-state") { saved.append(InputState(as_needed: as_needed, static_only: static_only, whole_archive: whole_archive)); continue }
+        if option_is(argument, "--pop-state") {
+            guard case .some(let state) = saved.pop() else { return .err(PlanError(message: "--pop-state without --push-state", argument: number)) }
+            as_needed = state.as_needed
+            static_only = state.static_only
+            whole_archive = state.whole_archive
+            continue
+        }
+        if option_is(argument, "-r") || option_is(argument, "--relocatable") || option_is(argument, "-i") { plan.relocatable = true; continue }
+        if option_is(argument, "-n") || option_is(argument, "--nmagic") { plan.nmagic = true; continue }
+        if option_is(argument, "--whole-archive") { whole_archive = true; continue }
+        if option_is(argument, "--no-whole-archive") { whole_archive = false; continue }
+        if option_is(argument, "--no-warn-rwx-segments") || option_is(argument, "--warn-rwx-segments") || option_is(argument, "--pic-veneer") { continue }
+        if option_is(argument, "--strip-debug") || option_is(argument, "-S") { plan.strip_debug = true; continue }
+        if option_value(argument, "--build-id=") != 0 || option_is(argument, "--build-id") {
+            plan.build_id = true
+            plan.build_id_sha1 = false; plan.build_id_md5 = false; plan.build_id_sha256 = false; plan.build_id_uuid = false
+            plan.build_id_hex = ArgumentText()
+            var style = argument[0..<0]
+            if argument.count > 11 { style = argument[11..<argument.count] }
+            if style.count == 0 || option_is(style, "fast") { continue }
+            if option_is(style, "none") { plan.build_id = false; continue }
+            if option_is(style, "sha1") { plan.build_id_sha1 = true; continue }
+            if option_is(style, "md5") { plan.build_id_md5 = true; continue }
+            if option_is(style, "sha256") { plan.build_id_sha256 = true; continue }
+            if option_is(style, "uuid") { plan.build_id_uuid = true; continue }
+            if style.count > 2 && style[0] == 48 && (style[1] == 120 || style[1] == 88) {
+                let digits = style.count - 2
+                var valid = digits % 2 == 0 && digits <= 128
+                for k in 2..<style.count {
+                    let c = style[k]
+                    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) { valid = false }
+                }
+                if !valid { return .err(PlanError(message: "--build-id=0x is not followed by pairs of hexadecimal digits (at most 64 bytes)", argument: number)) }
+                plan.build_id_hex = ArgumentText(argument: number, from: 13 - dash)
+                continue
+            }
+            return .err(PlanError(message: "unknown option", argument: number))
+        }
+        if option_value(argument, "--orphan-handling=") != 0 {
+            let how = argument[18..<argument.count]
+            if option_is(how, "place") { plan.orphan_handling = 0 }
+            else if option_is(how, "warn") { plan.orphan_handling = 1 }
+            else if option_is(how, "error") { plan.orphan_handling = 2 }
+            else { return .err(PlanError(message: "orphan handling hld does not do", argument: number)) }
+            continue
+        }
+        if option_is(argument, "-pie") || option_is(argument, "--pic-executable") { plan.pie = true; continue }
+        if option_is(argument, "-no-pie") || option_is(argument, "--no-pic-executable") { plan.pie = false; continue }
+        if option_is(argument, "--export-dynamic") || option_is(argument, "-export-dynamic") || option_is(argument, "-E") { plan.export_dynamic = true; continue }
+        if option_is(argument, "--no-export-dynamic") || option_is(argument, "-no-export-dynamic") { plan.export_dynamic = false; continue }
+        if option_is(argument, "--gc-sections") || option_is(argument, "-gc-sections") { plan.gc_sections = true; continue }
+        if option_is(argument, "--no-gc-sections") || option_is(argument, "-no-gc-sections") { plan.gc_sections = false; continue }
+        if option_is(argument, "--eh-frame-hdr") { plan.eh_frame_hdr = true; continue }
+        if option_is(argument, "--no-eh-frame-hdr") { plan.eh_frame_hdr = false; continue }
+        if option_is(argument, "--hash-style=gnu") { plan.hash_style = 1; continue }
+        if option_is(argument, "--hash-style=sysv") { plan.hash_style = 2; continue }
+        if option_is(argument, "--hash-style=both") { plan.hash_style = 3; continue }
+        if option_is(argument, "--pack-dyn-relocs=relr") { plan.pack_relative = true; continue }
+        if option_is(argument, "--no-dynamic-linker") { plan.no_interpreter = true; continue }
+        if option_is(argument, "--no-apply-dynamic-relocs") { plan.no_apply_dynamic = true; continue }
+        if option_is(argument, "--apply-dynamic-relocs") { plan.no_apply_dynamic = false; continue }
+        if option_is(argument, "--pack-dyn-relocs=none") { plan.pack_relative = false; continue }
+        if option_is(argument, "--start-group") || option_is(argument, "--end-group") || option_is(argument, "-(") || option_is(argument, "-)") { continue }
+        if option_is(argument, "-EL") { continue }
+        if option_is(argument, "-X") || option_is(argument, "--discard-locals") { plan.discard_locals = true; continue }
+        if option_is(argument, "-s") || option_is(argument, "--strip-all") { plan.strip = true; continue }
+        if option_is(argument, "--fix-cortex-a53-843419") { plan.fix_843419 = true; continue }
+        if option_is(argument, "--no-fix-cortex-a53-843419") { plan.fix_843419 = false; continue }
+        if option_is(argument, "--version") || option_is(argument, "-v") || option_is(argument, "-V") { plan.version = true; continue }
+        if option_is(argument, "--time-phases") { plan.time_phases = true; continue }
+        if option_is(argument, "--fork") || option_is(argument, "--no-fork") { continue }
+        if option_value(argument, "--threads=") != 0 || option_value(argument, "--thread-count=") != 0 {
+            var count = 0
+            var digits = 10
+            if option_value(argument, "--thread-count=") != 0 { digits = 15 }
+            for k in digits..<argument.count {
+                if argument[k] < 48 || argument[k] > 57 || count > 4096 { return .err(PlanError(message: "thread count is not a number", argument: number)) }
+                count = count * 10 + Int(argument[k] - 48)
+            }
+            if count < 1 || count > 1024 { return .err(PlanError(message: "thread count is not between 1 and 1024", argument: number)) }
+            plan.threads = count
+            continue
+        }
+        return .err(PlanError(message: "unknown option", argument: number))
+    }
+    if plan.no_section_header && plan.relocatable {
+        return .err(PlanError(message: "-z nosectionheader with -r: a relocatable object is read by its section headers", argument: u32(first)))
+    }
+    if plan.gdb_index && plan.relocatable {
+        return .err(PlanError(message: "--gdb-index with -r: the index is of a program's or shared library's addresses", argument: u32(first)))
+    }
+    if plan.icf != 0 && plan.relocatable {
+        return .err(PlanError(message: "--icf with -r: sections are folded when a program or shared library is made", argument: u32(first)))
+    }
+    // -static -pie --no-dynamic-linker is gcc's -static-pie: a program that
+    // relocates itself. Without the last, the output would name a dynamic linker
+    // it has no use for.
+    if plan.static_link && plan.pie && !plan.no_interpreter {
+        return .err(PlanError(message: "-static with -pie, without --no-dynamic-linker (a static position-independent executable is -static-pie)", argument: u32(first)))
+    }
+    if plan.shared && (plan.pie || plan.static_link) {
+        return .err(PlanError(message: "-shared makes a shared library, which is neither an executable (-pie) nor static", argument: u32(first)))
+    }
+    return .ok(consume plan)
+}

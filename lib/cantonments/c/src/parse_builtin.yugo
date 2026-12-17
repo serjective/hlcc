@@ -1,0 +1,118 @@
+import core
+import hlcc_core
+
+extension Parser {
+    func builtin_at(_ token: Token) -> u8 {
+        if token.kind != .identifier || Int(token.payload) >= self.input.builtin_of.count() { return 0 }
+        if self.kind_ahead(1) != .l_paren { return 0 }
+        if self.collect.scopes.lookup(.ordinary, hlcc_core.SymbolId(index: token.payload)).index != 0 { return 0 }
+        return self.input.builtin_of[Int(token.payload)]
+    }
+    mutating func builtin_call(_ number: u8) -> ExprId {
+        let name = self.token()
+        let entry = self.input.builtin_table[Int(number) - 1]
+        self.advance()
+        self.advance()
+        var made = ExprId()
+        if entry.kind == .offsetof { made = self.builtin_offsetof(name.loc) }
+        else if entry.kind == .types_compatible {
+            let first = self.type_name()
+            _ = self.expect(.comma, "expected ',' in a builtin")
+            let second = self.type_name()
+            if case .some(let a) = first {
+                if case .some(let b) = second {
+                    var same: u64 = 0
+                    if self.collect.types.compatible(a.unqualified(), b.unqualified()) { same = 1 }
+                    let first_kind = self.collect.types.kind(a)
+                    let second_kind = self.collect.types.kind(b)
+                    if same == 0 && (first_kind == .array || first_kind == .unsized_array) && (second_kind == .array || second_kind == .unsized_array) {
+                        let counts = first_kind != .array || second_kind != .array || self.collect.types.array_count(a) == self.collect.types.array_count(b)
+                        if counts && self.collect.types.compatible(self.collect.types.element(a).unqualified(), self.collect.types.element(b).unqualified()) { same = 1 }
+                    }
+                    made = self.collect.integer(same, self.collect.types.int(), name.loc)
+                }
+            }
+            if made.index == 0 { self.fail_at("expected two types", name.loc) }
+        } else {
+            var arguments = core.buffer<u32>(capacity: 4)
+            var valid = true
+            if self.kind() != .r_paren {
+                while true {
+                    let argument = self.assignment_expression()
+                    if argument.index == 0 { valid = false }
+                    arguments.append(argument.index)
+                    if !self.accept(.comma) { break }
+                }
+            }
+            if valid {
+                let target = hlcc_core.SymbolId(index: self.input.builtin_targets[Int(number) - 1])
+                made = self.collect.builtin(entry, target, arguments.span(), name.loc)
+            }
+        }
+        if !self.expect(.r_paren, "expected ')' after the arguments of a builtin") { self.recover() }
+        return made
+    }
+
+    mutating func builtin_offsetof(_ loc: u32) -> ExprId {
+        guard case .some(let named) = self.type_name() else {
+            self.fail("expected a type")
+            return ExprId()
+        }
+        _ = self.expect(.comma, "expected ',' in a builtin")
+        var ty = named
+        var offset: u64 = 0
+        var moving = ExprId()
+        var first = true
+        while true {
+            if self.kind() == .l_bracket && !first {
+                self.advance()
+                let kind = self.collect.types.kind(ty)
+                if kind != .array && kind != .unsized_array {
+                    self.fail("an index needs an array member")
+                    return ExprId()
+                }
+                ty = self.collect.types.element(ty)
+                let written = self.collect.value(self.expression())
+                if written.index == 0 { return ExprId() }
+                var stride: u64 = 0
+                if case .ok(let layout) = self.collect.types.layout(ty) { stride = layout.size }
+                if case .some(let index) = self.collect.constant_value(written) { offset = offset &+ index &* stride }
+                else {
+                    if !self.collect.types.is_integer(self.collect.type_of(written)) { self.fail("an index must be an integer"); return ExprId() }
+                    let wide = self.collect.convert(written, self.collect.types.unsigned_long(), loc, explicit: true)
+                    var step = self.collect.binary(.multiply, wide, self.collect.integer(stride, self.collect.types.unsigned_long(), loc), loc)
+                    if moving.index != 0 { step = self.collect.binary(.add, moving, step, loc) }
+                    moving = step
+                }
+                _ = self.expect(.r_bracket, "expected ']' after an index")
+            } else if self.kind() == .identifier && first || (self.kind() == .period && !first) {
+                if !first { self.advance() }
+                let member = self.token()
+                if member.kind != .identifier {
+                    self.fail("expected the name of a member")
+                    return ExprId()
+                }
+                self.advance()
+                guard case .some(let found) = self.collect.types.find_field(ty, hlcc_core.SymbolId(index: member.payload)) else {
+                    self.fail_at("no member named '{}'", member.loc, subject: hlcc_core.SymbolId(index: member.payload))
+                    return ExprId()
+                }
+                self.collect.check_deprecated(found.deprecated, found.name, member.loc)
+                if found.bit_width != 0 {
+                    self.fail_at("a bit-field has no offset", member.loc)
+                    return ExprId()
+                }
+                offset = offset &+ found.offset
+                ty = found.ty
+            } else { break }
+            first = false
+        }
+        if first {
+            self.fail("expected the name of a member")
+            return ExprId()
+        }
+        let fixed = self.collect.integer(offset, self.collect.types.unsigned_long(), loc)
+        if moving.index == 0 { return fixed }
+        return self.collect.binary(.add, fixed, moving, loc)
+    }
+}

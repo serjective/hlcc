@@ -1,0 +1,47 @@
+import core
+import hlcc_core
+
+struct Problem {
+    let code: hlcc_core.ErrorCode
+    let message: StaticString
+    let loc: u32
+    let subject: hlcc_core.SymbolId = hlcc_core.SymbolId()
+    let severity: hlcc_core.Severity = .error
+    let warning: u8 = 0
+    let detail: u32 = 0
+}
+public struct Collect {
+    public let dialect: Dialect
+    public var types: CTypes
+    public var scopes: Scopes
+    public var ast: Ast
+    var problems: core.Buffer<Problem>
+    var in_deprecated: Bool = false
+    var list_record: QualType = QualType()
+    public var enumerators: core.Buffer<u64>
+    public var record_places: core.Buffer<u32>
+    public var enumerator_names: core.Buffer<u32>
+    public var temporaries: u32 = 0
+    public var unevaluated: u32 = 0
+    public var strict_flex_arrays: u8 = 0
+    var formats: core.Buffer<u32>
+    mutating func fail(_ message: StaticString, _ loc: u32, subject: hlcc_core.SymbolId = hlcc_core.SymbolId(), detail: u32 = 0) {
+        self.problems.append(Problem(code: .invalid_token, message: message, loc: loc, subject: subject, detail: detail))
+    }
+
+    mutating func warn(_ message: StaticString, _ loc: u32, _ warning: u8, subject: hlcc_core.SymbolId = hlcc_core.SymbolId(), detail: u32 = 0) {
+        self.problems.append(Problem(code: .invalid_token, message: message, loc: loc, subject: subject, severity: .warning, warning: warning, detail: detail))
+    }
+    mutating func unsupported(_ message: StaticString, _ loc: u32) {
+        self.problems.append(Problem(code: .unsupported, message: message, loc: loc))
+    }
+
+    mutating func fail_with(_ problem: hlcc_core.Diagnostic, _ loc: u32) {
+        self.problems.append(Problem(code: problem.code, message: problem.message, loc: loc))
+    }
+    public func problem_count() -> Int { return self.problems.count() }
+}
+public func collect(_ dialect: Dialect, _ target: hlcc_core.Target) -> Collect {
+    return Collect(dialect: dialect, types: c_types(target), scopes: scopes(), ast: ast(),
+        problems: core.buffer<Problem>(capacity: 8), enumerators: core.buffer<u64>(capacity: 32), record_places: core.buffer<u32>(capacity: 32), enumerator_names: core.buffer<u32>(capacity: 32), formats: core.buffer<u32>(capacity: 48))
+}

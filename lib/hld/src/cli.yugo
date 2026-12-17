@@ -1,0 +1,1239 @@
+import core
+import io
+import raw
+import sync
+import system
+import text
+
+struct CliFiles {
+    var paths: core.Buffer<core.Buffer<u8>>
+    var maps: core.Buffer<system.FileMapping>
+    var scripts: core.Buffer<core.Buffer<u8>>
+}
+func cli_say(_ err: inout io.Output, _ bytes: ReadSpan<u8>) { _ = io.write_all(&err, bytes) }
+func cli_complain(_ code: StaticString, _ subject: ReadSpan<u8>, _ message: StaticString) {
+    var err = io.stderr()
+    _ = io.write_literal(&err, "hld: error["); _ = io.write_literal(&err, code); _ = io.write_literal(&err, "]: ")
+    if subject.count != 0 { cli_say(&err, subject); _ = io.write_literal(&err, ": ") }
+    _ = io.write_literal(&err, message); _ = io.write_literal(&err, "\n")
+}
+func cli_text(_ arguments: borrowing core.Array<core.Array<u8>>, _ text: ArgumentText) -> ReadSpan<u8> from arguments {
+    let whole = arguments[Int(text.argument)].span()
+    return whole[Int(text.from)..<whole.count]
+}
+func cli_copy(_ bytes: ReadSpan<u8>) -> core.Buffer<u8> {
+    var out = core.buffer<u8>(capacity: bytes.count)
+    for byte in bytes { out.append(byte) }
+    return consume out
+}
+
+func cli_regular_file(_ path: ReadSpan<u8>) -> Bool uses system.Files {
+    guard case .ok(let file) = system.Files.open(path, mode: .read, allocator: core.system_allocator()) else { return false }
+    guard case .ok(let facts) = file.metadata() else { return false }
+    if facts.size == 0 { return false }
+    guard case .ok(_) = file.map(offset: 0, size: 1, mode: .private_copy, protection: .read) else { return false }
+    return true
+}
+func cli_exists(_ path: ReadSpan<u8>) -> Bool uses system.Files {
+    if case .ok(_) = system.Files.open(path, mode: .read, allocator: core.system_allocator()) { return true }
+    return false
+}
+
+func cli_load_thin(_ linked: inout Link, _ files: inout CliFiles, _ path: ReadSpan<u8>, _ archive: InputBytes, origin: u32) -> Bool uses system.Files {
+    let view = archive.span()
+    switch read_archive(view, limits: LinkLimits()) {
+    case .err(let problem):
+        cli_complain(link_code_name(problem.code), path, problem.message)
+        return false
+    case .ok(let listed):
+        var directory = path.count
+        while directory > 0 && path[directory - 1] != 47 { directory -= 1 }
+        for m in 0..<listed.members.count() {
+            let row = listed.members[m]
+            let name = view[Int(row.name)..<Int(row.name) + Int(row.name_length)]
+            var member = core.buffer<u8>(capacity: directory + name.count)
+            if name.count == 0 || name[0] != 47 { for byte in path[0..<directory] { member.append(byte) } }
+            for byte in name { member.append(byte) }
+            guard case .ok(let file) = system.Files.open(member.span(), mode: .read, allocator: core.system_allocator()) else {
+                cli_complain("H0500", member.span(), "member of a thin archive cannot be read")
+                return false
+            }
+            guard case .ok(let facts) = file.metadata() else { cli_complain("H0500", member.span(), "member of a thin archive cannot be read"); return false }
+            if facts.size == 0 { cli_complain("H0500", member.span(), "member of a thin archive is empty"); return false }
+            guard case .ok(let mapping) = file.map(offset: 0, size: facts.size, mode: .private_copy, protection: .read) else {
+                cli_complain("H0500", member.span(), "member of a thin archive cannot be read")
+                return false
+            }
+            unsafe {
+                let bytes = input_bytes(raw.as_const(mapping.data()), count: facts.size)
+                _ = linked.add_member(bytes, origin: origin, member: archive.part(Int(row.name), Int(row.name_length)))
+            }
+            files.maps.append(consume mapping)
+        }
+        return true
+    }
+}
+
+func cli_search_directory(_ arguments: borrowing core.Array<core.Array<u8>>, _ plan: borrowing LinkPlan, _ d: Int) -> core.Buffer<u8> {
+    let given = cli_text(arguments, plan.search[d])
+    var rest = -1
+    if given.count != 0 && given[0] == 61 { rest = 1 }
+    else if given.count >= 8 && core.bytes_equal(given[0..<8], core.string_bytes("$SYSROOT")) { rest = 8 }
+    if rest < 0 || plan.sysroot.argument == 0 { return cli_copy(given) }
+    var directory = cli_copy(cli_text(arguments, plan.sysroot))
+    if directory.count() != 0 && directory[directory.count() - 1] != 47 && (rest >= given.count || given[rest] != 47) { directory.append(47) }
+    for byte in given[rest..<given.count] { directory.append(byte) }
+    return consume directory
+}
+
+func cli_script_path(_ given: ReadSpan<u8>, _ arguments: borrowing core.Array<core.Array<u8>>, _ plan: borrowing LinkPlan) -> core.Buffer<u8> uses system.Files {
+    if cli_exists(given) || (given.count != 0 && given[0] == 47) { return cli_copy(given) }
+    for d in 0..<plan.search.count() {
+        var candidate = cli_search_directory(arguments, plan, d)
+        candidate.append(47)
+        for byte in given { candidate.append(byte) }
+        if cli_exists(candidate.span()) { return consume candidate }
+    }
+    return cli_copy(given)
+}
+
+func cli_excluded(_ path: ReadSpan<u8>, _ arguments: borrowing core.Array<core.Array<u8>>, _ plan: borrowing LinkPlan) -> Bool {
+    var from = path.count
+    while from > 0 && path[from - 1] != 47 { from -= 1 }
+    let file = path[from..<path.count]
+    for e in 0..<plan.exclude_libs.count() {
+        let list = cli_text(arguments, plan.exclude_libs[e])
+        var at = 0
+        while at <= list.count {
+            var end = at
+            while end < list.count && list[end] != 44 && list[end] != 58 { end += 1 }
+            let name = list[at..<end]
+            if core.bytes_equal(name, core.string_bytes("ALL")) || core.bytes_equal(name, file) { return true }
+            at = end + 1
+        }
+    }
+    return false
+}
+
+func cli_dynamic_list(_ linked: inout Link, _ path: ReadSpan<u8>, symbolic: Bool) -> Bool uses system.Files {
+    guard case .ok(let named) = text.validate(path) else { cli_complain("H0500", path, "file cannot be read"); return false }
+    guard case .ok(let list) = io.read_file(named, max_bytes: 67108864, allocator: core.system_allocator()) else {
+        cli_complain("H0500", path, "file cannot be read")
+        return false
+    }
+    if case .err(let problem) = linked.add_dynamic_list(list.span(), symbolic: symbolic) {
+        cli_complain(link_code_name(problem.code), path, problem.message)
+        return false
+    }
+    return true
+}
+
+func cli_read_script(_ linked: inout Link, _ arguments: borrowing core.Array<core.Array<u8>>, _ plan: borrowing LinkPlan,
+                     _ extra: borrowing core.Buffer<core.Buffer<u8>>) -> Int uses system.Files {
+    var path = core.string_bytes("--defsym")
+    var bytes = core.buffer<u8>(capacity: 4096)
+    if plan.script.argument != 0 {
+        path = cli_text(arguments, plan.script)
+        guard case .ok(let named) = text.validate(path) else { cli_complain("H0500", path, "file cannot be read"); return 1 }
+        guard case .ok(let read) = io.read_file(named, max_bytes: 67108864, allocator: core.system_allocator()) else {
+            cli_complain("H0500", path, "file cannot be read")
+            return 1
+        }
+        for byte in read.span() { bytes.append(byte) }
+    }
+    for e in 0..<extra.count() {
+        bytes.append(10)
+        for byte in extra[e].span() { bytes.append(byte) }
+    }
+    let command_line_at = u32(bytes.count())
+    for d in 0..<plan.defsyms.count() {
+        bytes.append(10)
+        for byte in cli_text(arguments, plan.defsyms[d]) { bytes.append(byte) }
+        bytes.append(59)
+    }
+    var page_size: u64 = machine_page_size(linked.machine)
+    if plan.max_page_size != 0 { page_size = plan.max_page_size }
+    switch read_linker_script(bytes.span(), page_size: page_size) {
+    case .ok(let script):
+        linked.script = consume script
+        linked.script.command_line_at = command_line_at
+        if linked.script.version_length != 0 {
+            if plan.version_script.argument != 0 {
+                cli_complain("H0501", path, "VERSION in the linker script and --version-script both given")
+                return 1
+            }
+            var inside = core.buffer<u8>(capacity: Int(linked.script.version_length))
+            let all = bytes.span()
+            for byte in all[Int(linked.script.version_at)..<Int(linked.script.version_at + linked.script.version_length)] { inside.append(byte) }
+            if case .err(let problem) = linked.set_version_script(inside.span()) {
+                cli_complain(link_code_name(problem.code), path, problem.message)
+                return 1
+            }
+        }
+    case .err(let failure):
+        var err = io.stderr()
+        _ = io.write_literal(&err, "hld: error["); _ = io.write_literal(&err, link_code_name(failure.problem.code)); _ = io.write_literal(&err, "]: ")
+        if failure.at >= command_line_at {
+            _ = io.write_literal(&err, "--defsym: ")
+            if failure.problem.number == 1 { _ = io.write_literal(&err, "expected ") }
+            _ = io.write_literal(&err, failure.problem.message); _ = io.write_literal(&err, "\n")
+            return 1
+        }
+        cli_say(&err, path); _ = io.write_literal(&err, ":")
+        var line = 1
+        let all = bytes.span()
+        for k in 0..<Int(failure.at) { if k < all.count && all[k] == 10 { line += 1 } }
+        cli_say_number(&err, i64(line)); _ = io.write_literal(&err, ": ")
+        if failure.problem.number == 1 { _ = io.write_literal(&err, "expected ") }
+        _ = io.write_literal(&err, failure.problem.message)
+        if failure.length != 0 && Int(failure.at + failure.length) <= all.count {
+            _ = io.write_literal(&err, " '"); cli_say(&err, all[Int(failure.at)..<Int(failure.at + failure.length)]); _ = io.write_literal(&err, "'")
+        }
+        _ = io.write_literal(&err, "\n")
+        return 1
+    }
+    return 0
+}
+
+func cli_machine_of(_ path: ReadSpan<u8>) -> u16 uses system.Files {
+    guard case .ok(let file) = system.Files.open(path, mode: .read, allocator: core.system_allocator()) else { return 0 }
+    guard case .ok(let facts) = file.metadata() else { return 0 }
+    if facts.size < 20 { return 0 }
+    guard case .ok(let mapping) = file.map(offset: 0, size: 20, mode: .private_copy, protection: .read) else { return 0 }
+    var machine: u16 = 0
+    unsafe {
+        let bytes = input_bytes(raw.as_const(mapping.data()), count: 20)
+        let view = bytes.span()
+        if view[0] == 127 && view[1] == 69 && view[2] == 76 && view[3] == 70 { machine = u16(view[18]) | (u16(view[19]) << 8) }
+    }
+    return machine
+}
+
+func cli_machine(_ arguments: borrowing core.Array<core.Array<u8>>, _ plan: borrowing LinkPlan) -> u16 uses system.Files {
+    if plan.machine != 0 { return plan.machine }
+    for i in 0..<plan.inputs.count() {
+        if plan.inputs[i].kind != .file { continue }
+        let machine = cli_machine_of(cli_text(arguments, plan.inputs[i].text))
+        if machine_is_linked(machine) { return machine }
+    }
+    return elf_machine_aarch64
+}
+func cli_load(_ linked: inout Link, _ files: inout CliFiles, _ path: ReadSpan<u8>, given: ReadSpan<u8>, as_needed: Bool, static_only: Bool,
+          _ arguments: borrowing core.Array<core.Array<u8>>, _ plan: borrowing LinkPlan, _ depth: Int) -> Bool uses system.Files {
+    guard case .ok(let file) = system.Files.open(path, mode: .read, allocator: core.system_allocator()) else {
+        cli_complain("H0500", path, "file cannot be read")
+        return false
+    }
+    guard case .ok(let facts) = file.metadata() else { cli_complain("H0500", path, "file cannot be read"); return false }
+    if facts.size == 0 { cli_complain("H0500", path, "file is empty"); return false }
+    guard case .ok(let mapping) = file.map(offset: 0, size: facts.size, mode: .private_copy, protection: .read) else {
+        cli_complain("H0500", path, "file cannot be read")
+        return false
+    }
+    files.paths.append(cli_copy(path))
+    let origin = u32(files.paths.count())
+    var added: Result<(), Problem> = .ok(())
+    var names = core.buffer<core.Buffer<u8>>(capacity: 0)
+    var libraries = core.buffer<Bool>(capacity: 0)
+    var wanted_as_needed = core.buffer<Bool>(capacity: 0)
+    unsafe {
+        let bytes = input_bytes(raw.as_const(mapping.data()), count: facts.size)
+        let view = bytes.span()
+        linked.exclude_libs = (archive_kind(view) == 2 || is_archive(view)) && cli_excluded(path, arguments, plan)
+        if archive_kind(view) == 2 {
+            if !cli_load_thin(&linked, &files, path, bytes, origin: origin) { return false }
+        } else if is_archive(view) { added = linked.add_archive(bytes, origin: origin) }
+        else if is_shared_library(view) {
+            if static_only { added = .err(Problem(code: .unsupported_input, message: "shared library in a static link (-static or -Bstatic)")) }
+            else { linked.add_shared(bytes, origin: origin, as_needed: as_needed, name: given) }
+        }
+        else if view.count >= 4 && view[0] == 127 && view[1] == 69 && view[2] == 76 && view[3] == 70 {
+            var from = path.count
+            while from > 0 && path[from - 1] != 47 { from -= 1 }
+            let file = path[from..<path.count]
+            let was = linked.startup_objects
+            linked.startup_objects = file.count >= 8 && (core.bytes_equal(file[0..<8], core.string_bytes("crtbegin")) ||
+                core.bytes_equal(file[0..<6], core.string_bytes("crtend")))
+            added = linked.add_object(bytes, origin: origin)
+            linked.startup_objects = was
+        }
+        else {
+            switch read_library_script(view) {
+            case .ok(let inputs):
+                for i in 0..<inputs.count() {
+                    if inputs[i].as_needed && static_only { continue }
+                    names.append(cli_copy(view[Int(inputs[i].at)..<Int(inputs[i].at) + Int(inputs[i].length)]))
+                    libraries.append(inputs[i].library)
+                    wanted_as_needed.append(as_needed || inputs[i].as_needed)
+                }
+            case .err(let problem):
+                added = .err(problem)
+                if problem.code == .unsupported_input {
+                    if case .ok(let script) = read_linker_script(view, page_size: machine_page_size(linked.machine)) {
+                        if script.input_commands.count() == 0 && !script.has_sections {
+                            files.scripts.append(cli_copy(view))
+                            added = .ok(())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if case .err(let problem) = added {
+        cli_complain(link_code_name(problem.code), path, problem.message)
+        return false
+    }
+    files.maps.append(consume mapping)
+    if names.count() != 0 && depth >= 8 { cli_complain("H0502", path, "linker scripts are nested too deeply"); return false }
+    return cli_load_named(&linked, &files, path, names, libraries, wanted_as_needed, static_only: static_only, arguments, plan, depth)
+}
+
+func cli_load_script_inputs(_ linked: inout Link, _ files: inout CliFiles, _ arguments: borrowing core.Array<core.Array<u8>>,
+                            _ plan: borrowing LinkPlan) -> Bool uses system.Files {
+    let path = cli_text(arguments, plan.script)
+    var names = core.buffer<core.Buffer<u8>>(capacity: 4)
+    var libraries = core.buffer<Bool>(capacity: 4)
+    var wanted_as_needed = core.buffer<Bool>(capacity: 4)
+    for c in 0..<linked.script.input_commands.count() {
+        let command = linked.script.input_commands[c]
+        let text = cli_copy(linked.script.span(command.at, command.length))
+        let view = text.span()
+        switch read_library_script(view) {
+        case .ok(let inputs):
+            for i in 0..<inputs.count() {
+                names.append(cli_copy(view[Int(inputs[i].at)..<Int(inputs[i].at) + Int(inputs[i].length)]))
+                libraries.append(inputs[i].library)
+                wanted_as_needed.append(inputs[i].as_needed)
+            }
+        case .err(let problem):
+            cli_complain(link_code_name(problem.code), path, problem.message)
+            return false
+        }
+    }
+    linked.whole_archive = false
+    linked.lazy_objects = false
+    return cli_load_named(&linked, &files, path, names, libraries, wanted_as_needed, static_only: plan.static_link, arguments, plan, 0)
+}
+
+func cli_full_path(_ given: ReadSpan<u8>) -> core.Buffer<u8> uses system.Files {
+    var whole = core.buffer<u8>(capacity: given.count + 64)
+    if given.count == 0 || given[0] != 47 {
+        if case .ok(let here) = system.Files.current_directory(allocator: core.system_allocator()) { for byte in here.span() { whole.append(byte) } }
+        whole.append(47)
+    }
+    for byte in given { whole.append(byte) }
+    var full = core.buffer<u8>(capacity: whole.count() + 1)
+    let all = whole.span()
+    var at = 0
+    while at < all.count {
+        var end = at
+        while end < all.count && all[end] != 47 { end += 1 }
+        let part = all[at..<end]
+        if part.count == 2 && part[0] == 46 && part[1] == 46 {
+            while full.count() != 0 && full[full.count() - 1] != 47 { _ = full.pop() }
+            if full.count() != 0 { _ = full.pop() }
+        } else if part.count != 0 && !(part.count == 1 && part[0] == 46) {
+            full.append(47)
+            for byte in part { full.append(byte) }
+        }
+        at = end + 1
+    }
+    return consume full
+}
+
+func cli_inside(_ path: ReadSpan<u8>, _ root: ReadSpan<u8>) -> Bool uses system.Files {
+    let file = cli_full_path(path)
+    let directory = cli_full_path(root)
+    let inner = file.span()
+    return inner.count > directory.count() && core.bytes_equal(inner[0..<directory.count()], directory.span()) && inner[directory.count()] == 47
+}
+
+func cli_load_named(_ linked: inout Link, _ files: inout CliFiles, _ path: ReadSpan<u8>, _ names: borrowing core.Buffer<core.Buffer<u8>>,
+                    _ libraries: borrowing core.Buffer<Bool>, _ wanted_as_needed: borrowing core.Buffer<Bool>, static_only: Bool,
+                    _ arguments: borrowing core.Array<core.Array<u8>>, _ plan: borrowing LinkPlan, _ depth: Int) -> Bool uses system.Files {
+    for i in 0..<names.count() {
+        if libraries[i] {
+            if !cli_load_library(&linked, &files, names[i].span(), as_needed: wanted_as_needed[i], static_only: static_only, arguments, plan, depth + 1) { return false }
+            continue
+        }
+        var found = cli_copy(names[i].span())
+        var rooted = false
+        if plan.sysroot.argument != 0 {
+            let root = cli_text(arguments, plan.sysroot)
+            let name = names[i].span()
+            var rest = -1
+            if name.count != 0 && name[0] == 61 { rest = 1 }
+            else if name.count >= 8 && core.bytes_equal(name[0..<8], core.string_bytes("$SYSROOT")) { rest = 8 }
+            else if name.count != 0 && name[0] == 47 && root.count != 0 && cli_inside(path, root) { rest = 0 }
+            if rest >= 0 {
+                found = cli_copy(root)
+                for byte in name[rest..<name.count] { found.append(byte) }
+                rooted = true
+            }
+        }
+        if !rooted && (names[i].count() == 0 || names[i][0] != 47) {
+            var directory = path.count
+            while directory > 0 && path[directory - 1] != 47 { directory -= 1 }
+            var beside = cli_copy(path[0..<directory])
+            for byte in names[i].span() { beside.append(byte) }
+            var located = false
+            if directory != 0 && cli_exists(beside.span()) {
+                found = consume beside
+                located = true
+            }
+            if !located { located = cli_exists(found.span()) }
+            var d = 0
+            while !located && d < plan.search.count() {
+                var candidate = cli_search_directory(arguments, plan, d)
+                candidate.append(47)
+                for byte in names[i].span() { candidate.append(byte) }
+                if cli_exists(candidate.span()) {
+                    found = consume candidate
+                    located = true
+                }
+                d += 1
+            }
+            if !located { cli_complain("H0500", names[i].span(), "file named by a linker script is not found"); return false }
+        }
+        if !cli_load(&linked, &files, found.span(), given: names[i].span(), as_needed: wanted_as_needed[i], static_only: static_only, arguments, plan, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+
+func cli_load_library(_ linked: inout Link, _ files: inout CliFiles, _ name: ReadSpan<u8>, as_needed: Bool, static_only: Bool,
+                  _ arguments: borrowing core.Array<core.Array<u8>>, _ plan: borrowing LinkPlan, _ depth: Int) -> Bool uses system.Files {
+    let exact = name.count > 1 && name[0] == 58
+    for d in 0..<plan.search.count() {
+        for kind in 0..<2 {
+            if kind == 0 && static_only && !exact { continue }
+            if kind == 1 && exact { continue }
+            var file = core.buffer<u8>(capacity: name.count + 8)
+            if exact { for byte in name[1..<name.count] { file.append(byte) } } else {
+                for byte in core.string_bytes("lib") { file.append(byte) }
+                for byte in name { file.append(byte) }
+                if kind == 0 { for byte in core.string_bytes(".so") { file.append(byte) } } else { for byte in core.string_bytes(".a") { file.append(byte) } }
+            }
+            var path = cli_search_directory(arguments, plan, d)
+            path.append(47)
+            for byte in file.span() { path.append(byte) }
+            if cli_exists(path.span()) {
+                return cli_load(&linked, &files, path.span(), given: file.span(), as_needed: as_needed, static_only: static_only, arguments, plan, depth)
+            }
+        }
+    }
+    cli_complain("H0500", name, "library is not in any -L directory")
+    return false
+}
+func cli_say_number(_ err: inout io.Output, _ number: i64) {
+    var digits = core.buffer<u8>(capacity: 24)
+    var value = number
+    if value < 0 { value = 0 }
+    while true {
+        digits.append(u8(48 + value % 10))
+        value = value / 10
+        if value == 0 { break }
+    }
+    var forward = core.buffer<u8>(capacity: digits.count())
+    for d in 0..<digits.count() { forward.append(digits[digits.count() - 1 - d]) }
+    cli_say(&err, forward.span())
+}
+
+func cli_host_linux() -> Bool uses system.Files {
+    if case .ok(let here) = system.Files.directory(core.string_bytes("."), allocator: core.system_allocator()) {
+        if case .ok(_) = here.info(core.string_bytes("/proc/self"), follow_links: false, allocator: core.system_allocator()) { return true }
+    }
+    return false
+}
+func cli_remove(_ name: ReadSpan<u8>) uses system.Files {
+    if case .ok(let here) = system.Files.directory(core.string_bytes("."), allocator: core.system_allocator()) {
+        _ = here.remove(name, allocator: core.system_allocator())
+    }
+}
+
+func cli_write_text(_ name: ReadSpan<u8>, _ bytes: ReadSpan<u8>) -> Bool uses system.Files {
+    let options = system.OpenOptions(access: .write, creation: .create, truncate: true, permissions: 420)
+    guard case .ok(let created) = system.Files.open_with(name, options: options, allocator: core.system_allocator()) else {
+        cli_complain("H0002", name, "cannot write the file")
+        return false
+    }
+    var file = consume created
+    var written = 0
+    while written < bytes.count {
+        guard case .ok(let count) = file.write(bytes[written..<bytes.count]) else {
+            cli_complain("H0002", name, "cannot write the file")
+            _ = file.close()
+            return false
+        }
+        written += count
+    }
+    _ = file.close()
+    return true
+}
+
+struct OutputMapping { let mapping: *system.FileMapping }
+unsafe extension OutputMapping: Send {}
+unsafe extension OutputMapping: Sync {}
+
+func cli_populate(_ mapping: borrowing system.FileMapping, _ size: Int, _ workers: borrowing Pool) -> Bool {
+    let part = 0x40_0000
+    let parts = (size + part - 1) / part
+    let failed = sync.atomic(0)
+    var shared = OutputMapping(mapping: nil)
+    unsafe { shared = OutputMapping(mapping: &mapping) }
+    let populate = { [to = shared, bad = borrow failed, total = size, each_part = part] (begin: Int, end: Int, worker: Int) -> () in
+        for k in begin..<end {
+            var length = each_part
+            if k * each_part + length > total { length = total - k * each_part }
+            unsafe {
+                if case .err(_) = (*to.mapping).advise_range(.populate_write, offset: k * each_part, size: length) {
+                    _ = bad.pointee.fetch_add(1, ordering: .relaxed)
+                }
+            }
+        }
+        return ()
+    }
+    each(workers, count: parts, grain: 1, populate)
+    return failed.load(ordering: .relaxed) == 0
+}
+
+func dependency_rules(_ output: ReadSpan<u8>, _ files: borrowing core.Buffer<core.Buffer<u8>>) -> core.Buffer<u8> {
+    var first = core.buffer<Int>(capacity: files.count())
+    for i in 0..<files.count() {
+        var seen = false
+        for k in 0..<first.count() { if core.bytes_equal(files[first[k]].span(), files[i].span()) { seen = true } }
+        if !seen { first.append(i) }
+    }
+    var text = core.buffer<u8>(capacity: 256)
+    dependency_name(&text, output)
+    text.append(58)
+    for k in 0..<first.count() {
+        for byte in core.string_bytes(" \\\n  ") { text.append(byte) }
+        dependency_name(&text, files[first[k]].span())
+    }
+    text.append(10)
+    for k in 0..<first.count() {
+        text.append(10)
+        dependency_name(&text, files[first[k]].span())
+        text.append(58); text.append(10)
+    }
+    return consume text
+}
+func dependency_name(_ text: inout core.Buffer<u8>, _ name: ReadSpan<u8>) {
+    for byte in name {
+        if byte == 32 || byte == 35 { text.append(92) }
+        if byte == 36 { text.append(36) }
+        text.append(byte)
+    }
+}
+func cli_close_file(_ file: system.File) -> () {
+    var old = consume file
+    _ = old.close()
+    return ()
+}
+
+struct OutputBegun {
+    var name: core.Buffer<u8>
+    var making: Optional<Thread<system.File>>
+    var file: Optional<system.File>
+    var closing: Optional<Thread<()>>
+}
+func output_not_begun() -> OutputBegun {
+    return OutputBegun(name: core.buffer<u8>(capacity: 0), making: .none, file: .none, closing: .none)
+}
+
+func cli_make_pages(_ given: system.File) -> system.File {
+    var file = consume given
+    var size = 0
+    if case .ok(let facts) = file.metadata() { size = facts.size }
+    if size > 0 { _ = file.allocate_range(offset: 0, length: size, keep_size: false) }
+    return consume file
+}
+
+func cli_begin_output(_ begun: inout OutputBegun, _ name: ReadSpan<u8>) uses system.Files {
+    guard case .ok(let existing) = system.Files.open(name, mode: .read, allocator: core.system_allocator()) else { return }
+    var size = 0
+    var regular = false
+    if case .ok(let facts) = existing.info() { regular = facts.kind == .regular }
+    if case .ok(let facts) = existing.metadata() { size = facts.size }
+    if !regular || size < 0x10_0000 {
+        cli_close_file(consume existing)
+        return
+    }
+    cli_remove(name)
+    switch core.try_spawn<system.File, ()>(cli_close_file, consume existing) {
+    case .ok(let thread): begun.closing = .some(consume thread)
+    case .err(let back): cli_close_file(consume back)
+    }
+    for byte in name { begun.name.append(byte) }
+    let options = system.OpenOptions(access: .read_write, creation: .create, truncate: true, permissions: 493)
+    guard case .ok(let created) = system.Files.open_with(name, options: options, allocator: core.system_allocator()) else { return }
+    var file = consume created
+    _ = file.resize(size: size)
+    switch core.try_spawn<system.File, system.File>(cli_make_pages, consume file) {
+    case .ok(let thread): begun.making = .some(consume thread)
+    case .err(let back): begun.file = .some(consume back)
+    }
+}
+
+func cli_begun_file(_ begun: inout OutputBegun) -> Optional<system.File> {
+    if case .some(let thread) = core.replace(&begun.making, .none) { return .some(core.join(consume thread)) }
+    return core.replace(&begun.file, .none)
+}
+
+func cli_end_output(_ begun: inout OutputBegun, failed: Bool) uses system.Files {
+    if case .some(let file) = cli_begun_file(&begun) {
+        cli_close_file(consume file)
+        if failed { cli_remove(begun.name.span()) }
+    } else if failed && begun.name.count() != 0 { cli_remove(begun.name.span()) }
+    if case .some(let thread) = core.replace(&begun.closing, .none) { core.join(consume thread) }
+}
+func cli_write_output(_ linked: inout Link, _ name: ReadSpan<u8>, _ size: Int, _ workers: borrowing Pool, _ begun: inout OutputBegun) -> Int uses system.Files {
+    if case .some(let file) = cli_begun_file(&begun) {
+        let outcome = cli_write_into(&linked, name, consume file, size, workers)
+        if case .some(let thread) = core.replace(&begun.closing, .none) { core.join(consume thread) }
+        return outcome
+    }
+    var closing: Optional<Thread<()>> = .none
+    if case .ok(let existing) = system.Files.open(name, mode: .read, allocator: core.system_allocator()) {
+        var regular = false
+        if case .ok(let facts) = existing.info() { regular = facts.kind == .regular }
+        if regular {
+            cli_remove(name)
+            switch core.try_spawn<system.File, ()>(cli_close_file, consume existing) {
+            case .ok(let thread): closing = .some(consume thread)
+            case .err(let back): cli_close_file(consume back)
+            }
+        }
+    }
+    var outcome = 1
+    let options = system.OpenOptions(access: .read_write, creation: .create, truncate: true, permissions: 493)
+    if case .ok(let created) = system.Files.open_with(name, options: options, allocator: core.system_allocator()) {
+        outcome = cli_write_into(&linked, name, consume created, size, workers)
+    } else { cli_complain("H0002", name, "cannot write the output file") }
+    if case .some(let thread) = consume closing { core.join(consume thread) }
+    return outcome
+}
+
+func cli_write_into(_ linked: inout Link, _ name: ReadSpan<u8>, _ created: system.File, _ size: Int, _ workers: borrowing Pool) -> Int uses system.Files {
+    var file = consume created
+    if cli_host_linux() {
+        if case .ok(_) = file.resize(size: size) {
+            if case .ok(let mapped) = file.map(offset: 0, size: size, mode: .shared, protection: .read_write) {
+                var mapping = consume mapped
+                // Reserve space before writing through the mapping so a full disk produces a
+                // link error instead of a page fault.
+                var ready = cli_populate(mapping, size, workers)
+                if !ready {
+                    if case .ok(_) = file.allocate_range(offset: 0, length: size, keep_size: false) { ready = true }
+                }
+                if ready {
+                    var image = ImageBytes(base: nil, count: size)
+                    unsafe { image = ImageBytes(base: mapping.data(), count: size) }
+                    linked.mark("create and map the output file")
+                    let good = linked.write_executable(into: image, workers)
+                    unsafe { _ = mapping.unmap() }
+                    _ = file.close()
+                    if !good {
+                        cli_remove(name)
+                        return 2
+                    }
+                    return 0
+                }
+                unsafe { _ = mapping.unmap() }
+            }
+        }
+    }
+    var out = core.buffer_zeroed<u8>(count: size)
+    var image = ImageBytes(base: nil, count: size)
+    unsafe { image = ImageBytes(base: &out[0], count: size) }
+    if !linked.write_executable(into: image, workers) {
+        _ = file.close()
+        cli_remove(name)
+        return 2
+    }
+    _ = file.resize(size: 0)
+    var written = 0
+    let all = out.span()
+    while written < all.count {
+        guard case .ok(let count) = file.write(all[written..<all.count]) else {
+            cli_complain("H0002", name, "cannot write the output file")
+            _ = file.close()
+            cli_remove(name)
+            return 1
+        }
+        written += count
+    }
+    _ = file.close()
+    return 0
+}
+
+
+public func run(_ arguments: borrowing core.Array<core.Array<u8>>, first: Int, leave: Bool = false) -> Int uses system.Files, system.Process {
+    var nobody: Optional<system.Pipe> = .none
+    return run_telling(arguments, first: first, leave: leave, &nobody)
+}
+
+public func run_standalone(_ arguments: borrowing core.Array<core.Array<u8>>, first: Int) -> Int uses system.Files, system.Process {
+    var forking = true
+    for n in first..<arguments.count() {
+        if option_is(arguments[n].span(), "--no-fork") || option_is(arguments[n].span(), "-no-fork") { forking = false }
+        if option_is(arguments[n].span(), "--fork") || option_is(arguments[n].span(), "-fork") { forking = true }
+    }
+    for n in first..<arguments.count() {
+        let argument = arguments[n].span()
+        if option_is(argument, "--version") || option_is(argument, "-version") || option_is(argument, "-v") || option_is(argument, "-V") { forking = false }
+    }
+    var nobody: Optional<system.Pipe> = .none
+    if !forking { return run_telling(arguments, first: first, leave: true, &nobody) }
+    guard case .ok(var ends) = system.pipe() else { return run_telling(arguments, first: first, leave: true, &nobody) }
+    guard case .ok(let sides) = cli_fork() else {
+        _ = ends.reader.close()
+        _ = ends.writer.close()
+        return run_telling(arguments, first: first, leave: true, &nobody)
+    }
+    switch consume sides {
+    case .child:
+        _ = ends.reader.close()
+        var parent: Optional<system.Pipe> = .some(consume ends)
+        return run_telling(arguments, first: first, leave: true, &parent)
+    case .parent(_, var child):
+        _ = ends.writer.close()
+        var said: [u8; 1] = [0]
+        var told = false
+        if case .ok(let count) = ends.reader.read(core.write_span(&said)) { told = count == 1 }
+        if told {
+            (consume child).detach()
+            system.Process.exit(0)
+            return 0
+        }
+        if case .ok(let status) = child.wait() {
+            if status.kind == .exited { return status.code }
+        }
+        return 1
+    }
+}
+func cli_fork() -> Result<system.Fork, system.Error> uses system.Process {
+    unsafe { return system.fork_single_threaded() }
+}
+
+func run_telling(_ arguments: borrowing core.Array<core.Array<u8>>, first: Int, leave: Bool, _ done: inout Optional<system.Pipe>) -> Int uses system.Files, system.Process {
+    var responses = false
+    for n in first..<arguments.count() {
+        let argument = arguments[n].span()
+        if argument.count > 1 && argument[0] == 64 { responses = true }
+    }
+    var begun = output_not_begun()
+    if !responses {
+        let status = cli_run(arguments, first: first, leave: leave, &done, &begun)
+        cli_end_output(&begun, failed: status != 0)
+        return status
+    }
+    var expanded = core.buffer<core.Array<u8>>(capacity: arguments.count() + 16)
+    for n in 0..<arguments.count() {
+        if n < first { expanded.append(core.freeze(cli_copy(arguments[n].span()))) } else { cli_expand(arguments[n].span(), &expanded, depth: 0) }
+    }
+    let all = core.freeze(consume expanded)
+    let status = cli_run(all, first: first, leave: leave, &done, &begun)
+    cli_end_output(&begun, failed: status != 0)
+    return status
+}
+
+func cli_expand(_ argument: ReadSpan<u8>, _ out: inout core.Buffer<core.Array<u8>>, depth: Int) uses system.Files {
+    if argument.count > 1 && argument[0] == 64 && depth < 32 {
+        if case .ok(let named) = text.validate(argument[1..<argument.count]) {
+            if case .ok(let held) = io.read_file(named, max_bytes: 67108864, allocator: core.system_allocator()) {
+                let inside = response_arguments(held.span())
+                for k in 0..<inside.count() { cli_expand(inside[k].span(), &out, depth: depth + 1) }
+                return
+            }
+        }
+    }
+    out.append(core.freeze(cli_copy(argument)))
+}
+func cli_run(_ arguments: borrowing core.Array<core.Array<u8>>, first: Int, leave: Bool, _ done: inout Optional<system.Pipe>,
+             _ begun: inout OutputBegun) -> Int uses system.Files, system.Process {
+    if first < arguments.count() && option_is(arguments[first].span(), "--flavor=darwin") {
+        return mach_run(arguments, first + 1)
+    }
+    if first > 0 {
+        var name = mach_nil()
+        unsafe { name = mach_view(arguments[0].span()) }
+        if option_is(mach_leaf(name).span(), "ld64.hld") { return mach_run(arguments, first) }
+    }
+    var err = io.stderr()
+    var plan = empty_plan()
+    switch read_plan(arguments, first: first) {
+    case .ok(let read): plan = consume read
+    case .err(let refused):
+        _ = io.write_literal(&err, "hld: error[H0302]: "); _ = io.write_literal(&err, refused.message)
+        _ = io.write_literal(&err, ": '"); cli_say(&err, arguments[Int(refused.argument)].span()); _ = io.write_literal(&err, "'\n")
+        return 2
+    }
+    if plan.help {
+        print("Usage: hld [options] FILE...")
+        print("hld links AArch64 and x86-64 ELF inputs with GNU ld options.")
+        print("Use hld --flavor=darwin --help for arm64 macOS executables and dylibs.")
+        return 0
+    }
+    if plan.version {
+        print("hld 0.1.0-dev (Labone) — Humanity's Last Linker (AArch64 and x86-64 ELF, arm64 Mach-O)")
+        return 0
+    }
+    if plan.verbose {
+        print("hld 0.1.0-dev — Humanity's Last Linker (AArch64 and x86-64 ELF, arm64 Mach-O)")
+        print("  Supported emulations: aarch64linux aarch64elf elf_x86_64")
+        print("  No built-in linker script. Without -T, hld uses its own layout.")
+    }
+    if plan.inputs.count() == 0 && plan.script.argument == 0 {
+        _ = io.write_literal(&err, "usage: hld [-o FILE] [-e SYMBOL] [-L DIR] [-l NAME] [-static] [-pie] [-dynamic-linker PATH] [--build-id] [-z relro|now] [--threads=N] [--time-phases] FILE...\n")
+        return 2
+    }
+    var linked = link()
+    linked.machine = cli_machine(arguments, plan)
+    linked.machine_given = plan.machine != 0
+    linked.page_size = machine_page_size(linked.machine)
+    linked.page_size_given = plan.max_page_size != 0
+    if plan.x86_64_only && linked.machine != elf_machine_x86_64 {
+        _ = io.write_literal(&err, "hld: error[H0302]: -z ibt, -z shstk, -z ibtplt and -z x86-64-v2 (v3, v4) in a link that is not for x86-64\n")
+        return 2
+    }
+    linked.forced_features = plan.forced_features
+    linked.needed_levels = plan.needed_levels
+    linked.build_id = plan.build_id
+    linked.relro = plan.relro
+    linked.pie = plan.pie
+    linked.shared = plan.shared
+    linked.no_undefined = plan.no_undefined
+    linked.no_undefined_version = plan.no_undefined_version
+    linked.tail_merge_debug = plan.optimize >= 2
+    linked.dynamic_flags = plan.dynamic_flags
+    linked.dynamic_flags_1 = plan.dynamic_flags_1
+    linked.symbolic = plan.symbolic
+    if plan.output.argument != 0 { linked.set_output_name(cli_text(arguments, plan.output)) } else { linked.set_output_name(core.string_bytes("a.out")) }
+    if plan.version_script.argument != 0 {
+        let located = cli_script_path(cli_text(arguments, plan.version_script), arguments, plan)
+        let path = located.span()
+        guard case .ok(let named) = text.validate(path) else { cli_complain("H0500", path, "file cannot be read"); return 1 }
+        guard case .ok(let script) = io.read_file(named, max_bytes: 67108864, allocator: core.system_allocator()) else {
+            cli_complain("H0500", path, "file cannot be read")
+            return 1
+        }
+        if case .err(let problem) = linked.set_version_script(script.span()) {
+            cli_complain(link_code_name(problem.code), path, problem.message)
+            return 1
+        }
+    }
+    for l in 0..<plan.dynamic_lists.count() { if !cli_dynamic_list(&linked, cli_text(arguments, plan.dynamic_lists[l]), symbolic: true) { return 1 } }
+    for l in 0..<plan.export_lists.count() { if !cli_dynamic_list(&linked, cli_text(arguments, plan.export_lists[l]), symbolic: false) { return 1 } }
+    if plan.export_symbols.count() != 0 {
+        var list = core.buffer<u8>(capacity: 64)
+        list.append(123)
+        for e in 0..<plan.export_symbols.count() {
+            for byte in cli_text(arguments, plan.export_symbols[e]) { list.append(byte) }
+            list.append(59)
+        }
+        list.append(125); list.append(59)
+        if case .err(let problem) = linked.add_dynamic_list(list.span(), symbolic: false) {
+            cli_complain(link_code_name(problem.code), core.string_bytes("--export-dynamic-symbol"), problem.message)
+            return 1
+        }
+    }
+    if plan.script.argument != 0 || plan.defsyms.count() != 0 {
+        let none = core.buffer<core.Buffer<u8>>(capacity: 0)
+        let status = cli_read_script(&linked, arguments, plan, none)
+        if status != 0 { return status }
+    }
+    if plan.soname.argument != 0 { linked.set_soname(cli_text(arguments, plan.soname)) }
+    for r in 0..<plan.rpaths.count() { linked.add_runpath(cli_text(arguments, plan.rpaths[r]), new_tags: plan.new_tags) }
+    linked.bind_now = plan.bind_now
+    linked.exec_stack = plan.exec_stack
+    linked.execute_only = plan.execute_only
+    linked.hash_style = plan.hash_style
+    linked.check_libraries = plan.check_libraries
+    linked.warn_common = plan.warn_common
+    linked.icf = plan.icf
+    linked.gdb_index = plan.gdb_index
+    if plan.dynamic_list_data { linked.list_dynamic_data() }
+    if plan.unresolved_ignore { linked.unresolved = 2 } else if plan.unresolved_warn { linked.unresolved = 1 }
+    for i in 0..<plan.filters.count() { linked.add_filter(cli_text(arguments, plan.filters[i]), auxiliary: plan.auxiliaries[i]) }
+    if plan.package_metadata.argument != 0 {
+        let given = cli_text(arguments, plan.package_metadata)
+        var decoded = core.buffer<u8>(capacity: given.count)
+        var k = 0
+        var valid = true
+        while k < given.count {
+            if given[k] != 37 { decoded.append(given[k]); k += 1; continue }
+            var byte: u8 = 0
+            if k + 2 >= given.count { valid = false; break }
+            for half in 1..<3 {
+                let c = given[k + half]
+                var value: u8 = 0
+                if c >= 48 && c <= 57 { value = c - 48 } else if c >= 97 && c <= 102 { value = c - 87 } else if c >= 65 && c <= 70 { value = c - 55 } else { valid = false }
+                byte = (byte << 4) | value
+            }
+            if !valid { break }
+            decoded.append(byte)
+            k += 3
+        }
+        if !valid || decoded.count() == 0 {
+            cli_complain("H0302", given, "--package-metadata is empty, or has a % that two hexadecimal digits do not follow")
+            return 2
+        }
+        linked.set_package_metadata(decoded.span())
+    }
+    linked.stack_size = plan.stack_size
+    linked.separate_segments = plan.separate_segments
+    linked.allow_multiple = plan.allow_multiple
+    linked.discard_all = plan.discard_all
+    for u in 0..<plan.wraps.count() { linked.add_wrap(cli_text(arguments, plan.wraps[u])) }
+    for u in 0..<plan.undefined.count() { linked.add_undefined(cli_text(arguments, plan.undefined[u]), required: false) }
+    for u in 0..<plan.required.count() { linked.add_undefined(cli_text(arguments, plan.required[u]), required: true) }
+    for r in 0..<plan.rpath_or_symbols.count() {
+        let path = cli_text(arguments, plan.rpath_or_symbols[r])
+        if cli_regular_file(path) {
+            cli_complain("H0501", path, "-R with a file (--just-symbols) is not there yet")
+            return 1
+        }
+        linked.add_runpath(path, new_tags: plan.new_tags)
+    }
+    if plan.max_page_size != 0 { linked.page_size = plan.max_page_size }
+    if plan.image_base_given {
+        if plan.image_base % linked.page_size != 0 {
+            _ = io.write_literal(&err, "hld: error[H0302]: --image-base is not a multiple of the page size (64 KiB on AArch64, 4 KiB on x86-64, or -z max-page-size)\n")
+            return 2
+        }
+        linked.base = plan.image_base
+        linked.base_given = true
+    }
+    if plan.init_name.argument != 0 { linked.set_init(cli_text(arguments, plan.init_name)) }
+    if plan.fini_name.argument != 0 { linked.set_fini(cli_text(arguments, plan.fini_name)) }
+    linked.export_dynamic = plan.export_dynamic
+    linked.gc_sections = plan.gc_sections
+    linked.relocatable = plan.relocatable
+    linked.nmagic = plan.nmagic
+    linked.emit_relocs = plan.emit_relocs
+    linked.strip_debug = plan.strip_debug
+    linked.build_id_sha1 = plan.build_id_sha1
+    linked.build_id_md5 = plan.build_id_md5
+    linked.build_id_sha256 = plan.build_id_sha256
+    if plan.build_id_hex.argument != 0 {
+        let digits = cli_text(arguments, plan.build_id_hex)
+        var given = core.buffer<u8>(capacity: digits.count / 2)
+        var k = 0
+        while k + 1 < digits.count {
+            var byte: u8 = 0
+            for half in 0..<2 {
+                let c = digits[k + half]
+                var value: u8 = 0
+                if c >= 48 && c <= 57 { value = c - 48 } else if c >= 97 && c <= 102 { value = c - 87 } else { value = c - 55 }
+                byte = (byte << 4) | value
+            }
+            given.append(byte)
+            k += 2
+        }
+        linked.set_build_id(given.span())
+    }
+    if plan.build_id_uuid {
+        var random = core.buffer_zeroed<u8>(count: 16)
+        var got = 0
+        if case .ok(let opened) = system.Files.open(core.string_bytes("/dev/urandom"), mode: .read, allocator: core.system_allocator()) {
+            var source = consume opened
+            if case .ok(let count) = source.read(random.mutable_span()) { got = count }
+        }
+        if got != 16 {
+            _ = io.write_literal(&err, "hld: error[H0500]: --build-id=uuid: no random bytes from /dev/urandom\n")
+            return 1
+        }
+        random[6] = (random[6] & 0x0f) | 0x40
+        random[8] = (random[8] & 0x3f) | 0x80
+        linked.set_build_id(random.span())
+    }
+    linked.orphan_handling = plan.orphan_handling
+    linked.pack_relative = plan.pack_relative
+    linked.text_relocations = plan.text_relocations
+    linked.no_apply_dynamic = plan.no_apply_dynamic
+    linked.no_interpreter = plan.no_interpreter
+    linked.eh_frame_hdr = plan.eh_frame_hdr
+    if plan.interpreter.argument != 0 { linked.set_interpreter(cli_text(arguments, plan.interpreter)) }
+    if plan.fix_843419 && linked.machine != elf_machine_aarch64 {
+        _ = io.write_literal(&err, "hld: error[H0302]: --fix-cortex-a53-843419 in a link that is not for AArch64\n")
+        return 2
+    }
+    linked.fix_843419 = plan.fix_843419
+    linked.strip = plan.strip || plan.no_section_header
+    linked.no_section_headers = plan.no_section_header
+    linked.discard_locals = plan.discard_locals
+    linked.timed = plan.time_phases
+    linked.mark("start")
+    if cli_host_linux() {
+        if plan.output.argument != 0 { cli_begin_output(&begun, cli_text(arguments, plan.output)) } else { cli_begin_output(&begun, core.string_bytes("a.out")) }
+    }
+    var files = CliFiles(paths: core.buffer<core.Buffer<u8>>(capacity: 16), maps: core.buffer<system.FileMapping>(capacity: 16),
+        scripts: core.buffer<core.Buffer<u8>>(capacity: 0))
+    var script_inputs_read = linked.script.input_commands.count() == 0 || plan.script.argument == 0
+    for n in 0..<plan.inputs.count() {
+        if !script_inputs_read && plan.script.argument < plan.inputs[n].text.argument {
+            if !cli_load_script_inputs(&linked, &files, arguments, plan) { return 1 }
+            script_inputs_read = true
+        }
+        let name = cli_text(arguments, plan.inputs[n].text)
+        linked.whole_archive = plan.inputs[n].whole_archive
+        linked.lazy_objects = plan.inputs[n].lazy
+        if plan.inputs[n].kind == .library {
+            if !cli_load_library(&linked, &files, name, as_needed: plan.inputs[n].as_needed, static_only: plan.inputs[n].static_only, arguments, plan, 0) { return 1 }
+        } else if !cli_load(&linked, &files, name, given: name, as_needed: plan.inputs[n].as_needed, static_only: plan.inputs[n].static_only, arguments, plan, 0) {
+            return 1
+        }
+    }
+    if !script_inputs_read && !cli_load_script_inputs(&linked, &files, arguments, plan) { return 1 }
+    if files.scripts.count() != 0 {
+        let status = cli_read_script(&linked, arguments, plan, files.scripts)
+        if status != 0 { return status }
+    }
+    var threads = plan.threads
+    if threads == 0 { threads = sync.available_parallelism() }
+    if threads > 64 && plan.threads == 0 { threads = 64 }
+    let workers = pool(threads: threads)
+    linked.mark("open inputs")
+    linked.list_inputs(workers)
+    if linked.input_problems.count() != 0 {
+        for i in 0..<linked.input_problems.count() {
+            let found = linked.input_problems[i]
+            cli_complain(link_code_name(found.problem.code), files.paths[Int(found.origin) - 1].span(), found.problem.message)
+        }
+        return 1
+    }
+    linked.mark("list archives")
+    var start = core.string_bytes("_start")
+    let script_entry = copied(linked.script.span(linked.script.entry_at, linked.script.entry_length))
+    if linked.script.entry_length != 0 { start = script_entry.span() }
+    if plan.entry.argument != 0 { start = cli_text(arguments, plan.entry) }
+    let text_name = core.string_bytes(".text")
+    let data_name = core.string_bytes(".data")
+    let bss_name = core.string_bytes(".bss")
+    for i in 0..<plan.section_starts.count() + plan.segment_starts.count() {
+        var name = text_name
+        var digits = name[0..<0]
+        var given = name[0..<0]
+        if i < plan.section_starts.count() {
+            given = cli_text(arguments, plan.section_starts[i])
+            var equals = given.count
+            while equals > 0 && given[equals - 1] != 61 { equals -= 1 }
+            if equals < 2 { cli_complain("H0302", given, "--section-start is not NAME=ADDRESS"); return 2 }
+            name = given[0..<equals - 1]
+            digits = given[equals..<given.count]
+        } else {
+            let k = i - plan.section_starts.count()
+            given = cli_text(arguments, plan.segment_starts[k])
+            digits = given
+            if plan.segment_kinds[k] == 2 { name = data_name }
+            if plan.segment_kinds[k] == 3 { name = bss_name }
+        }
+        if digits.count > 2 && digits[0] == 48 && (digits[1] == 120 || digits[1] == 88) { digits = digits[2..<digits.count] }
+        var address: u64 = 0
+        var valid = digits.count != 0 && digits.count <= 16
+        for c in digits {
+            var value: u64 = 16
+            if c >= 48 && c <= 57 { value = u64(c - 48) } else if c >= 97 && c <= 102 { value = u64(c - 87) } else if c >= 65 && c <= 70 { value = u64(c - 55) }
+            if value == 16 { valid = false; break }
+            address = (address << 4) | value
+        }
+        if !valid { cli_complain("H0302", given, "section address is not a hexadecimal number"); return 2 }
+        linked.add_section_start(name, address: address)
+    }
+    if plan.section_starts.count() + plan.segment_starts.count() != 0 && (linked.script.has_sections || plan.relocatable) {
+        _ = io.write_literal(&err, "hld: error[H0501]: --section-start, -Ttext, -Tdata and -Tbss with a linker script's SECTIONS, or with -r\n")
+        return 1
+    }
+    if plan.separate_segments != 0 && linked.script.has_sections {
+        _ = io.write_literal(&err, "hld: error[H0501]: -z separate-code and -z separate-loadable-segments with a linker script's SECTIONS\n")
+        return 1
+    }
+    if plan.default_symver {
+        if case .err(let problem) = linked.set_default_version() {
+            _ = io.write_literal(&err, "hld: error["); _ = io.write_literal(&err, link_code_name(problem.code)); _ = io.write_literal(&err, "]: ")
+            _ = io.write_literal(&err, problem.message); _ = io.write_literal(&err, "\n")
+            return 1
+        }
+    }
+    let planned = linked.plan_executable(entry: start, workers)
+    for w in 0..<linked.orphan_warnings.count() {
+        _ = io.write_literal(&err, "hld: warning: orphan section '")
+        cli_say(&err, linked.output_section_name(Int(linked.orphan_warnings[w]) - 1))
+        _ = io.write_literal(&err, "': no input section description of the linker script takes it\n")
+    }
+    for w in 0..<linked.symbol_warnings.count() {
+        let problem = linked.symbol_warnings[w]
+        _ = io.write_literal(&err, "hld: warning: ")
+        cli_say(&err, files.paths[Int(linked.origin_of(problem.input)) - 1].span())
+        let member = linked.member_of(problem.input)
+        if member.count != 0 { _ = io.write_literal(&err, "("); cli_say(&err, member); _ = io.write_literal(&err, ")") }
+        _ = io.write_literal(&err, ": "); _ = io.write_literal(&err, problem.message)
+        _ = io.write_literal(&err, ": '"); cli_say(&err, linked.symbol_name(problem.symbol)); _ = io.write_literal(&err, "'\n")
+    }
+    if linked.entry_missing {
+        _ = io.write_literal(&err, "hld: warning: entry symbol '"); cli_say(&err, start)
+        _ = io.write_literal(&err, "' is not defined; the output starts at the beginning of its code\n")
+    }
+    if plan.fatal_warnings && (linked.warnings.count() != 0 || linked.symbol_warnings.count() != 0 || linked.orphan_warnings.count() != 0 || linked.entry_missing) && linked.problems.count() == 0 {
+        for w in 0..<linked.warnings.count() {
+            _ = io.write_literal(&err, "hld: warning: ")
+            cli_say(&err, files.paths[Int(linked.origin_of(linked.warnings[w].input)) - 1].span())
+            _ = io.write_literal(&err, ": "); cli_say(&err, linked.warning_text(linked.warnings[w])); _ = io.write_literal(&err, "\n")
+        }
+        _ = io.write_literal(&err, "hld: error[H0507]: warnings are errors (--fatal-warnings)\n")
+        return 1
+    }
+    for w in 0..<linked.warnings.count() {
+        _ = io.write_literal(&err, "hld: warning: ")
+        cli_say(&err, files.paths[Int(linked.origin_of(linked.warnings[w].input)) - 1].span())
+        let member = linked.member_of(linked.warnings[w].input)
+        if member.count != 0 { _ = io.write_literal(&err, "("); cli_say(&err, member); _ = io.write_literal(&err, ")") }
+        _ = io.write_literal(&err, ": "); cli_say(&err, linked.warning_text(linked.warnings[w])); _ = io.write_literal(&err, "\n")
+    }
+    for t in 0..<plan.traced.count() {
+        let name = cli_text(arguments, plan.traced[t])
+        let mentions = linked.symbol_mentions(name)
+        for m in 0..<mentions.count() {
+            let input = u32(truncating: mentions[m] >> 1)
+            _ = io.write_literal(&err, "hld: ")
+            cli_say(&err, files.paths[Int(linked.origin_of(input)) - 1].span())
+            let member = linked.member_of(input)
+            if member.count != 0 { _ = io.write_literal(&err, "("); cli_say(&err, member); _ = io.write_literal(&err, ")") }
+            if mentions[m] & 1 != 0 { _ = io.write_literal(&err, ": definition of ") } else { _ = io.write_literal(&err, ": reference to ") }
+            cli_say(&err, name); _ = io.write_literal(&err, "\n")
+        }
+    }
+    if plan.trace {
+        var out = io.stdout()
+        var lines = core.buffer<u8>(capacity: 4096)
+        for f in 0..<linked.file_count() {
+            if !linked.is_live(f) { continue }
+            for byte in files.paths[Int(linked.origin_of(u32(f + 1))) - 1].span() { lines.append(byte) }
+            let member = linked.member_of(u32(f + 1))
+            if member.count != 0 { lines.append(40); for byte in member { lines.append(byte) }; lines.append(41) }
+            lines.append(10)
+        }
+        _ = io.write_all(&out, lines.span())
+    }
+    var name = core.string_bytes("a.out")
+    if plan.output.argument != 0 { name = cli_text(arguments, plan.output) }
+    var outcome = 2
+    if case .some(let size) = planned { outcome = cli_write_output(&linked, name, size, workers, &begun) }
+    if outcome == 1 { return 1 }
+    switch outcome {
+    case 0:
+        linked.mark("write file")
+        if plan.print_icf_sections {
+            let report = linked.folded_report(files.paths)
+            var out = io.stdout()
+            _ = io.write_all(&out, report.span())
+        }
+        if plan.map.argument != 0 || plan.print_map {
+            let map = linked.link_map(files.paths)
+            if plan.print_map { var out = io.stdout(); _ = io.write_all(&out, map.span()) }
+            if plan.map.argument != 0 && !cli_write_text(cli_text(arguments, plan.map), map.span()) { return 1 }
+            linked.mark("write map")
+        }
+        if plan.dependency_file.argument != 0 {
+            var read = core.buffer<core.Buffer<u8>>(capacity: files.paths.count() + 2)
+            if plan.version_script.argument != 0 { read.append(cli_copy(cli_text(arguments, plan.version_script))) }
+            if plan.script.argument != 0 { read.append(cli_copy(cli_text(arguments, plan.script))) }
+            for l in 0..<plan.dynamic_lists.count() { read.append(cli_copy(cli_text(arguments, plan.dynamic_lists[l]))) }
+            for l in 0..<plan.export_lists.count() { read.append(cli_copy(cli_text(arguments, plan.export_lists[l]))) }
+            for i in 0..<files.paths.count() { read.append(cli_copy(files.paths[i].span())) }
+            if !cli_write_text(cli_text(arguments, plan.dependency_file), dependency_rules(name, read).span()) { return 1 }
+        }
+        if plan.time_phases && plan.icf != 0 {
+            cli_say_number(&err, i64(linked.folded_sections())); _ = io.write_literal(&err, " sections folded into others (")
+            cli_say_number(&err, i64(linked.folded_bytes())); _ = io.write_literal(&err, " bytes)\n")
+        }
+        if plan.time_phases && plan.fix_843419 {
+            cli_say_number(&err, i64(linked.erratum_fix_count())); _ = io.write_literal(&err, " instructions moved for erratum 843419\n")
+        }
+        for t in 1..<linked.timings.count() {
+            cli_say_number(&err, i64((linked.timings[t].nanoseconds - linked.timings[t - 1].nanoseconds) / 1000))
+            _ = io.write_literal(&err, " us  "); _ = io.write_literal(&err, linked.timings[t].name); _ = io.write_literal(&err, "\n")
+        }
+        if leave {
+            if case .some(var waiting) = core.replace(&done, .none) {
+                _ = waiting.writer.write(core.string_bytes("C"))
+                _ = waiting.writer.close()
+                unsafe {
+                    var out = system.adopt_descriptor(1)
+                    _ = out.close()
+                    var errors = system.adopt_descriptor(2)
+                    _ = errors.close()
+                }
+            }
+            system.Process.exit(0)
+        }
+        return 0
+    default:
+        for p in 0..<linked.problems.count() {
+            let problem = linked.problems[p]
+            _ = io.write_literal(&err, "hld: error["); _ = io.write_literal(&err, link_code_name(problem.code)); _ = io.write_literal(&err, "]: ")
+            if problem.input == script_input {
+                if u32(problem.number) >= linked.script.command_line_at || plan.script.argument == 0 {
+                    _ = io.write_literal(&err, "--defsym: ")
+                } else {
+                    cli_say(&err, cli_text(arguments, plan.script)); _ = io.write_literal(&err, ":")
+                    cli_say_number(&err, i64(linked.script.line_of(u32(problem.number)))); _ = io.write_literal(&err, ": ")
+                }
+                _ = io.write_literal(&err, problem.message)
+                let all = linked.script.text.span()
+                var end = Int(problem.number)
+                if problem.code == .script_assertion {
+                    while end < all.count && all[end] != 34 { end += 1 }
+                    _ = io.write_literal(&err, ": ")
+                    cli_say(&err, all[Int(problem.number)..<end])
+                } else {
+                    while end < all.count && pattern_byte(all[end]) { end += 1 }
+                    if end > Int(problem.number) { _ = io.write_literal(&err, " '"); cli_say(&err, all[Int(problem.number)..<end]); _ = io.write_literal(&err, "'") }
+                }
+                _ = io.write_literal(&err, "\n")
+                continue
+            }
+            if problem.input == required_name_input {
+                _ = io.write_literal(&err, "--require-defined: "); _ = io.write_literal(&err, problem.message)
+                _ = io.write_literal(&err, ": '"); cli_say(&err, linked.forced_name(Int(problem.number))); _ = io.write_literal(&err, "'\n")
+                continue
+            }
+            if problem.input == version_script_input {
+                if plan.version_script.argument != 0 { cli_say(&err, cli_text(arguments, plan.version_script)) } else { cli_say(&err, cli_text(arguments, plan.script)) }
+                _ = io.write_literal(&err, ": "); _ = io.write_literal(&err, problem.message)
+                let all = linked.version_script_text()
+                var end = Int(problem.number)
+                while end < all.count && all[end] != 59 && all[end] != 34 && all[end] != 125 && !script_space(all[end]) { end += 1 }
+                _ = io.write_literal(&err, ": '"); cli_say(&err, all[Int(problem.number)..<end]); _ = io.write_literal(&err, "'\n")
+                continue
+            }
+            if problem.input != 0 {
+                cli_say(&err, files.paths[Int(linked.origin_of(problem.input)) - 1].span())
+                let member = linked.member_of(problem.input)
+                if member.count != 0 { _ = io.write_literal(&err, "("); cli_say(&err, member); _ = io.write_literal(&err, ")") }
+                _ = io.write_literal(&err, ": ")
+            }
+            _ = io.write_literal(&err, problem.message)
+            if problem.symbol != 0 {
+                let symbol = linked.symbol_name(problem.symbol)
+                var shown = false
+                if plan.demangle {
+                    if case .some(let declared) = demangled_name(symbol) {
+                        _ = io.write_literal(&err, ": '"); cli_say(&err, declared.span()); _ = io.write_literal(&err, "' (")
+                        cli_say(&err, symbol); _ = io.write_literal(&err, ")")
+                        shown = true
+                    }
+                }
+                if !shown { _ = io.write_literal(&err, ": '"); cli_say(&err, symbol); _ = io.write_literal(&err, "'") }
+            }
+            if problem.code == .relocation_range || (problem.code == .unsupported_input && problem.number != 0) {
+                _ = io.write_literal(&err, " ("); cli_say_number(&err, problem.number); _ = io.write_literal(&err, ")")
+            }
+            _ = io.write_literal(&err, "\n")
+        }
+        return 1
+    }
+}

@@ -1,0 +1,446 @@
+import core
+import hlcc_core
+
+struct Shape {
+    let valid: Bool = false
+    let signature: hlcc_core.TypeId = hlcc_core.TypeId()
+    let aggregate: Bool = false
+    let result: hlcc_core.ArgumentPlan = hlcc_core.ArgumentPlan(passing: .direct)
+    let first: Int = 0
+    let count: Int = 0
+}
+extension Lowering {
+    func float_type(_ bits: u32, _ module: borrowing hlcc_core.Module) -> hlcc_core.TypeId {
+        if case .ok(let made) = module.types.float(bits) { return made }
+        return self.i64
+    }
+
+    mutating func shape(_ ty: QualType, _ loc: u32, _ unit: borrowing Collect, _ module: inout hlcc_core.Module) -> Shape {
+        let key = Int(ty.index())
+        if key < self.shape_of.count() && self.shape_of[key] != 0 { return self.shapes[Int(self.shape_of[key]) - 1] }
+        let made = self.new_shape(ty, loc, unit, &module, at: -1)
+        if made.valid {
+            while self.shape_of.count() <= key { self.shape_of.append(0) }
+            self.shapes.append(made)
+            self.shape_of[key] = u32(self.shapes.count())
+        }
+        return made
+    }
+    // For an unprototyped call, derive the parameter types from the promoted arguments at
+    // the call site. For an old-style definition, at indexes the parameter declarations
+    // instead.
+    mutating func new_shape(_ ty: QualType, _ loc: u32, _ unit: borrowing Collect, _ module: inout hlcc_core.Module, at: Int,
+        declarations: Bool = false) -> Shape {
+        let first = self.shape_plans.count()
+        var count = unit.types.parameter_count(ty)
+        if at >= 0 { count = Int(unit.ast.pool[at]) }
+        var parameters = core.buffer<hlcc_core.TypeId>(capacity: count + 1)
+        let returned = unit.types.result(ty)
+        var result = module.types.void()
+        var plan = hlcc_core.ArgumentPlan(passing: .direct)
+        var aggregate = false
+        var indirect = false
+        var pieces: u32 = 1
+        if unit.types.kind(returned) == .record {
+            aggregate = true
+            guard case .ok(let abi) = unit.types.abi_type(returned) else {
+                self.unsupported("a result of this type is not lowered yet", loc)
+                return Shape()
+            }
+            plan = hlcc_core.plan_result(module.target, abi)
+            if plan.passing == .indirect {
+                indirect = true
+                parameters.append(self.pointer)
+            } else if plan.passing == .integer_pieces {
+                result = self.piece_integer(plan)
+                pieces = plan.pieces
+            } else if plan.passing == .float_pieces {
+                result = self.float_type(plan.piece_bits, module)
+                pieces = plan.pieces
+            }
+        } else if unit.types.kind(returned) != .void { result = self.mir(returned, loc, unit, module) }
+        var planner = hlcc_core.call_planner(module.target)
+        for index in 0..<count {
+            var parameter = QualType()
+            if at >= 0 && declarations { parameter = unit.ast.decls[Int(unit.ast.pool[at + 1 + index]) - 1].ty }
+            else if at >= 0 { parameter = unit.type_of(ExprId(index: unit.ast.pool[at + 1 + index])) }
+            else { parameter = unit.types.parameter(ty, index) }
+            guard case .ok(let abi) = unit.types.abi_type(parameter) else {
+                self.unsupported("a parameter of this type is not lowered yet", loc)
+                return Shape()
+            }
+            let planned = planner.argument(abi)
+            if !planned.supported {
+                self.unsupported("this parameter cannot be passed correctly yet", loc)
+                return Shape()
+            }
+            self.shape_plans.append(planned)
+            for _ in 0..<planned.integer_padding { parameters.append(self.i64) }
+            for _ in 0..<planned.float_padding { parameters.append(self.float_type(64, module)) }
+            if planned.passing == .direct { parameters.append(self.mir(parameter, loc, unit, module)) }
+            else if planned.passing == .indirect { parameters.append(self.pointer) }
+            else if planned.passing == .integer_pieces { for _ in 0..<planned.pieces { parameters.append(self.piece_integer(planned)) } }
+            else if planned.passing == .float_pieces {
+                for piece in 0..<planned.pieces { parameters.append(self.piece_type(planned, piece, module)) }
+            }
+        }
+        switch module.types.function(result, parameters.span(), variadic: unit.types.is_variadic(ty), indirect_result: indirect,
+            result_pieces: pieces) {
+        case .ok(let made):
+            return Shape(valid: true, signature: made, aggregate: aggregate, result: plan, first: first, count: self.shape_plans.count() - first)
+        case .err(_):
+            self.unsupported("this function type is not lowered yet", loc)
+            return Shape()
+        }
+    }
+    mutating func at(_ place: hlcc_core.ValueId, _ offset: u64, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        if offset == 0 { return place }
+        return body.offset(place, body.constant(self.i64, i64(offset)))
+    }
+
+    func piece_integer(_ plan: hlcc_core.ArgumentPlan) -> hlcc_core.TypeId {
+        if plan.piece_bits == 128 { return hlcc_core.mir_i128 }
+        return self.i64
+    }
+    func integer_type(_ bytes: u64) -> hlcc_core.TypeId {
+        if bytes == 4 { return self.i32 }
+        if bytes == 2 { return hlcc_core.mir_i16 }
+        return self.i8
+    }
+
+    mutating func load_piece(_ place: hlcc_core.ValueId, _ index: u32, _ plan: hlcc_core.ArgumentPlan, _ size: u64,
+        _ module: borrowing hlcc_core.Module, _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        if plan.passing == .float_pieces {
+            let ty = self.piece_type(plan, index, module)
+            if plan.on_stack && size < u64(plan.piece_bits / 8) {
+                // A three-half aggregate occupies six bytes in C and one eight-byte stack slot.
+                body.store(body.constant(self.i64, 0), self.stack_piece, alignment: 8)
+                body.copy(self.stack_piece, place, body.constant(self.i64, i64(size)), alignment: 1)
+                return body.load(ty, self.stack_piece, alignment: 8)
+            }
+            return body.load(ty, self.at(place, self.piece_offset(plan, index), &body), alignment: 1)
+        }
+        if plan.piece_bits == 128 { return body.load(self.piece_integer(plan), place, alignment: 1) }
+        let start = u64(index) * 8
+        if size - start >= 8 { return body.load(self.i64, self.at(place, start, &body), alignment: 1) }
+        var left = size - start
+        var offset: u64 = 0
+        var whole = body.constant(self.i64, 0)
+        let widths: [u64; 3] = [4, 2, 1]
+        for width in widths {
+            if left < width { continue }
+            var part = body.extend(self.i64, body.load(self.integer_type(width), self.at(place, start + offset, &body), alignment: 1), signed: false)
+            if offset != 0 { part = body.binary(.shift_left, self.i64, part, body.constant(self.i64, i64(offset * 8))) }
+            whole = body.binary(.bit_or, self.i64, whole, part)
+            offset += width
+            left -= width
+        }
+        return whole
+    }
+
+    func piece_type(_ plan: hlcc_core.ArgumentPlan, _ index: u32, _ module: borrowing hlcc_core.Module) -> hlcc_core.TypeId {
+        if plan.paired && !(plan.odd && index + 1 == plan.pieces) { return self.float_type(64, module) }
+        return self.float_type(plan.piece_bits, module)
+    }
+    func piece_offset(_ plan: hlcc_core.ArgumentPlan, _ index: u32) -> u64 {
+        if plan.paired { return u64(index) * 8 }
+        return u64(index) * u64(plan.piece_bits / 8)
+    }
+
+    mutating func store_piece(_ place: hlcc_core.ValueId, _ index: u32, _ value: hlcc_core.ValueId, _ plan: hlcc_core.ArgumentPlan,
+        _ size: u64, _ body: inout hlcc_core.MirFunction) {
+        if plan.passing == .float_pieces || plan.piece_bits == 128 {
+            body.store(value, self.at(place, self.piece_offset(plan, index), &body), alignment: 1)
+            return
+        }
+        let start = u64(index) * 8
+        if size - start >= 8 {
+            body.store(value, self.at(place, start, &body), alignment: 1)
+            return
+        }
+        var left = size - start
+        var offset: u64 = 0
+        let widths: [u64; 3] = [4, 2, 1]
+        for width in widths {
+            if left < width { continue }
+            var part = value
+            if offset != 0 { part = body.binary(.shift_right, self.i64, value, body.constant(self.i64, i64(offset * 8)), signed: false) }
+            body.store(body.truncate(self.integer_type(width), part), self.at(place, start + offset, &body), alignment: 1)
+            offset += width
+            left -= width
+        }
+    }
+
+    mutating func call(_ expression: ExprId, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let row = unit.ast.exprs[Int(expression.index) - 1]
+        let callee = unit.ast.exprs[Int(row.a) - 1]
+        let temporary = hlcc_core.ValueId(index: self.temps[Int(expression.index)])
+        var failed = body.constant(self.i32, 0)
+        if temporary.index != 0 { failed = temporary }
+        let called = unit.types.pointee(callee.ty)
+        let checked = unit.types.has_prototype(called)
+        var shape = Shape()
+        if checked { shape = self.shape(called, row.loc, unit, &module) }
+        else { shape = self.new_shape(called, row.loc, unit, &module, at: Int(row.b)) }
+        if !shape.valid { return failed }
+        var direct: u32 = 0
+        if checked && callee.kind == .convert && callee.conversion == .function_to_pointer {
+            let named = unit.ast.exprs[Int(callee.a) - 1]
+            if named.kind == .declaration { direct = self.functions[Int(named.a)] }
+        }
+        var target = hlcc_core.ValueId()
+        if direct == 0 { target = self.value(ExprId(index: row.a), unit, &module, &body) }
+        var arguments = core.buffer<hlcc_core.ValueId>(capacity: Int(unit.ast.pool[Int(row.b)]) + 2)
+        if shape.aggregate && shape.result.passing == .indirect { arguments.append(temporary) }
+        for index in 0..<Int(unit.ast.pool[Int(row.b)]) {
+            let argument = ExprId(index: unit.ast.pool[Int(row.b) + 1 + index])
+            let ty = unit.type_of(argument)
+            if unit.types.is_scalar(ty) {
+                arguments.append(self.value(argument, unit, &module, &body))
+                continue
+            }
+            if index >= shape.count {
+                guard case .ok(let abi) = unit.types.abi_type(ty) else {
+                    self.unsupported("an argument of this type is not lowered yet", row.loc)
+                    return failed
+                }
+                if abi.alignment > 8 && (module.target.platform == .macos_arm64 || abi.float_members == 0) {
+                    self.unsupported("this struct or union cannot be passed to a variadic function yet", row.loc)
+                    return failed
+                }
+                if module.target.platform != .macos_arm64 {
+                    var planner = hlcc_core.call_planner(module.target)
+                    for earlier in 0..<index {
+                        if case .ok(let before) = unit.types.abi_type(unit.type_of(ExprId(index: unit.ast.pool[Int(row.b) + 1 + earlier]))) { _ = planner.argument(before) }
+                    }
+                    let plan = planner.argument(abi)
+                    if !plan.supported {
+                        self.unsupported("this struct or union cannot be passed to a variadic function yet", row.loc)
+                        return failed
+                    }
+                    let from = self.address(argument, unit, &module, &body)
+                    self.ensure_open(&body)
+                    for _ in 0..<plan.integer_padding { arguments.append(body.constant(self.i64, 0)) }
+                    for _ in 0..<plan.float_padding { arguments.append(body.constant(self.float_type(64, module), 0)) }
+                    if plan.passing == .float_pieces {
+                        for piece in 0..<plan.pieces { arguments.append(self.load_piece(from, piece, plan, self.layout(ty, unit).size, module, &body)) }
+                        continue
+                    }
+                    if plan.passing == .indirect {
+                        var copy = from
+                        if self.temps[Int(argument.index)] != 0 && unit.ast.exprs[Int(argument.index) - 1].kind != .call {
+                            copy = hlcc_core.ValueId(index: self.temps[Int(argument.index)])
+                            body.copy(copy, from, body.constant(self.i64, i64(self.layout(ty, unit).size)), alignment: 1)
+                        }
+                        arguments.append(copy)
+                    } else if plan.passing == .integer_pieces {
+                        for piece in 0..<plan.pieces { arguments.append(self.load_piece(from, piece, plan, self.layout(ty, unit).size, module, &body)) }
+                    }
+                    continue
+                }
+                let bytes = self.layout(ty, unit).size
+                let from = self.address(argument, unit, &module, &body)
+                self.ensure_open(&body)
+                if bytes <= 16 || abi.float_members != 0 {
+                    let whole = hlcc_core.ArgumentPlan(passing: .integer_pieces, pieces: u32((bytes + 7) / 8))
+                    for piece in 0..<whole.pieces { arguments.append(self.load_piece(from, piece, whole, bytes, module, &body)) }
+                } else {
+                    var held = from
+                    if unit.ast.exprs[Int(argument.index) - 1].kind != .call && self.temps[Int(argument.index)] != 0 {
+                        held = hlcc_core.ValueId(index: self.temps[Int(argument.index)])
+                        body.copy(held, from, body.constant(self.i64, i64(bytes)), alignment: 1)
+                    }
+                    arguments.append(held)
+                }
+                continue
+            }
+            let plan = self.shape_plans[shape.first + index]
+            let size = self.layout(ty, unit).size
+            let source = self.address(argument, unit, &module, &body)
+            self.ensure_open(&body)
+            for _ in 0..<plan.integer_padding { arguments.append(body.constant(self.i64, 0)) }
+            for _ in 0..<plan.float_padding { arguments.append(body.constant(self.float_type(64, module), 0)) }
+            if plan.passing == .indirect {
+                var copy = source
+                if unit.ast.exprs[Int(argument.index) - 1].kind != .call && self.temps[Int(argument.index)] != 0 {
+                    copy = hlcc_core.ValueId(index: self.temps[Int(argument.index)])
+                    body.copy(copy, source, body.constant(self.i64, i64(size)), alignment: 1)
+                }
+                arguments.append(copy)
+            } else if plan.passing == .integer_pieces || plan.passing == .float_pieces {
+                for piece in 0..<plan.pieces { arguments.append(self.load_piece(source, piece, plan, size, module, &body)) }
+            }
+        }
+        self.ensure_open(&body)
+        var result = module.types.void()
+        if shape.aggregate {
+            if shape.result.passing == .integer_pieces { result = self.piece_integer(shape.result) }
+            if shape.result.passing == .float_pieces { result = self.float_type(shape.result.piece_bits, module) }
+        } else if unit.types.kind(row.ty) != .void { result = self.mir(row.ty, row.loc, unit, module) }
+        var first = hlcc_core.ValueId()
+        if direct != 0 { first = body.call(hlcc_core.FunctionId(index: direct), result, arguments.span()) }
+        else { first = body.call_indirect(target, shape.signature, result, arguments.span()) }
+        if !shape.aggregate {
+            var callee = unit.ast.exprs[Int(row.a) - 1]
+            while callee.kind == .convert && callee.a != 0 { callee = unit.ast.exprs[Int(callee.a) - 1] }
+            if callee.kind == .declaration && unit.ast.decls[Int(callee.a) - 1].marks & decl_mark_noreturn != 0 {
+                body.unreachable()
+                self.open = false
+                self.ensure_open(&body)
+            }
+            return first
+        }
+        if shape.result.passing == .integer_pieces || shape.result.passing == .float_pieces {
+            var values = core.buffer<hlcc_core.ValueId>(capacity: 4)
+            values.append(first)
+            for piece in 1..<shape.result.pieces { values.append(body.piece(result, first, piece)) }
+            let size = self.layout(row.ty, unit).size
+            for piece in 0..<shape.result.pieces { self.store_piece(temporary, piece, values[Int(piece)], shape.result, size, &body) }
+        }
+        return temporary
+    }
+
+    mutating func return_aggregate(_ value: ExprId, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) {
+        let source = self.address(value, unit, &module, &body)
+        self.ensure_open(&body)
+        let size = self.layout(unit.type_of(value), unit).size
+        let plan = self.result_plan
+        if plan.passing == .indirect {
+            body.copy(hlcc_core.ValueId(index: self.result_place), source, body.constant(self.i64, i64(size)), alignment: 1)
+            body.ret()
+        } else if plan.passing == .integer_pieces || plan.passing == .float_pieces {
+            var values = core.buffer<hlcc_core.ValueId>(capacity: 4)
+            for piece in 0..<plan.pieces { values.append(self.load_piece(source, piece, plan, size, module, &body)) }
+            if plan.pieces == 1 { body.ret(values[0]) } else { body.ret_pieces(values.span()) }
+        } else { body.ret() }
+    }
+
+    mutating func return_default(_ returned: QualType, _ loc: u32, _ unit: borrowing Collect, _ module: borrowing hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) {
+        let plan = self.result_plan
+        if unit.types.kind(returned) == .void { body.ret() }
+        else if !self.result_aggregate { body.ret(body.constant(self.mir(returned, loc, unit, module), 0)) }
+        else if plan.passing == .integer_pieces || plan.passing == .float_pieces {
+            var ty = self.piece_integer(plan)
+            if plan.passing == .float_pieces { ty = self.float_type(plan.piece_bits, module) }
+            var values = core.buffer<hlcc_core.ValueId>(capacity: 4)
+            for _ in 0..<plan.pieces { values.append(body.constant(ty, 0)) }
+            if plan.pieces == 1 { body.ret(values[0]) } else { body.ret_pieces(values.span()) }
+        } else { body.ret() }
+    }
+
+    mutating func receive_parameters(_ declared: DeclRow, _ shape: Shape,
+        _ unit: borrowing Collect, _ body: inout hlcc_core.MirFunction) {
+        self.result_plan = shape.result
+        self.result_aggregate = shape.aggregate
+        self.result_place = 0
+        var at = 0
+        if shape.aggregate && shape.result.passing == .indirect {
+            self.result_place = body.parameter(body.entry(), 0).index
+            at = 1
+        }
+        let count = core.min(Int(unit.ast.pool[Int(declared.b)]), shape.count)
+        for index in 0..<count {
+            let parameter = unit.ast.pool[Int(declared.b) + 1 + index]
+            let ty = unit.ast.decls[Int(parameter) - 1].ty
+            let size = self.layout(ty, unit)
+            let plan = self.shape_plans[shape.first + index]
+            at += Int(plan.integer_padding + plan.float_padding)
+            if plan.passing == .indirect {
+                self.slots[Int(parameter)] = body.parameter(body.entry(), at).index
+                at += 1
+                continue
+            }
+            var storage = core.max(size.size, 1)
+            if plan.on_stack && plan.passing == .float_pieces { storage = core.max(storage, u64(plan.piece_bits / 8)) }
+            let slot = body.slot(storage, size.alignment)
+            self.slots[Int(parameter)] = slot.index
+            if body.traced && unit.ast.decls[Int(parameter) - 1].name.index != 0 {
+                body.variables.append(hlcc_core.DebugVariable(name: unit.ast.decls[Int(parameter) - 1].name, ty: parameter,
+                    place: hlcc_core.Place(line: unit.ast.decls[Int(parameter) - 1].loc), storage: slot, argument: u32(index + 1)))
+            }
+            if plan.passing == .direct {
+                body.store(body.parameter(body.entry(), at), slot, alignment: size.alignment)
+                at += 1
+            } else if plan.passing == .integer_pieces || plan.passing == .float_pieces {
+                for piece in 0..<plan.pieces {
+                    self.store_piece(slot, piece, body.parameter(body.entry(), at), plan, size.size, &body)
+                    at += 1
+                }
+            }
+        }
+    }
+
+    mutating func reserve_temporaries(_ id: ExprId, _ unit: borrowing Collect, _ body: inout hlcc_core.MirFunction) {
+        if id.index == 0 || !self.look_for_temporaries { return }
+        let row = unit.ast.exprs[Int(id.index) - 1]
+        switch row.kind {
+        case .integer, .wide_integer, .floating, .string, .unreachable, .barrier, .label_address, .held, .frame_address: return
+        case .declaration:
+            let named = unit.ast.decls[Int(row.a) - 1]
+            if named.kind == .variable && named.name.index == 0 && named.storage == .automatic && named.flags & decl_file_scope == 0 &&
+                self.slots[Int(row.a)] == 0 && !unit.types.is_variably_sized(named.ty) {
+                let size = self.layout(named.ty, unit)
+                self.slots[Int(row.a)] = body.slot(core.max(size.size, 1), size.alignment).index
+            }
+        case .statement: self.reserve_slots(StmtId(index: row.a), unit, &body)
+        case .overflow:
+            for part in 1..<4 { self.reserve_temporaries(ExprId(index: unit.ast.pool[Int(row.a) + part]), unit, &body) }
+        case .atomic:
+            for part in 1..<4 { self.reserve_temporaries(ExprId(index: unit.ast.pool[Int(row.a) + part]), unit, &body) }
+        case .compound_literal:
+            let object = unit.ast.decls[Int(row.a) - 1]
+            if object.storage != .local && self.slots[Int(row.a)] == 0 {
+                let size = self.layout(object.ty, unit)
+                self.slots[Int(row.a)] = body.slot(core.max(size.size, 1), size.alignment).index
+            }
+            if object.flags & decl_aggregate != 0 {
+                for index in 0..<(Int(unit.ast.pool[Int(object.a)]) / 3) {
+                    self.reserve_temporaries(ExprId(index: unit.ast.pool[Int(object.a) + 2 + index * 3]), unit, &body)
+                }
+            } else if object.flags & decl_defined != 0 { self.reserve_temporaries(ExprId(index: object.a), unit, &body) }
+        case .va_arg:
+            self.reserve_temporaries(ExprId(index: row.a), unit, &body)
+            if unit.types.kind(row.ty) == .record && self.temps[Int(id.index)] == 0 {
+                let size = self.layout(row.ty, unit)
+                self.temps[Int(id.index)] = body.slot(core.max(size.size, 1), size.alignment).index
+            }
+        case .negate, .bit_not, .logical_not, .address_of, .dereference, .va_start, .pre_increment, .pre_decrement, .post_increment,
+            .post_decrement, .convert, .member, .bit_field, .bits, .allocate, .lanes_to_float, .lanes_to_integer:
+            self.reserve_temporaries(ExprId(index: row.a), unit, &body)
+            self.reserve_vector(id, unit, &body)
+        case .conditional:
+            self.reserve_temporaries(ExprId(index: row.a), unit, &body)
+            self.reserve_temporaries(ExprId(index: unit.ast.pool[Int(row.b)]), unit, &body)
+            self.reserve_temporaries(ExprId(index: unit.ast.pool[Int(row.b) + 1]), unit, &body)
+        case .call:
+            self.reserve_temporaries(ExprId(index: row.a), unit, &body)
+            for index in 0..<Int(unit.ast.pool[Int(row.b)]) {
+                let argument = ExprId(index: unit.ast.pool[Int(row.b) + 1 + index])
+                self.reserve_temporaries(argument, unit, &body)
+                let ty = unit.type_of(argument)
+                if unit.types.kind(ty) == .record {
+                    let size = self.layout(ty, unit)
+                    if unit.types.target.platform == .linux_arm64 && self.stack_piece.index == 0 && size.size < 8 {
+                        if case .ok(let abi) = unit.types.abi_type(ty) {
+                            if abi.float_bits == 16 && abi.float_members == 3 { self.stack_piece = body.slot(8, 8) }
+                        }
+                    }
+                    if self.temps[Int(argument.index)] == 0 {
+                        self.temps[Int(argument.index)] = body.slot(core.max(size.size, 1), size.alignment).index
+                    }
+                }
+            }
+            if unit.types.kind(row.ty) == .record && self.temps[Int(id.index)] == 0 {
+                let size = self.layout(row.ty, unit)
+                self.temps[Int(id.index)] = body.slot(core.max(size.size, 1), size.alignment).index
+            }
+        default:
+            self.reserve_temporaries(ExprId(index: row.a), unit, &body)
+            self.reserve_temporaries(ExprId(index: row.b), unit, &body)
+            self.reserve_vector(id, unit, &body)
+        }
+    }
+}

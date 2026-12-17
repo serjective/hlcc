@@ -1,0 +1,193 @@
+import core
+import test
+
+func constructors_object(_ name: StaticString, contents: ReadSpan<u8>) -> core.Buffer<u8> {
+    var made = fixture()
+    let text = made.add(".text", kind: section_progbits, flags: 0x6, core.static_bytes(b"\xc0\x03\x5f\xd6\xc0\x03\x5f\xd6"), alignment: 4)
+    let list = made.add(name, kind: section_progbits, flags: 0x3, contents, alignment: 8)
+    let strings = made.add(".strtab", kind: section_strtab, core.static_bytes(b"\0first\0second\0"))
+    var symbols = core.buffer<u8>(capacity: 72)
+    symbol_entry(&symbols, name: 0, info: 0, section: 0, value: 0, size: 0)
+    symbol_entry(&symbols, name: 1, info: 18, section: u16(text), value: 0, size: 4)
+    symbol_entry(&symbols, name: 7, info: 18, section: u16(text), value: 4, size: 4)
+    let table = made.add(".symtab", kind: section_symtab, symbols.span(), link: strings, info: 1, entry_size: 24)
+    var relocations = core.buffer<u8>(capacity: 48)
+    rela_entry(&relocations, offset: 0, kind: aarch64_abs64, symbol: 1, addend: 0)
+    rela_entry(&relocations, offset: 8, kind: aarch64_abs64, symbol: 2, addend: 0)
+    _ = made.add(".rela.list", kind: section_rela, flags: 0x40, relocations.span(), link: table, info: list, entry_size: 24)
+    return made.finish(machine: elf_machine_aarch64)
+}
+func image_of(_ file: borrowing core.Buffer<u8>, _ object: borrowing ObjectFile) -> Optional<core.Buffer<u8>> {
+    var failure: StaticString = ""
+    var section = 0
+    return rewritten_image(file.span(), object, constructors: true, debug: true, failure: &failure, failed_section: &section)
+}
+func named_section(_ object: borrowing ObjectFile, _ bytes: ReadSpan<u8>, _ name: StaticString) -> Int {
+    for i in 1..<object.sections.count() { if core.bytes_equal(object.section_name(bytes, i), core.string_bytes(name)) { return i } }
+    return -1
+}
+@test func navrongo_older_constructor_sections_become_parts_of_the_arrays() {
+    let two = core.static_bytes(b"\x01\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0")
+    let file = constructors_object(".ctors.65435", contents: two)
+    let object = test.expect_ok(read_object(file.span(), limits: LinkLimits()))
+    assert(object.rewrite)
+    let image = test.expect_some(image_of(file, object))
+    let bytes = image.span()
+    let again = test.expect_ok(read_object(bytes, limits: LinkLimits()))
+    assert(!again.rewrite && named_section(again, bytes, ".ctors.65435") < 0)
+    let list = named_section(again, bytes, ".init_array.100")
+    assert(list > 0 && again.sections[list].kind == section_init_array && again.sections[list].size == 16)
+    let at = Int(again.sections[list].offset)
+    assert(le64(bytes, at) == 2 && le64(bytes, at + 8) == 1)
+    let relocations = named_section(again, bytes, ".rela.list")
+    let r = Int(again.sections[relocations].offset)
+    assert(le64(bytes, r) == 8 && le64(bytes, r + 8) >> 32 == 1 && le64(bytes, r + 24) == 0 && le64(bytes, r + 32) >> 32 == 2)
+    let cases: [(StaticString, StaticString, u32); 4] = [(".ctors", ".init_array", section_init_array), (".dtors", ".fini_array", section_fini_array),
+        (".dtors.65535", ".fini_array.0", section_fini_array), (".ctors.0", ".init_array.65535", section_init_array)]
+    for (old, new, kind) in cases {
+        let other = constructors_object(old, contents: two)
+        let read = test.expect_ok(read_object(other.span(), limits: LinkLimits()))
+        let made = test.expect_some(image_of(other, read))
+        let reread = test.expect_ok(read_object(made.span(), limits: LinkLimits()))
+        let found = named_section(reread, made.span(), new)
+        assert(found > 0 && reread.sections[found].kind == kind && named_section(reread, made.span(), old) < 0)
+    }
+    for name in [".ctorsx", ".ctors.", ".ctors.6x", ".ctors.70000", ".data.ctors", ".init_array.7"] {
+        let other = constructors_object(name, contents: two)
+        let read = test.expect_ok(read_object(other.span(), limits: LinkLimits()))
+        if case .some(_) = image_of(other, read) { assert(false) }
+    }
+    let odd = constructors_object(".ctors", contents: core.static_bytes(b"\x01\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x03\0\0\0"))
+    let read = test.expect_ok(read_object(odd.span(), limits: LinkLimits()))
+    if case .some(_) = image_of(odd, read) { assert(false) }
+}
+@test func tumu_array_sections_are_arrays_by_their_names() {
+    let entries = core.static_bytes(b"\x01\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0")
+    let cases: [(StaticString, u32); 5] = [(".init_array", section_init_array), (".fini_array.67", section_fini_array),
+        (".preinit_array", section_preinit_array), (".init_arrays", section_progbits), (".init_arra", section_progbits)]
+    for (name, kind) in cases {
+        let file = constructors_object(name, contents: entries)
+        let bytes = file.span()
+        let object = test.expect_ok(read_object(bytes, limits: LinkLimits()))
+        let section = named_section(object, bytes, name)
+        assert(section > 0 && object.sections[section].kind == kind && object.sections[section].flags & 0x3 == 0x3)
+    }
+    let plain = constructors_object(".init_array", contents: entries)
+    var linked = link()
+    _ = test.expect_ok(linked.add_object(handle(plain)))
+    _ = test.expect_some(linked.link_executable(entry: named("first"), pool(threads: 2)))
+    assert(linked.problems.count() == 0)
+    let array = linked.outputs[output_named(linked, ".init_array")]
+    assert(array.kind == section_init_array && array.size == 16)
+}
+@test func paga_the_link_reads_such_a_file_from_its_image() {
+    let two = core.static_bytes(b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0")
+    let file = constructors_object(".ctors", contents: two)
+    for way in 0..<3 {
+        var linked = link()
+        linked.strip = true
+        if way == 1 { linked.startup_objects = true }
+        if way == 2 { linked.relocatable = true }
+        _ = test.expect_ok(linked.add_object(handle(file)))
+        linked.startup_objects = false
+        let image = test.expect_some(linked.link_executable(entry: named("first"), pool(threads: 2)))
+        let bytes = image.span()
+        assert(linked.problems.count() == 0 && linked.rewritten.count() == (if way == 0 { 1 } else { 0 }))
+        if way != 0 {
+            assert(output_named(linked, ".ctors") >= 0)
+            continue
+        }
+        assert(output_named(linked, ".ctors") < 0)
+        let array = linked.outputs[output_named(linked, ".init_array")]
+        let first = test.expect_some(linked.address_of(named("first")))
+        assert(array.kind == section_init_array && array.size == 16)
+        assert(le64(bytes, Int(array.offset)) == first + 4 && le64(bytes, Int(array.offset) + 8) == first)
+    }
+}
+
+func debug_object(_ name: StaticString, flags: u64, _ contents: ReadSpan<u8>) -> core.Buffer<u8> {
+    var made = fixture()
+    let text = made.add(".text", kind: section_progbits, flags: 0x6, core.static_bytes(b"\xc0\x03\x5f\xd6"), alignment: 4)
+    let debug = made.add(name, kind: section_progbits, flags: flags, contents, alignment: 1)
+    let strings = made.add(".strtab", kind: section_strtab, core.static_bytes(b"\0first\0"))
+    var symbols = core.buffer<u8>(capacity: 48)
+    symbol_entry(&symbols, name: 0, info: 0, section: 0, value: 0, size: 0)
+    symbol_entry(&symbols, name: 1, info: 18, section: u16(text), value: 0, size: 4)
+    let table = made.add(".symtab", kind: section_symtab, symbols.span(), link: strings, info: 1, entry_size: 24)
+    var relocations = core.buffer<u8>(capacity: 24)
+    rela_entry(&relocations, offset: 0, kind: aarch64_abs64, symbol: 1, addend: 0)
+    _ = made.add(".rela.debug", kind: section_rela, flags: 0x40, relocations.span(), link: table, info: debug, entry_size: 24)
+    return made.finish(machine: elf_machine_aarch64)
+}
+@test func sawla_compressed_debug_sections_are_expanded() {
+    let words = core.string_bytes("Akwaaba! Akwaaba! Akwaaba! Accra, Kumasi, Tamale")
+    let flagged = debug_object(".debug_kente", flags: 0x800, core.static_bytes(b"\x01\x00\x00\x00\x00\x00\x00\x00\x3c\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x78\xda\x63\x60\x80\x00\xc7\xec\xf2\xc4\xc4\xa4\x44\x45\x05\x2c\x8c\xe4\xe4\xa2\x44\x1d\x05\xef\xd2\xdc\xc4\xe2\x4c\x1d\x85\x90\xc4\xdc\xc4\x9c\x54\x90\x1e\x00\xc3\x60\x0f\xec"))
+    let older = debug_object(".zdebug_kente", flags: 0, core.static_bytes(b"\x5a\x4c\x49\x42\x00\x00\x00\x00\x00\x00\x00\x3c\x78\xda\x63\x60\x80\x00\xc7\xec\xf2\xc4\xc4\xa4\x44\x45\x05\x2c\x8c\xe4\xe4\xa2\x44\x1d\x05\xef\xd2\xdc\xc4\xe2\x4c\x1d\x85\x90\xc4\xdc\xc4\x9c\x54\x90\x1e\x00\xc3\x60\x0f\xec"))
+    let by_zstd = debug_object(".debug_kente", flags: 0x800, core.static_bytes(b"\x02\x00\x00\x00\x00\x00\x00\x00\x3c\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x28\xb5\x2f\xfd\x00\x68\x5d\x01\x00\x24\x02\x00\x41\x6b\x77\x61\x61\x62\x61\x21\x20\x63\x63\x72\x61\x2c\x20\x4b\x75\x6d\x61\x73\x69\x2c\x20\x54\x61\x6d\x61\x6c\x65\x00\x00\x00\x00\x02\x00\x2c\xe9\x32\x70\x05"))
+    for way in 0..<6 {
+        var linked = link()
+        linked.relocatable = way % 4 >= 2
+        if way >= 4 { _ = test.expect_ok(linked.add_object(handle(by_zstd))) }
+        else if way % 2 == 0 { _ = test.expect_ok(linked.add_object(handle(flagged))) } else { _ = test.expect_ok(linked.add_object(handle(older))) }
+        let image = test.expect_some(linked.link_executable(entry: named("first"), pool(threads: 2)))
+        let bytes = image.span()
+        assert(linked.problems.count() == 0 && linked.rewritten.count() == 1)
+        if way % 4 >= 2 {
+            let object = test.expect_ok(read_object(bytes, limits: LinkLimits()))
+            let section = named_section(object, bytes, ".debug_kente")
+            assert(section > 0 && object.sections[section].size == 60 && object.sections[section].flags & flag_compressed == 0)
+            let at = Int(object.sections[section].offset)
+            assert(core.bytes_equal(bytes[at + 8..<at + 56], words) && named_section(object, bytes, ".zdebug_kente") < 0)
+            continue
+        }
+        assert(output_named(linked, ".zdebug_kente") < 0)
+        let section = linked.outputs[output_named(linked, ".debug_kente")]
+        let at = Int(section.offset)
+        assert(section.size == 60 && section.flags & flag_compressed == 0)
+        assert(le64(bytes, at) == test.expect_some(linked.address_of(named("first"))) && core.bytes_equal(bytes[at + 8..<at + 56], words))
+    }
+}
+@test func wa_an_image_leaves_out_the_compressed_bytes_it_expands() {
+    let file = debug_object(".debug_kente", flags: 0x800, core.static_bytes(b"\x01\x00\x00\x00\x00\x00\x00\x00\x3c\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x78\xda\x63\x60\x80\x00\xc7\xec\xf2\xc4\xc4\xa4\x44\x45\x05\x2c\x8c\xe4\xe4\xa2\x44\x1d\x05\xef\xd2\xdc\xc4\xe2\x4c\x1d\x85\x90\xc4\xdc\xc4\x9c\x54\x90\x1e\x00\xc3\x60\x0f\xec"))
+    let bytes = file.span()
+    let object = test.expect_ok(read_object(bytes, limits: LinkLimits()))
+    let section = named_section(object, bytes, ".debug_kente")
+    assert(section > 0)
+    let begin = Int(object.sections[section].offset)
+    let end = begin + Int(object.sections[section].size)
+    let table = Int(le64(bytes, 40))
+    let image = test.expect_some(image_of(file, object))
+    let made = image.span()
+    assert(made.count > bytes.count)
+    var zero = 0
+    for at in 0..<bytes.count {
+        if at >= begin && at < end {
+            assert(made[at] == 0)
+            zero += 1
+        } else if at < table { assert(made[at] == bytes[at]) }
+    }
+    assert(zero == 68)
+    let again = test.expect_ok(read_object(made, limits: LinkLimits()))
+    let expanded = named_section(again, made, ".debug_kente")
+    assert(expanded > 0 && again.sections[expanded].size == 60 && Int(again.sections[expanded].offset) >= bytes.count)
+    assert(core.bytes_equal(made[Int(again.sections[expanded].offset) + 8..<Int(again.sections[expanded].offset) + 16], core.string_bytes("Akwaaba!")))
+}
+@test func damongo_compressed_sections_that_cannot_be_expanded_are_refused() {
+    let good = core.static_bytes(b"\x01\x00\x00\x00\x00\x00\x00\x00\x3c\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x78\xda\x63\x60\x80\x00\xc7\xec\xf2\xc4\xc4\xa4\x44\x45\x05\x2c\x8c\xe4\xe4\xa2\x44\x1d\x05\xef\xd2\xdc\xc4\xe2\x4c\x1d\x85\x90\xc4\xdc\xc4\x9c\x54\x90\x1e\x00\xc3\x60\x0f\xec")
+    for way in 0..<5 {
+        var contents = core.buffer<u8>(capacity: good.count)
+        for byte in good { contents.append(byte) }
+        if way == 0 { contents[0] = 2 }
+        if way == 1 { contents[0] = 67 }
+        if way == 2 { contents[8] = 61 }
+        if way == 3 { contents[40] = contents[40] ^ 0x55 }
+        var cut = contents.count()
+        if way == 4 { cut = 20 }
+        let all = contents.span()
+        let file = debug_object(".debug_kente", flags: 0x800, all[0..<cut])
+        var linked = link()
+        _ = test.expect_ok(linked.add_object(handle(file)))
+        if case .some(_) = linked.link_executable(entry: named("first"), pool(threads: 2)) { assert(false) }
+        assert(linked.problems.count() >= 1 && linked.problems[0].code == .malformed_input && linked.problems[0].input == 1)
+    }
+}

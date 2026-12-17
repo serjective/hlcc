@@ -1,0 +1,17 @@
+// HL-YUGO-014: a borrowed closure cannot be type-erased through the raw module.
+// Expected: `yugoc --check` exits 1 with E0250 "generic payload arguments must be
+// owned, storable types" at the raw.cast_const call. A worker pool that runs the
+// caller's closure on threads it already owns needs this erasure. Workaround, used
+// by hld: erase a pointer to the pointer (`*F` is storable even when `F` is not).
+import raw
+func erased<F: ?Owned & Call<(Int) -> ()> & Sync>(_ body: borrowing F) -> *Void {
+    unsafe {
+        let pointer: *F = &body
+        return raw.cast_const<F, Void>(pointer)
+    }
+}
+func main() -> Int {
+    let body = { [] (value: Int) -> () in return () }
+    _ = erased(body)
+    return 0
+}

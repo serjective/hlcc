@@ -1,0 +1,131 @@
+import core
+
+public struct ArchiveMember {
+    public let header: u64 = 0
+    public let name: u32
+    public let name_length: u32
+    public let offset: u64
+    public let size: u64
+}
+
+public struct Archive {
+    public let darwin_index: u64 = 0
+    public let index_bytes: u64 = 0
+    public let wide: Bool = false
+    public let thin: Bool
+    public var members: core.Buffer<ArchiveMember>
+    public func member_name(_ bytes: ReadSpan<u8>, _ number: Int) -> ReadSpan<u8> from bytes {
+        let row = self.members[number]
+        return bytes[Int(row.name)..<Int(row.name) + Int(row.name_length)]
+    }
+}
+
+func archive_kind(_ bytes: ReadSpan<u8>) -> Int {
+    if bytes.count < 8 { return 0 }
+    if core.bytes_equal(bytes[0..<8], core.static_bytes(b"!<arch>\n")) { return 1 }
+    if core.bytes_equal(bytes[0..<8], core.static_bytes(b"!<thin>\n")) { return 2 }
+    return 0
+}
+public func is_archive(_ bytes: ReadSpan<u8>) -> Bool { return archive_kind(bytes) != 0 }
+
+func archive_number(_ bytes: ReadSpan<u8>, _ at: Int, _ width: Int) -> Int {
+    var value = 0
+    var digits = 0
+    var i = at
+    while i < at + width && bytes[i] >= 48 && bytes[i] <= 57 {
+        if digits >= 18 { return -1 }
+        value = value * 10 + Int(bytes[i] - 48)
+        digits += 1
+        i += 1
+    }
+    while i < at + width && bytes[i] == 32 { i += 1 }
+    if digits == 0 || i != at + width { return -1 }
+    return value
+}
+
+public func read_archive(_ bytes: ReadSpan<u8>, limits: LinkLimits, darwin: Bool = false) -> Result<Archive, Problem> {
+    let total = bytes.count
+    if total > limits.input_bytes { return .err(Problem(code: .input_limit, message: "input file is larger than the limit")) }
+    let kind = archive_kind(bytes)
+    if kind == 0 { return .err(malformed("file does not start with the archive magic")) }
+    let thin = kind == 2
+    var members = core.buffer<ArchiveMember>(capacity: 64)
+    var long_names = 0
+    var long_names_size = 0
+    var ranlib = 0
+    var ranlib_size = 0
+    var wide = false
+    var at = 8
+    while at < total {
+        if total - at < 60 { return .err(malformed("archive member header is cut short", at)) }
+        if bytes[at + 58] != 96 || bytes[at + 59] != 10 { return .err(malformed("archive member header does not end with its marker", at)) }
+        let size = archive_number(bytes, at + 48, 10)
+        if size < 0 { return .err(malformed("archive member size is not a number", at)) }
+        let data = at + 60
+        let index = bytes[at] == 47 && (bytes[at + 1] == 32 || core.bytes_equal(bytes[at..<at + 8], core.static_bytes(b"/SYM64/ ")))
+        let names = bytes[at] == 47 && bytes[at + 1] == 47
+        let stored = !thin || index || names
+        if stored && size > total - data { return .err(malformed("archive member lies outside the file", at)) }
+        if darwin && !thin && !index && !names && bytes[at] != 47 {
+            var name = at
+            var length = 16
+            var skip = 0
+            if starts_with(bytes[at..<at + 16], "#1/") {
+                skip = archive_number(bytes, at + 3, 13)
+                if skip < 1 || skip > size { return .err(malformed("bad BSD archive name length", at)) }
+                name = data
+                length = zero_byte_at(bytes, name, name + skip) - name
+            } else {
+                while length > 0 && bytes[at + length - 1] == 32 { length -= 1 }
+                if length != 0 && bytes[at + length - 1] == 47 { length -= 1 }
+            }
+            if length == 0 { return .err(malformed("archive member has no name", at)) }
+            let label = bytes[name..<name + length]
+            if !option_is(label, "__.SYMDEF") && !option_is(label, "__.SYMDEF SORTED") &&
+                !option_is(label, "__.SYMDEF_64") && !option_is(label, "__.SYMDEF_64 SORTED") {
+                if members.count() >= limits.members { return .err(Problem(code: .input_limit, message: "archive has more members than the limit")) }
+                members.append(ArchiveMember(header: u64(at), name: u32(name), name_length: u32(length), offset: u64(data + skip), size: u64(size - skip)))
+            } else {
+                if ranlib != 0 { return .err(malformed("multiple BSD archive indexes", at)) }
+                ranlib = data + skip
+                ranlib_size = size - skip
+                wide = starts_with(label, "__.SYMDEF_64")
+            }
+        } else if names {
+            if long_names != 0 { return .err(malformed("archive has more than one long-name table", at)) }
+            long_names = data
+            long_names_size = size
+        } else if !index {
+            var name = at
+            var length = 0
+            if bytes[at] == 47 {
+                var end = at + 1
+                while end < at + 16 && bytes[end] != 32 { end += 1 }
+                let offset = archive_number(bytes, at + 1, end - at - 1)
+                if offset < 0 || long_names == 0 || offset >= long_names_size {
+                    return .err(malformed("archive member name is not in the long-name table", at))
+                }
+                name = long_names + offset
+                let limit = long_names + long_names_size
+                var stop = name
+                while stop + 1 < limit && !(bytes[stop] == 47 && bytes[stop + 1] == 10) { stop += 1 }
+                if stop + 1 >= limit { return .err(malformed("long archive member name is not terminated", at)) }
+                length = stop - name
+            } else {
+                if bytes[at] == 35 && bytes[at + 1] == 49 && bytes[at + 2] == 47 {
+                    return .err(unsupported("BSD archive member names", at))
+                }
+                var end = at + 16
+                while end > at && bytes[end - 1] == 32 { end -= 1 }
+                if end == at || bytes[end - 1] != 47 { return .err(malformed("archive member name is not terminated", at)) }
+                length = end - 1 - at
+            }
+            if length == 0 { return .err(malformed("archive member has no name", at)) }
+            if members.count() >= limits.members { return .err(Problem(code: .input_limit, message: "archive has more members than the limit")) }
+            members.append(ArchiveMember(header: u64(at), name: u32(name), name_length: u32(length), offset: u64(data), size: u64(size)))
+        }
+        at = data
+        if stored { at = data + size + (size & 1) }
+    }
+    return .ok(Archive(darwin_index: u64(ranlib), index_bytes: u64(ranlib_size), wide: wide, thin: thin, members: consume members))
+}

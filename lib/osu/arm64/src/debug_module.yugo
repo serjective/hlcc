@@ -1,0 +1,361 @@
+import core
+import hlcc_core
+import osu_core
+
+func check_code_options(_ options: hlcc_core.EmitOptions) -> Result<(), hlcc_core.Diagnostic> {
+    let code = options.code
+    if code.function_alignment > 0x1_0000 || (code.function_alignment & (code.function_alignment &- 1)) != 0 { return .err(unsupported("Osu aligns functions to a power of two of at most 65536 bytes")) }
+    if code.guard_register > 5 || code.guard_offset < 0 || code.guard_offset > 0x7fff_fff8 || (code.guard_offset & 7) != 0 {
+        return .err(unsupported("Osu reads the stack protector's guard from one of five system registers, at a distance that is a multiple of eight"))
+    }
+    if code.patchable_prefix > code.patchable_entry || code.patchable_entry > 1024 { return .err(unsupported("Osu makes at most 1024 patchable no-ops at a function's entry, those before it among them")) }
+    if code.zero_call_used > 9 { return .err(unsupported("Osu does not know this way of clearing registers on return")) }
+    if code.sanitize & hlcc_core.sanitize_hwaddress != 0 { return .err(unsupported("Osu does not instrument code for the address sanitizer with tags yet")) }
+    return .ok(())
+}
+
+func symbol_prefix(_ target: hlcc_core.Target) -> StaticString {
+    if target.object_format() == .macho { return "_" }
+    return ""
+}
+
+func section_kind(_ global: hlcc_core.Global, _ relocated: Bool, _ all_zero: Bool) -> osu_core.SectionKind {
+    if global.thread_local {
+        if all_zero && !relocated { return .thread_zeroed }
+        return .thread_data
+    }
+    if global.constant {
+        if relocated { return .relocated }
+        return .constants
+    }
+    if all_zero && !relocated { return .zeroed }
+    return .data
+}
+func section_slot(_ kind: osu_core.SectionKind) -> Int {
+    switch kind {
+    case .text: return 0
+    case .constants: return 1
+    case .relocated: return 2
+    case .data: return 3
+    case .zeroed: return 4
+    case .starters: return 5
+    case .thread_variables: return 6
+    case .thread_data: return 7
+    case .thread_zeroed: return 8
+    case .unwind, .debug: return 9
+    case .finishers: return 10
+    }
+}
+extension DebugCompiler {
+    mutating func section_of(_ kind: osu_core.SectionKind, _ made: inout [u32; 11]) -> osu_core.SectionId {
+        let slot = section_slot(kind)
+        if made[slot] == 0 { made[slot] = self.object.section(kind).index }
+        return osu_core.SectionId(index: made[slot])
+    }
+
+    mutating func pointer_to(_ section: osu_core.SectionId, _ target: osu_core.ObjectSymbolId) {
+        let at = self.object.align(section, 8)
+        for _ in 0..<8 { self.object.sections[Int(section.index) - 1].bytes.append(0) }
+        self.object.relocate(section, u32(truncating: at), target, .absolute64)
+    }
+
+    mutating func globals(_ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner,
+        _ made: inout [u32; 11]) -> Result<(), hlcc_core.Diagnostic> {
+        let count = module.globals.count()
+        var relocated = core.buffer_repeating<u8>(0, count: count + 1)
+        for relocation in module.relocations.span() { relocated[Int(relocation.global.index)] = 1 }
+        var placed_in = core.buffer_repeating<u32>(0, count: count + 1)
+        var placed_at = core.buffer_repeating<u64>(0, count: count + 1)
+        var bootstrap = osu_core.ObjectSymbolId()
+        let data = module.data.span()
+        var number: u32 = 0
+        for global in module.globals.span() {
+            number += 1
+            if !global.defined { continue }
+            let bytes = data[Int(global.data_first)..<Int(global.data_first) + Int(global.data_count)]
+            var all_zero = true
+            for byte in bytes { if byte != 0 { all_zero = false } }
+            var kind = section_kind(global, relocated[Int(number)] != 0, all_zero)
+            var section = osu_core.SectionId()
+            if global.section.index != 0 {
+                if global.thread_local { return .err(unsupported("Osu does not place thread-local variables in named sections")) }
+                if kind == .zeroed { kind = .data }
+                section = self.object.named_section(kind, symbols.bytes(global.section))
+            } else if self.elf && self.data_sections {
+                var name = core.buffer<u8>(capacity: 48)
+                for byte in core.string_bytes(osu_core.elf_section_name(kind)) { name.append(byte) }
+                name.append(b'.')
+                for byte in symbols.bytes(global.name) { name.append(byte) }
+                section = self.object.named_section(kind, name.span())
+            } else { section = self.section_of(kind, &made) }
+            let at = self.object.align(section, core.max(global.alignment, 1))
+            let index = Int(section.index) - 1
+            if osu_core.takes_no_file_room(self.object.sections[index].kind) { self.object.sections[index].zero_size += core.max(global.size, 1) + global.margin }
+            else {
+                for byte in bytes { self.object.sections[index].bytes.append(byte) }
+                var rest = global.size - u64(bytes.count) + global.margin
+                if global.size == 0 { rest = 1 + global.margin }
+                while rest != 0 { self.object.sections[index].bytes.append(0); rest -= 1 }
+            }
+            placed_in[Int(number)] = section.index
+            placed_at[Int(number)] = at
+            let hidden = global.visibility == .hidden
+            if !global.thread_local || self.elf {
+                let symbol = self.object.symbol(symbols.bytes(global.name), prefix: core.string_bytes(self.prefix),
+                    external: global.linkage == .external, weak: global.weak, hidden: hidden, kept: global.kept)
+                self.object.define(symbol, section, at)
+                self.object.symbols[Int(symbol.index) - 1].protected = global.visibility == .protected
+                if global.thread_local { self.object.describe(symbol, .thread, global.size) } else { self.object.describe(symbol, .object, global.size) }
+                self.global_symbols[Int(number) - 1] = symbol
+                continue
+            }
+            var initial = core.buffer<u8>(capacity: 64)
+            for byte in symbols.bytes(global.name) { initial.append(byte) }
+            for byte in core.string_bytes("$tlv$init") { initial.append(byte) }
+            let image = self.object.symbol(initial.span(), prefix: core.string_bytes(self.prefix), external: false)
+            self.object.define(image, section, at)
+            if bootstrap.index == 0 { bootstrap = self.object.symbol(core.string_bytes("_tlv_bootstrap"), prefix: core.string_bytes(self.prefix), external: true) }
+            let descriptions = self.section_of(.thread_variables, &made)
+            let described = self.object.align(descriptions, 8)
+            self.pointer_to(descriptions, bootstrap)
+            for _ in 0..<8 { self.object.sections[Int(descriptions.index) - 1].bytes.append(0) }
+            self.pointer_to(descriptions, image)
+            let symbol = self.object.symbol(symbols.bytes(global.name), prefix: core.string_bytes(self.prefix),
+                external: global.linkage == .external, weak: global.weak, hidden: hidden, kept: global.kept)
+            self.object.define(symbol, descriptions, described)
+            self.global_symbols[Int(number) - 1] = symbol
+        }
+        for relocation in module.relocations.span() {
+            let owner = Int(relocation.global.index)
+            if placed_in[owner] == 0 { continue }
+            var target = osu_core.ObjectSymbolId()
+            if relocation.to_function { target = self.function_symbol(relocation.target, module, symbols) }
+            else { target = self.global_symbol(relocation.target, module, symbols) }
+            self.object.relocate(osu_core.SectionId(index: placed_in[owner]), u32(truncating: placed_at[owner] + relocation.offset), target,
+                .absolute64, addend: relocation.addend)
+        }
+        return .ok(())
+    }
+
+    mutating func starters(_ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner,
+        _ made: inout [u32; 11]) -> Result<(), hlcc_core.Diagnostic> {
+        var order = core.buffer<Int>(capacity: module.initializers.count())
+        for number in 0..<module.initializers.count() {
+            var at = order.count()
+            order.append(number)
+            while at > 0 && module.initializers[order[at - 1]].priority > module.initializers[number].priority {
+                order[at] = order[at - 1]
+                at -= 1
+            }
+            order[at] = number
+        }
+        var register = osu_core.ObjectSymbolId()
+        var image = osu_core.ObjectSymbolId()
+        var made_stubs: u32 = 0
+        for number in order.span() {
+            let initializer = module.initializers[number]
+            var target = self.function_symbol(initializer.function.index, module, symbols)
+            if self.elf {
+                var name = core.buffer<u8>(capacity: 24)
+                var kind = osu_core.SectionKind.starters
+                if initializer.after { kind = .finishers }
+                for byte in core.string_bytes(osu_core.elf_section_name(kind)) { name.append(byte) }
+                if initializer.priority != 65535 {
+                    name.append(b'.')
+                    var divisor: u32 = 10000
+                    while divisor > 0 { name.append(u8(48 + initializer.priority / divisor % 10)); divisor /= 10 }
+                }
+                let section = self.object.named_section(kind, name.span())
+                self.object.sections[Int(section.index) - 1].alignment = 8
+                self.pointer_to(section, target)
+                continue
+            }
+            if initializer.after {
+                if register.index == 0 {
+                    register = self.object.symbol(core.string_bytes("__cxa_atexit"), prefix: core.string_bytes(self.prefix), external: true)
+                    image = self.object.symbol(core.string_bytes("__dso_handle"), prefix: core.string_bytes(self.prefix), external: true)
+                }
+                var name = core.buffer<u8>(capacity: 24)
+                for byte in core.string_bytes("_hlcc.at_exit.") { name.append(byte) }
+                var digits = made_stubs
+                made_stubs += 1
+                var divisor: u32 = 1000000000
+                var leading = true
+                while divisor > 0 {
+                    let digit = digits / divisor
+                    if digit != 0 || !leading || divisor == 1 { name.append(u8(48 + digit)); leading = false }
+                    digits = digits % divisor
+                    divisor /= 10
+                }
+                let stub = self.object.symbol(name.span(), prefix: core.string_bytes("l"), external: false)
+                self.object.define(stub, self.text, u64(self.here()))
+                let direct = !module.functions[Int(initializer.function.index) - 1].is_declaration() && !module.functions[Int(initializer.function.index) - 1].weak
+                self.address(0, target, direct: direct)
+                self.put(enc_movz(true, 1, 0, 0))
+                self.address(2, image, direct: true)
+                self.object.relocate(self.text, self.here(), register, .branch26)
+                self.put(enc_b(0))
+                target = stub
+            }
+            let section = self.section_of(.starters, &made)
+            self.pointer_to(section, target)
+        }
+        return .ok(())
+    }
+
+    mutating func aliases(_ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        for alias in module.aliases.span() {
+            var original = osu_core.ObjectSymbolId()
+            if alias.global.index != 0 { original = self.global_symbols[Int(alias.global.index) - 1] }
+            else { original = self.function_symbols[Int(alias.function.index) - 1] }
+            if original.index == 0 || self.object.symbols[Int(original.index) - 1].section.index == 0 {
+                return .err(unsupported("Osu found another name for something the module does not define"))
+            }
+            let section = self.object.symbols[Int(original.index) - 1].section
+            let offset = self.object.symbols[Int(original.index) - 1].offset
+            let symbol = self.object.symbol(symbols.bytes(alias.name), prefix: core.string_bytes(self.prefix), external: true, weak: alias.weak,
+                hidden: alias.visibility == .hidden)
+            self.object.define(symbol, section, offset)
+            self.object.describe(symbol, self.object.symbols[Int(original.index) - 1].sort, self.object.symbols[Int(original.index) - 1].size)
+        }
+        return .ok(())
+    }
+}
+
+public func compile_debug(_ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner,
+    _ options: hlcc_core.EmitOptions, _ warnings: inout core.Buffer<hlcc_core.Diagnostic>) -> Result<osu_core.Object, hlcc_core.Diagnostic> {
+    check_code_options(options)?
+    var compiler = DebugCompiler(object: osu_core.object(module.target), code: core.buffer<u8>(capacity: 4096), text: osu_core.SectionId(),
+        function_symbols: core.buffer_repeating<osu_core.ObjectSymbolId>(osu_core.ObjectSymbolId(), count: module.functions.count()),
+        global_symbols: core.buffer_repeating<osu_core.ObjectSymbolId>(osu_core.ObjectSymbolId(), count: module.globals.count()),
+        general_only: options.code.general_registers_only, alignment: core.max(options.code.function_alignment, 4),
+        frame_bound: options.code.frame_limit, complaints: options.code.attribute_warnings, frame_fatal: options.code.frame_limit_fatal,
+        prefix: symbol_prefix(module.target), elf: module.target.object_format() == .elf, pic: options.code.position_independent,
+        executable_only: options.code.executable_only, function_sections: options.code.function_sections, data_sections: options.code.data_sections,
+        strict: options.code.strict_alignment,
+        protection: options.code.stack_protector,
+        warnings: core.buffer<hlcc_core.Diagnostic>(capacity: 0),
+        tracing: options.debug, debug_functions: core.buffer<osu_core.DebugFunction>(capacity: 16),
+        debug_rows: core.buffer<osu_core.LineRow>(capacity: 256), debug_locals: core.buffer<i64>(capacity: 64), debug_scopes: core.buffer<u32>(capacity: 64),
+        homes: core.buffer<u32>(capacity: 256), block_at: core.buffer<u32>(capacity: 16), fixups: core.buffer<Fixup>(capacity: 16), entries: core.buffer<TableEntry>(capacity: 16), local_calls: core.buffer<TableEntry>(capacity: 64), unwinding: core.buffer<TableEntry>(capacity: 64),
+        remaining: core.buffer<u32>(capacity: 256), kinds: core.buffer<u8>(capacity: 256), escapes: core.buffer<u8>(capacity: 256), held_in: core.buffer<u8>(capacity: 256),
+        unsaved: core.buffer<u8>(capacity: 256), operands: core.buffer<u32>(capacity: 16),
+        optimized: options.optimization != 0, fixed: core.buffer<u8>(capacity: 256), reads: osu_core.reads(capacity: 256),
+        classes: core.buffer<u8>(capacity: 256), early: core.buffer<u8>(capacity: 256), changing: core.buffer<u8>(capacity: 256),
+        edge_state: core.buffer<u8>(capacity: 16), edge_reads: core.buffer<u32>(capacity: 16), folded: core.buffer<u8>(capacity: 256),
+        fold_value: core.buffer<u32>(capacity: 256), fold_amount: core.buffer<u32>(capacity: 256), clean: core.buffer<u8>(capacity: 256),
+        order: core.buffer<u32>(capacity: 16), table_at: core.buffer<u32>(capacity: 16), table_uses: core.buffer<Fixup>(capacity: 4), landings: core.buffer<Bool>(capacity: 16),
+        stream: AsmFile(parts: core.buffer<AsmPart>(capacity: 0), asm: assembler(module.assembly.span()), attributes: core.buffer<AsmAttribute>(capacity: 16), pushed: core.buffer<u32>(capacity: 4),
+            macros: core.buffer<AsmMacro>(capacity: 0), parameters: core.buffer<AsmParameter>(capacity: 0), inputs: core.buffer<AsmInput>(capacity: 4),
+            branches: core.buffer<u8>(capacity: 4), renamed: core.buffer<AsmOperand>(capacity: 0), late: core.buffer<u32>(capacity: 0)))
+    compiler.sign = options.code.sign_return
+    compiler.sign_b = options.code.sign_with_b_key
+    compiler.landing = options.code.branch_targets
+    compiler.shadow = options.code.shadow_call_stack
+    compiler.zeroing = options.code.zero_call_used
+    compiler.tails = options.optimization != 0 && !options.code.no_tail_calls
+    compiler.guard_register = options.code.guard_register
+    compiler.guard_offset = options.code.guard_offset
+    compiler.patch_entry = options.code.patchable_entry
+    compiler.patch_prefix = options.code.patchable_prefix
+    var made: [u32; 11] = [0; 11]
+    compiler.text = compiler.section_of(.text, &made)
+    compiler.main_text = compiler.text
+    compiler.object.sections[Int(compiler.text.index) - 1].alignment = 4
+    for index in 0..<module.functions.count() {
+        if module.functions[index].is_declaration() { continue }
+        compiler.function_symbols[index] = compiler.object.symbol(symbols.bytes(module.functions[index].name), prefix: core.string_bytes(compiler.prefix),
+            external: module.functions[index].linkage == .external, weak: module.functions[index].weak,
+            hidden: module.functions[index].visibility == .hidden, kept: module.functions[index].kept)
+        compiler.object.symbols[Int(compiler.function_symbols[index].index) - 1].protected = module.functions[index].visibility == .protected
+    }
+    compiler.globals(module, symbols, &made)?
+    compiler.stream.asm.whole_file = true
+    compiler.stream.asm.semicolon_comments = !compiler.elf
+    if module.assembly.count() != 0 {
+        var file = core.replace(&compiler.stream, empty_stream())
+        compiler.assemble_file(&file, &made)?
+        compiler.stream = consume file
+    }
+    compiler.made_sections = made
+    for index in 0..<module.functions.count() {
+        if module.functions[index].is_declaration() { continue }
+        compiler.function(u32(index) + 1, module, symbols)?
+    }
+    made = compiler.made_sections
+    var file = core.replace(&compiler.stream, empty_stream())
+    compiler.end_file(&file)?
+    compiler.enter_section(compiler.main_text)
+    compiler.starters(module, symbols, &made)?
+    compiler.aliases(module, symbols)?
+    let text = Int(compiler.text.index) - 1
+    compiler.object.sections[text].bytes = core.replace(&compiler.code, core.buffer<u8>(capacity: 0))
+    if module.assembly.count() != 0 || compiler.stream_used { compiler.finish_file(file)? }
+    if module.assembly.count() != 0 || compiler.stream_used { compiler.hide_declared(module, symbols) }
+    for index in 0..<compiler.local_calls.count() {
+        let call = compiler.local_calls[index]
+        let symbol = compiler.function_symbols[Int(call.block) - 1]
+        let words = (i64(compiler.object.symbols[Int(symbol.index) - 1].offset) - i64(call.at)) / 4
+        if !fits_branch26(words) { return .err(unsupported("Osu does not compile more than 128 megabytes of code in one object")) }
+        let written = osu_core.word_at(compiler.object.sections[Int(call.table) - 1].bytes, Int(call.at))
+        osu_core.set_word(&compiler.object.sections[Int(call.table) - 1].bytes, Int(call.at), (written & 0xfc00_0000) | (enc_bl(words) & 0x03ff_ffff))
+    }
+    if options.code.unwind_tables && compiler.unwinding.count() != 0 && !compiler.elf {
+        let section = compiler.section_of(.unwind, &made)
+        for index in 0..<compiler.unwinding.count() {
+            let entry = compiler.unwinding[index]
+            compiler.pointer_to(section, osu_core.ObjectSymbolId(index: entry.block))
+            osu_core.put32(&compiler.object.sections[Int(section.index) - 1].bytes, entry.at)
+            osu_core.put32(&compiler.object.sections[Int(section.index) - 1].bytes, entry.table)
+            osu_core.put64(&compiler.object.sections[Int(section.index) - 1].bytes, 0)
+            osu_core.put64(&compiler.object.sections[Int(section.index) - 1].bytes, 0)
+        }
+    }
+    var made_object = core.replace(&compiler.object, osu_core.object(module.target))
+    if options.code.unwind_tables && compiler.elf {
+        var frames = core.buffer<osu_core.FrameEntry>(capacity: compiler.unwinding.count())
+        for index in 0..<compiler.unwinding.count() {
+            let entry = compiler.unwinding[index]
+            frames.append(osu_core.FrameEntry(symbol: osu_core.ObjectSymbolId(index: entry.block), length: entry.at, pairs: entry.table & 0xfff,
+                lead: (entry.table >> 12) & 0x3ff, signed: entry.table >> 22))
+        }
+        osu_core.write_frames(&made_object, frames)
+    }
+    if options.debug {
+        osu_core.write_dwarf(&made_object, module, symbols, options, compiler.debug_functions, compiler.debug_rows, compiler.debug_locals, compiler.debug_scopes,
+            compiler.global_symbols, register_frame)
+    }
+    for warning in compiler.warnings.span() { warnings.append(warning) }
+    return .ok(consume made_object)
+}
+
+func name_number(_ name: ReadSpan<u8>) -> u64 {
+    var number: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in name { number = (number ^ u64(byte)) &* 0x0000_0100_0000_01b3 }
+    return number
+}
+extension DebugCompiler {
+    // A symbol referenced only by assembly still inherits the C declaration's visibility,
+    // which affects whether the linker can resolve it directly.
+    mutating func hide_declared(_ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) {
+        var waiting = core.hash_set<u64>(capacity: 16)
+        let all = self.object.names.span()
+        for symbol in self.object.symbols.span() {
+            if symbol.section.index == 0 && !symbol.hidden { _ = waiting.insert(name_number(all[Int(symbol.name_first)..<Int(symbol.name_first) + Int(symbol.name_count)])) }
+        }
+        if waiting.count() == 0 { return }
+        for index in 0..<module.functions.count() {
+            if !module.functions[index].is_declaration() || module.functions[index].visibility != .hidden { continue }
+            self.hide_named(symbols.bytes(module.functions[index].name), waiting)
+        }
+        for global in module.globals.span() {
+            if global.defined || global.visibility != .hidden { continue }
+            self.hide_named(symbols.bytes(global.name), waiting)
+        }
+    }
+    mutating func hide_named(_ name: ReadSpan<u8>, _ waiting: borrowing core.HashSet<u64>) {
+        if !self.elf || !waiting.contains(name_number(name)) { return }
+        let found = self.object.find_symbol(name)
+        if found.index != 0 && self.object.symbols[Int(found.index) - 1].section.index == 0 { self.object.symbols[Int(found.index) - 1].hidden = true }
+    }
+}

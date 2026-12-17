@@ -1,0 +1,1467 @@
+import core
+import hlcc_core
+
+struct Specifiers {
+    let ty: QualType = QualType()
+    let storage: StorageClass = .none
+    let is_typedef: Bool = false
+    let valid: Bool = false
+    let loc: u32 = 0
+    let is_inline: Bool = false
+    let is_thread: Bool = false
+    let aligned: u32 = 0
+    let constant: Bool = false
+    let alignment_specified: Bool = false
+    var inferred: Bool = false
+    var alias: u32 = 0
+    var alias_ty: QualType = QualType()
+}
+
+struct Declarator {
+    let name: hlcc_core.SymbolId = hlcc_core.SymbolId()
+    let loc: u32 = 0
+    let ty: QualType = QualType()
+    let parameters_first: u32 = 0
+    let parameters: u32 = 0
+    let valid: Bool = false
+    let attributes: CAttributes = CAttributes()
+}
+
+struct Keywords_seen {
+    var void: u32 = 0
+    var char: u32 = 0
+    var short: u32 = 0
+    var int: u32 = 0
+    var long: u32 = 0
+    var float: u32 = 0
+    var double: u32 = 0
+    var signed: u32 = 0
+    var unsigned: u32 = 0
+    var boolean: u32 = 0
+    var wide: u32 = 0
+    var precision: u32 = 0
+    var constant: Bool = false
+    var auto_seen: Bool = false
+    var alignment_specified: Bool = false
+    func any() -> Bool {
+        return self.precision + self.wide + self.void + self.char + self.short + self.int + self.long + self.float + self.double +
+            self.signed + self.unsigned + self.boolean != 0
+    }
+}
+extension Parser {
+    func starts_declaration(_ ahead: Int = 0) -> Bool {
+        if ahead == 0 && self.bracketed_attribute() { return true }
+        switch self.kind_ahead(ahead) {
+        case .kw_void, .kw_char, .kw_short, .kw_int, .kw_long, .kw_float, .kw_double, .kw_signed, .kw_unsigned,
+            .kw_Bool, .kw_bool, .kw_struct, .kw_union, .kw_enum, .kw_const, .kw_volatile, .kw_restrict,
+            .kw_BitInt, .kw_constexpr, .kw_Alignas, .kw_alignas, .kw_typedef, .kw_extern, .kw_static, .kw_auto, .kw_register, .kw_inline, .kw_Noreturn, .kw_Thread_local, .kw_thread_local, .kw_builtin_va_list,
+            .kw_attribute, .kw_extension, .kw_Float16, .kw_int128, .kw_uint128, .kw_wide, .kw_auto_type, .kw_typeof, .kw_typeof_unqual, .kw_Atomic:
+            return true
+        case .identifier: return self.names_type(self.input.tokens[self.at + ahead].payload)
+        default: return false
+        }
+    }
+    func names_type(_ symbol: u32) -> Bool {
+        let found = self.collect.scopes.lookup(.ordinary, hlcc_core.SymbolId(index: symbol))
+        return found.index != 0 && self.collect.scopes.binding(found).kind == .typedef
+    }
+
+    mutating func typeof_specifier(_ unqualified: Bool) -> QualType {
+        self.advance()
+        _ = self.expect(.l_paren, "expected '(' after typeof")
+        var ty = self.collect.types.int()
+        if self.starts_declaration() {
+            if case .some(let named) = self.type_name() { ty = named } else { self.fail("expected a type") }
+        } else {
+            self.collect.unevaluated += 1
+            let operand = self.expression()
+            self.collect.unevaluated -= 1
+            if operand.index != 0 { ty = self.collect.type_of(operand) }
+        }
+        _ = self.expect(.r_paren, "expected ')' after the operand of typeof")
+        if unqualified { return ty.unqualified() }
+        return ty
+    }
+
+    mutating func specifiers(leading: CAttributes = CAttributes()) -> Specifiers {
+        let outer = self.collect.in_deprecated
+        if leading.deprecated != 0 { self.collect.in_deprecated = true }
+        self.alias_name = 0
+        self.inferred_seen = false
+        var found = self.specifiers_read()
+        self.collect.in_deprecated = outer
+        found.inferred = found.inferred || self.inferred_seen
+        self.inferred_seen = false
+        found.alias = self.alias_name
+        found.alias_ty = self.alias_type
+        self.alias_name = 0
+        return found
+    }
+    mutating func specifiers_read() -> Specifiers {
+        var seen = Keywords_seen()
+        var qualifiers: u32 = 0
+        var storage = StorageClass.none
+        var is_typedef = false
+        var is_inline = false
+        var is_thread = false
+        var aligned: u32 = 0
+        var named = QualType()
+        var any = false
+        let loc = self.token().loc
+        while true {
+            let kind = self.kind()
+            switch kind {
+            case .kw_void: seen.void += 1
+            case .kw_char: seen.char += 1
+            case .kw_short: seen.short += 1
+            case .kw_int: seen.int += 1
+            case .kw_long: seen.long += 1
+            case .kw_float: seen.float += 1
+            case .kw_double: seen.double += 1
+            case .kw_signed: seen.signed += 1
+            case .kw_unsigned: seen.unsigned += 1
+            case .kw_Bool, .kw_bool: seen.boolean += 1
+            case .kw_const: qualifiers = qualifiers | qualifier_const
+            case .kw_volatile: qualifiers = qualifiers | qualifier_volatile
+            case .kw_restrict: qualifiers = qualifiers | qualifier_restrict
+            case .kw_inline, .kw_Noreturn:
+                any = true
+                if kind == .kw_Noreturn { self.noreturn_seen = true }
+                if kind == .kw_inline { is_inline = true }
+            case .kw_attribute, .kw_extension:
+                let outer = self.aligned
+                let outer_packed = self.packed
+                self.aligned = 0
+                self.packed = false
+                self.attributes(alignment: true)
+                aligned = core.max(aligned, self.aligned)
+                if self.packed { self.unsupported("'packed' among a declaration's specifiers is not supported") }
+                self.aligned = outer
+                self.packed = outer_packed
+                continue
+            case .kw_constexpr:
+                if seen.constant { self.fail("duplicate constexpr specifier") }
+                seen.constant = true
+            case .kw_Alignas, .kw_alignas:
+                self.advance()
+                seen.alignment_specified = true
+                aligned = core.max(aligned, self.alignment_specifier())
+                any = true
+                continue
+            case .kw_auto:
+                if seen.auto_seen { self.fail("duplicate auto specifier") }
+                seen.auto_seen = true
+            case .kw_typedef, .kw_extern, .kw_static, .kw_register:
+                if storage != .none || is_typedef { self.fail("more than one storage class in a declaration") }
+                if kind == .kw_typedef { is_typedef = true }
+                else if kind == .kw_extern { storage = .external }
+                else if kind == .kw_static { storage = .local }
+                else { storage = .register }
+            case .kw_struct, .kw_union:
+                if named.is_valid() || seen.any() { self.fail("more than one type in a declaration") }
+                named = self.record_specifier()
+                any = true
+                continue
+            case .kw_typeof, .kw_typeof_unqual:
+                if named.is_valid() || seen.any() { self.fail("more than one type in a declaration") }
+                named = self.typeof_specifier(kind == .kw_typeof_unqual)
+                any = true
+                continue
+            case .kw_BitInt:
+                if seen.precision != 0 { self.fail("duplicate _BitInt specifier") }
+                self.advance()
+                seen.precision = 2
+                if self.expect(.l_paren, "expected '(' after _BitInt") {
+                    if case .some(let bits) = self.constant_integer() {
+                        if bits < 1 || bits > 128 { self.fail("_BitInt width must be between 1 and 128") }
+                        else { seen.precision = u32(bits) }
+                    }
+                    _ = self.expect(.r_paren, "expected ')' after _BitInt width")
+                }
+                any = true
+                continue
+            case .l_bracket:
+                if !self.bracketed_attribute() {
+                    return self.finish_specifiers(seen, named, qualifiers, storage, is_typedef, is_inline, is_thread, aligned, any, loc)
+                }
+                let place = self.token().loc
+                let attributes = self.read_attributes()
+                if attributes.bits == 0 { continue }
+                if attributes.bits & function_properties != attributes.bits || self.collect.types.kind(named) != .function {
+                    self.fail_at("invalid attribute on a type specifier", place)
+                    continue
+                }
+                switch self.collect.types.adding_properties(named, attributes.bits) {
+                case .ok(let ty): named = ty
+                case .err(let problem): self.collect.fail_with(problem, place)
+                }
+                continue
+            case .kw_wide: seen.wide += 1
+            case .kw_auto_type:
+                if named.is_valid() || seen.any() { self.fail("more than one type in a declaration") }
+                named = self.collect.types.int()
+                self.inferred_seen = true
+            case .kw_builtin_va_list, .kw_Float16, .kw_int128, .kw_uint128:
+                if named.is_valid() || seen.any() { self.fail("more than one type in a declaration") }
+                if kind == .kw_Float16 { named = self.collect.types.float16() }
+                else if kind == .kw_int128 { named = self.collect.types.int128() }
+                else if kind == .kw_uint128 { named = self.collect.types.unsigned_int128() }
+                else { named = self.collect.va_list_type() }
+            case .kw_enum:
+                if named.is_valid() || seen.any() { self.fail("more than one type in a declaration") }
+                named = self.enum_specifier()
+                any = true
+                continue
+            case .kw_Thread_local, .kw_thread_local:
+                if is_thread { self.fail("more than one thread_local in a declaration") }
+                is_thread = true
+            case .kw_Atomic:
+                if self.kind_ahead(1) == .l_paren {
+                    if named.is_valid() || seen.any() { self.fail("_Atomic(type) cannot be combined with another type") }
+                    self.advance()
+                    self.advance()
+                    if case .some(let inner) = self.type_name() { named = inner.with(qualifier_atomic) }
+                    else { self.fail("expected a type in _Atomic(...)") }
+                    if self.kind() != .r_paren {
+                        self.fail("expected ')' after the type in _Atomic(...)")
+                        return self.finish_specifiers(seen, named, qualifiers, storage, is_typedef, is_inline, is_thread, aligned, any, loc)
+                    }
+                } else { qualifiers = qualifiers | qualifier_atomic }
+            case .kw_Complex, .kw_Imaginary, .kw_Decimal32, .kw_Decimal64, .kw_Decimal128:
+                self.unsupported("this declaration specifier is not supported yet")
+            case .identifier:
+                if named.is_valid() || seen.any() || !self.names_type(self.token().payload) {
+                    return self.finish_specifiers(seen, named, qualifiers, storage, is_typedef, is_inline, is_thread, aligned, any, loc)
+                }
+                let found = self.collect.scopes.lookup(.ordinary, hlcc_core.SymbolId(index: self.token().payload))
+                named = self.collect.scopes.binding(found).ty
+                self.collect.check_deprecated(self.collect.scopes.rows[Int(found.index) - 1].deprecated,
+                    hlcc_core.SymbolId(index: self.token().payload), self.token().loc)
+                self.alias_name = self.token().payload
+                self.alias_type = named
+            default: return self.finish_specifiers(seen, named, qualifiers, storage, is_typedef, is_inline, is_thread, aligned, any, loc)
+            }
+            any = true
+            self.advance()
+        }
+    }
+    mutating func finish_specifiers(_ seen: Keywords_seen, _ named: QualType, _ qualifiers: u32, _ storage: StorageClass,
+        _ is_typedef: Bool, _ is_inline: Bool, _ is_thread: Bool, _ aligned: u32, _ any: Bool, _ loc: u32) -> Specifiers {
+        if !any { return Specifiers() }
+        let infer = seen.auto_seen && self.dialect.plain_keywords() && !named.is_valid() && !seen.any()
+        var duration = storage
+        if seen.auto_seen && !infer {
+            if storage != .none || is_typedef || seen.constant { self.fail_at("auto with another storage class requires type inference", loc) }
+            duration = .automatic
+        }
+        if seen.constant && (is_typedef || is_thread || storage == .external || is_inline) {
+            self.fail_at("invalid storage class for constexpr", loc)
+        }
+        if infer && is_typedef { self.fail_at("a typedef cannot infer its type", loc) }
+        if seen.alignment_specified && (is_typedef || duration == .register) { self.fail_at("this declaration cannot specify alignment", loc) }
+        if is_thread && (is_typedef || duration == .automatic || storage == .register) {
+            self.fail_at("thread_local cannot be combined with this storage class", loc)
+        }
+        var ty = named
+        if named.is_valid() {
+            if seen.any() { self.fail_at("a type name cannot be combined with type keywords", loc) }
+        } else if seen.any() {
+            ty = self.keyword_type(seen, loc)
+        } else if infer {
+            ty = self.collect.types.int()
+        } else if self.dialect.implicit_int() {
+            self.warn_at("the type is left out and taken to be int", loc, hlcc_core.warning_implicit_int)
+            ty = self.collect.types.int()
+        } else {
+            self.fail_at("a declaration needs a type", loc)
+            ty = self.collect.types.int()
+        }
+        if self.collect.types.bit_precision(ty) != 0 && (ty.is_atomic() || qualifiers & qualifier_atomic != 0) {
+            self.fail_at("an atomic type cannot be bit-precise", loc)
+        }
+        return Specifiers(ty: ty.with(qualifiers), storage: duration, is_typedef: is_typedef, valid: true, loc: loc, is_inline: is_inline,
+            is_thread: is_thread, aligned: aligned, constant: seen.constant, alignment_specified: seen.alignment_specified, inferred: infer)
+    }
+    mutating func alignment_specifier() -> u32 {
+        if !self.expect(.l_paren, "expected '(' after alignas") { return 0 }
+        var wanted: i64 = 0
+        if self.starts_declaration() {
+            if case .some(let ty) = self.type_name() {
+                if case .ok(let layout) = self.collect.types.layout(ty) { wanted = i64(layout.alignment) }
+                else { self.fail("alignas needs a complete object type") }
+            } else { self.fail("expected a type in alignas") }
+        } else if case .some(let value) = self.constant_integer() { wanted = value }
+        _ = self.expect(.r_paren, "expected ')' after the alignment")
+        if wanted < 0 || wanted > 4096 || (wanted != 0 && wanted & (wanted - 1) != 0) {
+            self.fail("alignas needs zero or a power of two no larger than 4096")
+            return 0
+        }
+        return u32(wanted)
+    }
+    mutating func validate_alignment(_ ty: QualType, _ specifiers: Specifiers, _ loc: u32) {
+        if !specifiers.alignment_specified { return }
+        if self.collect.types.kind(ty) == .function { self.fail_at("a function cannot specify alignment", loc) }
+        if case .ok(let layout) = self.collect.types.layout(ty) {
+            if specifiers.aligned != 0 && specifiers.aligned < layout.alignment { self.fail_at("alignas cannot reduce the natural alignment", loc) }
+        }
+    }
+
+    mutating func keyword_type(_ seen: Keywords_seen, _ loc: u32) -> QualType {
+        let sign = seen.signed + seen.unsigned
+        var valid = sign <= 1 && seen.void <= 1 && seen.char <= 1 && seen.short <= 1 && seen.int <= 1 &&
+            seen.long <= 2 && seen.float <= 1 && seen.double <= 1 && seen.boolean <= 1
+        var ty = self.collect.types.int()
+        let width = seen.short + seen.long
+        if seen.precision != 0 {
+            valid = valid && seen.wide + seen.void + seen.char + width + seen.int + seen.float + seen.double + seen.boolean == 0
+            switch self.collect.types.bit_integer(seen.precision, unsigned: seen.unsigned != 0) {
+            case .ok(let made): ty = made
+            case .err(let problem): self.collect.fail_with(problem, loc)
+            }
+        } else if seen.wide != 0 {
+            valid = valid && seen.wide == 1 && seen.void + seen.char + width + seen.int + seen.float + seen.double + seen.boolean == 0
+            if seen.unsigned != 0 { ty = self.collect.types.unsigned_int128() } else { ty = self.collect.types.int128() }
+        } else if seen.void != 0 { valid = valid && sign + seen.char + width + seen.int + seen.float + seen.double + seen.boolean == 0; ty = self.collect.types.void() }
+        else if seen.boolean != 0 { valid = valid && sign + seen.char + width + seen.int + seen.float + seen.double == 0; ty = self.collect.types.boolean() }
+        else if seen.float != 0 { valid = valid && sign + seen.char + width + seen.int + seen.double == 0; ty = self.collect.types.float() }
+        else if seen.double != 0 {
+            valid = valid && sign + seen.char + seen.short + seen.int == 0 && seen.long <= 1
+            if seen.long == 1 { ty = self.collect.types.long_double() } else { ty = self.collect.types.double() }
+        } else if seen.char != 0 {
+            valid = valid && width + seen.int == 0
+            if seen.unsigned != 0 { ty = self.collect.types.unsigned_char() }
+            else if seen.signed != 0 { ty = self.collect.types.signed_char() }
+            else { ty = self.collect.types.char() }
+        } else if seen.short != 0 {
+            valid = valid && seen.long == 0
+            if seen.unsigned != 0 { ty = self.collect.types.unsigned_short() } else { ty = self.collect.types.short() }
+        } else if seen.long == 2 {
+            if !self.dialect.long_long() { self.fail_at("'long long' needs C99", loc) }
+            if seen.unsigned != 0 { ty = self.collect.types.unsigned_long_long() } else { ty = self.collect.types.long_long() }
+        } else if seen.long == 1 {
+            if seen.unsigned != 0 { ty = self.collect.types.unsigned_long() } else { ty = self.collect.types.long() }
+        } else if seen.unsigned != 0 { ty = self.collect.types.unsigned_int() }
+        if !valid { self.fail_at("this combination of type keywords is not a type", loc) }
+        return ty
+    }
+
+    mutating func record_specifier() -> QualType {
+        let is_union = self.kind() == .kw_union
+        self.advance()
+        self.attributes(alignment: true)
+        let attribute_loc = self.token().loc
+        let attributes = self.read_attributes()
+        var tag = hlcc_core.SymbolId()
+        if self.kind() == .identifier {
+            tag = hlcc_core.SymbolId(index: self.token().payload)
+            self.advance()
+        }
+        let defines = self.kind() == .l_brace
+        if tag.index == 0 && !defines {
+            self.fail("a struct or union needs a tag or a member list")
+            return self.collect.types.int()
+        }
+        var ty = QualType()
+        let found = self.collect.scopes.lookup(.tag, tag)
+        let own = tag.index != 0 && found.index != 0 && (self.collect.scopes.binding_depth(found) == self.collect.scopes.depth() ||
+            !(defines || self.kind() == .semi))
+        if own {
+            ty = self.collect.scopes.binding(found).ty
+            if self.collect.types.kind(ty) != .record || self.collect.types.is_union(ty) != is_union {
+                self.fail("this tag names a different kind of type", subject: tag)
+            }
+        } else {
+            switch self.collect.types.record(tag, is_union: is_union) {
+            case .ok(let made): ty = made
+            case .err(let problem): self.fail_with(problem); return self.collect.types.int()
+            }
+            if tag.index != 0 { _ = self.collect.scopes.declare(.tag, Binding(symbol: tag, kind: .tag, ty: ty)) }
+        }
+        if defines {
+            let at = Int(ty.index())
+            while self.collect.record_places.count() <= at { self.collect.record_places.append(0) }
+            self.collect.record_places[at] = self.token().loc
+            let outer = self.collect.in_deprecated
+            if attributes.deprecated != 0 { self.collect.in_deprecated = true }
+            self.record_members(ty, tag)
+            self.collect.in_deprecated = outer
+        }
+        self.tag_declaration(ty, tag, attributes, attribute_loc, defines)
+        self.aligned = 0
+        self.packed = false
+        return ty
+    }
+
+    mutating func record_members(_ record: QualType, _ tag: hlcc_core.SymbolId) {
+        self.advance()
+        let leading = self.aligned
+        self.aligned = 0
+        let pack = self.pack()
+        let leading_packed = self.packed
+        self.packed = false
+        let again = self.collect.types.kind(record) == .record && self.collect.types.is_complete(record)
+        if again && !self.dialect.plain_keywords() { self.fail("struct or union is defined twice", subject: tag) }
+        var fields = core.buffer<CField>(capacity: 8)
+        while self.kind() != .r_brace && self.kind() != .end_of_file {
+            if self.static_assertion() { continue }
+            if self.accept(.semi) { continue }
+            let member_attributes = self.read_attributes()
+            let specifiers = self.specifiers(leading: member_attributes)
+            self.check_name_attributes(member_attributes, specifiers.loc)
+            if specifiers.constant || specifiers.inferred { self.fail_at("a member cannot be constexpr or inferred", specifiers.loc) }
+            if specifiers.is_thread { self.fail_at("a member cannot be thread_local", specifiers.loc) }
+            let leading_aligned = specifiers.aligned
+            if !specifiers.valid {
+                self.fail("expected a member declaration")
+                self.recover()
+                continue
+            }
+            if self.kind() == .semi {
+                if self.collect.types.kind(specifiers.ty) == .record && self.collect.types.tag(specifiers.ty).index == 0 {
+                    fields.append(CField(ty: specifiers.ty, deprecated: member_attributes.deprecated))
+                }
+                self.advance()
+                continue
+            }
+            while true {
+                var name = hlcc_core.SymbolId()
+                var ty = specifiers.ty
+                var valid = true
+                var member_packed = false
+                var deprecated = member_attributes.deprecated
+                let outer_aligned = self.aligned
+                let outer_packed = self.packed
+                self.aligned = 0
+                self.packed = false
+                if self.kind() != .colon {
+                    let declarator = self.declarator(specifiers.ty, abstract: false)
+                    self.attributes(alignment: true)
+                    self.check_name_attributes(declarator.attributes, declarator.loc)
+                    deprecated = core.max(deprecated, declarator.attributes.deprecated)
+                    member_packed = self.packed
+                    self.packed = outer_packed
+                    name = declarator.name
+                    ty = declarator.ty
+                    valid = declarator.valid
+                }
+                var width = ctype_no_width
+                if self.kind() == .colon {
+                    let loc = self.token().loc
+                    self.advance()
+                    width = 0
+                    if case .some(let value) = self.constant_integer() {
+                        if value < 0 || value > 128 {
+                            self.fail_at("the width of a bit-field must be between 0 and the width of its type", loc)
+                            valid = false
+                        } else { width = u32(value) }
+                    }
+                    self.packed = false
+                    self.attributes(alignment: true)
+                    member_packed = member_packed || self.packed
+                    self.packed = outer_packed
+                }
+                self.validate_alignment(ty, specifiers, specifiers.loc)
+                if specifiers.alignment_specified && width != ctype_no_width { self.fail_at("a bit-field cannot specify alignment", specifiers.loc) }
+                if valid { fields.append(CField(name: name, ty: ty, width: width, alignment: core.max(self.aligned, leading_aligned), packed: member_packed, deprecated: deprecated)) }
+                self.aligned = outer_aligned
+                if self.accept(.comma) { continue }
+                if !self.expect(.semi, "expected ';' after a member declaration") { self.recover() }
+                break
+            }
+        }
+        if fields.count() == 0 { self.pedantic("a struct or union without members is a GNU extension", self.token().loc) }
+        _ = self.expect(.r_brace, "expected '}' at the end of a member list")
+        self.attributes(alignment: true)
+        let alignment = core.max(leading, self.aligned)
+        self.aligned = 0
+        let packed = leading_packed || self.packed
+        self.packed = false
+        for index in 0..<fields.count() {
+            if fields[index].name.index == 0 { continue }
+            for other in 0..<index {
+                if fields[other].name == fields[index].name { self.fail("member is declared twice", subject: fields[index].name) }
+            }
+        }
+        var candidate = record
+        if again {
+            if !self.dialect.plain_keywords() { return }
+            let union = self.collect.types.is_union(record)
+            switch self.collect.types.record(tag, is_union: union) {
+            case .ok(let made): candidate = made
+            case .err(let problem): self.fail_with(problem); return
+            }
+        }
+        if case .err(let problem) = self.collect.types.complete_record(candidate, fields.span(), alignment: alignment, pack: pack, packed: packed) {
+            self.fail_with(problem)
+        } else if again && !self.collect.types.same_members(record, candidate) {
+            self.fail("conflicting definitions of a struct or union", subject: tag)
+        }
+    }
+
+    mutating func enum_specifier() -> QualType {
+        self.advance()
+        let outer_packed = self.packed
+        let outer_aligned = self.aligned
+        self.packed = false
+        self.attributes(alignment: true)
+        let attribute_loc = self.token().loc
+        let attributes = self.read_attributes()
+        var tag = hlcc_core.SymbolId()
+        if self.kind() == .identifier {
+            tag = hlcc_core.SymbolId(index: self.token().payload)
+            self.advance()
+        }
+        var fixed = QualType()
+        if self.kind() == .colon {
+            let loc = self.token().loc
+            self.advance()
+            let spec = self.specifiers()
+            if !spec.valid || spec.storage != .none || spec.is_typedef || spec.is_thread || spec.is_inline ||
+                spec.alignment_specified || spec.constant || spec.inferred ||
+                self.collect.types.rank(spec.ty) == 0 || self.collect.types.kind(spec.ty) == .enumeration {
+                self.fail_at("the type of an enumeration must be a standard integer type", loc)
+            } else { fixed = spec.ty.unqualified() }
+        }
+        let defines = self.kind() == .l_brace
+        let found = self.collect.scopes.lookup(.tag, tag)
+        var ty = QualType()
+        if tag.index != 0 && found.index != 0 && (self.collect.scopes.binding_depth(found) == self.collect.scopes.depth() ||
+                !(defines || fixed.is_valid())) {
+            let named = self.collect.scopes.binding(found).ty
+            if self.collect.types.kind(named) == .enumeration { ty = named }
+            else { self.fail("this tag names a different kind of type", subject: tag) }
+        }
+        if !ty.is_valid() {
+            if !defines && tag.index == 0 {
+                self.fail("an enum type must be defined before it is used")
+                return self.collect.types.int()
+            }
+            switch self.collect.types.enumeration(tag) {
+            case .ok(let made): ty = made
+            case .err(let problem): self.fail_with(problem); return self.collect.types.int()
+            }
+            if tag.index != 0 { _ = self.collect.scopes.declare(.tag, Binding(symbol: tag, kind: .tag, ty: ty)) }
+        }
+        self.tag_declaration(ty, tag, attributes, attribute_loc, defines)
+        // A fixed underlying type makes the enum complete even before its
+        // list. A later definition must specify the same underlying type.
+        if fixed.is_valid() {
+            if !self.collect.types.is_complete(ty) {
+                if case .err(let problem) = self.collect.types.complete_enumeration(ty, fixed, fixed: true) { self.fail_with(problem) }
+            } else if !self.collect.types.fixed_enumeration(ty) || self.collect.types.underlying(ty) != fixed {
+                self.fail("conflicting underlying types for an enumeration", subject: tag)
+            }
+        } else if defines && self.collect.types.fixed_enumeration(ty) {
+            self.fail("a definition of this enumeration requires its fixed underlying type", subject: tag)
+        }
+        if !defines {
+            self.packed = outer_packed
+            self.aligned = outer_aligned
+            return ty
+        }
+        self.advance()
+        let previous = self.collect.types.constants_count(ty)
+        if previous != 0 && !self.dialect.plain_keywords() { self.fail("this tag is already declared in this scope", subject: tag) }
+        if self.kind() == .r_brace { self.fail("expected an enumeration constant") }
+        var constant_type = self.collect.types.int()
+        var least: i64 = 0
+        var most: i64 = 0
+        if fixed.is_valid() { constant_type = fixed }
+        var next: u64 = 0
+        var successor_overflow = false
+        let modern = self.dialect.plain_keywords()
+        var next_type = self.collect.types.int()
+        var above_signed = false
+        var negative = false
+        var needs_long = false
+        var needs_unsigned = false
+        var made = core.buffer<u32>(capacity: 8)
+        let first_constant = self.collect.enumerators.count()
+        while self.kind() == .identifier {
+            let name = hlcc_core.SymbolId(index: self.token().payload)
+            let loc = self.token().loc
+            self.advance()
+            self.attributes()
+            let enumerator_attributes = self.read_attributes()
+            self.check_name_attributes(enumerator_attributes, loc)
+            let explicit = self.accept(.equal)
+            var value_type = next_type
+            if explicit {
+                let expression = self.collect.value(self.conditional_expression())
+                if case .some(let value) = self.collect.constant_value(expression) {
+                    next = value
+                    value_type = self.collect.type_of(expression)
+                    if fixed.is_valid() && value >> 63 != 0 &&
+                        self.collect.types.is_signed(self.collect.type_of(expression)) != self.collect.types.is_signed(fixed) {
+                        self.fail_at("this value does not fit the type of the enumeration", loc, subject: name)
+                        next = 0
+                    }
+                } else { self.fail_at("expected an integer constant expression", loc) }
+            } else if successor_overflow {
+                self.fail_at("the previous enumeration constant has the maximum value", loc, subject: name)
+            }
+            let high_unsigned = modern && next >> 63 != 0 && !self.collect.types.is_signed(value_type)
+            var own = constant_type
+            if !fixed.is_valid() {
+                let wide = i64(truncating: next)
+                if modern {
+                    if !explicit || high_unsigned || wide > 2147483647 || wide < -2147483648 { own = value_type }
+                } else if wide > 2147483647 && wide <= 4294967295 { own = self.collect.types.unsigned_int() }
+                else if wide > 4294967295 || wide < -2147483648 { own = self.collect.types.long() }
+            }
+            if fixed.is_valid() {
+                if self.dialect.plain_keywords() { own = ty }
+                if self.collect.in_type(next, constant_type) != next {
+                    self.fail_at("this value does not fit the type of the enumeration", loc, subject: name)
+                    next = 0
+                }
+            } else if high_unsigned {
+                above_signed = true
+                needs_long = true
+            } else {
+                let value = i64(truncating: next)
+                least = core.min(least, value)
+                most = core.max(most, value)
+                if value < 0 { negative = true }
+                if value < -2147483648 || value > 4294967295 { needs_long = true }
+                else if value > 2147483647 { needs_unsigned = true }
+            }
+            let binding = Binding(symbol: name, kind: .enumerator, ty: own, payload: u32(self.collect.enumerators.count()))
+            self.collect.enumerators.append(next)
+            self.collect.enumerator_names.append(name.index)
+            if previous != 0 {
+                let index = self.collect.enumerators.count() - 1 - first_constant
+                let old = self.collect.types.constants_first(ty) + index
+                if index >= previous || self.collect.enumerator_names[old] != name.index || self.collect.enumerators[old] != next {
+                    self.fail_at("conflicting definitions of an enumeration", loc, subject: name)
+                }
+            } else if case .ok(let declared) = self.collect.scopes.declare(.ordinary, binding) {
+                if declared.is_redeclaration() { self.fail_at("this name is already declared in this scope", loc, subject: name) }
+                else {
+                    self.collect.scopes.rows[Int(declared.id.index) - 1].deprecated = enumerator_attributes.deprecated
+                    made.append(declared.id.index)
+                }
+            }
+            next = next &+ 1
+            if fixed.is_valid() || modern {
+                let signed = self.collect.types.is_signed(own)
+                successor_overflow = (signed && next == u64(1) << 63) || (!signed && next == 0)
+                if !fixed.is_valid() {
+                    if case .ok(let added) = self.collect.types.usual_arithmetic(own, self.collect.types.int()) {
+                        next_type = added
+                    }
+                    if self.collect.in_type(next, own) != next {
+                        if signed { next_type = self.collect.types.long() }
+                        else { next_type = self.collect.types.unsigned_long() }
+                    }
+                }
+            }
+            if !self.accept(.comma) { break }
+        }
+        _ = self.expect(.r_brace, "expected '}' at the end of an enumerator list")
+        let count = self.collect.enumerators.count() - first_constant
+        if previous == 0 { self.collect.types.set_constants(ty, u32(first_constant), u32(count)) }
+        else if count != previous { self.fail("conflicting definitions of an enumeration", subject: tag) }
+        self.attributes(alignment: true)
+        let small = self.packed
+        let moded = self.mode
+        self.mode = 0
+        self.packed = outer_packed
+        self.aligned = outer_aligned
+        if above_signed && negative {
+            self.fail("no supported integer type can represent all enumeration values", subject: tag)
+        }
+        var widest = constant_type
+        if needs_long || (needs_unsigned && negative) { widest = self.collect.types.long() }
+        else if needs_unsigned { widest = self.collect.types.unsigned_int() }
+        if widest != constant_type {
+            var member_type = widest
+            if modern { member_type = ty }
+            for id in made.span() {
+                let binding = self.collect.scopes.binding(BindingId(index: id))
+                _ = self.collect.scopes.revise(BindingId(index: id), member_type, binding.payload)
+            }
+        }
+        var underlying = widest
+        if !fixed.is_valid() && !negative {
+            if needs_long { underlying = self.collect.types.unsigned_long() } else { underlying = self.collect.types.unsigned_int() }
+        }
+        if small && !fixed.is_valid() && !above_signed {
+            if least < 0 {
+                if least >= -128 && most <= 127 { underlying = self.collect.types.signed_char() }
+                else if least >= -32768 && most <= 32767 { underlying = self.collect.types.short() }
+            } else if most <= 255 { underlying = self.collect.types.unsigned_char() }
+            else if most <= 65535 { underlying = self.collect.types.unsigned_short() }
+        }
+        if moded != 0 && !fixed.is_valid() {
+            let bits = i64(moded) * 8
+            var fits = true
+            if negative && bits < 64 { fits = least >= -(i64(1) << (bits - 1)) && most < (i64(1) << (bits - 1)) }
+            if !negative && bits < 64 { fits = most < (i64(1) << bits) }
+            if negative || self.collect.types.target.platform == .macos_arm64 {
+                underlying = self.collect.types.int()
+                if moded == 1 { underlying = self.collect.types.signed_char() }
+                else if moded == 2 { underlying = self.collect.types.short() }
+                else if moded == 8 { underlying = self.collect.types.long() }
+            } else {
+                underlying = self.collect.types.unsigned_int()
+                if moded == 1 { underlying = self.collect.types.unsigned_char() }
+                else if moded == 2 { underlying = self.collect.types.unsigned_short() }
+                else if moded == 8 { underlying = self.collect.types.unsigned_long() }
+            }
+            if above_signed && (bits < 64 || self.collect.types.is_signed(underlying)) { fits = false }
+            if !fits { self.fail("the mode is too small for the enumeration's constants") }
+        } else if moded != 0 {
+            self.unsupported("a mode on an enumeration with a fixed type is not supported")
+        }
+        if !self.collect.types.is_complete(ty) {
+            if case .err(let problem) = self.collect.types.complete_enumeration(ty, underlying) { self.fail_with(problem) }
+        } else if self.collect.types.underlying(ty) != underlying {
+            self.fail("conflicting underlying types for an enumeration", subject: tag)
+        }
+        return ty
+    }
+
+    mutating func declarator(_ base: QualType, abstract: Bool) -> Declarator {
+        let mark = self.chunks.count()
+        var name = hlcc_core.SymbolId()
+        var loc = self.token().loc
+        var attributes = CAttributes()
+        let named = self.declarator_chunks(&name, &loc, &attributes)
+        if !named && !abstract { self.fail("expected a name in a declaration") }
+        var ty = base
+        var parameters_first: u32 = 0
+        var parameters: u32 = 0
+        var valid = named || abstract
+        for index in mark..<self.chunks.count() {
+            let chunk = self.chunks[index]
+            if chunk.kind == .function {
+                parameters_first = chunk.first
+                parameters = chunk.parameters
+            } else {
+                parameters = 0
+            }
+            guard case .some(let made) = self.apply_chunk(ty, chunk) else { valid = false; break }
+            ty = made
+        }
+        self.chunks.truncate(count: mark)
+        return Declarator(name: name, loc: loc, ty: ty, parameters_first: parameters_first, parameters: parameters, valid: valid, attributes: attributes)
+    }
+    mutating func apply_chunk(_ ty: QualType, _ chunk: Chunk) -> Optional<QualType> {
+        var made: Result<QualType, hlcc_core.Diagnostic> = .ok(ty)
+        switch chunk.kind {
+        case .pointer:
+            made = self.collect.types.pointer(ty)
+            if case .ok(let pointer) = made { return .some(pointer.with(chunk.qualifiers)) }
+        case .array:
+            if chunk.count == 0 { self.pedantic("an array of no elements is a GNU extension", chunk.loc) }
+            made = self.collect.types.array(ty, chunk.count)
+        case .unsized_array: made = self.collect.types.unsized_array(ty)
+        case .variable_array:
+            self.warn_at("a variable length array is used", chunk.loc, hlcc_core.warning_vla)
+            made = self.collect.types.variable_array(ty, chunk.length)
+        case .function:
+            var parameters = core.buffer<QualType>(capacity: Int(chunk.parameters))
+            if chunk.prototype {
+                for index in 0..<Int(chunk.parameters) { parameters.append(self.parameter_types[Int(chunk.first) + index]) }
+            }
+            // C23 6.7.7.4 forms a function returning the unqualified,
+            // non-atomic type. Qualifiers below a pointer remain in place.
+            var result = ty
+            if self.dialect.rank() >= 4 { result = ty.unqualified() }
+            made = self.collect.types.function(result, parameters.span(), variadic: chunk.variadic,
+                prototype: chunk.prototype, properties: chunk.properties)
+        }
+        switch made {
+        case .ok(let result): return .some(result)
+        case .err(let problem):
+            self.collect.fail_with(problem, chunk.loc)
+            return .none
+        }
+    }
+
+    mutating func declarator_chunks(_ name: inout hlcc_core.SymbolId, _ loc: inout u32, _ attributes: inout CAttributes) -> Bool {
+        let mark = self.chunks.count()
+        let base = self.chunk_scratch.count()
+        while self.kind() == .star {
+            let at = self.token().loc
+            self.advance()
+            var qualifiers: u32 = 0
+            while true {
+                if self.kind() == .kw_attribute || self.kind() == .kw_extension {
+                    self.attributes()
+                    continue
+                }
+                if self.kind() == .kw_const { qualifiers = qualifiers | qualifier_const }
+                else if self.kind() == .kw_volatile { qualifiers = qualifiers | qualifier_volatile }
+                else if self.kind() == .kw_restrict { qualifiers = qualifiers | qualifier_restrict }
+                else if self.kind() == .kw_Atomic { qualifiers = qualifiers | qualifier_atomic }
+                else { break }
+                self.advance()
+            }
+            self.chunk_scratch.append(Chunk(kind: .pointer, qualifiers: qualifiers, loc: at))
+        }
+        var named = false
+        self.attributes()
+        if self.kind() == .identifier {
+            name = hlcc_core.SymbolId(index: self.token().payload)
+            loc = self.token().loc
+            named = true
+            self.advance()
+        } else if self.kind() == .l_paren && self.nested_declarator_follows() {
+            self.advance()
+            self.attributes()
+            named = self.declarator_chunks(&name, &loc, &attributes)
+            _ = self.expect(.r_paren, "expected ')' in a declarator")
+        }
+        let pointers_end = self.chunk_scratch.count()
+        for index in mark..<self.chunks.count() { self.chunk_scratch.append(self.chunks[index]) }
+        self.chunks.truncate(count: mark)
+        let inner_end = self.chunk_scratch.count()
+        while self.kind() == .l_bracket || self.kind() == .l_paren {
+            if self.bracketed_attribute() {
+                let place = self.token().loc
+                let written = self.read_attributes()
+                if written.bits == 0 { continue }
+                if self.chunk_scratch.count() > inner_end {
+                    let last = self.chunk_scratch.count() - 1
+                    if self.chunk_scratch[last].kind != .function || written.bits & function_properties != written.bits {
+                        self.fail_at("invalid attribute on this declarator suffix", place)
+                    } else { self.chunk_scratch[last].properties = written.bits }
+                } else if named {
+                    attributes = attributes.merged(written)
+                } else { self.fail_at("this attribute needs a named declaration", place) }
+                continue
+            }
+            var suffix = Chunk(kind: .pointer)
+            if self.kind() == .l_bracket { suffix = self.array_suffix() } else { suffix = self.function_suffix() }
+            self.chunk_scratch.append(suffix)
+        }
+        for index in base..<pointers_end { self.chunks.append(self.chunk_scratch[index]) }
+        var index = self.chunk_scratch.count()
+        while index > inner_end {
+            index -= 1
+            self.chunks.append(self.chunk_scratch[index])
+        }
+        for index in pointers_end..<inner_end { self.chunks.append(self.chunk_scratch[index]) }
+        self.chunk_scratch.truncate(count: base)
+        return named
+    }
+
+    mutating func attributes(alignment: Bool = false) {
+        while true {
+            if self.kind() == .kw_extension {
+                self.extension_declared = true
+                self.advance()
+                continue
+            }
+            if self.kind() != .kw_attribute { return }
+            self.advance()
+            if !self.expect(.l_paren, "expected '((' after __attribute__") || !self.expect(.l_paren, "expected '((' after __attribute__") { return }
+            while self.kind() != .r_paren && self.kind() != .end_of_file {
+                let name = self.token()
+                var known = name.kind == .kw_const
+                if name.kind == .identifier && Int(name.payload) < self.input.harmless_attributes.count() {
+                    known = self.input.harmless_attributes[Int(name.payload)] != 0
+                }
+                if name.kind == .identifier && Int(name.payload) < self.input.harmless_attributes.count() &&
+                    self.input.harmless_attributes[Int(name.payload)] == 2 && alignment {
+                    self.advance()
+                    var wanted: i64 = 16
+                    if self.accept(.l_paren) {
+                        if case .some(let value) = self.constant_integer() { wanted = value }
+                        _ = self.expect(.r_paren, "expected ')' after an alignment")
+                    }
+                    if wanted < 1 || wanted > 4096 || wanted & (wanted - 1) != 0 { self.fail_at("an alignment must be a power of two no larger than 4096", name.loc) }
+                    else { self.aligned = core.max(self.aligned, u32(wanted)) }
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if name.kind == .identifier && known && self.input.harmless_attributes[Int(name.payload)] == 3 && alignment {
+                    self.packed = true
+                    self.advance()
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if name.kind == .identifier && known && self.input.harmless_attributes[Int(name.payload)] == 6 {
+                    self.advance()
+                    _ = self.expect(.l_paren, "expected '(' after vector_size")
+                    if case .some(let value) = self.constant_integer() {
+                        if value == 8 || value == 16 { self.vector_bytes = u32(value) }
+                        else { self.unsupported("only vectors of 8 and 16 bytes are supported") }
+                    }
+                    _ = self.expect(.r_paren, "expected ')' after a vector size")
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if name.kind == .identifier && known && self.input.harmless_attributes[Int(name.payload)] == 5 {
+                    self.advance()
+                    _ = self.expect(.l_paren, "expected '(' after mode")
+                    let sizes: [u32; 18] = [1, 1, 2, 2, 4, 4, 8, 8, 16, 16, 8, 8, 8, 8, 1, 1, 8, 8]
+                    var size: u32 = 0
+                    if self.kind() == .identifier {
+                        for index in 0..<18 {
+                            if self.mode_names[index] != 0 && self.mode_names[index] == self.token().payload { size = sizes[index] }
+                        }
+                    }
+                    if size == 0 || size == 16 { self.unsupported("this mode is not supported") } else { self.mode = size }
+                    self.advance()
+                    _ = self.expect(.r_paren, "expected ')' after a mode")
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if name.kind == .identifier && known && self.input.harmless_attributes[Int(name.payload)] == 4 {
+                    self.gnu_inline = true
+                    self.advance()
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if name.kind == .identifier && known && self.input.harmless_attributes[Int(name.payload)] >= 2 { known = false }
+                if name.kind == .identifier && known && (name.payload == self.unused_names[0] || name.payload == self.unused_names[1]) {
+                    self.unused_seen = true
+                }
+                if name.kind == .identifier && known && name.payload != 0 && (name.payload == self.cleanup_names[0] || name.payload == self.cleanup_names[1]) {
+                    self.advance()
+                    _ = self.expect(.l_paren, "expected '(' after cleanup")
+                    if self.kind() == .identifier { self.cleanup_seen = self.token().payload; self.advance() }
+                    else { self.fail_at("expected the name of a function", name.loc) }
+                    _ = self.expect(.r_paren, "expected ')' after the function of a cleanup")
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if name.kind == .identifier && known && name.payload != 0 {
+                    let bits: [u8; 5] = [hlcc_core.sanitize_address, hlcc_core.sanitize_address, hlcc_core.sanitize_thread,
+                        hlcc_core.sanitize_coverage | hlcc_core.sanitize_comparisons, hlcc_core.sanitize_all]
+                    for index in 0..<10 {
+                        if self.unsanitized_names[index] == name.payload { self.unsanitized_seen = self.unsanitized_seen | bits[index / 2] }
+                        if self.unsanitized_names[index] == name.payload && index >= 8 { self.unchecked_seen = hlcc_core.check_all }
+                    }
+                    if name.payload == self.unchecked_names[0] || name.payload == self.unchecked_names[1] {
+                        self.unchecked_seen = hlcc_core.check_all
+                    }
+                }
+                var extra = -1
+                if name.kind == .identifier && known && name.payload != 0 {
+                    for index in 0..<26 {
+                        if self.extra_names[index] == name.payload { extra = index / 2 }
+                    }
+                }
+                if extra >= 0 && extra < 6 {
+                    let bits: [u8; 6] = [decl_extra_used, decl_extra_constructor, decl_extra_destructor, decl_extra_always_inline, decl_extra_noinline, decl_extra_naked]
+                    self.extra_seen = self.extra_seen | bits[extra]
+                    if (extra == 1 || extra == 2) && self.kind_ahead(1) == .l_paren {
+                        self.advance()
+                        self.advance()
+                        if case .some(let value) = self.constant_integer() {
+                            if value < 0 || value > 65535 { self.fail_at("a priority is between 0 and 65535", name.loc) } else { self.priority_seen = u32(value) }
+                        }
+                        _ = self.expect(.r_paren, "expected ')' after a priority")
+                        if !self.accept(.comma) { break }
+                        continue
+                    }
+                }
+                if extra == 8 {
+                    self.advance()
+                    _ = self.expect(.l_paren, "expected '(' after patchable_function_entry")
+                    var total: i64 = -1
+                    var before: i64 = 0
+                    if case .some(let value) = self.constant_integer() { total = value }
+                    if self.accept(.comma) { if case .some(let value) = self.constant_integer() { before = value } }
+                    if total < 0 || total > 64 || before < 0 || before > total { self.fail_at("patchable_function_entry takes N and perhaps M, with M no larger than N and N at most 64", name.loc) }
+                    else { self.patchable_seen = u32(total + 1) | (u32(before) << 16) }
+                    _ = self.expect(.r_paren, "expected ')' after patchable_function_entry")
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if extra == 9 || extra == 10 {
+                    self.advance()
+                    _ = self.expect(.l_paren, "expected '(' after the attribute")
+                    while self.kind() == .string {
+                        var bytes = core.buffer<u8>(capacity: 24)
+                        if !decode_string(self.input.literal(self.token()), &bytes) { self.fail_at("expected a name as a string", name.loc) }
+                        self.advance()
+                        if extra == 9 && core.bytes_equal(bytes.span(), core.string_bytes("shadow-call-stack")) { self.extra_seen = self.extra_seen | decl_extra_no_shadow_stack }
+                        if extra == 9 { self.unsanitized_seen = self.unsanitized_seen | unsanitized_by(bytes.span()) }
+                        if extra == 9 { self.unchecked_seen = self.unchecked_seen | unchecked_by(bytes.span()) }
+                        if extra == 10 {
+                            var number: u8 = 0
+                            for kind in hlcc_core.zero_call_used_kinds() {
+                                number += 1
+                                if core.bytes_equal(bytes.span(), core.string_bytes(kind)) { self.zeroing_seen = number }
+                            }
+                            if self.zeroing_seen == 0 { self.fail_at("unknown kind of zero_call_used_regs", name.loc) }
+                        }
+                        if !self.accept(.comma) { break }
+                    }
+                    _ = self.expect(.r_paren, "expected ')' after the attribute")
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if extra == 11 || extra == 12 {
+                    self.advance()
+                    _ = self.expect(.l_paren, "expected '(' after the attribute")
+                    var bytes = core.buffer<u8>(capacity: 64)
+                    var valid = self.kind() == .string
+                    while self.kind() == .string {
+                        if !decode_string(self.input.literal(self.token()), &bytes) { valid = false }
+                        self.advance()
+                    }
+                    if !valid { self.fail_at("expected the message as a string", name.loc) }
+                    else {
+                        let start = self.collect.ast.labels.count()
+                        for byte in bytes.span() { self.collect.ast.labels.append(byte) }
+                        self.collect.ast.labels.append(0)
+                        self.complaint_seen = u32(start) + 1
+                        self.complains_seen = u8(extra - 10)
+                    }
+                    _ = self.expect(.r_paren, "expected ')' after the message")
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if extra == 6 || extra == 7 {
+                    self.advance()
+                    _ = self.expect(.l_paren, "expected '(' after the attribute")
+                    var bytes = core.buffer<u8>(capacity: 16)
+                    var valid = self.kind() == .string
+                    while self.kind() == .string {
+                        if !decode_string(self.input.literal(self.token()), &bytes) { valid = false }
+                        self.advance()
+                    }
+                    if !valid || bytes.count() == 0 { self.fail_at("expected a name as a string", name.loc) }
+                    else {
+                        let start = self.collect.ast.labels.count()
+                        for byte in bytes.span() { self.collect.ast.labels.append(byte) }
+                        self.collect.ast.labels.append(0)
+                        if extra == 6 { self.section_seen = u32(start) + 1 } else { self.alias_seen = u32(start) + 1 }
+                    }
+                    _ = self.expect(.r_paren, "expected ')' after the name")
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if name.kind == .identifier && known && name.payload != 0 && (name.payload == self.transparent_names[0] || name.payload == self.transparent_names[1]) {
+                    self.transparent_seen = true
+                }
+                if name.kind == .identifier && known && name.payload != 0 && (name.payload == self.weak_names[0] || name.payload == self.weak_names[1]) {
+                    self.weak_seen = true
+                }
+                if name.kind == .identifier && known && (name.payload == self.noreturn_names[0] || name.payload == self.noreturn_names[1]) {
+                    self.noreturn_seen = true
+                }
+                if name.kind == .identifier && known && (name.payload == self.format_names[0] || name.payload == self.format_names[1]) &&
+                    self.kind_ahead(1) == .l_paren && self.kind_ahead(2) == .identifier && self.kind_ahead(3) == .comma &&
+                    (self.input.tokens[self.at + 2].payload == self.format_names[2] || self.input.tokens[self.at + 2].payload == self.format_names[3]) {
+                    self.advance()
+                    self.advance()
+                    self.advance()
+                    self.advance()
+                    var first: i64 = 0
+                    var second: i64 = 0
+                    if case .some(let value) = self.constant_integer() { first = value }
+                    if self.accept(.comma) {
+                        if case .some(let value) = self.constant_integer() { second = value }
+                    }
+                    _ = self.expect(.r_paren, "expected ')' after a format attribute")
+                    if first >= 1 && first < 256 && second >= 0 && second < 256 { self.format_seen = [u32(first), u32(second)] }
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if name.kind == .identifier && known && name.payload != 0 && (name.payload == self.visibility_names[0] || name.payload == self.visibility_names[1]) {
+                    self.advance()
+                    _ = self.expect(.l_paren, "expected '(' after visibility")
+                    var bytes = core.buffer<u8>(capacity: 16)
+                    var valid = self.kind() == .string
+                    while self.kind() == .string {
+                        if !decode_string(self.input.literal(self.token()), &bytes) { valid = false }
+                        self.advance()
+                    }
+                    if valid && core.bytes_equal(bytes.span(), core.string_bytes("default")) { self.visibility_seen = decl_mark_default }
+                    else if valid && (core.bytes_equal(bytes.span(), core.string_bytes("hidden")) || core.bytes_equal(bytes.span(), core.string_bytes("internal"))) { self.visibility_seen = decl_mark_hidden }
+                    else if valid && core.bytes_equal(bytes.span(), core.string_bytes("protected")) { self.visibility_seen = decl_mark_hidden | decl_mark_default }
+                    else { self.fail_at("a visibility is \"default\", \"hidden\", \"internal\" or \"protected\"", name.loc) }
+                    _ = self.expect(.r_paren, "expected ')' after a visibility")
+                    if !self.accept(.comma) { break }
+                    continue
+                }
+                if !known {
+                    if name.kind == .identifier {
+                        self.collect.problems.append(Problem(code: .unsupported, message: "attribute '{}' is not supported", loc: name.loc,
+                            subject: hlcc_core.SymbolId(index: name.payload)))
+                    } else { self.unsupported("this attribute is not supported") }
+                }
+                self.advance()
+                if self.kind() == .l_paren {
+                    var depth = 0
+                    while self.kind() != .end_of_file {
+                        if self.kind() == .l_paren { depth += 1 }
+                        if self.kind() == .r_paren { depth -= 1 }
+                        self.advance()
+                        if depth == 0 { break }
+                    }
+                }
+                if !self.accept(.comma) { break }
+            }
+            _ = self.expect(.r_paren, "expected '))' after an attribute")
+            _ = self.expect(.r_paren, "expected '))' after an attribute")
+        }
+    }
+
+    mutating func after_declarator() -> u32 {
+        var label: u32 = 0
+        self.attributes(alignment: true)
+        if self.kind() == .kw_asm {
+            self.advance()
+            _ = self.expect(.l_paren, "expected '(' after asm")
+            let start = self.collect.ast.labels.count()
+            var valid = self.kind() == .string
+            var bytes = core.buffer<u8>(capacity: 32)
+            while self.kind() == .string {
+                if !decode_string(self.input.literal(self.token()), &bytes) { valid = false }
+                self.advance()
+            }
+            if !valid { self.fail("expected the symbol name of an asm label") }
+            else {
+                for byte in bytes.span() { self.collect.ast.labels.append(byte) }
+                self.collect.ast.labels.append(0)
+                label = u32(start) + 1
+            }
+            _ = self.expect(.r_paren, "expected ')' after an asm label")
+            self.attributes(alignment: true)
+        }
+        return label
+    }
+
+    mutating func check_alignment(_ given: QualType, _ loc: u32, _ specifiers: Specifiers) -> QualType {
+        var ty = given
+        if self.transparent_seen {
+            self.transparent_seen = false
+            if self.collect.types.kind(ty) == .record { self.collect.types.mark_transparent(ty) }
+        }
+        if self.vector_bytes != 0 {
+            let bytes = self.vector_bytes
+            self.vector_bytes = 0
+            var lane: u64 = 0
+            if case .ok(let layout) = self.collect.types.layout(ty) { lane = layout.size }
+            if lane == 0 || u64(bytes) % lane != 0 { self.fail_at("a vector's size is a multiple of the size of its lanes", loc) }
+            else {
+                switch self.collect.types.vector(ty.unqualified(), u32(u64(bytes) / lane)) {
+                case .ok(let made): ty = made.with(ty.qualifiers())
+                case .err(let problem): self.fail_with(problem)
+                }
+            }
+        }
+        if self.mode != 0 {
+            let size = self.mode
+            self.mode = 0
+            if !self.collect.types.is_integer(ty) || self.collect.types.kind(ty) == .boolean || self.collect.types.kind(ty) == .enumeration {
+                self.fail_at("a mode can only be given to an integer type", loc)
+            } else {
+                let signed = self.collect.types.is_signed(ty) || self.collect.types.kind(ty) == .char
+                var sized = self.collect.types.int()
+                if size == 1 { sized = self.collect.types.signed_char() }
+                else if size == 2 { sized = self.collect.types.short() }
+                else if size == 8 { sized = self.collect.types.long() }
+                if !signed {
+                    sized = self.collect.types.unsigned_int()
+                    if size == 1 { sized = self.collect.types.unsigned_char() }
+                    else if size == 2 { sized = self.collect.types.unsigned_short() }
+                    else if size == 8 { sized = self.collect.types.unsigned_long() }
+                }
+                ty = sized.with(ty.bits & 0x0f)
+            }
+        }
+        self.validate_alignment(ty, specifiers, loc)
+        let wanted = core.max(self.aligned, specifiers.aligned)
+        self.aligned = 0
+        if wanted == 0 { return ty }
+        var natural: u32 = 1
+        if case .ok(let layout) = self.collect.types.layout(ty) { natural = layout.alignment }
+        if wanted > natural {
+            if !specifiers.is_typedef {
+                self.raised = wanted
+            } else if self.collect.types.is_vector(ty) {
+                self.collect.unsupported("a typedef that raises the alignment of a vector type is not supported", loc)
+            } else if self.collect.types.kind(ty) == .record && self.collect.types.tag(ty).index == 0 && self.collect.types.is_complete(ty) {
+                self.collect.types.raise_alignment(ty, wanted)
+            } else if self.collect.types.kind(ty) == .record && self.collect.types.is_complete(ty) {
+                switch self.collect.types.realigned_record(ty, wanted) {
+                case .ok(let made): return made
+                case .err(let problem): self.fail_with(problem); return ty
+                }
+            } else { self.collect.unsupported("a typedef that raises the alignment of a type that is not a complete struct or union is not supported yet", loc) }
+        }
+        if wanted >= natural || !specifiers.is_typedef { return ty }
+        if !self.collect.types.is_scalar(ty) {
+            self.collect.unsupported("a typedef that lowers the alignment of a type that is not a scalar is not supported", loc)
+            return ty
+        }
+        switch self.collect.types.realigned(ty, wanted) {
+        case .ok(let made): return made
+        case .err(let problem): self.fail_with(problem); return ty
+        }
+    }
+
+    func after_gnu_attributes(_ start: Int) -> Int {
+        var ahead = start
+        while self.kind_ahead(ahead) == .kw_attribute && self.kind_ahead(ahead + 1) == .l_paren {
+            var depth = 0
+            ahead += 1
+            while self.kind_ahead(ahead) != .end_of_file {
+                let kind = self.kind_ahead(ahead)
+                if kind == .l_paren { depth += 1 } else if kind == .r_paren { depth -= 1 }
+                ahead += 1
+                if depth == 0 { break }
+            }
+        }
+        return ahead
+    }
+
+    func nested_declarator_follows() -> Bool {
+        let ahead = self.after_gnu_attributes(1)
+        let next = self.kind_ahead(ahead)
+        if next == .r_paren || next == .ellipsis { return false }
+        if next == .star || next == .l_paren || next == .l_bracket { return true }
+        if next != .identifier { return false }
+        return !self.names_type(self.input.tokens[core.min(self.at + ahead, self.input.tokens.count() - 1)].payload)
+    }
+
+    mutating func array_suffix() -> Chunk {
+        let loc = self.token().loc
+        self.advance()
+        while self.kind() == .kw_static || self.kind() == .kw_const || self.kind() == .kw_volatile || self.kind() == .kw_restrict {
+            self.advance()
+        }
+        if self.accept(.r_bracket) { return Chunk(kind: .unsized_array, loc: loc) }
+        if self.kind() == .star && self.kind_ahead(1) == .r_bracket {
+            self.advance()
+            self.advance()
+            return Chunk(kind: .unsized_array, loc: loc)
+        }
+        let length = self.collect.value(self.assignment_expression())
+        _ = self.expect(.r_bracket, "expected ']' after an array size")
+        if length.index == 0 { return Chunk(kind: .array, count: 1, loc: loc) }
+        if !self.collect.types.is_integer(self.collect.type_of(length)) {
+            self.fail_at("the size of an array must be an integer", loc)
+            return Chunk(kind: .array, count: 1, loc: loc)
+        }
+        if case .some(let count) = self.collect.wide_value(length) {
+            if self.collect.types.is_signed(self.collect.type_of(length)) && count.negative() {
+                self.fail_at("an array cannot have a negative number of elements", loc)
+                return Chunk(kind: .array, count: 1, loc: loc)
+            }
+            if count.high != 0 {
+                self.fail_at("the number of elements in this array is too large", loc)
+                return Chunk(kind: .array, count: 1, loc: loc)
+            }
+            return Chunk(kind: .array, count: count.low, loc: loc)
+        }
+        if self.collect.scopes.depth() == 0 {
+            self.fail_at("expected an integer constant expression", loc)
+            return Chunk(kind: .array, count: 1, loc: loc)
+        }
+        if !self.collect.dialect.variable_length_arrays() { self.fail_at("a variable length array needs C99", loc) }
+        let hidden = self.collect.length_variable(length, loc)
+        self.pending_lengths.append(hidden.index)
+        return Chunk(kind: .variable_array, length: hidden.index, loc: loc)
+    }
+
+    mutating func flush_lengths(_ items: inout core.Buffer<u32>) {
+        for hidden in self.pending_lengths.span() {
+            items.append(self.collect.ast.stmt(StmtRow(kind: .declaration, loc: self.collect.ast.decls[Int(hidden) - 1].loc, a: hidden)).index)
+        }
+        self.pending_lengths.clear()
+    }
+    // A type name in an expression may declare variable arrays, whose
+    // lengths must be given their values before `expression` is evaluated.
+    mutating func settle_lengths(_ expression: ExprId) -> ExprId {
+        if self.pending_lengths.count() == 0 || expression.index == 0 { return expression }
+        var settled = expression
+        var index = self.pending_lengths.count()
+        while index > 0 {
+            index -= 1
+            settled = self.collect.with_length(DeclId(index: self.pending_lengths[index]), settled)
+        }
+        self.pending_lengths.clear()
+        return settled
+    }
+
+    mutating func function_suffix() -> Chunk {
+        let loc = self.token().loc
+        self.advance()
+        let first = self.parameter_types.count()
+        if self.accept(.r_paren) {
+            if !self.dialect.plain_keywords() { self.warn_at("this function declarator is not a prototype", loc, hlcc_core.warning_strict_prototypes) }
+            return Chunk(kind: .function, first: u32(first), prototype: self.dialect.plain_keywords(), loc: loc)
+        }
+        if self.kind() == .kw_void && self.kind_ahead(1) == .r_paren {
+            self.advance()
+            self.advance()
+            return Chunk(kind: .function, first: u32(first), loc: loc)
+        }
+        if self.kind() == .identifier && !self.names_type(self.token().payload) && self.dialect.old_style_definitions() {
+            var listed = core.buffer<u32>(capacity: 8)
+            while true {
+                let name = self.token()
+                if name.kind != .identifier {
+                    self.fail("expected the name of a parameter")
+                    break
+                }
+                for index in 0..<(listed.count() / 2) {
+                    if listed[index * 2] == name.payload { self.fail("parameter '{}' is named twice", subject: hlcc_core.SymbolId(index: name.payload)) }
+                }
+                listed.append(name.payload)
+                listed.append(name.loc)
+                self.advance()
+                if !self.accept(.comma) { break }
+            }
+            _ = self.expect(.r_paren, "expected ')' after parameters")
+            for index in 0..<(listed.count() / 2) {
+                self.parameter_types.append(QualType())
+                self.parameter_names.append(listed[index * 2])
+                self.parameter_locs.append(listed[index * 2 + 1])
+                self.parameter_decls.append(0)
+            }
+            return Chunk(kind: .function, first: u32(first), parameters: u32(listed.count() / 2), prototype: false, loc: loc)
+        }
+        var variadic = false
+        var types = core.buffer<QualType>(capacity: 4)
+        var names = core.buffer<u32>(capacity: 4)
+        var locs = core.buffer<u32>(capacity: 4)
+        var decls = core.buffer<u32>(capacity: 4)
+        self.collect.scopes.enter()
+        let lengths = self.pending_lengths.count()
+        self.prototype_depth += 1
+        let outer_unused = self.unused_seen
+        while true {
+            if self.accept(.ellipsis) { variadic = true; break }
+            self.unused_seen = false
+            let leading = self.read_attributes()
+            let specifiers = self.specifiers(leading: leading)
+            if !specifiers.valid {
+                self.fail("expected a parameter declaration")
+                break
+            }
+            if (specifiers.storage != .none && specifiers.storage != .register) || specifiers.is_thread || specifiers.constant || specifiers.inferred || specifiers.alignment_specified {
+                self.fail_at("a parameter cannot have this storage class", specifiers.loc)
+            }
+            if specifiers.aligned != 0 { self.unsupported("an alignment on a parameter is not supported") }
+            let declared = self.declarator(specifiers.ty, abstract: true)
+            self.attributes()
+            var ty = declared.ty
+            let kind = self.collect.types.kind(ty)
+            if kind == .array || kind == .unsized_array || kind == .variable_array {
+                if case .ok(let pointer) = self.collect.types.pointer(self.collect.types.element(ty)) { ty = pointer }
+            } else if kind == .function {
+                if case .ok(let pointer) = self.collect.types.pointer(ty) { ty = pointer }
+            } else if kind == .void {
+                self.fail_at("a parameter cannot have type void", declared.loc)
+                ty = self.collect.types.int()
+            }
+            self.parameter_types.truncate(count: first)
+            self.parameter_names.truncate(count: first)
+            self.parameter_locs.truncate(count: first)
+            self.parameter_decls.truncate(count: first)
+            types.append(ty.unqualified())
+            for earlier in names.span() {
+                if earlier != 0 && earlier == declared.name.index {
+                    self.fail_at("parameter '{}' is named twice", declared.loc, subject: declared.name)
+                }
+            }
+            names.append(declared.name.index)
+            locs.append(declared.loc)
+            if declared.name.index != 0 {
+                let made = self.collect.parameter(declared.name, declared.loc, ty.unqualified())
+                self.collect.ast.decls[Int(made.index) - 1].alias = specifiers.alias
+                self.collect.ast.decls[Int(made.index) - 1].alias_ty = specifiers.alias_ty
+                if self.unused_seen { self.collect.ast.decls[Int(made.index) - 1].marks = decl_mark_unused }
+                self.note_attributes(made, leading.merged(declared.attributes), declared, false)
+                decls.append(made.index)
+            } else {
+                self.check_name_attributes(leading.merged(declared.attributes), declared.loc)
+                decls.append(0)
+            }
+            self.unused_seen = false
+            if !self.accept(.comma) { break }
+        }
+        self.unused_seen = outer_unused
+        for index in 0..<types.count() {
+            self.parameter_types.append(types[index])
+            self.parameter_names.append(names[index])
+            self.parameter_locs.append(locs[index])
+            self.parameter_decls.append(decls[index])
+        }
+        _ = self.collect.scopes.leave()
+        self.prototype_depth -= 1
+        if self.prototype_depth == 0 {
+            self.prototype_lengths.clear()
+            for index in lengths..<self.pending_lengths.count() { self.prototype_lengths.append(self.pending_lengths[index]) }
+        }
+        self.pending_lengths.truncate(count: lengths)
+        _ = self.expect(.r_paren, "expected ')' after parameters")
+        return Chunk(kind: .function, first: u32(first), parameters: u32(self.parameter_types.count() - first),
+            variadic: variadic, loc: loc)
+    }
+
+    mutating func old_style_parameters(_ declared: Declarator) {
+        let first = Int(declared.parameters_first)
+        while self.kind() != .l_brace && self.kind() != .end_of_file {
+            let specifiers = self.specifiers()
+            if !specifiers.valid {
+                self.fail("expected the declaration of a parameter or the body of the function")
+                self.recover()
+                return
+            }
+            if (specifiers.storage != .none && specifiers.storage != .register) || specifiers.is_thread || specifiers.constant || specifiers.inferred || specifiers.alignment_specified {
+                self.fail_at("a parameter cannot have this storage class", specifiers.loc)
+            }
+            if specifiers.aligned != 0 { self.unsupported("an alignment on a parameter is not supported") }
+            while true {
+                let mark = self.parameter_types.count()
+                let named = self.declarator(specifiers.ty, abstract: false)
+                self.attributes()
+                self.parameter_types.truncate(count: mark)
+                self.parameter_names.truncate(count: mark)
+                self.parameter_locs.truncate(count: mark)
+                self.parameter_decls.truncate(count: mark)
+                if !named.valid || named.name.index == 0 {
+                    self.recover()
+                    return
+                }
+                var ty = named.ty
+                let kind = self.collect.types.kind(ty)
+                if kind == .array || kind == .unsized_array || kind == .variable_array {
+                    if case .ok(let pointer) = self.collect.types.pointer(self.collect.types.element(ty)) { ty = pointer }
+                } else if kind == .function {
+                    if case .ok(let pointer) = self.collect.types.pointer(ty) { ty = pointer }
+                } else if kind == .void {
+                    self.fail_at("a parameter cannot have type void", named.loc)
+                    ty = self.collect.types.int()
+                }
+                var found = -1
+                for index in 0..<Int(declared.parameters) {
+                    if self.parameter_names[first + index] == named.name.index { found = index }
+                }
+                if found < 0 { self.fail_at("'{}' is not a parameter of this function", named.loc, subject: named.name) }
+                else if self.parameter_types[first + found].is_valid() { self.fail_at("parameter '{}' is declared twice", named.loc, subject: named.name) }
+                else { self.parameter_types[first + found] = ty.unqualified() }
+                if !self.accept(.comma) { break }
+            }
+            if !self.expect(.semi, "expected ';' after the declaration of a parameter") {
+                self.recover()
+                return
+            }
+        }
+    }
+
+    mutating func type_name() -> Optional<QualType> {
+        let specifiers = self.specifiers()
+        if !specifiers.valid { return .none }
+        if specifiers.constant || specifiers.inferred || specifiers.storage != .none || specifiers.is_typedef || specifiers.is_inline {
+            self.fail_at("a type name cannot specify a storage class or function specifier", specifiers.loc)
+        }
+        if specifiers.is_thread { self.fail_at("a type name cannot be thread_local", specifiers.loc) }
+        if specifiers.aligned != 0 { self.unsupported("an alignment in a type name is not supported") }
+        let declared = self.declarator(specifiers.ty, abstract: true)
+        if !declared.valid || declared.name.index != 0 { return .none }
+        return .some(declared.ty)
+    }
+}

@@ -1,0 +1,261 @@
+import core
+
+let inflate_fast_bits: Int = 10
+
+struct InflateCode {
+    var counts: core.Buffer<u16>
+    var symbols: core.Buffer<u16>
+    var fast: core.Buffer<u16>
+}
+func inflate_code() -> InflateCode {
+    return InflateCode(counts: core.buffer_zeroed<u16>(count: 16), symbols: core.buffer_zeroed<u16>(count: 288),
+        fast: core.buffer_zeroed<u16>(count: 1 << inflate_fast_bits))
+}
+
+func inflate_build(_ code: inout InflateCode, _ lengths: ReadSpan<u8>) -> Bool {
+    for l in 0..<16 { code.counts[l] = 0 }
+    for i in 0..<(1 << inflate_fast_bits) { code.fast[i] = 0 }
+    for i in 0..<lengths.count { code.counts[Int(lengths[i])] += 1 }
+    code.counts[0] = 0
+    var left = 1
+    for l in 1..<16 {
+        left = left * 2 - Int(code.counts[l])
+        if left < 0 { return false }
+    }
+    var starts = core.buffer_zeroed<u16>(count: 16)
+    var first = core.buffer_zeroed<u32>(count: 16)
+    var next: u32 = 0
+    for l in 1..<16 {
+        starts[l] = starts[l - 1] + code.counts[l - 1]
+        next = (next + u32(code.counts[l - 1])) << 1
+        first[l] = next
+    }
+    for i in 0..<lengths.count {
+        let l = Int(lengths[i])
+        if l == 0 { continue }
+        code.symbols[Int(starts[l])] = u16(i)
+        starts[l] += 1
+        let value = first[l]
+        first[l] += 1
+        if l > inflate_fast_bits { continue }
+        // Codes come most significant bit first; the bits are read the other way.
+        var reversed: u32 = 0
+        for k in 0..<l { if value & (u32(1) << u32(k)) != 0 { reversed = reversed | (u32(1) << u32(l - 1 - k)) } }
+        var fill = Int(reversed)
+        while fill < (1 << inflate_fast_bits) {
+            code.fast[fill] = (u16(i) << 4) | u16(l)
+            fill += 1 << l
+        }
+    }
+    return true
+}
+
+struct Inflater {
+    var hold: u64 = 0
+    var bits: Int = 0
+    var at: Int = 0
+    var failed: Bool = false
+
+    @inline(.always) mutating func fill(_ input: ReadSpan<u8>) {
+        if self.at + 8 <= input.count {
+            self.hold = self.hold | (le64(input, self.at) << u64(self.bits))
+            self.at += (63 - self.bits) >> 3
+            self.bits = self.bits | 0x38
+            return
+        }
+        while self.bits <= 56 && self.at < input.count {
+            self.hold = self.hold | (u64(input[self.at]) << u64(self.bits))
+            self.at += 1
+            self.bits += 8
+        }
+    }
+
+    @inline(.always) mutating func take(_ count: Int, _ input: ReadSpan<u8>) -> u32 {
+        if self.bits < count { self.fill(input) }
+        if self.bits < count { self.failed = true; return 0 }
+        let value = u32(truncating: self.hold & ((u64(1) << u64(count)) - 1))
+        self.hold = self.hold >> u64(count)
+        self.bits -= count
+        return value
+    }
+
+    @inline(.always) mutating func symbol(_ code: borrowing InflateCode, _ input: ReadSpan<u8>) -> Int {
+        if self.bits < 15 { self.fill(input) }
+        let entry = code.fast[Int(self.hold & u64((1 << inflate_fast_bits) - 1))]
+        if entry != 0 {
+            let length = Int(entry & 0x0f)
+            if length > self.bits { self.failed = true; return 0 }
+            self.hold = self.hold >> u64(length)
+            self.bits -= length
+            return Int(entry >> 4)
+        }
+        var value = 0
+        var first = 0
+        var index = 0
+        for length in 1..<16 {
+            value = value | Int((self.hold >> u64(length - 1)) & 1)
+            let count = Int(code.counts[length])
+            if value - count < first {
+                if length > self.bits { self.failed = true; return 0 }
+                self.hold = self.hold >> u64(length)
+                self.bits -= length
+                return Int(code.symbols[index + (value - first)])
+            }
+            index += count
+            first = (first + count) << 1
+            value = value << 1
+        }
+        self.failed = true
+        return 0
+    }
+}
+
+public func zlib_inflate(_ input: ReadSpan<u8>, into buffer: inout core.Buffer<u8>, at start: Int, size: Int) -> StaticString {
+    if start < 0 || size < 0 || start > buffer.count() - size { return "no room for what compressed data expands to" }
+    let out = buffer.mutable_span()
+    var position = start
+    if input.count < 6 { return "compressed data is too short" }
+    if input[0] & 0x0f != 8 || input[0] >> 4 > 7 || (Int(input[0]) * 256 + Int(input[1])) % 31 != 0 { return "compressed data does not begin as zlib's" }
+    if input[1] & 0x20 != 0 { return "compressed data needs a preset dictionary" }
+    let limit = start + size
+    var reader = Inflater()
+    reader.at = 2
+    let length_base: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    let length_extra: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    let distance_base: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193,
+        12289, 16385, 24577]
+    let distance_extra: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+    let order: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    var literals = inflate_code()
+    var distances = inflate_code()
+    var lengths = core.buffer_zeroed<u8>(count: 320)
+    var last = false
+    while !last {
+        last = reader.take(1, input) == 1
+        let kind = reader.take(2, input)
+        if reader.failed { return "compressed data ends early" }
+        if kind == 0 {
+            _ = reader.take(reader.bits % 8, input)
+            let count = Int(reader.take(16, input))
+            let check = Int(reader.take(16, input))
+            if reader.failed || count ^ check != 0xffff { return "stored block of compressed data is damaged" }
+            reader.at -= reader.bits / 8
+            reader.hold = 0
+            reader.bits = 0
+            if reader.at + count > input.count { return "compressed data ends early" }
+            if position + count > limit { return "compressed data expands to more than the section says" }
+            for k in 0..<count { out[position + k] = input[reader.at + k] }
+            position += count
+            reader.at += count
+            continue
+        }
+        if kind == 3 { return "compressed data has a block of no known kind" }
+        if kind == 1 {
+            var fixed = core.buffer_zeroed<u8>(count: 288)
+            for i in 0..<144 { fixed[i] = 8 }
+            for i in 144..<256 { fixed[i] = 9 }
+            for i in 256..<280 { fixed[i] = 7 }
+            for i in 280..<288 { fixed[i] = 8 }
+            _ = inflate_build(&literals, fixed.span())
+            var fives = core.buffer_zeroed<u8>(count: 30)
+            for i in 0..<30 { fives[i] = 5 }
+            _ = inflate_build(&distances, fives.span())
+        } else {
+            let literal_count = Int(reader.take(5, input)) + 257
+            let distance_count = Int(reader.take(5, input)) + 1
+            let order_count = Int(reader.take(4, input)) + 4
+            if reader.failed || literal_count > 286 || distance_count > 30 { return "code tables of compressed data are damaged" }
+            for i in 0..<19 { lengths[i] = 0 }
+            for i in 0..<order_count { lengths[Int(order[i])] = u8(reader.take(3, input)) }
+            let all = lengths.span()
+            var length_code = inflate_code()
+            if reader.failed || !inflate_build(&length_code, all[0..<19]) { return "code tables of compressed data are damaged" }
+            var read = 0
+            while read < literal_count + distance_count {
+                let symbol = reader.symbol(length_code, input)
+                if reader.failed { return "code tables of compressed data are damaged" }
+                if symbol < 16 {
+                    lengths[read] = u8(symbol)
+                    read += 1
+                    continue
+                }
+                // 16: the last length three to six times more; 17 and 18: zeros.
+                var value: u8 = 0
+                var times = 0
+                if symbol == 16 {
+                    if read == 0 { return "code tables of compressed data are damaged" }
+                    value = lengths[read - 1]
+                    times = 3 + Int(reader.take(2, input))
+                } else if symbol == 17 { times = 3 + Int(reader.take(3, input)) } else { times = 11 + Int(reader.take(7, input)) }
+                if reader.failed || read + times > literal_count + distance_count { return "code tables of compressed data are damaged" }
+                for _ in 0..<times { lengths[read] = value; read += 1 }
+            }
+            if lengths[256] == 0 { return "code tables of compressed data are damaged" }
+            let both = lengths.span()
+            if !inflate_build(&literals, both[0..<literal_count]) || !inflate_build(&distances, both[literal_count..<literal_count + distance_count]) {
+                return "code tables of compressed data are damaged"
+            }
+        }
+        while true {
+            let symbol = reader.symbol(literals, input)
+            if reader.failed { return "compressed data ends early or is damaged" }
+            if symbol < 256 {
+                if position >= limit { return "compressed data expands to more than the section says" }
+                out[position] = u8(symbol)
+                position += 1
+                continue
+            }
+            if symbol == 256 { break }
+            if symbol > 285 { return "compressed data is damaged" }
+            let length = Int(length_base[symbol - 257]) + Int(reader.take(Int(length_extra[symbol - 257]), input))
+            let far = reader.symbol(distances, input)
+            if reader.failed || far > 29 { return "compressed data ends early or is damaged" }
+            let distance = Int(distance_base[far]) + Int(reader.take(Int(distance_extra[far]), input))
+            if reader.failed { return "compressed data ends early or is damaged" }
+            if distance > position - start { return "compressed data refers to bytes before its beginning" }
+            if position + length > limit { return "compressed data expands to more than the section says" }
+            let from = position - distance
+            for k in 0..<length { out[position + k] = out[from + k] }
+            position += length
+        }
+    }
+    if position != limit { return "compressed data expands to less than the section says" }
+    reader.at -= reader.bits / 8
+    if reader.at + 4 > input.count { return "compressed data ends early" }
+    // For eight bytes, Adler-32's second sum gains eight times the old first sum plus 8*b0 +
+    // 7*b1 + ... + b7.
+    let written = buffer.span()
+    var a: u64 = 1
+    var b: u64 = 0
+    var done = start
+    while done < limit {
+        var stop = done + 0x1_0000
+        if stop > limit { stop = limit }
+        var k = done
+        while k + 8 <= stop {
+            let word = le64(written, k)
+            let b0 = word & 0xff
+            let b1 = (word >> 8) & 0xff
+            let b2 = (word >> 16) & 0xff
+            let b3 = (word >> 24) & 0xff
+            let b4 = (word >> 32) & 0xff
+            let b5 = (word >> 40) & 0xff
+            let b6 = (word >> 48) & 0xff
+            let b7 = word >> 56
+            b += 8 * a + 8 * b0 + 7 * b1 + 6 * b2 + 5 * b3 + 4 * b4 + 3 * b5 + 2 * b6 + b7
+            a += b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+            k += 8
+        }
+        while k < stop {
+            a += u64(written[k])
+            b += a
+            k += 1
+        }
+        a = a % 65521
+        b = b % 65521
+        done = stop
+    }
+    let wanted = (u32(input[reader.at]) << 24) | (u32(input[reader.at + 1]) << 16) | (u32(input[reader.at + 2]) << 8) | u32(input[reader.at + 3])
+    if u64(wanted) != (b << 16) | a { return "compressed data does not match its check value" }
+    return ""
+}

@@ -1,0 +1,236 @@
+import core
+
+// All offsets here are relative to the selected slice (or archive member).
+// Mappings outlive the link, and no slice is made before checking both ends.
+func mach_be(_ b: ReadSpan<u8>, _ p: Int) -> u32 {
+    return (u32(b[p]) << 24) | (u32(b[p + 1]) << 16) | (u32(b[p + 2]) << 8) | u32(b[p + 3])
+}
+func mach_slice(_ input: InputBytes) -> Result<InputBytes, Problem> {
+    let b = input.span()
+    if b.count < 4 { return .err(malformed("truncated Mach-O input")) }
+    let magic = mach_be(b, 0)
+    if magic != 0xcafebabe && magic != 0xcafebabf { return .ok(input) }
+    if b.count < 8 { return .err(malformed("truncated universal header")) }
+    let n = Int(mach_be(b, 4))
+    let stride = if magic == 0xcafebabe { 20 } else { 32 }
+    if n > (b.count - 8) / stride { return .err(malformed("truncated universal slice table")) }
+    var selected = -1
+    var length = 0
+    for i in 0..<n {
+        let p = 8 + i * stride
+        var start = u64(mach_be(b, p + 8))
+        var size = u64(mach_be(b, p + 12))
+        if stride == 32 {
+            start = (start << 32) | size
+            size = (u64(mach_be(b, p + 16)) << 32) | u64(mach_be(b, p + 20))
+        }
+        let power = mach_be(b, p + stride - 4 - (if stride == 32 { 4 } else { 0 }))
+        if start < u64(8 + n * stride) || start > u64(b.count) || size > u64(b.count) - start ||
+            power > 31 || (start & ((u64(1) << u64(power)) - 1)) != 0 {
+            return .err(malformed("invalid universal slice", p))
+        }
+        if mach_be(b, p) == 0x0100000c && (mach_be(b, p + 4) & 0xffffff) == 0 {
+            if selected >= 0 { return .err(malformed("duplicate arm64 slice", p)) }
+            selected = Int(start); length = Int(size)
+        }
+    }
+    if selected < 0 { return .err(unsupported("no arm64 slice in universal input")) }
+    return .ok(input.part(selected, length))
+}
+func mach_name(_ bytes: InputBytes, _ p: Int) -> InputBytes {
+    return bytes.part(p, zero_byte_at(bytes.span(), p, p + 16) - p)
+}
+func mach_up(_ value: Int, _ alignment: Int) -> Int {
+    return (value + alignment - 1) & ~(alignment - 1)
+}
+func mach_zero(_ flags: u32) -> Bool {
+    let kind = flags & 0xff
+    return kind == 1 || kind == 12 || kind == 18
+}
+struct MachSection {
+    let name: InputBytes
+    let segment: InputBytes
+    let addr: Int
+    let size: Int
+    let offset: Int
+    let align: Int
+    let rel: Int
+    let count: Int
+    let flags: u32
+    var output: Int = -1
+    var folded: Bool = false
+    var extra: Int = 0
+    var atoms: Int = 0
+    var first: Int = 0
+    var kept: Int = 0
+    func output_size() -> Int { return if self.atoms == 0 { self.size } else { self.kept } }
+    var at: Int = 0
+
+    func embedded_ir() -> Bool {
+        return self.count == 0 && self.flags & 0xff == 0 && option_is(self.segment.span(), "__LLVM") &&
+            (option_is(self.name.span(), "__bitcode") || option_is(self.name.span(), "__cmdline"))
+    }
+    func addrsig() -> Bool {
+        return option_is(self.name.span(), "__llvm_addrsig") && option_is(self.segment.span(), "__DATA")
+    }
+    func metadata() -> Bool { return option_is(self.segment.span(), "__DWARF") || self.embedded_ir() || self.addrsig() }
+    func unwind() -> Bool { return option_is(self.name.span(), "__compact_unwind") }
+}
+struct MachSymbol {
+    let name: InputBytes
+    let kind: u8
+    let desc: u16
+    let at: u32
+    let section: Int
+    let value: Int
+    func external() -> Bool { return self.kind & 0x01 != 0 }
+    func defined() -> Bool { return self.kind & 0x0e != 0 || self.value != 0 }
+    func common() -> Bool { return self.kind & 0x0e == 0 && self.value != 0 }
+    func weak() -> Bool { return self.desc & 0x80 != 0 && self.defined() }
+}
+struct MachObject {
+    var sections: core.Buffer<MachSection>
+    var symbols: core.Buffer<MachSymbol>
+    var first: Int = 0
+    var locals: Int = 0
+    var minimum: u32 = 0
+    var subsections: Bool = false
+    var loses_weak: Bool = false
+    var dic: Int = 0
+    var dic_size: Int = 0
+    var install: InputBytes
+    var trie: InputBytes
+    var current: u32 = 0
+    var compat: u32 = 0
+}
+func mach_empty() -> MachObject {
+    return MachObject(sections: core.buffer<MachSection>(capacity: 0), symbols: core.buffer<MachSymbol>(capacity: 0), install: mach_nil(), trie: mach_nil())
+}
+func mach_object(_ input: InputBytes, limits: LinkLimits) -> Result<MachObject, Problem> {
+    let b = input.span()
+    if b.count < 32 || le32(b, 0) != 0xfeedfacf { return .err(malformed("expected a 64-bit little-endian Mach-O input")) }
+    if le32(b, 4) != 0x0100000c || le32(b, 8) & 0xffffff != 0 { return .err(unsupported("expected arm64 Mach-O")) }
+    let dylib = le32(b, 12) == 6
+    if !dylib && le32(b, 12) != 1 { return .err(unsupported("expected a Mach-O object or dylib")) }
+    let end = 32 + Int(le32(b, 20))
+    if end > b.count { return .err(malformed("load commands outside file")) }
+    var result = mach_empty()
+    result.subsections = le32(b, 24) & 0x2000 != 0
+    var saw_platform = false
+    var macos = false
+    var table = -1
+    var p = 32
+    for _ in 0..<Int(le32(b, 16)) {
+        if p + 8 > end { return .err(malformed("truncated load command", p)) }
+        let cmd = le32(b, p)
+        let len = Int(le32(b, p + 4))
+        if len < 8 || len & 7 != 0 || len > end - p { return .err(malformed("invalid load command size", p)) }
+        if cmd == 0x19 && !dylib {
+            if len < 72 || len != 72 + Int(le32(b, p + 64)) * 80 { return .err(malformed("invalid section table", p)) }
+            for k in 0..<((len - 72) / 80) {
+                let s = p + 72 + k * 80
+                if result.sections.count() >= core.min(255, limits.sections) { return .err(Problem(code: .input_limit, message: "too many Mach-O sections")) }
+                let size = le64(b, s + 40)
+                let addr = le64(b, s + 32)
+                let flags = le32(b, s + 64)
+                let offset = Int(le32(b, s + 48))
+                let rel = Int(le32(b, s + 56))
+                let count = Int(le32(b, s + 60))
+                if addr > 0xffffffff || size > 0xffffffff || le32(b, s + 52) > 30 ||
+                   (!mach_zero(flags) && (offset > b.count || Int(size) > b.count - offset)) ||
+                   rel + count * 8 > b.count || (mach_zero(flags) && count != 0) {
+                    return .err(malformed("invalid section size, alignment or relocation range", s))
+                }
+                let type_id = flags & 0xff
+                if !dylib && (type_id == 6 || type_id == 7 || type_id == 8 || type_id == 16 || type_id == 20 || type_id > 22) {
+                    return .err(unsupported("unsupported Mach-O input section type", s))
+                }
+                result.sections.append(MachSection(name: mach_name(input, s), segment: mach_name(input, s + 16),
+                    addr: Int(addr), size: Int(size), offset: offset, align: 1 << Int(le32(b, s + 52)), rel: rel, count: count, flags: flags))
+            }
+        } else if cmd == 2 {
+            if len != 24 || table >= 0 { return .err(malformed("invalid symbol table command", p)) }
+            table = p
+        } else if cmd == 0x32 || cmd == 0x24 {
+            if len < 16 || (cmd == 0x32 && len < 24) { return .err(malformed("truncated version command", p)) }
+            saw_platform = true
+            if cmd == 0x32 && le32(b, p + 8) != 1 { p += len; continue }
+            macos = true
+            result.minimum = le32(b, p + (if cmd == 0x32 { 12 } else { 8 }))
+        } else if cmd == 0x29 || cmd == 0x2e || cmd == 0x80000033 || cmd == 0x80000022 {
+            let q = if cmd == 0x80000022 { p + 40 } else { p + 8 }
+            if q + 8 > p + len { return .err(malformed("truncated link-edit command", p)) }
+            let at = Int(le32(b, q))
+            let size = Int(le32(b, q + 4))
+            if at + size > b.count { return .err(malformed("link-edit range outside file", p)) }
+            if cmd == 0x29 {
+                if size & 7 != 0 { return .err(malformed("invalid data-in-code size", p)) }
+                result.dic = at; result.dic_size = size
+            } else if cmd != 0x2e { result.trie = input.part(at, size) }
+        } else if cmd == 13 && dylib {
+            if len < 24 { return .err(malformed("truncated dylib identity", p)) }
+            let at = p + Int(le32(b, p + 8))
+            if at < p + 24 || at >= p + len { return .err(malformed("invalid install name", p)) }
+            let stop = zero_byte_at(b, at, p + len)
+            if stop == p + len || stop == at { return .err(malformed("unterminated install name", p)) }
+            result.install = input.part(at, stop - at)
+            result.current = le32(b, p + 16); result.compat = le32(b, p + 20)
+        } else if !dylib && cmd != 11 && cmd != 0x1b {
+            return .err(unsupported("unsupported Mach-O object load command", Int(cmd)))
+        }
+        p += len
+    }
+    if saw_platform && !macos { return .err(unsupported("expected a macOS input")) }
+    if p != end { return .err(malformed("inconsistent size of load commands")) }
+    if dylib {
+        if result.install.count == 0 { return .err(malformed("dylib lacks LC_ID_DYLIB")) }
+        return .ok(consume result)
+    }
+    if table < 0 { return .err(malformed("missing LC_SYMTAB")) }
+    let syms = Int(le32(b, table + 8))
+    let n = Int(le32(b, table + 12))
+    let strings = Int(le32(b, table + 16))
+    let stop = strings + Int(le32(b, table + 20))
+    if n > limits.symbols { return .err(Problem(code: .input_limit, message: "too many Mach-O symbols")) }
+    if syms + n * 16 > b.count || stop > b.count { return .err(malformed("symbol or string table outside file")) }
+    // LLVM's address-significance references can share an offset. They constrain ICF without
+    // rooting atoms or patching bytes.
+    for sec in result.sections.span() {
+        if !sec.addrsig() { continue }
+        if sec.size != 8 || sec.flags != 0 { return .err(malformed("invalid LLVM address-significance section")) }
+        for j in 0..<sec.count {
+            let at = sec.rel + j * 8
+            let word = le32(b, at + 4)
+            if le32(b, at) != 0 || word >> 24 != 14 || Int(word & 0xffffff) >= n {
+                return .err(malformed("invalid LLVM address-significance entry", at))
+            }
+        }
+    }
+    result.symbols = core.buffer<MachSymbol>(capacity: n)
+    for i in 0..<n {
+        let at = syms + i * 16
+        let kind = b[at + 4]
+        let sect = Int(b[at + 5]) - 1
+        let value = le64(b, at + 8)
+        if kind & 0xe0 != 0 || (kind & 0x0e != 0x0e && kind & 0x0e != 0 && kind & 0x0e != 0x02) {
+            return .err(unsupported("unsupported Mach-O symbol kind", i))
+        }
+        if value > 0x7fffffffffffffff || (value > 0xffffffff && kind & 0x0e != 0x02) { return .err(malformed("invalid symbol value", i)) }
+        if kind & 0x0e == 0x0e {
+            if sect < 0 || sect >= result.sections.count() { return .err(malformed("invalid symbol section", i)) }
+            let section = result.sections[sect]
+            if kind & 0x01 != 0 && (section.embedded_ir() || section.addrsig()) { return .err(unsupported("symbol defined in LLVM metadata", i)) }
+            if Int(value) < section.addr || Int(value) > section.addr + section.size { return .err(malformed("symbol outside section", i)) }
+        } else if sect != -1 { return .err(malformed("unexpected symbol section", i)) }
+        let name = strings + Int(le32(b, at))
+        if name >= stop { return .err(malformed("invalid symbol name offset", i)) }
+        guard case .some(let finish) = core.find_byte(b[0..<stop], 0, from: name) else {
+            return .err(malformed("unterminated symbol name", i))
+        }
+        if kind & 0x01 == 0 { result.locals += 1 }
+        result.symbols.append(MachSymbol(name: input.part(name, finish - name), kind: kind, desc: le16(b, at + 6),
+            at: u32(name), section: sect, value: Int(truncating: value)))
+    }
+    return .ok(consume result)
+}
+func mach_nil() -> InputBytes { return InputBytes(base: nil, count: 0) }

@@ -1,0 +1,56 @@
+import core
+import text
+
+public struct Location: core.Equatable, core.Format {
+    public let line: Int
+    public let byte_column: Int
+}
+public struct SourceFile {
+    public let id: FileId
+    public let name: text.String
+    public let bytes: core.Buffer<u8>
+    private let lines_: core.Buffer<Int>
+
+    public func locate(_ offset: Int) -> Optional<Location> {
+        if offset < 0 || offset > self.bytes.count() { return .none }
+        var low = 0
+        var high = self.lines_.count()
+        while low + 1 < high {
+            let middle = low + (high - low) / 2
+            if self.lines_[middle] <= offset { low = middle } else { high = middle }
+        }
+        return .some(Location(line: low + 1, byte_column: offset - self.lines_[low] + 1))
+    }
+    public func contains(_ span: Span) -> Bool {
+        return span.file == self.id && span.begin <= span.end && Int(span.end) <= self.bytes.count()
+    }
+}
+public func source_file(_ id: FileId, _ name: text.String, _ bytes: core.Buffer<u8>,
+    limits: Limits = Limits()) -> Result<SourceFile, Diagnostic> {
+    if id.index == 0 || bytes.count() > limits.source_bytes || bytes.count() > 0xffff_ffff {
+        return .err(Diagnostic(code: .source_limit, message: "invalid file ID or source exceeds byte limit"))
+    }
+    var lines = core.buffer<Int>(capacity: 16 + bytes.count() / 32)
+    lines.append(0)
+    let text = bytes.span()
+    var index = 0
+    var has_return = false
+    if case .some(_) = core.find_byte(text, 13) { has_return = true }
+    if !has_return {
+        while index < text.count {
+            guard case .some(let at) = core.find_byte(text, 10, from: index) else { break }
+            index = at + 1
+            lines.append(index)
+        }
+    } else {
+        while index < text.count {
+            let byte = text[index]
+            index += 1
+            if byte == 13 {
+                if index < text.count && text[index] == 10 { index += 1 }
+                lines.append(index)
+            } else if byte == 10 { lines.append(index) }
+        }
+    }
+    return .ok(SourceFile(id: id, name: consume name, bytes: consume bytes, lines_: consume lines))
+}

@@ -1,0 +1,100 @@
+import core
+import test
+
+func put_word(_ out: inout core.Buffer<u8>, _ value: u64, _ width: Int) {
+    for i in 0..<width { out.append(u8(truncating: value >> u64(i * 8))) }
+}
+
+func shared_library(_ wanted: borrowing core.Buffer<StaticString>) -> core.Buffer<u8> {
+    var made = fixture()
+    var names = core.buffer<u8>(capacity: 128)
+    for byte in core.static_bytes(b"\0libama.so.1\0kofi\0esi\0yaw\0AMA_1\0AMA_2\0ama_data\0ama_alias\0") { names.append(byte) }
+    var extra = core.buffer<u32>(capacity: wanted.count())
+    for i in 0..<wanted.count() {
+        extra.append(u32(names.count()))
+        for byte in core.string_bytes(wanted[i]) { names.append(byte) }
+        names.append(0)
+    }
+    let strings = made.add(".dynstr", kind: section_strtab, flags: 2, names.span())
+    let text = made.add(".text", kind: section_progbits, flags: 6, core.static_bytes(b"\x43\0\0\0\x43\0\0\0"))
+    var symbols = core.buffer<u8>(capacity: 24 * (6 + wanted.count()))
+    symbol_entry(&symbols, name: 0, info: 0, section: 0, value: 0, size: 0)
+    symbol_entry(&symbols, name: 13, info: 18, section: u16(text), value: 0, size: 4)
+    symbol_entry(&symbols, name: 18, info: 18, section: u16(text), value: 4, size: 4)
+    symbol_entry(&symbols, name: 22, info: 16, section: 0, value: 0, size: 0)
+    symbol_entry(&symbols, name: 38, info: 17, section: 7, value: 8, size: 8)
+    symbol_entry(&symbols, name: 47, info: 17, section: 7, value: 8, size: 8)
+    for i in 0..<wanted.count() { symbol_entry(&symbols, name: extra[i], info: 18, section: u16(text), value: 0, size: 4) }
+    let table = made.add(".dynsym", kind: section_dynsym, flags: 2, symbols.span(), link: strings, info: 1, entry_size: 24)
+    var versions = core.buffer<u8>(capacity: 16)
+    put_word(&versions, 0, 2); put_word(&versions, 3, 2); put_word(&versions, 0x8002, 2); put_word(&versions, 1, 2); put_word(&versions, 3, 2)
+    put_word(&versions, 3, 2)
+    for _ in 0..<wanted.count() { put_word(&versions, 1, 2) }
+    _ = made.add(".gnu.version", kind: section_gnu_versym, flags: 2, versions.span(), link: table, entry_size: 2)
+    var definitions = core.buffer<u8>(capacity: 84)
+    let named: [u64; 3] = [1, 26, 32]
+    for k in 0..<3 {
+        put_word(&definitions, 1, 2); put_word(&definitions, if k == 0 { 1 } else { 0 }, 2); put_word(&definitions, u64(k + 1), 2)
+        put_word(&definitions, 1, 2); put_word(&definitions, 0, 4); put_word(&definitions, 20, 4)
+        put_word(&definitions, if k == 2 { 0 } else { 28 }, 4)
+        put_word(&definitions, named[k], 4); put_word(&definitions, 0, 4)
+    }
+    _ = made.add(".gnu.version_d", kind: section_gnu_verdef, flags: 2, definitions.span(), link: strings, info: 3)
+    var dynamic = core.buffer<u8>(capacity: 32)
+    put_word(&dynamic, 14, 8); put_word(&dynamic, 1, 8); put_word(&dynamic, 0, 8); put_word(&dynamic, 0, 8)
+    _ = made.add(".dynamic", kind: section_dynamic, flags: 3, dynamic.span(), link: strings, entry_size: 16)
+    _ = made.add(".data", kind: section_progbits, flags: 3, core.static_bytes(b"\0\0\0\0\0\0\0\0\x43\0\0\0\0\0\0\0"))
+    var out = made.finish(machine: elf_machine_aarch64)
+    patch(&out, 16, u64(elf_type_shared), 2)
+    return consume out
+}
+func no_names() -> core.Buffer<StaticString> { return core.buffer<StaticString>(capacity: 0) }
+
+@test func labadi_a_shared_library_offers_its_dynamic_symbols() {
+    let bytes = shared_library(no_names())
+    let view = bytes.span()
+    assert(is_shared_library(view) && !is_shared_library(kumasi_object().span()))
+    let library = test.expect_ok(read_shared(view, limits: LinkLimits()))
+    assert(library.shared && library.symbol_count == 6 && library.first_global == 1 && library.versions != 0)
+    assert(core.bytes_equal(test.expect_ok(library.symbol_name(view, 1)), core.string_bytes("kofi")))
+    assert(core.bytes_equal(test.expect_ok(library.symbol_name(view, 3)), core.string_bytes("yaw")))
+    assert(library.symbol_section(view, 3) == section_index_undefined && library.symbol_section(view, 1) != section_index_undefined)
+    assert(library.version_names.count() == 4)
+    assert(core.bytes_equal(named_text(view, library.version_names[1]), core.string_bytes("libama.so.1")))
+    assert(core.bytes_equal(named_text(view, library.version_names[2]), core.string_bytes("AMA_1")))
+    assert(core.bytes_equal(named_text(view, library.version_names[3]), core.string_bytes("AMA_2")))
+    assert(core.bytes_equal(view[Int(library.soname)..<Int(library.soname + library.soname_length)], core.string_bytes("libama.so.1")))
+    assert(le16(view, Int(library.versions) + 4) == 0x8002)
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(read_object(view, limits: LinkLimits())).message),
+        core.string_bytes("ELF file is not a relocatable object")))
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(read_shared(kumasi_object().span(), limits: LinkLimits())).message),
+        core.string_bytes("ELF file is not a shared library")))
+}
+@test func anomabu_damaged_shared_libraries_are_reported() {
+    let whole = shared_library(no_names())
+    let view = whole.span()
+    for length in 0..<view.count {
+        if case .ok(_) = read_shared(view[0..<length], limits: LinkLimits()) { test.fail("a truncated shared library was accepted") }
+    }
+    let library = test.expect_ok(read_shared(view, limits: LinkLimits()))
+    var bytes = shared_library(no_names())
+    patch_header(&bytes, 4, 40, 2, 4)
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(read_shared(bytes.span(), limits: LinkLimits())).message),
+        core.string_bytes("symbol version table does not match the dynamic symbol table")))
+    bytes = shared_library(no_names())
+    patch(&bytes, Int(library.sections[5].offset) + 12, 6700, 4)
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(read_shared(bytes.span(), limits: LinkLimits())).message),
+        core.string_bytes("version definition lies outside its section")))
+    bytes = shared_library(no_names())
+    patch_header(&bytes, 5, 44, 67, 4)
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(read_shared(bytes.span(), limits: LinkLimits())).message),
+        core.string_bytes("version definitions end before their count")))
+    bytes = shared_library(no_names())
+    patch(&bytes, Int(library.sections[6].offset) + 8, 6700, 8)
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(read_shared(bytes.span(), limits: LinkLimits())).message),
+        core.string_bytes("library name lies outside the string table")))
+    bytes = shared_library(no_names())
+    patch_header(&bytes, 3, 4, u64(section_progbits), 4)
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(read_shared(bytes.span(), limits: LinkLimits())).message),
+        core.string_bytes("shared library has no dynamic symbol table")))
+}

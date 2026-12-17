@@ -1,0 +1,208 @@
+import core
+import test
+
+struct Row {
+    let name: u32
+    let kind: u32
+    let flags: u64
+    let offset: u64
+    let size: u64
+    let link: u32
+    let info: u32
+    let alignment: u64
+    let entry_size: u64
+}
+struct Fixture {
+    var bytes: core.Buffer<u8>
+    var rows: core.Buffer<Row>
+    var names: core.Buffer<u8>
+    mutating func put(_ value: u64, _ width: Int) {
+        for i in 0..<width { self.bytes.append(u8(truncating: value >> u64(i * 8))) }
+    }
+    mutating func name(_ text: ReadSpan<u8>) -> u32 {
+        let at = u32(self.names.count())
+        for byte in text { self.names.append(byte) }
+        self.names.append(0)
+        return at
+    }
+
+    mutating func add(_ label: StaticString, kind: u32, flags: u64 = 0, _ contents: ReadSpan<u8>, size: u64 = 0,
+                      link: u32 = 0, info: u32 = 0, entry_size: u64 = 0, alignment: u64 = 1) -> u32 {
+        let offset = u64(self.bytes.count())
+        for byte in contents { self.bytes.append(byte) }
+        let at = self.name(core.string_bytes(label))
+        var length = u64(contents.count)
+        if kind == section_nobits { length = size }
+        self.rows.append(Row(name: at, kind: kind, flags: flags, offset: offset, size: length, link: link,
+            info: info, alignment: alignment, entry_size: entry_size))
+        return u32(self.rows.count() - 1)
+    }
+
+    mutating func add_named(_ label: ReadSpan<u8>, flags: u64, _ contents: ReadSpan<u8>) -> u32 {
+        let offset = u64(self.bytes.count())
+        for byte in contents { self.bytes.append(byte) }
+        let at = self.name(label)
+        self.rows.append(Row(name: at, kind: section_progbits, flags: flags, offset: offset, size: u64(contents.count), link: 0,
+            info: 0, alignment: 1, entry_size: 0))
+        return u32(self.rows.count() - 1)
+    }
+
+    mutating func finish(machine: u16) -> core.Buffer<u8> {
+        let label = self.name(core.string_bytes(".shstrtab"))
+        let names_offset = u64(self.bytes.count())
+        let names_size = u64(self.names.count())
+        for i in 0..<self.names.count() { self.bytes.append(self.names[i]) }
+        self.rows.append(Row(name: label, kind: section_strtab, flags: 0, offset: names_offset, size: names_size,
+            link: 0, info: 0, alignment: 1, entry_size: 0))
+        let table = u64(self.bytes.count())
+        for i in 0..<self.rows.count() {
+            let row = self.rows[i]
+            self.put(u64(row.name), 4); self.put(u64(row.kind), 4); self.put(row.flags, 8); self.put(0, 8)
+            self.put(row.offset, 8); self.put(row.size, 8); self.put(u64(row.link), 4); self.put(u64(row.info), 4)
+            self.put(row.alignment, 8); self.put(row.entry_size, 8)
+        }
+        var out = core.buffer<u8>(capacity: self.bytes.count())
+        for i in 0..<self.bytes.count() { out.append(self.bytes[i]) }
+        patch(&out, 16, 1, 2); patch(&out, 18, u64(machine), 2); patch(&out, 20, 1, 4)
+        patch(&out, 40, table, 8); patch(&out, 52, 64, 2); patch(&out, 58, 64, 2)
+        patch(&out, 60, u64(self.rows.count()), 2); patch(&out, 62, u64(self.rows.count() - 1), 2)
+        return consume out
+    }
+}
+func patch(_ bytes: inout core.Buffer<u8>, _ at: Int, _ value: u64, _ width: Int) {
+    for i in 0..<width { bytes[at + i] = u8(truncating: value >> u64(i * 8)) }
+}
+func fixture() -> Fixture {
+    var made = Fixture(bytes: core.buffer<u8>(capacity: 1024), rows: core.buffer<Row>(capacity: 16),
+        names: core.buffer<u8>(capacity: 128))
+    made.bytes.append(0x7f); made.bytes.append(0x45); made.bytes.append(0x4c); made.bytes.append(0x46)
+    made.bytes.append(2); made.bytes.append(1); made.bytes.append(1)
+    for _ in 7..<64 { made.bytes.append(0) }
+    made.names.append(0)
+    made.rows.append(Row(name: 0, kind: 0, flags: 0, offset: 0, size: 0, link: 0, info: 0, alignment: 0, entry_size: 0))
+    return consume made
+}
+func symbol_entry(_ out: inout core.Buffer<u8>, name: u32, info: u8, section: u16, value: u64, size: u64) {
+    for i in 0..<4 { out.append(u8(truncating: name >> u32(i * 8))) }
+    out.append(info); out.append(0)
+    out.append(u8(truncating: section)); out.append(u8(truncating: section >> 8))
+    for i in 0..<8 { out.append(u8(truncating: value >> u64(i * 8))) }
+    for i in 0..<8 { out.append(u8(truncating: size >> u64(i * 8))) }
+}
+
+func kumasi_object() -> core.Buffer<u8> {
+    var made = fixture()
+    var code = core.buffer<u8>(capacity: 8)
+    for i in 0..<8 { code.append(u8(67 + i)) }
+    let text = made.add(".text", kind: section_progbits, flags: 6, code.span())
+    var data = core.buffer<u8>(capacity: 4)
+    for _ in 0..<4 { data.append(67) }
+    let globals = made.add(".data", kind: section_progbits, flags: 3, data.span())
+    _ = made.add(".bss", kind: section_nobits, flags: 3, core.string_bytes(""), size: 67)
+    let strings = made.add(".strtab", kind: section_strtab, core.static_bytes(b"\0kofi\0ama\0yaa\0"))
+    var symbols = core.buffer<u8>(capacity: 96)
+    symbol_entry(&symbols, name: 0, info: 0, section: 0, value: 0, size: 0)
+    symbol_entry(&symbols, name: 1, info: 2, section: u16(text), value: 0, size: 8)
+    symbol_entry(&symbols, name: 6, info: 17, section: u16(globals), value: 0, size: 4)
+    symbol_entry(&symbols, name: 10, info: 16, section: 0, value: 0, size: 0)
+    let table = made.add(".symtab", kind: section_symtab, symbols.span(), link: strings, info: 2, entry_size: 24)
+    var relocations = core.buffer<u8>(capacity: 24)
+    for i in 0..<8 { relocations.append(if i == 0 { 4 } else { 0 }) }
+    relocations.append(27); relocations.append(1); relocations.append(0); relocations.append(0)
+    relocations.append(3); relocations.append(0); relocations.append(0); relocations.append(0)
+    for _ in 0..<8 { relocations.append(0) }
+    _ = made.add(".rela.text", kind: section_rela, flags: 64, relocations.span(), link: table, info: text, entry_size: 24)
+    return made.finish(machine: elf_machine_aarch64)
+}
+func message_is(_ problem: borrowing Problem, _ expected: StaticString) -> Bool {
+    return core.bytes_equal(core.string_bytes(problem.message), core.string_bytes(expected))
+}
+
+func patch_header(_ bytes: inout core.Buffer<u8>, _ number: Int, _ field: Int, _ value: u64, _ width: Int) {
+    let at = Int(le64(bytes.span(), 40)) + number * 64 + field
+    patch(&bytes, at, value, width)
+}
+
+@test func kumasi_object_sections_and_symbols_are_read() {
+    let bytes = kumasi_object()
+    let object = test.expect_ok(read_object(bytes.span(), limits: LinkLimits()))
+    assert(object.machine == elf_machine_aarch64 && object.sections.count() == 8)
+    assert(core.bytes_equal(object.section_name(bytes.span(), 1), core.string_bytes(".text")))
+    assert(core.bytes_equal(object.section_name(bytes.span(), 3), core.string_bytes(".bss")))
+    assert(core.bytes_equal(object.section_name(bytes.span(), 7), core.string_bytes(".shstrtab")))
+    assert(object.sections[1].size == 8 && object.sections[1].flags == 6 && object.sections[1].relocations == 6)
+    assert(object.sections[2].relocations == 0 && object.sections[3].kind == section_nobits && object.sections[3].size == 67)
+    assert(bytes[Int(object.sections[1].offset)] == 67)
+    assert(object.symbol_count == 4 && object.first_global == 2)
+    assert(core.bytes_equal(test.expect_ok(object.symbol_name(bytes.span(), 1)), core.string_bytes("kofi")))
+    assert(core.bytes_equal(test.expect_ok(object.symbol_name(bytes.span(), 2)), core.string_bytes("ama")))
+    assert(core.bytes_equal(test.expect_ok(object.symbol_name(bytes.span(), 3)), core.string_bytes("yaa")))
+    assert(test.expect_ok(object.symbol_name(bytes.span(), 0)).count == 0)
+    assert(object.symbol_section(bytes.span(), 1) == 1 && object.symbol_section(bytes.span(), 2) == 2)
+    assert(object.symbol_section(bytes.span(), 3) == section_index_undefined)
+    assert(message_is(test.expect_err(object.symbol_name(bytes.span(), 4)), "symbol number outside the symbol table"))
+}
+@test func mostar_truncated_files_are_reported_at_every_length() {
+    let bytes = kumasi_object()
+    let whole = bytes.span()
+    for length in 0..<whole.count {
+        if case .ok(_) = read_object(whole[0..<length], limits: LinkLimits()) { test.fail("a truncated object was accepted") }
+    }
+    assert(message_is(test.expect_err(read_object(whole[0..<63], limits: LinkLimits())), "file is too short for an ELF header"))
+}
+@test func tamale_wrong_kinds_of_file_are_named() {
+    var bytes = kumasi_object()
+    bytes[0] = 67
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: LinkLimits())), "file does not start with the ELF magic"))
+    bytes = kumasi_object(); bytes[4] = 1
+    let narrow = test.expect_err(read_object(bytes.span(), limits: LinkLimits()))
+    assert(narrow.code == .unsupported_input && message_is(narrow, "ELF file is not 64-bit"))
+    bytes = kumasi_object(); bytes[5] = 2
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: LinkLimits())), "ELF file is not little-endian"))
+    bytes = kumasi_object(); patch(&bytes, 16, 3, 2)
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: LinkLimits())), "ELF file is not a relocatable object"))
+    bytes = kumasi_object(); patch(&bytes, 18, 243, 2)
+    let machine = test.expect_err(read_object(bytes.span(), limits: LinkLimits()))
+    assert(message_is(machine, "ELF machine is neither AArch64 nor x86-64") && machine.number == 243)
+}
+@test func izmir_inconsistent_tables_are_reported() {
+    let limits = LinkLimits()
+    var bytes = kumasi_object()
+    patch_header(&bytes, 1, 32, 6700000, 8)
+    let outside = test.expect_err(read_object(bytes.span(), limits: limits))
+    assert(message_is(outside, "section contents lie outside the file") && outside.number == 1)
+    bytes = kumasi_object(); patch_header(&bytes, 2, 24, 0xffff_ffff_ffff_ffff, 8)
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: limits)), "section contents lie outside the file"))
+    bytes = kumasi_object(); patch_header(&bytes, 1, 48, 67, 8)
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: limits)), "section alignment is not a power of two"))
+    bytes = kumasi_object(); patch_header(&bytes, 1, 0, 6700, 4)
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: limits)), "section name lies outside the name table"))
+    bytes = kumasi_object(); patch_header(&bytes, 5, 40, 1, 4)
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: limits)), "symbol table does not name a string table"))
+    bytes = kumasi_object(); patch_header(&bytes, 5, 44, 67, 4)
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: limits)), "first global symbol number is past the symbol table"))
+    bytes = kumasi_object(); patch_header(&bytes, 5, 56, 16, 8)
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: limits)), "symbol table entries are not 24 bytes"))
+    bytes = kumasi_object(); patch_header(&bytes, 6, 44, 67, 4)
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: limits)), "relocation section names no section to apply to"))
+    bytes = kumasi_object(); patch_header(&bytes, 6, 40, 1, 4)
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: limits)), "relocation section does not name the symbol table"))
+    bytes = kumasi_object(); patch_header(&bytes, 6, 4, u64(section_rel), 4)
+    let implicit = test.expect_err(read_object(bytes.span(), limits: limits))
+    assert(implicit.code == .unsupported_input && message_is(implicit, "relocations without addends"))
+    bytes = kumasi_object(); patch(&bytes, 62, 67, 2)
+    assert(message_is(test.expect_err(read_object(bytes.span(), limits: limits)), "section name table number is out of range"))
+    bytes = kumasi_object()
+    let object = test.expect_ok(read_object(bytes.span(), limits: limits))
+    patch(&bytes, Int(object.symbols) + 24, 6700, 4)
+    assert(message_is(test.expect_err(object.symbol_name(bytes.span(), 1)), "symbol name outside the string table"))
+}
+@test func accra_limits_are_enforced() {
+    let bytes = kumasi_object()
+    let small = test.expect_err(read_object(bytes.span(), limits: LinkLimits(input_bytes: 67)))
+    assert(small.code == .input_limit && message_is(small, "input file is larger than the limit"))
+    let few = test.expect_err(read_object(bytes.span(), limits: LinkLimits(sections: 4)))
+    assert(few.code == .input_limit && message_is(few, "object has more sections than the limit"))
+    let symbols = test.expect_err(read_object(bytes.span(), limits: LinkLimits(symbols: 3)))
+    assert(symbols.code == .input_limit && message_is(symbols, "object has more symbols than the limit"))
+}

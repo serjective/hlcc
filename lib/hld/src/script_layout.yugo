@@ -1,0 +1,1384 @@
+import core
+import raw
+
+public let script_input: u32 = 0xffff_fffe
+let script_address: u32 = 0xffff_ffff
+
+struct ScriptSymbol {
+    let at: u32
+    let length: u32
+    let provide: Bool
+    let hidden: Bool
+    var id: SymId = SymId()
+    var value: u64 = 0
+    var defined: Bool = false
+    var known: Bool = false
+    var section: u32 = 0
+    var kind: u8 = 0
+    var sort_of: u8 = 0
+}
+let class_absolute: u8 = 1
+let class_address: u8 = 2
+let class_depends: u8 = 3
+func script_either(_ a: u8, _ b: u8) -> u8 {
+    if a == b { return a }
+    return class_depends
+}
+
+struct ScriptValue {
+    let value: u64
+    let section: u32 = 0
+    let constant: Bool = false
+    let kind: u8 = 0
+}
+
+struct FillSpan {
+    let start: u64
+    let end: u64
+}
+struct ScriptData {
+    let address: u64
+    let size: u8
+    let value: u64
+    let section: u32
+}
+struct ScriptState {
+    var symbols: core.Buffer<ScriptSymbol>
+    var symbol_of: core.Buffer<u32>
+    var outer_of: core.Buffer<u32>
+    var orphans: core.Buffer<u32>
+    var orphan_after: core.Buffer<u32>
+    var orphan_before: core.Buffer<u32>
+    var data: core.Buffer<ScriptData>
+    var file: u32 = 0
+    var made: Bool = false
+    var dot: u64 = 0
+    var load_delta: u64 = 0
+    var unsettled: Bool = false
+    var final_round: Bool = false
+    var segments_last: Int = 4
+    var current: u32 = 0
+    var round: Int = 0
+}
+func script_state() -> ScriptState {
+    return ScriptState(symbols: core.buffer<ScriptSymbol>(capacity: 0), symbol_of: core.buffer<u32>(capacity: 0),
+        outer_of: core.buffer<u32>(capacity: 0), orphans: core.buffer<u32>(capacity: 0), orphan_after: core.buffer<u32>(capacity: 0),
+        orphan_before: core.buffer<u32>(capacity: 0),
+        data: core.buffer<ScriptData>(capacity: 0))
+}
+
+extension Link {
+    // Reserve for both loops in define_script_symbols. A reference can
+    // introduce a name even when the script never assigns to it.
+    func script_name_count() -> Int {
+        var count = 0
+        for i in 0..<self.script.items.count() { if self.script.items[i].kind == item_assign && !self.script.items[i].dot { count += 1 } }
+        for i in 0..<self.script.exprs.count() {
+            let expr = self.script.exprs[i]
+            if expr.kind == expr_symbol && expr.b != 0 { count += 1 }
+        }
+        return count
+    }
+
+    mutating func add_script_file() {
+        if self.script.items.count() == 0 { return }
+        var bytes = InputBytes(base: nil, count: 0)
+        unsafe { bytes = input_bytes(raw.as_const(&self.script.text[0]), count: self.script.text.count()) }
+        self.files.append(InputFile(bytes: bytes, object: unread_object(), lazy: false, origin: 0, member: bytes.prefix(0), live: false,
+            places: core.buffer<Placement>(capacity: 0)))
+        self.script_layout.file = u32(self.files.count() - 1)
+        self.read = self.files.count()
+    }
+
+    func script_symbol_named(_ name: ReadSpan<u8>) -> Int {
+        for k in 0..<self.script_layout.symbols.count() {
+            let symbol = self.script_layout.symbols[k]
+            if Int(symbol.length) == name.count && core.bytes_equal(self.script.span(symbol.at, symbol.length), name) { return k }
+        }
+        return -1
+    }
+
+    mutating func define_script_symbols() {
+        let items = self.script.items.count()
+        if items == 0 { return }
+        self.script_layout.symbol_of = core.buffer_zeroed<u32>(count: items)
+        for i in 0..<items {
+            let item = self.script.items[i]
+            if item.kind != item_assign || item.dot { continue }
+            let name = self.script.span(item.name_at, item.name_length)
+            var k = self.script_symbol_named(name)
+            if k < 0 {
+                self.script_layout.symbols.append(ScriptSymbol(at: item.name_at, length: item.name_length,
+                    provide: item.flags & assign_provide != 0, hidden: item.flags & assign_hidden != 0))
+                k = self.script_layout.symbols.count() - 1
+            } else if item.flags & assign_provide == 0 && self.script_layout.symbols[k].provide {
+                let old = self.script_layout.symbols[k]
+                self.script_layout.symbols[k] = ScriptSymbol(at: old.at, length: old.length, provide: false, hidden: old.hidden)
+            }
+            self.script_layout.symbol_of[i] = u32(k + 1)
+        }
+        for k in 0..<self.script_layout.symbols.count() {
+            let symbol = self.script_layout.symbols[k]
+            let name = self.script.span(symbol.at, symbol.length)
+            var id = self.symbols.find(name, self.files)
+            if symbol.provide {
+                if id.index == 0 || self.symbols.claim_of(id) != claim_none { continue }
+                self.symbols.offer(id, claim(rank: rank_strong, file: linker_file))
+            } else {
+                if id.index == 0 { id = self.symbols.intern(file: self.script_layout.file, at: symbol.at, length: symbol.length, worker: -1, self.files) }
+                self.symbols.offer(id, claim(rank: 0, file: linker_file))
+            }
+            self.script_layout.symbols[k].id = id
+            self.linker_symbols.append(LinkerSymbol(symbol: id, value: .script(k)))
+        }
+        for e in 0..<self.script.exprs.count() {
+            let expr = self.script.exprs[e]
+            if expr.kind != expr_symbol || expr.b == 0 { continue }
+            if self.symbols.find(self.script.span(expr.a, expr.b), self.files).index == 0 {
+                _ = self.symbols.intern(file: self.script_layout.file, at: expr.a, length: expr.b, worker: -1, self.files)
+            }
+        }
+    }
+
+    func script_output_named(_ name: ReadSpan<u8>) -> u32 {
+        for i in 0..<self.script_layout.outer_of.count() {
+            let outer = self.script_layout.outer_of[i]
+            if outer == 0 { continue }
+            let item = self.script.items[i]
+            if core.bytes_equal(self.script.span(item.name_at, item.name_length), name) { return outer }
+        }
+        return 0
+    }
+
+    func input_symbol_value(_ id: SymId) -> Optional<ScriptValue> {
+        let value = self.symbols.claim_of(id)
+        if value == claim_none { return .none }
+        let owner = Int(claim_file(value))
+        if owner >= self.files.count() || self.files[owner].shared { return .none }
+        let input = self.files[owner].bytes
+        let bytes = input.span()
+        for s in self.files[owner].object.first_global..<self.files[owner].object.symbol_count {
+            if self.global_id(owner, s) != id || self.defines(owner, s) == 0 { continue }
+            let section = self.files[owner].object.symbol_section(bytes, s)
+            let kind = bytes[Int(self.files[owner].object.symbols) + s * elf_symbol_size + 4] & 0x0f
+            var output: u32 = 0
+            if section != section_index_absolute && section < section_index_reserved && Int(section) < self.files[owner].places.count() {
+                output = self.files[owner].places[Int(section)].section
+            }
+            return .some(ScriptValue(value: self.defined_address(owner, s), section: output, constant: false, kind: kind))
+        }
+        return .none
+    }
+
+    mutating func script_name_value(_ at: u32, _ length: u32) -> ScriptValue {
+        let copy = copied(self.script.span(at, length))
+        let name = copy.span()
+        let k = self.script_symbol_named(name)
+        let id = self.symbols.find(name, self.files)
+        let provided = k >= 0 && self.script_layout.symbols[k].provide
+        if id.index != 0 && (k < 0 || provided) && claim_file(self.symbols.claim_of(id)) != linker_file {
+            if case .some(let found) = self.input_symbol_value(id) { return found }
+        }
+        if k >= 0 && (self.script_layout.symbols[k].defined || self.script_layout.symbols[k].known) {
+            let symbol = self.script_layout.symbols[k]
+            return ScriptValue(value: symbol.value, section: symbol.section, constant: false, kind: symbol.kind)
+        }
+        if id.index != 0 && claim_file(self.symbols.claim_of(id)) == linker_file && k < 0 {
+            for i in 0..<self.linker_symbols.count() {
+                if self.linker_symbols[i].symbol == id { return ScriptValue(value: self.linker_value(self.linker_symbols[i].value)) }
+            }
+        }
+        if k >= 0 && self.script_layout.round == 0 { self.script_layout.unsettled = true }
+        if self.script_layout.final_round {
+            self.problems.append(Problem(code: .undefined_symbol, message: "symbol a linker script uses is not defined", number: i64(at),
+                input: script_input))
+        }
+        return ScriptValue(value: 0)
+    }
+
+    mutating func script_value(_ node: u32) -> ScriptValue {
+        let e = self.script.exprs[Int(node)]
+        if e.kind == expr_number { return ScriptValue(value: e.value, constant: true) }
+        if e.kind == expr_dot { return ScriptValue(value: self.script_layout.dot, section: self.script_dot_section()) }
+        if e.kind == expr_symbol { return self.script_name_value(e.a, e.b) }
+        if e.kind == expr_unary {
+            let a = self.script_value(e.a)
+            return ScriptValue(value: apply_unary(e.op, a.value), constant: a.constant)
+        }
+        if e.kind == expr_ternary {
+            let condition = self.script_value(e.a)
+            if condition.value != 0 { return self.script_value(e.b) }
+            return self.script_value(e.c)
+        }
+        if e.kind == expr_binary {
+            let a = self.script_value(e.a)
+            let b = self.script_value(e.b)
+            guard case .some(let result) = apply_binary(e.op, a.value, b.value) else {
+                if self.script_layout.final_round {
+                    self.problems.append(Problem(code: .malformed_input, message: "division by zero in a linker script", input: script_input))
+                }
+                return ScriptValue(value: 0)
+            }
+            var section: u32 = 0
+            if e.op == op_add && a.section != 0 && b.section == 0 { section = a.section }
+            if e.op == op_add && a.section == 0 && b.section != 0 { section = b.section }
+            if e.op == op_subtract && a.section != 0 && b.section == 0 { section = a.section }
+            return ScriptValue(value: result, section: section, constant: a.constant && b.constant)
+        }
+        if e.op == fn_addr || e.op == fn_sizeof || e.op == fn_loadaddr || e.op == fn_alignof {
+            let name = self.script.span(e.a, e.b)
+            let outer = self.script_output_named(name)
+            if outer == 0 {
+                return ScriptValue(value: 0)
+            }
+            let section = self.outputs[Int(outer) - 1]
+            if e.op == fn_addr { return ScriptValue(value: section.address, section: outer) }
+            if e.op == fn_sizeof { return ScriptValue(value: section.size) }
+            if e.op == fn_loadaddr { return ScriptValue(value: section.load) }
+            return ScriptValue(value: section.alignment)
+        }
+        if e.op == fn_defined {
+            let name = self.script.span(e.a, e.b)
+            let k = self.script_symbol_named(name)
+            if k >= 0 && self.script_layout.symbols[k].defined { return ScriptValue(value: 1, constant: true) }
+            let id = self.symbols.find(name, self.files)
+            if id.index != 0 && self.symbols.claim_of(id) != claim_none && claim_file(self.symbols.claim_of(id)) != linker_file {
+                return ScriptValue(value: 1, constant: true)
+            }
+            return ScriptValue(value: 0, constant: true)
+        }
+        if e.op == fn_segment_start { return self.script_value(e.c) }
+        if e.op == fn_sizeof_headers {
+            var headers = self.script_layout.segments_last
+            if self.script.headers.count() != 0 { headers = self.script.headers.count() }
+            return ScriptValue(value: u64(elf_header_size + headers * elf_program_size), constant: true)
+        }
+        if e.op == fn_align {
+            if e.b == no_expr {
+                let alignment = self.script_value(e.a)
+                return ScriptValue(value: align_value(self.script_layout.dot, alignment.value), section: self.script_dot_section())
+            }
+            let value = self.script_value(e.a)
+            let alignment = self.script_value(e.b)
+            return ScriptValue(value: align_value(value.value, alignment.value), section: value.section, constant: value.constant && alignment.constant)
+        }
+        let a = self.script_value(e.a)
+        if e.op == fn_absolute { return ScriptValue(value: a.value) }
+        if e.op == fn_log2ceil {
+            var bits: u64 = 0
+            while bits < 64 && (u64(1) << bits) < a.value { bits += 1 }
+            return ScriptValue(value: bits, constant: a.constant)
+        }
+        let b = self.script_value(e.b)
+        var pick = a
+        if (e.op == fn_max) == (b.value > a.value) { pick = b }
+        return ScriptValue(value: pick.value, section: pick.section, constant: a.constant && b.constant)
+    }
+
+    func script_class(_ node: u32) -> u8 {
+        let e = self.script.exprs[Int(node)]
+        if e.kind == expr_number || e.kind == expr_unary { return class_absolute }
+        if e.kind == expr_dot { return class_address }
+        if e.kind == expr_symbol { return self.script_name_class(e.a, e.b) }
+        if e.kind == expr_ternary { return script_either(self.script_class(e.b), self.script_class(e.c)) }
+        if e.kind == expr_binary {
+            let a = self.script_class(e.a)
+            let b = self.script_class(e.b)
+            if e.op != op_add && e.op != op_subtract { return class_absolute }
+            if a == class_depends || b == class_depends { return class_depends }
+            if a == class_address && b == class_absolute { return class_address }
+            if e.op == op_add && a == class_absolute && b == class_address { return class_address }
+            return class_absolute
+        }
+        if e.op == fn_addr { return class_address }
+        if e.op == fn_align {
+            if e.b == no_expr { return class_address }
+            return self.script_class(e.a)
+        }
+        if e.op == fn_segment_start { return self.script_class(e.c) }
+        if e.op == fn_max || e.op == fn_min { return script_either(self.script_class(e.a), self.script_class(e.b)) }
+        return class_absolute
+    }
+
+    func script_name_class(_ at: u32, _ length: u32) -> u8 {
+        let name = self.script.span(at, length)
+        let k = self.script_symbol_named(name)
+        let id = self.symbols.find(name, self.files)
+        let provided = k >= 0 && self.script_layout.symbols[k].provide
+        if id.index != 0 && (k < 0 || provided) && self.symbols.claim_of(id) != claim_none {
+            let owner = Int(claim_file(self.symbols.claim_of(id)))
+            if owner < self.files.count() && !self.files[owner].shared {
+                if self.symbol_flags[Int(id.index)] & symbol_absolute != 0 { return class_absolute }
+                return class_address
+            }
+        }
+        if k >= 0 {
+            let sort_of = self.script_layout.symbols[k].sort_of
+            if sort_of == 0 { return class_depends }
+            return sort_of
+        }
+        return class_absolute
+    }
+    // The scan needs to distinguish absolute symbols before layout determines their values.
+    // check_script_classes verifies this prediction after layout.
+    mutating func classify_script_symbols() {
+        let count = self.script_layout.symbols.count()
+        if count == 0 { return }
+        for _ in 0..<8 {
+            var before = core.buffer<u8>(capacity: count)
+            for k in 0..<count { before.append(self.script_layout.symbols[k].sort_of) }
+            for i in 0..<self.script.items.count() {
+                let item = self.script.items[i]
+                if item.kind != item_assign || item.dot || self.script_unused_provide(i) { continue }
+                let k = Int(self.script_layout.symbol_of[i]) - 1
+                if k < 0 { continue }
+                var sort_of = self.script_class(item.expr)
+                if !self.script.has_sections { sort_of = class_absolute }
+                if item.op != 61 && self.script_layout.symbols[k].sort_of != 0 { sort_of = self.script_layout.symbols[k].sort_of }
+                self.script_layout.symbols[k].sort_of = sort_of
+            }
+            var same = true
+            for k in 0..<count { if before[k] != self.script_layout.symbols[k].sort_of { same = false } }
+            if same { break }
+        }
+        for k in 0..<count {
+            let symbol = self.script_layout.symbols[k]
+            if symbol.sort_of == class_absolute && symbol.id.index != 0 {
+                self.symbol_flags[Int(symbol.id.index)] = self.symbol_flags[Int(symbol.id.index)] | symbol_absolute
+            }
+            if symbol.hidden && symbol.id.index != 0 && claim_file(self.symbols.claim_of(symbol.id)) == linker_file {
+                self.symbol_flags[Int(symbol.id.index)] = self.symbol_flags[Int(symbol.id.index)] | symbol_hidden
+            }
+        }
+    }
+
+    mutating func check_script_classes() {
+        for k in 0..<self.script_layout.symbols.count() {
+            let symbol = self.script_layout.symbols[k]
+            if !symbol.known || symbol.id.index == 0 || self.symbol_flags[Int(symbol.id.index)] & symbol_used == 0 { continue }
+            if (symbol.section == 0) != (symbol.sort_of == class_absolute) {
+                self.problems.append(Problem(code: .unsupported_input,
+                    message: "linker script symbol is absolute in one layout and an address in another, which hld cannot plan relocations for",
+                    number: i64(symbol.at), input: script_input))
+            }
+        }
+    }
+
+    func script_dot_section() -> u32 {
+        if self.script_layout.current != 0 { return self.script_layout.current }
+        return script_address
+    }
+
+    mutating func script_define(_ k: Int, _ value: ScriptValue, item: Int) {
+        var section = value.section
+        if section == script_address || (section != 0 && self.script_layout.current == 0) { section = self.section_for_address(value.value, after: item) }
+        let old = self.script_layout.symbols[k]
+        if old.known && (old.value != value.value || old.section != section) { self.script_layout.unsettled = true }
+        if !old.known { self.script_layout.unsettled = true }
+        self.script_layout.symbols[k].value = value.value
+        self.script_layout.symbols[k].section = section
+        self.script_layout.symbols[k].kind = value.kind
+        self.script_layout.symbols[k].defined = true
+        self.script_layout.symbols[k].known = true
+    }
+
+    func section_for_address(_ address: u64, after item: Int) -> u32 {
+        var before: u32 = 0
+        var next: u32 = 0
+        for i in 0..<self.script_layout.outer_of.count() {
+            let outer = self.script_layout.outer_of[i]
+            if outer == 0 || self.outputs[Int(outer) - 1].flags & flag_alloc == 0 { continue }
+            let section = self.outputs[Int(outer) - 1]
+            if section.address <= address && address <= section.address + section.size {
+                if before == 0 || i < item { return outer }
+            }
+            if i < item { before = outer } else if next == 0 { next = outer }
+        }
+        if next != 0 { return next }
+        return before
+    }
+
+    mutating func script_assign(_ i: Int, start: u64) {
+        if self.script_unused_provide(i) { return }
+        let item = self.script.items[i]
+        var value = self.script_value(item.expr)
+        if item.op != 61 {
+            var current = ScriptValue(value: self.script_layout.dot, section: self.script_layout.current)
+            if !item.dot { current = self.script_name_value(item.name_at, item.name_length) }
+            var op = op_add
+            if item.op == 45 { op = op_subtract }
+            if item.op == 42 { op = op_multiply }
+            if item.op == 47 { op = op_divide }
+            if item.op == 60 { op = op_shift_left }
+            if item.op == 62 { op = op_shift_right }
+            if item.op == 38 { op = op_and }
+            if item.op == 124 { op = op_or }
+            var result: u64 = 0
+            if case .some(let computed) = apply_binary(op, current.value, value.value) { result = computed }
+            value = ScriptValue(value: result, section: current.section)
+        }
+        if item.dot {
+            var target = value.value
+            if self.script_layout.current != 0 && value.constant && item.op == 61 { target = start &+ value.value }
+            if self.script_layout.current != 0 && target < self.script_layout.dot && self.script_layout.final_round {
+                self.problems.append(Problem(code: .malformed_input, message: "linker script moves the location counter backward",
+                    number: i64(item.at), input: script_input))
+            }
+            self.script_layout.dot = target
+            return
+        }
+        let k = Int(self.script_layout.symbol_of[i]) - 1
+        if k >= 0 { self.script_define(k, value, item: i) }
+    }
+
+    func script_unused_provide(_ i: Int) -> Bool {
+        let item = self.script.items[i]
+        if item.kind != item_assign || item.dot || item.flags & assign_provide == 0 { return false }
+        let k = Int(self.script_layout.symbol_of[i]) - 1
+        return k < 0 || self.script_layout.symbols[k].id.index == 0
+    }
+    mutating func script_assert(_ i: Int) {
+        let item = self.script.items[i]
+        let condition = self.script_value(item.expr)
+        if self.script_layout.final_round && condition.value == 0 {
+            self.problems.append(Problem(code: .script_assertion, message: "linker script assertion failed", number: i64(item.name_at),
+                input: script_input))
+        }
+    }
+
+    mutating func make_script_outputs() {
+        let items = self.script.items.count()
+        self.script_layout.outer_of = core.buffer_zeroed<u32>(count: items)
+        var last_of_rank = core.buffer_zeroed<u32>(count: 10)
+        let first = Int(self.script.sections_first)
+        let end = first + Int(self.script.sections_count)
+        var i = first
+        while i < end {
+            let item = self.script.items[i]
+            if item.kind != item_output {
+                i += 1
+                continue
+            }
+            let name = self.script.span(item.name_at, item.name_length)
+            let body_end = i + 1 + Int(item.count)
+            if core.bytes_equal(name, core.string_bytes("/DISCARD/")) {
+                i = body_end
+                continue
+            }
+            var children = 0
+            var flags: u64 = 0
+            var all_nobits = true
+            var kind: u32 = 0
+            var mixed = false
+            var alignment: u64 = 1
+            for n in 0..<self.outputs.count() {
+                let native = self.outputs[n]
+                let described = native.description != 0 && self.script_matcher.descriptions[Int(native.description) - 1].output == u32(i)
+                let joining = native.description == 0 && !native.outer && native.parent == 0 && core.bytes_equal(self.output_section_name(n), name)
+                if !described && !joining { continue }
+                children += 1
+                flags = flags | native.flags
+                if native.kind != section_nobits { all_nobits = false }
+                if kind == 0 { kind = native.kind } else if kind != native.kind && native.kind != section_nobits { mixed = true }
+                if native.alignment > alignment { alignment = native.alignment }
+            }
+            // As GNU ld: kept if it has contents, data, or an assignment to `.`
+            // that is not ALIGN (which makes no room by itself); symbol assignments
+            // alone do not keep it (they are still made, where it would have been).
+            var filled = false
+            for n in 0..<self.outputs.count() {
+                let native = self.outputs[n]
+                let later = u32(n + 1) == self.dyn.relr.section
+                if native.description != 0 && self.script_matcher.descriptions[Int(native.description) - 1].output == u32(i) && (native.size != 0 || later) {
+                    filled = true
+                }
+            }
+            for n in 0..<self.outputs.count() {
+                let other = self.outputs[n]
+                if other.description == 0 && !other.outer && other.parent == 0 && other.size != 0 && core.bytes_equal(self.output_section_name(n), name) {
+                    filled = true
+                }
+            }
+            for b in i + 1..<body_end {
+                let body = self.script.items[b]
+                if body.kind == item_data { filled = true }
+                if body.kind == item_assign && self.relocatable { filled = true }
+                if body.kind == item_assign && body.dot && !self.script_only_aligns(body.expr) { filled = true }
+            }
+            if !filled {
+                i = body_end
+                continue
+            }
+            var has_data = false
+            for b in i + 1..<body_end { if self.script.items[b].kind == item_data { has_data = true } }
+            if children == 0 {
+                flags = special_section_flags(name)
+                if has_data { flags = flags | flag_alloc } else { flags = flags | flag_write }
+            }
+            var made_kind = section_progbits
+            if item.op == output_type_noload || (children != 0 && all_nobits) { made_kind = section_nobits }
+            else if !mixed && kind != 0 && kind != section_nobits { made_kind = kind }
+            if item.op == output_type_info { flags = flags & ~flag_alloc }
+            let at = u32(self.names.count())
+            for byte in name { self.names.append(byte) }
+            var outer = OutputSection(name: at, name_length: item.name_length, kind: made_kind, flags: flags,
+                rank: u8(section_rank(made_kind, flags)), alignment: alignment)
+            outer.outer = true
+            outer.bare = children == 0 && !has_data
+            self.outputs.append(outer)
+            let index = u32(self.outputs.count())
+            self.script_layout.outer_of[i] = index
+            for n in 0..<self.outputs.count() - 1 {
+                let native = self.outputs[n]
+                if native.description == 0 || self.script_matcher.descriptions[Int(native.description) - 1].output != u32(i) { continue }
+                self.outputs[n].parent = index
+                if children == 1 {
+                    self.outputs[Int(index) - 1].link = native.link
+                    self.outputs[Int(index) - 1].info = native.info
+                    self.outputs[Int(index) - 1].entry_size = native.entry_size
+                }
+            }
+            var content_flags = flags
+            if children == 0 {
+                content_flags = 0
+                if has_data { content_flags = flag_alloc }
+            }
+            let placing = section_rank(made_kind, content_flags)
+            last_of_rank[placing] = u32(i + 1)
+            i = body_end
+        }
+        if self.fix_section != 0 && self.outputs[Int(self.fix_section) - 1].description == 0 {
+            var best: u32 = 0
+            var most: u64 = 0
+            for o in 0..<self.outputs.count() {
+                let flags = self.outputs[o].flags
+                if !self.outputs[o].outer || flags & flag_exec == 0 || flags & flag_alloc == 0 { continue }
+                var code: u64 = 0
+                for n in 0..<self.outputs.count() { if self.outputs[n].parent == u32(o + 1) { code += self.outputs[n].size } }
+                if code > most {
+                    best = u32(o + 1)
+                    most = code
+                }
+            }
+            if best != 0 { self.outputs[Int(self.fix_section) - 1].parent = best }
+        }
+        var first_output = no_expr
+        for k in 0..<items { if first_output == no_expr && self.script.items[k].kind == item_output { first_output = u32(k) } }
+        for n in 0..<self.outputs.count() {
+            if self.outputs[n].outer || self.outputs[n].description != 0 || self.outputs[n].parent != 0 { continue }
+            var joined: u32 = 0
+            for o in 0..<self.outputs.count() {
+                if self.outputs[o].outer && joined == 0 && core.bytes_equal(self.output_section_name(o), self.output_section_name(n)) { joined = u32(o + 1) }
+            }
+            if joined != 0 {
+                self.outputs[n].parent = joined
+                self.outputs[Int(joined) - 1].flags = self.outputs[Int(joined) - 1].flags | self.outputs[n].flags
+                if self.outputs[n].alignment > self.outputs[Int(joined) - 1].alignment { self.outputs[Int(joined) - 1].alignment = self.outputs[n].alignment }
+                continue
+            }
+            self.outputs[n].outer = true
+            var rank = section_rank(self.outputs[n].kind, self.outputs[n].flags)
+            var after = u32(items)
+            var before = no_expr
+            let named = self.orphan_named_place(n)
+            if rank == 1 { rank = 3 }
+            if named != no_expr { after = named }
+            else if rank != 9 {
+                if last_of_rank[rank] != 0 { after = last_of_rank[rank] - 1 }
+                else {
+                    var best: u32 = 0
+                    for r in 1..<9 {
+                        var fits = false
+                        if rank <= 2 { fits = r <= 3 }
+                        else if rank == 6 || rank == 7 { fits = r <= 3 || r == 6 || r == 7 }
+                        else if rank == 8 { fits = true }
+                        else if rank == 4 || rank == 5 { fits = r >= 4 }
+                        if fits && last_of_rank[r] > best { best = last_of_rank[r] }
+                    }
+                    if best != 0 { after = best - 1 }
+                    else {
+                        after = no_expr
+                        before = first_output
+                        if before == no_expr { after = u32(items) }
+                    }
+                }
+            }
+            if self.orphan_handling != 0 { self.orphan_warnings.append(u32(n + 1)) }
+            self.script_layout.orphans.append(u32(n + 1))
+            self.script_layout.orphan_after.append(after)
+            self.script_layout.orphan_before.append(before)
+        }
+        self.order_orphans()
+        if self.orphan_handling == 2 && self.orphan_warnings.count() != 0 {
+            self.problems.append(Problem(code: .unsupported_input, message: "sections the linker script does not place (--orphan-handling=error)"))
+        }
+        self.script_layout.made = true
+    }
+
+    func orphan_named_place(_ n: Int) -> u32 {
+        let section = self.outputs[n]
+        let name = self.output_section_name(n)
+        var place: StaticString = ".text"
+        if section.flags & flag_alloc == 0 {
+            if starts_with(name, ".debug") || starts_with(name, ".zdebug") || starts_with(name, ".gnu.debuglto_.debug_") ||
+                starts_with(name, ".gnu.linkonce.wi.") || starts_with(name, ".line") || starts_with(name, ".stab") ||
+                core.bytes_equal(name, core.string_bytes(".gdb_index")) { return no_expr }
+            place = ".comment"
+        }
+        else if section.kind == section_note {
+            let interp = self.output_item_named(".interp")
+            if interp != no_expr { return interp }
+            let rodata = self.output_item_named(".rodata")
+            if rodata != no_expr { return rodata }
+        }
+        else if section.kind == section_nobits && section.flags & flag_tls == 0 { place = ".bss" }
+        else if section.flags & flag_tls != 0 { place = ".tdata" }
+        else if section.flags & flag_write != 0 { place = ".data" }
+        else if section.kind == section_rela { place = ".rela.dyn" }
+        else if section.flags & flag_exec == 0 { place = ".rodata" }
+        return self.output_item_named(place)
+    }
+
+    func output_item_named(_ name: StaticString) -> u32 {
+        let wanted = core.string_bytes(name)
+        for i in 0..<self.script.items.count() {
+            let item = self.script.items[i]
+            if item.kind == item_output && core.bytes_equal(self.script.span(item.name_at, item.name_length), wanted) { return u32(i) }
+        }
+        return no_expr
+    }
+
+    mutating func order_orphans() {
+        let count = self.script_layout.orphans.count()
+        if count < 2 { return }
+        var read = core.buffer_zeroed<u64>(count: self.outputs.count())
+        for f in 0..<self.files.count() {
+            for s in 0..<self.files[f].places.count() {
+                let section = Int(self.files[f].places[s].section)
+                if section != 0 && read[section - 1] == 0 { read[section - 1] = (u64(f) << 32 | u64(s)) + 1 }
+            }
+        }
+        var first_input = -1
+        for f in 0..<self.files.count() {
+            if first_input < 0 && self.files[f].live && !self.files[f].shared && self.files[f].object.sections.count() != 0 { first_input = f }
+        }
+        if self.property_section != 0 {
+            for f in 0..<self.files.count() {
+                if !self.files[f].live || self.files[f].shared || read[Int(self.property_section) - 1] != 0 { continue }
+                let input = self.files[f].bytes
+                let bytes = input.span()
+                for s in 0..<self.files[f].object.sections.count() {
+                    if read[Int(self.property_section) - 1] == 0 &&
+                        core.bytes_equal(self.files[f].object.section_name(bytes, s), core.string_bytes(".note.gnu.property")) {
+                        read[Int(self.property_section) - 1] = (u64(f) << 32 | u64(s)) + 1
+                    }
+                }
+            }
+        }
+        if self.note_section != 0 && first_input >= 0 {
+            read[Int(self.note_section) - 1] = (u64(first_input) << 32 | u64(self.files[first_input].object.sections.count())) + 1
+        }
+        var keys = core.buffer_zeroed<u64>(count: count)
+        var last: u64 = 0
+        for k in 0..<count {
+            let o = self.script_layout.orphans[k]
+            let moved = o == self.property_section || o == self.note_section
+            if read[Int(o) - 1] != 0 { keys[k] = read[Int(o) - 1] } else { keys[k] = last }
+            if !moved { last = keys[k] }
+        }
+        var order = core.buffer<u32>(capacity: count)
+        for k in 0..<count { order.append(u32(k)) }
+        var by_read = { [keys = borrow keys] (a: borrowing u32, b: borrowing u32) -> Bool in
+            let x = keys.pointee[Int(a)]
+            let y = keys.pointee[Int(b)]
+            return x < y || (x == y && a < b)
+        }
+        core.sort(order.mutable_span(), &by_read)
+        var taken = core.buffer_zeroed<u8>(count: count)
+        var final = core.buffer<u32>(capacity: count)
+        for p in 0..<count {
+            let k = Int(order[p])
+            if taken[k] != 0 { continue }
+            taken[k] = 1
+            if !self.orphan_is_loaded_note(k) {
+                final.append(u32(k))
+                continue
+            }
+            var notes = core.buffer<u32>(capacity: 4)
+            notes.append(u32(k))
+            for q in p + 1..<count {
+                let j = Int(order[q])
+                if taken[j] != 0 || !self.orphan_is_loaded_note(j) { continue }
+                if self.script_layout.orphan_after[j] != self.script_layout.orphan_after[k] ||
+                    self.script_layout.orphan_before[j] != self.script_layout.orphan_before[k] { continue }
+                taken[j] = 1
+                notes.append(u32(j))
+            }
+            for a in 1..<notes.count() {
+                var b = a
+                while b > 0 && self.orphan_alignment(Int(notes[b - 1])) < self.orphan_alignment(Int(notes[b])) {
+                    let swap = notes[b - 1]
+                    notes[b - 1] = notes[b]
+                    notes[b] = swap
+                    b -= 1
+                }
+            }
+            for n in 0..<notes.count() { final.append(notes[n]) }
+        }
+        var orphans = core.buffer<u32>(capacity: count)
+        var after = core.buffer<u32>(capacity: count)
+        var before = core.buffer<u32>(capacity: count)
+        for p in 0..<count {
+            let k = Int(final[p])
+            orphans.append(self.script_layout.orphans[k])
+            after.append(self.script_layout.orphan_after[k])
+            before.append(self.script_layout.orphan_before[k])
+        }
+        self.script_layout.orphans = consume orphans
+        self.script_layout.orphan_after = consume after
+        self.script_layout.orphan_before = consume before
+    }
+
+    func orphan_is_loaded_note(_ k: Int) -> Bool {
+        let section = self.outputs[Int(self.script_layout.orphans[k]) - 1]
+        return section.kind == section_note && section.flags & flag_alloc != 0
+    }
+    func orphan_alignment(_ k: Int) -> u64 {
+        return self.outputs[Int(self.script_layout.orphans[k]) - 1].alignment
+    }
+
+    mutating func script_lay_out_outer(_ outer: u32, item i: Int) {
+        let index = Int(outer) - 1
+        let allocated = self.outputs[index].flags & flag_alloc != 0
+        let saved = self.script_layout.dot
+        var start = self.script_layout.dot
+        var alignment = self.outputs[index].alignment
+        var explicit = false
+        var item = ScriptItem(kind: 0)
+        if i >= 0 {
+            item = self.script.items[i]
+            if item.align != no_expr {
+                let wanted = self.script_value(item.align)
+                if wanted.value > alignment { alignment = wanted.value }
+            }
+            if item.expr != no_expr {
+                start = self.script_value(item.expr).value
+                explicit = true
+            }
+        }
+        if i < 0 && (!allocated || self.relocatable) {
+            start = 0
+            explicit = true
+        }
+        if !explicit { start = align_value(start, alignment) }
+        self.outputs[index].alignment = alignment
+        if i >= 0 && item.load != no_expr {
+            let load = self.script_value(item.load).value
+            self.script_layout.load_delta = load &- start
+        }
+        self.outputs[index].address = start
+        self.outputs[index].load = start &+ self.script_layout.load_delta
+        self.script_layout.current = outer
+        self.script_layout.dot = start
+        if i < 0 {
+            self.script_layout.dot = start + self.outputs[index].size
+        } else {
+            for b in i + 1..<i + 1 + Int(item.count) {
+                let body = self.script.items[b]
+                if body.kind == item_assign {
+                    let before = self.script_layout.dot
+                    self.script_assign(b, start: start)
+                    if self.script_layout.dot != before && item.op != output_type_info {
+                        let flags = self.outputs[index].flags | flag_alloc
+                        var kind = self.outputs[index].kind
+                        if self.outputs[index].bare && item.op != output_type_noload {
+                            let name = self.output_section_name(index)
+                            let special = special_section_kind(name)
+                            kind = section_nobits
+                            if self.relocatable && special != 0 { kind = special }
+                        }
+                        self.outputs[index].flags = flags
+                        self.outputs[index].kind = kind
+                        self.outputs[index].rank = u8(section_rank(kind, flags))
+                    }
+                }
+                else if body.kind == item_assert { self.script_assert(b) }
+                else if body.kind == item_data {
+                    let value = self.script_value(body.expr)
+                    if self.script_layout.final_round {
+                        self.script_layout.data.append(ScriptData(address: self.script_layout.dot, size: body.op, value: value.value, section: outer))
+                    }
+                    self.script_layout.dot += u64(body.op)
+                } else if body.kind == item_input {
+                    let description = self.description_of_item(b)
+                    if description == 0 { continue }
+                    for n in 0..<self.outputs.count() {
+                        if self.outputs[n].description != description || self.outputs[n].parent != outer { continue }
+                        let at = align_value(self.script_layout.dot, self.outputs[n].alignment)
+                        self.outputs[n].address = at
+                        self.outputs[n].load = at &+ self.script_layout.load_delta
+                        self.script_layout.dot = at + self.outputs[n].size
+                    }
+                }
+            }
+            for n in 0..<self.outputs.count() {
+                if self.outputs[n].parent != outer || self.outputs[n].description != 0 { continue }
+                let at = align_value(self.script_layout.dot, self.outputs[n].alignment)
+                self.outputs[n].address = at
+                self.outputs[n].load = at &+ self.script_layout.load_delta
+                self.script_layout.dot = at + self.outputs[n].size
+            }
+            self.outputs[index].size = self.script_layout.dot - start
+        }
+        self.script_layout.current = 0
+        let tls_zero = self.outputs[index].flags & flag_tls != 0 && self.outputs[index].kind == section_nobits
+        if self.outputs[index].flags & flag_alloc == 0 || tls_zero { self.script_layout.dot = saved }
+    }
+
+    func description_of_item(_ item: Int) -> u32 {
+        for d in 0..<self.script_matcher.descriptions.count() {
+            if Int(self.script_matcher.descriptions[d].item) == item { return u32(d + 1) }
+        }
+        return 0
+    }
+
+    mutating func script_round() {
+        self.script_layout.dot = 0
+        self.script_layout.load_delta = 0
+        self.script_layout.current = 0
+        for k in 0..<self.script_layout.symbols.count() { self.script_layout.symbols[k].defined = false }
+        self.script_layout.data.clear()
+        let items = self.script.items.count()
+        var i = 0
+        while i < items {
+            let item = self.script.items[i]
+            if item.kind == item_output {
+                for o in 0..<self.script_layout.orphans.count() {
+                    if self.script_layout.orphan_before[o] == u32(i) { self.script_lay_out_outer(self.script_layout.orphans[o], item: -1) }
+                }
+                let outer = self.script_layout.outer_of[i]
+                if outer != 0 { self.script_lay_out_outer(outer, item: i) }
+                else if !core.bytes_equal(self.script.span(item.name_at, item.name_length), core.string_bytes("/DISCARD/")) {
+                    for b in i + 1..<i + 1 + Int(item.count) {
+                        let body = self.script.items[b]
+                        if body.kind == item_assign && !body.dot { self.script_assign(b, start: self.script_layout.dot) }
+                        else if body.kind == item_assert { self.script_assert(b) }
+                    }
+                }
+                self.script_place_orphans(after: u32(i))
+                i += 1 + Int(item.count)
+                continue
+            }
+            if item.kind == item_assign { self.script_assign(i, start: 0) }
+            else if item.kind == item_assert { self.script_assert(i) }
+            i += 1
+        }
+        self.script_place_orphans(after: u32(items))
+    }
+    mutating func script_place_orphans(after item: u32) {
+        for o in 0..<self.script_layout.orphans.count() {
+            if self.script_layout.orphan_after[o] == item { self.script_lay_out_outer(self.script_layout.orphans[o], item: -1) }
+        }
+    }
+
+    func script_snapshot() -> core.Buffer<u64> {
+        var values = core.buffer<u64>(capacity: self.outputs.count() * 2)
+        for i in 0..<self.outputs.count() {
+            values.append(self.outputs[i].address)
+            values.append(self.outputs[i].size)
+        }
+        return consume values
+    }
+
+    mutating func lay_out_script() {
+        if !self.script_layout.made { self.make_script_outputs() }
+        for _ in 0..<4 {
+            let used = self.script_layout.segments_last
+            let reported = self.problems.count()
+            self.script_layout_pass()
+            if self.script_layout.segments_last == used || self.script.headers.count() != 0 { return }
+            while self.problems.count() > reported { _ = self.problems.pop() }
+            self.segments = core.buffer<Segment>(capacity: 8)
+        }
+        self.problems.append(Problem(code: .malformed_input, message: "linker script's SIZEOF_HEADERS does not settle", input: script_input))
+    }
+    mutating func script_layout_pass() {
+        var rounds = 0
+        while true {
+            let before = self.script_snapshot()
+            self.script_layout.unsettled = false
+            self.script_layout.round = rounds
+            self.script_round()
+            let after = self.script_snapshot()
+            var same = before.count() == after.count()
+            if same { for k in 0..<after.count() { if before[k] != after[k] { same = false } } }
+            if same && !self.script_layout.unsettled { break }
+            rounds += 1
+            if rounds == 16 {
+                self.problems.append(Problem(code: .malformed_input, message: "linker script does not settle in 16 rounds", input: script_input))
+                break
+            }
+        }
+        self.script_layout.final_round = true
+        self.script_round()
+        self.script_layout.final_round = false
+        if !self.relocatable { self.script_segments() }
+    }
+
+    mutating func script_segments() {
+        var loaded = core.buffer<u32>(capacity: 32)
+        var others = core.buffer<u32>(capacity: 32)
+        for i in 0..<self.outputs.count() {
+            if !self.outputs[i].outer { continue }
+            if self.outputs[i].flags & flag_alloc != 0 { loaded.append(u32(i)) } else { others.append(u32(i)) }
+        }
+        var by_address = { [link = borrow self] (a: borrowing u32, b: borrowing u32) -> Bool in
+            let x = link.pointee.outputs[Int(a)]
+            let y = link.pointee.outputs[Int(b)]
+            return x.address < y.address || (x.address == y.address && a < b)
+        }
+        core.sort(loaded.mutable_span(), &by_address)
+        let listed = self.script.headers.count() != 0
+        var spec_load = core.buffer<u32>(capacity: loaded.count())
+        if listed { self.script_header_assignments(&loaded, &spec_load) }
+        var starts = core.buffer_zeroed<u8>(count: loaded.count() + 1)
+        var count = 0
+        var writable = false
+        var end_load: u64 = 0
+        var delta: u64 = 0
+        var last_zero = false
+        for k in 0..<loaded.count() {
+            let section = self.outputs[Int(loaded[k])]
+            if section.flags & flag_tls != 0 && section.kind == section_nobits { continue }
+            let this_delta = section.load &- section.address
+            var new = k == 0 || count == 0
+            if listed {
+                new = new || spec_load[k] != spec_load[k - 1]
+            } else if !new {
+                let shares_page = ((end_load &- 1) & ~(self.page_size - 1)) == (section.load & ~(self.page_size - 1))
+                if this_delta != delta { new = true }
+                else if section.load < end_load { new = true }
+                else if shares_page { new = false }
+                else if align_up(end_load, self.page_size) + self.page_size <= section.load { new = true }
+                else if last_zero && section.kind != section_nobits { new = true }
+                else if !writable && section.flags & flag_write != 0 { new = true }
+            }
+            if new {
+                starts[k] = 1
+                count += 1
+                writable = false
+                delta = this_delta
+            }
+            if section.flags & flag_write != 0 { writable = true }
+            end_load = section.load + section.size
+            last_zero = section.kind == section_nobits && section.flags & flag_tls == 0
+        }
+        var unit_of = core.buffer_zeroed<u64>(count: loaded.count() + 1)
+        var current = 0
+        for k in 0..<loaded.count() {
+            if starts[k] != 0 { current = k }
+            var wanted = self.page_size
+            if self.nmagic { wanted = self.outputs[Int(loaded[k])].alignment }
+            if wanted > unit_of[current] { unit_of[current] = wanted }
+        }
+        for k in 0..<loaded.count() { if unit_of[k] == 0 { unit_of[k] = 1 } }
+        var notes = 0
+        var has_tls = false
+        for k in 0..<loaded.count() {
+            if self.outputs[Int(loaded[k])].kind == section_note { notes += 1 }
+            if self.outputs[Int(loaded[k])].flags & flag_tls != 0 { has_tls = true }
+        }
+        var headers = count + notes + 1
+        if has_tls { headers += 1 }
+        if self.dynamic && self.dyn.dynamic.section != 0 { headers += 1 }
+        if self.frame_header.section != 0 { headers += 1 }
+        if self.property_section != 0 { headers += 1 }
+        if listed { headers = self.script.headers.count() }
+        self.script_layout.segments_last = headers
+        self.header_bytes = u64(elf_header_size + headers * elf_program_size)
+        var offset = self.header_bytes
+        var load = Segment(kind: segment_load, flags: 4)
+        var open = false
+        var backed: u64 = 0
+        for k in 0..<loaded.count() {
+            let index = Int(loaded[k])
+            let section = self.outputs[index]
+            let tls_zero = section.flags & flag_tls != 0 && section.kind == section_nobits
+            if starts[k] != 0 {
+                if open {
+                    load.file_size = backed - load.offset
+                    self.segments.append(load)
+                }
+                let unit = unit_of[k]
+                var at = offset
+                let wanted = section.address % unit
+                if at % unit != wanted {
+                    if at % unit < wanted { at = at - at % unit + wanted } else { at = at - at % unit + unit + wanted }
+                }
+                var start_address = section.address
+                if listed && spec_load[k] != 0xffff_ffff {
+                    let spec = self.script.headers[Int(spec_load[k])]
+                    if spec.file_header || spec.program_headers {
+                        at = u64(elf_header_size)
+                        if spec.file_header { at = 0 }
+                        let below = self.header_bytes - at
+                        if offset != self.header_bytes {
+                            self.problems.append(Problem(code: .unsupported_input,
+                                message: "FILEHDR or PHDRS in a LOAD program header that is not the first in the file", number: i64(spec.name_at), input: script_input))
+                        } else if section.address < below {
+                            self.problems.append(Problem(code: .malformed_input,
+                                message: "no room below the first section for the headers its LOAD program header takes in", number: i64(spec.name_at), input: script_input))
+                        } else {
+                            start_address = section.address - below
+                        }
+                    }
+                }
+                load = Segment(kind: segment_load, flags: 4, offset: at, address: start_address, alignment: unit,
+                    load_delta: section.load &- section.address)
+                open = true
+                backed = at
+            }
+            if tls_zero {
+                self.outputs[index].offset = backed
+                continue
+            }
+            let place = load.offset + (section.address - load.address)
+            self.outputs[index].offset = place
+            if section.flags & flag_write != 0 { load = Segment(kind: segment_load, flags: load.flags | 2, offset: load.offset, address: load.address,
+                memory_size: load.memory_size, alignment: load.alignment, load_delta: load.load_delta) }
+            if section.flags & flag_exec != 0 { load = Segment(kind: segment_load, flags: load.flags | 1, offset: load.offset, address: load.address,
+                memory_size: load.memory_size, alignment: load.alignment, load_delta: load.load_delta) }
+            let end = section.address + section.size - load.address
+            if end > load.memory_size { load.memory_size = end }
+            if section.kind != section_nobits {
+                backed = place + section.size
+                if backed > offset { offset = backed }
+            } else {
+                var later = false
+                for j in k + 1..<loaded.count() {
+                    if starts[j] != 0 { break }
+                    if self.outputs[Int(loaded[j])].kind != section_nobits { later = true }
+                }
+                if later {
+                    backed = place + section.size
+                    if backed > offset { offset = backed }
+                }
+            }
+        }
+        if open {
+            load.file_size = backed - load.offset
+            self.segments.append(load)
+        }
+        if has_tls {
+            var tls = Segment(kind: segment_tls, flags: 4)
+            var first = true
+            for k in 0..<loaded.count() {
+                let section = self.outputs[Int(loaded[k])]
+                if section.flags & flag_tls == 0 { continue }
+                if first {
+                    tls.address = section.address
+                    tls.offset = section.offset
+                    first = false
+                }
+                if section.alignment > tls.alignment { tls.alignment = section.alignment }
+                tls.memory_size = section.address + section.size - tls.address
+                if section.kind != section_nobits { tls.file_size = tls.memory_size }
+            }
+            self.segments.append(tls)
+        }
+        for k in 0..<loaded.count() {
+            let section = self.outputs[Int(loaded[k])]
+            if section.kind != section_note { continue }
+            self.segments.append(Segment(kind: segment_note, flags: 4, offset: section.offset, address: section.address, file_size: section.size,
+                memory_size: section.size, alignment: section.alignment, load_delta: section.load &- section.address))
+        }
+        for n in 0..<self.outputs.count() {
+            let parent = self.outputs[n].parent
+            if parent == 0 { continue }
+            let outer = self.outputs[Int(parent) - 1]
+            self.outputs[n].offset = outer.offset + (self.outputs[n].address - outer.address)
+        }
+        if self.dynamic && self.dyn.dynamic.section != 0 {
+            let dynamic = self.outputs[Int(self.dyn.dynamic.section) - 1]
+            self.segments.append(Segment(kind: segment_dynamic, flags: 6, offset: dynamic.offset, address: dynamic.address,
+                file_size: dynamic.size, memory_size: dynamic.size, alignment: 8))
+        }
+        if self.frame_header.section != 0 {
+            let header = self.outputs[Int(self.frame_header.section) - 1]
+            self.segments.append(Segment(kind: segment_gnu_eh_frame, flags: 4, offset: header.offset + self.frame_header.base,
+                address: header.address + self.frame_header.base, file_size: header.size - self.frame_header.base,
+                memory_size: header.size - self.frame_header.base, alignment: 4))
+        }
+        if self.property_section != 0 {
+            let note = self.outputs[Int(self.property_section) - 1]
+            let size = 16 + u64(self.properties.count()) * 16
+            let outer = self.outputs[self.header_owner(self.property_section)]
+            let address = note.address + self.property_base
+            self.segments.append(Segment(kind: segment_gnu_property, flags: 4, offset: outer.offset + (address - outer.address), address: address,
+                file_size: size, memory_size: size, alignment: 8))
+        }
+        self.segments.append(self.stack_segment())
+        for k in 0..<others.count() {
+            let index = Int(others[k])
+            offset = align_up(offset, self.outputs[index].alignment)
+            self.outputs[index].offset = offset
+            offset += self.outputs[index].size
+        }
+        for n in 0..<self.outputs.count() {
+            let parent = self.outputs[n].parent
+            if parent == 0 || self.outputs[Int(parent) - 1].flags & flag_alloc != 0 { continue }
+            let outer = self.outputs[Int(parent) - 1]
+            self.outputs[n].offset = outer.offset + (self.outputs[n].address - outer.address)
+        }
+        if listed {
+            var made = core.buffer<u32>(capacity: count)
+            for k in 0..<loaded.count() { if starts[k] != 0 { made.append(spec_load[k]) } }
+            self.script_listed_segments(&loaded, &made)
+        }
+        self.section_end = offset
+        for n in 0..<self.outputs.count() {
+            let section = self.outputs[n]
+            if section.outer || section.parent != 0 || section.size == 0 { continue }
+            self.problems.append(Problem(code: .input_limit, message: "section that grew after its empty output section was left out (hld cannot place it)",
+                number: i64(n + 1)))
+        }
+        var order = core.buffer<u32>(capacity: loaded.count() + others.count())
+        for k in 0..<loaded.count() { order.append(loaded[k]) }
+        for k in 0..<others.count() { order.append(others[k]) }
+        self.order = consume order
+    }
+
+    func write_script_fill(_ image: ImageBytes) {
+        let first = Int(self.script.sections_first)
+        for i in first..<first + Int(self.script.sections_count) {
+            let item = self.script.items[i]
+            if item.kind != item_output || item.fill_size == 0 || i >= self.script_layout.outer_of.count() { continue }
+            let outer_number = self.script_layout.outer_of[i]
+            if outer_number == 0 { continue }
+            let outer = self.outputs[Int(outer_number) - 1]
+            if outer.kind == section_nobits || outer.size == 0 { continue }
+            var whole = core.buffer_zeroed<u8>(count: self.outputs.count())
+            var inputs = core.buffer_zeroed<u64>(count: self.outputs.count())
+            var ends = core.buffer_zeroed<u64>(count: self.outputs.count())
+            var spans = core.buffer<FillSpan>(capacity: 16)
+            for f in 0..<self.files.count() {
+                if !self.files[f].live || self.files[f].shared { continue }
+                for s in 0..<self.files[f].places.count() {
+                    let place = self.files[f].places[s]
+                    if place.section == 0 || self.outputs[Int(place.section) - 1].parent != outer_number { continue }
+                    let n = Int(place.section) - 1
+                    if place.pool != 0 || place.frames { whole[n] = 1; continue }
+                    let size = self.files[f].object.sections[s].size
+                    let start = self.outputs[n].address - outer.address + place.offset
+                    spans.append(FillSpan(start: start, end: start + size))
+                    inputs[n] += 1
+                    if place.offset + size > ends[n] { ends[n] = place.offset + size }
+                }
+            }
+            for n in 0..<self.outputs.count() {
+                let child = self.outputs[n]
+                if child.parent != outer_number || child.size == 0 { continue }
+                let start = child.address - outer.address
+                if child.description == 0 || whole[n] != 0 || inputs[n] == 0 {
+                    spans.append(FillSpan(start: start, end: start + child.size))
+                } else if child.size > ends[n] {
+                    spans.append(FillSpan(start: start + ends[n], end: start + child.size))
+                }
+            }
+            for d in 0..<self.script_layout.data.count() {
+                let data = self.script_layout.data[d]
+                if data.section != outer_number { continue }
+                spans.append(FillSpan(start: data.address - outer.address, end: data.address - outer.address + u64(data.size)))
+            }
+            var by_start = { [] (a: borrowing FillSpan, b: borrowing FillSpan) -> Bool in return a.start < b.start }
+            core.sort(spans.mutable_span(), &by_start)
+            var cursor: u64 = 0
+            for k in 0..<spans.count() + 1 {
+                var until = outer.size
+                if k < spans.count() { until = spans[k].start }
+                if until > cursor {
+                    for j in 0..<Int(until - cursor) {
+                        image.put(Int(outer.offset + cursor) + j, u8(truncating: item.fill >> u64((j % Int(item.fill_size)) * 8)))
+                    }
+                }
+                if k < spans.count() && spans[k].end > cursor { cursor = spans[k].end }
+            }
+        }
+    }
+
+    func write_script_data(_ image: ImageBytes) {
+        for i in 0..<self.script_layout.data.count() {
+            let data = self.script_layout.data[i]
+            let outer = self.outputs[Int(data.section) - 1]
+            if outer.kind == section_nobits { continue }
+            let at = Int(outer.offset + (data.address - outer.address))
+            for b in 0..<Int(data.size) { image.put(at + b, u8(truncating: data.value >> u64(b * 8))) }
+        }
+    }
+}
+
+extension Link {
+    mutating func evaluate_script_symbols() {
+        if self.script.items.count() == 0 || self.script.has_sections { return }
+        var rounds = 0
+        while true {
+            self.script_layout.unsettled = false
+            self.script_layout.round = rounds
+            self.script_round()
+            if !self.script_layout.unsettled { break }
+            rounds += 1
+            if rounds == 16 {
+                self.problems.append(Problem(code: .malformed_input, message: "linker script does not settle in 16 rounds", input: script_input))
+                break
+            }
+        }
+        self.script_layout.final_round = true
+        self.script_round()
+        self.script_layout.final_round = false
+    }
+
+    func header_owner(_ section: u32) -> Int {
+        let parent = self.outputs[Int(section) - 1].parent
+        if parent != 0 { return Int(parent) - 1 }
+        return Int(section) - 1
+    }
+}
+
+extension Link {
+    func script_header_named(_ name: NameSpan) -> Int {
+        let wanted = self.script.span(name.at, name.length)
+        for h in 0..<self.script.headers.count() {
+            let spec = self.script.headers[h]
+            if core.bytes_equal(self.script.span(spec.name_at, spec.name_length), wanted) { return h }
+        }
+        return -1
+    }
+
+    func script_headers_of(_ outer: u32) -> (u32, u32) {
+        var stop = -1
+        for o in 0..<self.script_layout.orphans.count() {
+            if self.script_layout.orphans[o] != outer { continue }
+            if self.script_layout.orphan_after[o] != no_expr { stop = Int(self.script_layout.orphan_after[o]) }
+            else { stop = Int(self.script_layout.orphan_before[o]) - 1 }
+        }
+        var last: (u32, u32) = (0, 0)
+        for i in 0..<self.script_layout.outer_of.count() {
+            let here = self.script_layout.outer_of[i]
+            let item = self.script.items[i]
+            if item.kind == item_output && item.names_count != 0 { last = (item.names_first, item.names_count) }
+            if (here != 0 && here == outer) || i == stop { return last }
+        }
+        return last
+    }
+
+    mutating func script_header_assignments(_ loaded: inout core.Buffer<u32>, _ spec_load: inout core.Buffer<u32>) {
+        for h in 0..<self.script.headers.count() {
+            let spec = self.script.headers[h]
+            let in_load = spec.kind == segment_load
+            if (spec.file_header && (!spec.program_headers || !in_load)) || (spec.program_headers && !in_load && spec.kind != segment_phdr) {
+                self.problems.append(Problem(code: .unsupported_input,
+                    message: "FILEHDR without PHDRS, or FILEHDR or PHDRS in a program header other than PT_LOAD or PT_PHDR", number: i64(spec.name_at),
+                    input: script_input))
+            }
+        }
+        for k in 0..<loaded.count() {
+            let (first, count) = self.script_headers_of(loaded[k] + 1)
+            var load: u32 = 0xffff_ffff
+            for n in first..<first + count {
+                let h = self.script_header_named(self.script.names[Int(n)])
+                if h < 0 {
+                    self.problems.append(Problem(code: .malformed_input, message: "program header the linker script does not list",
+                        number: i64(self.script.names[Int(n)].at), input: script_input))
+                    continue
+                }
+                if self.script.headers[h].kind == segment_load && load == 0xffff_ffff { load = u32(h) }
+            }
+            if load == 0xffff_ffff && self.outputs[Int(loaded[k])].size != 0 {
+                var at: i64 = 0
+                for i in 0..<self.script_layout.outer_of.count() { if self.script_layout.outer_of[i] == loaded[k] + 1 { at = i64(self.script.items[i].name_at) } }
+                self.problems.append(Problem(code: .malformed_input, message: "loaded section in no LOAD program header of the linker script",
+                    number: at, input: script_input))
+            }
+            spec_load.append(load)
+        }
+    }
+
+    mutating func script_listed_segments(_ loaded: inout core.Buffer<u32>, _ made: inout core.Buffer<u32>) {
+        var built = core.buffer<Segment>(capacity: self.segments.count())
+        var built_spec = core.buffer<u32>(capacity: self.segments.count())
+        var n = 0
+        for s in 0..<self.segments.count() {
+            if self.segments[s].kind != segment_load { continue }
+            var spec: u32 = 0xffff_ffff
+            if n < made.count() { spec = made[n] }
+            built.append(self.segments[s])
+            built_spec.append(spec)
+            n += 1
+        }
+        var listed = core.buffer<Segment>(capacity: self.script.headers.count())
+        for h in 0..<self.script.headers.count() {
+            let spec = self.script.headers[h]
+            var segment = Segment(kind: spec.kind, flags: 4)
+            var found = false
+            if spec.kind == segment_load {
+                for b in 0..<built.count() {
+                    if built_spec[b] == u32(h) && !found {
+                        segment = built[b]
+                        found = true
+                    }
+                }
+            } else if spec.kind == segment_phdr && spec.program_headers {
+                let size = self.header_bytes - u64(elf_header_size)
+                for b in 0..<built.count() {
+                    let load = built[b]
+                    if load.offset <= u64(elf_header_size) && !found {
+                        segment = Segment(kind: segment_phdr, flags: 4, offset: u64(elf_header_size), address: load.address + u64(elf_header_size) - load.offset,
+                            file_size: size, memory_size: size, alignment: 8, load_delta: load.load_delta)
+                        found = true
+                    }
+                }
+            } else {
+                var flags: u32 = 4
+                for k in 0..<loaded.count() {
+                    let (first, count) = self.script_headers_of(loaded[k] + 1)
+                    var member = false
+                    for n in first..<first + count { if self.script_header_named(self.script.names[Int(n)]) == h { member = true } }
+                    if !member { continue }
+                    let section = self.outputs[Int(loaded[k])]
+                    if !found {
+                        segment = Segment(kind: spec.kind, flags: 4, offset: section.offset, address: section.address,
+                            alignment: section.alignment, load_delta: section.load &- section.address)
+                        found = true
+                    }
+                    if section.flags & flag_write != 0 { flags = flags | 2 }
+                    if section.flags & flag_exec != 0 { flags = flags | 1 }
+                    segment.memory_size = section.address + section.size - segment.address
+                    if section.kind != section_nobits { segment.file_size = segment.memory_size }
+                    if section.alignment > segment.alignment { segment.alignment = section.alignment }
+                }
+                segment = Segment(kind: spec.kind, flags: flags, offset: segment.offset, address: segment.address, file_size: segment.file_size,
+                    memory_size: segment.memory_size, alignment: segment.alignment, load_delta: segment.load_delta)
+                if spec.kind == segment_gnu_stack { segment = self.stack_segment() }
+            }
+            if spec.flags != no_expr {
+                let wanted = self.script_value(spec.flags)
+                segment = Segment(kind: segment.kind, flags: u32(truncating: wanted.value), offset: segment.offset, address: segment.address,
+                    file_size: segment.file_size, memory_size: segment.memory_size, alignment: segment.alignment, load_delta: segment.load_delta)
+            }
+            if spec.load != no_expr {
+                let wanted = self.script_value(spec.load)
+                segment.load_delta = wanted.value &- segment.address
+            }
+            listed.append(segment)
+        }
+        self.segments = consume listed
+    }
+}
+
+extension Link {
+    func script_only_aligns(_ node: u32) -> Bool {
+        let e = self.script.exprs[Int(node)]
+        if e.kind == expr_dot { return true }
+        return e.kind == expr_call && e.op == fn_align && e.b == no_expr
+    }
+}

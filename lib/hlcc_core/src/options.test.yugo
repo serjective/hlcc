@@ -1,0 +1,419 @@
+import core
+import test
+
+func parse_all<const N: Int>(_ parser: inout COptionParser, _ arguments: [StaticString; N]) -> Result<(), Diagnostic> {
+    for argument in arguments { parser.feed(core.string_bytes(argument))? }
+    return .ok(())
+}
+func same(_ options: borrowing COptions, _ text: OptionText, _ expected: StaticString) -> Bool {
+    return core.bytes_equal(options.bytes(text), core.string_bytes(expected))
+}
+@test func ankara_options_are_recorded_in_order() {
+    var parser = c_option_parser()
+    let arguments: [StaticString; 15] = ["-c", "-std=c99", "-O2", "-Iinclude", "-I", "vendor/kumasi", "-DLIMIT=67",
+        "-D", "DEBUG", "-ULIMIT", "-U", "NDEBUG", "-o", "drina.o", "drina.c"]
+    test.expect_ok(parse_all(&parser, arguments))
+    test.expect_ok(parser.finish())
+    assert(parser.options.action == .object && parser.options.standard == .c99 && parser.options.optimization == 2)
+    assert(parser.options.has_output && same(parser.options, parser.options.output, "drina.o"))
+    assert(parser.options.inputs.count() == 1 && same(parser.options, parser.options.inputs[0], "drina.c"))
+    assert(parser.options.include_directories.count() == 2 && same(parser.options, parser.options.include_directories[0], "include"))
+    assert(same(parser.options, parser.options.include_directories[1], "vendor/kumasi"))
+    assert(parser.options.macros.count() == 4)
+    assert(same(parser.options, parser.options.macros[0].name, "LIMIT") && same(parser.options, parser.options.macros[0].value, "67") && !parser.options.macros[0].undefine)
+    assert(same(parser.options, parser.options.macros[1].name, "DEBUG") && same(parser.options, parser.options.macros[1].value, "1"))
+    assert(same(parser.options, parser.options.macros[2].name, "LIMIT") && parser.options.macros[2].undefine)
+    assert(same(parser.options, parser.options.macros[3].name, "NDEBUG") && parser.options.macros[3].undefine)
+}
+@test func tamale_defaults_and_separators() {
+    var parser = c_option_parser()
+    let arguments: [StaticString; 5] = ["accra.c", "-DEMPTY=", "--", "-c", "-odd-name.c"]
+    test.expect_ok(parse_all(&parser, arguments))
+    test.expect_ok(parser.finish())
+    assert(parser.options.action == .executable && parser.options.standard == .c17 && parser.options.optimization == 0 && !parser.options.has_output)
+    assert(parser.options.inputs.count() == 3 && same(parser.options, parser.options.inputs[1], "-c") && same(parser.options, parser.options.inputs[2], "-odd-name.c"))
+    assert(parser.options.macros.count() == 1 && same(parser.options, parser.options.macros[0].name, "EMPTY") && parser.options.macros[0].value.count == 0)
+    var only = c_option_parser()
+    let preprocess: [StaticString; 2] = ["-E", "accra.c"]
+    test.expect_ok(parse_all(&only, preprocess))
+    test.expect_ok(only.finish())
+    assert(only.options.action == .preprocess)
+    var standards = c_option_parser()
+    let names: [StaticString; 4] = ["-std=c90", "-std=c23", "-std=c18", "ohrid.c"]
+    test.expect_ok(parse_all(&standards, names))
+    test.expect_ok(standards.finish())
+    assert(standards.options.standard == .c17)
+}
+
+func rejection<const N: Int>(_ arguments: [StaticString; N], _ offending: StaticString) -> Bool {
+    var parser = c_option_parser()
+    var failed = false
+    switch parse_all(&parser, arguments) {
+    case .err(let problem): failed = problem.code == .invalid_option
+    case .ok(_):
+        switch parser.finish() {
+        case .err(let problem): failed = problem.code == .invalid_option
+        case .ok(_): failed = false
+        }
+    }
+    return failed && core.bytes_equal(parser.offending_bytes(), core.string_bytes(offending))
+}
+@test func trabzon_unknown_and_malformed_options_are_rejected_by_name() {
+    let unknown: [StaticString; 2] = ["-fplugin=aboakyer", "a.c"]
+    assert(rejection(unknown, "-fplugin=aboakyer"))
+    let machine: [StaticString; 2] = ["a.c", "-march=native"]
+    assert(rejection(machine, "-march=native"))
+    let level: [StaticString; 2] = ["-O9", "a.c"]
+    assert(rejection(level, "-O9"))
+    let gnu: [StaticString; 2] = ["-std=c++17", "a.c"]
+    assert(rejection(gnu, "-std=c++17"))
+    let stdin: [StaticString; 1] = ["-"]
+    assert(rejection(stdin, "-"))
+    let conflict: [StaticString; 3] = ["-c", "-S", "a.c"]
+    assert(rejection(conflict, "-S"))
+    let twice: [StaticString; 4] = ["-o", "a", "-ob", "a.c"]
+    assert(rejection(twice, "b"))
+    let nameless: [StaticString; 2] = ["-D=67", "a.c"]
+    assert(rejection(nameless, "=67"))
+    let dangling: [StaticString; 2] = ["a.c", "-o"]
+    assert(rejection(dangling, ""))
+    let none: [StaticString; 1] = ["-c"]
+    assert(rejection(none, ""))
+    let several: [StaticString; 5] = ["-c", "-o", "both.o", "a.c", "b.c"]
+    assert(rejection(several, ""))
+    var repeated = c_option_parser()
+    let again: [StaticString; 6] = ["--check", "--check", "-o", "program", "a.c", "b.c"]
+    test.expect_ok(parse_all(&repeated, again))
+    assert(test.expect_err(repeated.finish()).code == .invalid_option)
+    var linking = c_option_parser()
+    let link: [StaticString; 4] = ["-o", "program", "a.c", "b.c"]
+    test.expect_ok(parse_all(&linking, link))
+    test.expect_ok(linking.finish())
+    assert(linking.options.inputs.count() == 2)
+}
+@test func sekondi_linker_inputs_keep_their_order() {
+    var parser = c_option_parser()
+    let arguments: [StaticString; 9] = ["-o", "volta", "akosua.o", "volta.c", "-Lbuild/lib", "-L", "vendor", "libadwoa.a", "-lm"]
+    test.expect_ok(parse_all(&parser, arguments))
+    test.expect_ok(parser.finish())
+    assert(parser.options.inputs.count() == 1 && same(parser.options, parser.options.inputs[0], "volta.c"))
+    assert(parser.options.link_inputs.count() == 5 && same(parser.options, parser.options.link_inputs[0], "akosua.o"))
+    assert(same(parser.options, parser.options.link_inputs[1], "-Lbuild/lib") && same(parser.options, parser.options.link_inputs[2], "-Lvendor"))
+    assert(same(parser.options, parser.options.link_inputs[3], "libadwoa.a") && same(parser.options, parser.options.link_inputs[4], "-lm"))
+    var only = c_option_parser()
+    let objects: [StaticString; 3] = ["akosua.o", "-l", "z"]
+    test.expect_ok(parse_all(&only, objects))
+    test.expect_ok(only.finish())
+    assert(only.options.inputs.count() == 0 && same(only.options, only.options.link_inputs[1], "-lz"))
+    var unused = c_option_parser()
+    let compiling: [StaticString; 3] = ["-c", "volta.c", "-lm"]
+    test.expect_ok(parse_all(&unused, compiling))
+    assert(test.expect_err(unused.finish()).code == .invalid_option && core.bytes_equal(unused.offending_bytes(), core.string_bytes("-lm")))
+    var none = c_option_parser()
+    let alone: [StaticString; 2] = ["-c", "akosua.o"]
+    test.expect_ok(parse_all(&none, alone))
+    assert(test.expect_err(none.finish()).code == .invalid_option)
+}
+@test func elmina_the_linker_is_chosen_by_name() {
+    for (word, wanted) in [("-fuse-ld=hld", 1), ("-fuse-ld=lld", 2)] {
+        var parser = c_option_parser()
+        let arguments: [StaticString; 2] = [word, "volta.c"]
+        test.expect_ok(parse_all(&parser, arguments))
+        test.expect_ok(parser.finish())
+        assert(parser.options.linker == u8(wanted) && parser.options.link_inputs.count() == 0)
+    }
+    var other = c_option_parser()
+    let gold: [StaticString; 2] = ["-fuse-ld=gold", "volta.c"]
+    assert(test.expect_err(parse_all(&other, gold)).code == .invalid_option && core.bytes_equal(other.offending_bytes(), core.string_bytes("-fuse-ld=gold")))
+    var usual = c_option_parser()
+    let plain: [StaticString; 1] = ["volta.c"]
+    test.expect_ok(parse_all(&usual, plain))
+    assert(usual.options.linker == 0)
+}
+@test func bolu_warning_options_apply_in_order() {
+    var usual = c_option_parser()
+    let plain: [StaticString; 2] = ["-Os", "bolu.c"]
+    test.expect_ok(parse_all(&usual, plain))
+    assert(usual.options.optimization == 2)
+    assert(usual.options.warnings.shows(warning_incompatible_pointer_types) && !usual.options.warnings.shows(warning_unused_variable))
+    assert(!usual.options.warnings.is_error(warning_cpp) && usual.options.warnings.shows(0))
+    var parser = c_option_parser()
+    let arguments: [StaticString; 10] = ["-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", "-Wno-error=sign-compare", "-Wshadow",
+        "-Wno-such-thing", "-Wstack-usage=67", "-Werror=vla", "bolu.c"]
+    test.expect_ok(parse_all(&parser, arguments))
+    test.expect_ok(parser.finish())
+    let policy = parser.options.warnings
+    assert(policy.shows(warning_unused_variable) && policy.shows(warning_sign_compare) && !policy.shows(warning_unused_parameter) && policy.shows(warning_shadow))
+    assert(policy.is_error(warning_unused_variable) && !policy.is_error(warning_sign_compare) && policy.is_error(0) && policy.is_error(warning_vla) && policy.shows(warning_vla))
+    assert(!policy.shows(warning_undef) && !policy.shows(warning_float_equal))
+    assert(parser.options.unknown_warnings.count() == 1 && same(parser.options, parser.options.unknown_warnings[0], "-Wstack-usage=67"))
+    var quiet = c_option_parser()
+    let silenced: [StaticString; 4] = ["-Wall", "-w", "-Wno-all", "bolu.c"]
+    test.expect_ok(parse_all(&quiet, silenced))
+    assert(!quiet.options.warnings.shows(warning_cpp) && !quiet.options.warnings.shows(0))
+    var reports = diagnostics()
+    reports.policy = policy
+    reports.report(Diagnostic(code: .invalid_token, message: "kept", severity: .warning, warning: warning_sign_compare))
+    reports.report(Diagnostic(code: .invalid_token, message: "dropped", severity: .warning, warning: warning_unused_parameter))
+    reports.note("gone with it")
+    reports.report(Diagnostic(code: .invalid_token, message: "promoted", severity: .warning, warning: warning_unused_variable))
+    assert(reports.entries.count() == 2 && reports.error_count() == 1 && reports.notes.count() == 0)
+    var text = core.buffer<u8>(capacity: 128)
+    let symbols = interner()
+    render(reports, core.buffer<SourceFile>(capacity: 0), symbols, &text)
+    assert(core.bytes_equal(text.span(), core.string_bytes("warning[H0400]: kept [-Wsign-compare]\nerror[H0400]: promoted [-Werror=unused-variable]\n")))
+}
+@test func kpando_build_system_options() {
+    var parser = c_option_parser()
+    let arguments: [StaticString; 24] = ["-MMD", "-MP", "-MF", "out/kpando.d", "-MT", "kpando.o", "-MQ", "a$b c", "-include", "config.h", "-fPIC", "-pipe",
+        "-fwrapv", "-funsigned-char", "-fvisibility=hidden", "-fno-omit-frame-pointer", "-fstack-protector-strong", "-ffreestanding", "-fno-common",
+        "-fno-asynchronous-unwind-tables", "-pthread", "-c", "kpando.c", "-pedantic"]
+    test.expect_ok(parse_all(&parser, arguments))
+    test.expect_ok(parser.finish())
+    assert(parser.options.dependencies == 2 && parser.options.phony_dependencies && !parser.options.dependencies_only && parser.options.has_dependency_file)
+    assert(same(parser.options, parser.options.dependency_file, "out/kpando.d") && parser.options.dependency_targets.count() == 2)
+    assert(same(parser.options, parser.options.dependency_targets[0], "kpando.o") && same(parser.options, parser.options.dependency_targets[1], "a$$b\\ c"))
+    assert(parser.options.forced_includes.count() == 1 && same(parser.options, parser.options.forced_includes[0], "config.h"))
+    assert(parser.options.code.position_independent == 2 && !parser.options.code.executable_only && parser.options.wrap_signed && parser.options.char_sign == 2)
+    assert(parser.options.visibility == 1 && parser.options.code.frame_pointers == .all && parser.options.code.stack_protector == 2)
+    assert(parser.options.freestanding && parser.options.code.no_builtins && !parser.options.code.unwind_tables && parser.options.threads)
+    assert(parser.options.warnings.shows(warning_pedantic) && !parser.options.warnings.shows(warning_switch))
+    assert(parser.options.link_inputs.count() == 1 && parser.options.link_files == 0)
+    var listing = c_option_parser()
+    let only: [StaticString; 4] = ["-MM", "-Wp,-w", "-Wp,-MD,deps/x.d", "kpando.c"]
+    test.expect_ok(parse_all(&listing, only))
+    test.expect_ok(listing.finish())
+    assert(listing.options.silence_preprocessor && !listing.options.warnings.silent)
+    assert(listing.options.dependencies == 1 && listing.options.dependencies_only && listing.options.action == .preprocess && same(listing.options, listing.options.dependency_file, "deps/x.d"))
+    var mixed = c_option_parser()
+    let inputs: [StaticString; 12] = ["tano.c", "tano.S", "tano.s", "tano.lo", "libtano.so.1.3", "-x", "assembler-with-cpp", "odd.txt", "-x", "none", "bare", "-shared"]
+    test.expect_ok(parse_all(&mixed, inputs))
+    test.expect_ok(mixed.finish())
+    assert(mixed.options.inputs.count() == 5 && mixed.options.link_files == 2 && mixed.options.link_inputs.count() == 3)
+    assert(mixed.options.input_kinds[0] == 0 && mixed.options.input_kinds[1] == 1 && mixed.options.input_kinds[2] == 2 && mixed.options.input_kinds[3] == 1 && mixed.options.input_kinds[4] == 0)
+    let foreign: [StaticString; 1] = ["tano.cpp"]
+    assert(rejection(foreign, "tano.cpp"))
+    let language: [StaticString; 3] = ["-x", "c++", "tano.c"]
+    assert(rejection(language, "c++"))
+    let assembler: [StaticString; 2] = ["-Wa,-mcpu=all", "tano.c"]
+    assert(rejection(assembler, "-Wa,-mcpu=all"))
+    let preprocessor: [StaticString; 2] = ["-Wp,-C", "tano.c"]
+    assert(rejection(preprocessor, "-Wp,-C"))
+    let extra: [StaticString; 2] = ["-Wp,-w,-unknown", "tano.c"]
+    assert(rejection(extra, "-Wp,-w,-unknown"))
+    let lonely: [StaticString; 3] = ["-MF", "x.d", "tano.c"]
+    assert(rejection(lonely, ""))
+    var cross = c_option_parser()
+    let linux: [StaticString; 4] = ["--target=aarch64-linux-gnu", "--sysroot", "roots/ubuntu", "tano.c"]
+    test.expect_ok(parse_all(&cross, linux))
+    test.expect_ok(cross.finish())
+    assert(cross.options.target == .linux_arm64 && cross.options.has_sysroot && same(cross.options, cross.options.sysroot, "roots/ubuntu"))
+    var native = c_option_parser()
+    let apple: [StaticString; 4] = ["-target", "arm64-apple-macos14.0", "--sysroot=sdk", "tano.c"]
+    test.expect_ok(parse_all(&native, apple))
+    assert(native.options.target == .macos_arm64 && same(native.options, native.options.sysroot, "sdk"))
+    var machine = c_option_parser()
+    let chosen: [StaticString; 7] = ["-mgeneral-regs-only", "-mstrict-align", "-mabi=lp64", "-mlittle-endian", "-mcmodel=small", "-fno-pic", "tano.c"]
+    test.expect_ok(parse_all(&machine, chosen))
+    assert(machine.options.code.general_registers_only && machine.options.code.strict_alignment && machine.options.code.position_independent == 0)
+    let conflict: [StaticString; 3] = ["-mgeneral-regs-only", "-mfpu=neon", "tano.c"]
+    assert(rejection(conflict, ""))
+    let fpu: [StaticString; 2] = ["-mfpu=vfp", "tano.c"]
+    assert(rejection(fpu, "-mfpu=vfp"))
+    let cpu: [StaticString; 2] = ["-mcpu=unknown", "tano.c"]
+    assert(rejection(cpu, "-mcpu=unknown"))
+    let big: [StaticString; 2] = ["-mcmodel=large", "tano.c"]
+    assert(rejection(big, "-mcmodel=large"))
+    let elsewhere: [StaticString; 2] = ["--target=x86_64-linux-gnu", "tano.c"]
+    assert(rejection(elsewhere, "--target=x86_64-linux-gnu"))
+    var generated = c_option_parser()
+    let osu: [StaticString; 2] = ["--backend=osu", "tano.c"]
+    assert(generated.options.backend == .llvm)
+    test.expect_ok(parse_all(&generated, osu))
+    assert(generated.options.backend == .osu)
+    let labadi: [StaticString; 2] = ["--backend=labadi", "tano.c"]
+    assert(rejection(labadi, "--backend=labadi"))
+    var asked = c_option_parser()
+    let question: [StaticString; 1] = ["-dumpmachine"]
+    test.expect_ok(parse_all(&asked, question))
+    test.expect_ok(asked.finish())
+    assert(asked.options.question == 3)
+}
+
+@test func ho_kernel_build_options() {
+    var parser = c_option_parser()
+    let arguments: [StaticString; 26] = ["-fintegrated-as", "-fgnuc-version=12.1.0", "-nostdinc", "-fshort-wchar", "-fno-PIE", "-mgeneral-regs-only",
+        "-mabi=lp64", "-mbranch-protection=none", "-fno-delete-null-pointer-checks", "-Os", "-fno-optimize-sibling-calls", "-falign-functions=4",
+        "-fno-strict-overflow", "-fno-stack-check", "-fconserve-stack", "-fno-builtin-wcslen", "-fno-builtin-strlen", "-ffixed-x18", "-mcmodel=tiny",
+        "-Wa,--fatal-warnings", "-Wno-unknown-warning-option", "-Wstack-usage=2048", "-fverbose-asm", "-c", "-x", "c"]
+    test.expect_ok(parse_all(&parser, arguments))
+    test.expect_ok(parser.feed(core.string_bytes("-")))
+    test.expect_ok(parser.finish())
+    assert(parser.options.gnuc_given && parser.options.gnuc[0] == 12 && parser.options.gnuc[1] == 1 && parser.options.gnuc[2] == 0 && parser.options.short_wchar)
+    assert(parser.options.no_pie && !parser.options.pic_given && parser.options.code.general_registers_only && parser.options.code.null_valid && parser.options.code.no_tail_calls)
+    assert(parser.options.code.function_alignment == 4 && parser.options.wrap_signed && parser.options.code.reserved_platform_register && parser.options.code.tiny)
+    assert(parser.options.code.fatal_assembler_warnings && parser.options.quiet_unknown && parser.options.unknown_warnings.count() == 1)
+    assert(parser.options.plain_names.count() == 2 && same(parser.options, parser.options.plain_names[1], "strlen"))
+    assert(parser.options.inputs.count() == 1 && same(parser.options, parser.options.inputs[0], "-") && parser.options.input_kinds[0] == 0)
+    assert(parser.options.gnu && parser.options.standard == .c17)
+    var strict = c_option_parser()
+    let plain: [StaticString; 3] = ["-std=c17", "-c", "kofi.c"]
+    test.expect_ok(parse_all(&strict, plain))
+    assert(!strict.options.gnu)
+    var bare = c_option_parser()
+    assert(test.expect_err(bare.feed(core.string_bytes("-"))).code == .invalid_option)
+    var kept = c_option_parser()
+    let keeping: [StaticString; 3] = ["-C", "-c", "ama.c"]
+    test.expect_ok(parse_all(&kept, keeping))
+    assert(test.expect_err(kept.finish()).code == .invalid_option)
+    var shown = c_option_parser()
+    let showing: [StaticString; 4] = ["-E", "-P", "-C", "ama.c"]
+    test.expect_ok(parse_all(&shown, showing))
+    test.expect_ok(shown.finish())
+    assert(shown.options.keep_comments && shown.options.action == .preprocess)
+    let refused: [StaticString; 8] = ["-fgnuc-version=", "-fgnuc-version=1.2.3.4", "-fgnuc-version=x", "-falign-functions=3", "-falign-functions=0",
+        "-Wa,-mcpu=cortex-a53", "-mcmodel=large", "-mbranch-protection=pac-ret+gcs"]
+    for argument in refused {
+        var one = c_option_parser()
+        assert(test.expect_err(one.feed(core.string_bytes(argument))).code == .invalid_option)
+    }
+    var asked = c_option_parser()
+    test.expect_ok(asked.feed(core.string_bytes("-print-file-name=include")))
+    test.expect_ok(asked.finish())
+    assert(asked.options.question == 4 && same(asked.options, asked.options.asked_file, "include"))
+}
+
+@test func nkawkaw_kernel_probe_options() {
+    var parser = c_option_parser()
+    let arguments: [StaticString; 18] = ["-Wa,-march=armv8.5-a+memtag", "-mbranch-protection=pac-ret+leaf+bti", "-fstack-protector-strong",
+        "-mstack-protector-guard=sysreg", "-mstack-protector-guard-reg=sp_el0", "-mstack-protector-guard-offset=1752",
+        "-fpatchable-function-entry=4,2", "-fmin-function-alignment=8", "-fzero-call-used-regs=used-gpr", "-ftrivial-auto-var-init=pattern",
+        "-ffixed-x18", "-fsanitize=shadow-call-stack", "-femit-struct-debug-baseonly", "-gdwarf-5", "-Wimplicit-fallthrough=5", "-c", "-x", "c"]
+    test.expect_ok(parse_all(&parser, arguments))
+    test.expect_ok(parser.feed(core.string_bytes("kpong.c")))
+    test.expect_ok(parser.finish())
+    assert(parser.options.has_assembler_arch && same(parser.options, parser.options.assembler_arch, "armv8.5-a+memtag"))
+    assert(parser.options.code.branch_targets && parser.options.code.sign_return == 2 && !parser.options.code.sign_with_b_key)
+    assert(parser.options.guard_sysreg && parser.options.code.guard_register == 1 && parser.options.code.guard_offset == 1752 && parser.options.code.stack_protector == 2)
+    assert(parser.options.code.patchable_entry == 4 && parser.options.code.patchable_prefix == 2 && parser.options.code.function_alignment == 8)
+    assert(parser.options.code.zero_call_used == 3 && parser.options.auto_var_init == 2 && parser.options.code.shadow_call_stack && parser.options.code.reserved_platform_register)
+    assert(parser.options.struct_debug_base_only && parser.options.debug && !parser.options.warnings.fallthrough_comments && parser.options.warnings.shows(warning_implicit_fallthrough))
+    var later = c_option_parser()
+    let changed: [StaticString; 6] = ["-mbranch-protection=pac-ret+b-key", "-mbranch-protection=standard", "-msign-return-address=all",
+        "-ftrivial-auto-var-init=uninitialized", "-fzero-call-used-regs=skip", "-mstack-protector-guard-reg=tpidr_el1"]
+    test.expect_ok(parse_all(&later, changed))
+    assert(later.options.code.branch_targets && later.options.code.sign_return == 2 && !later.options.code.sign_with_b_key)
+    assert(later.options.auto_var_init == 0 && later.options.code.zero_call_used == 0 && later.options.code.guard_register == 3 && !later.options.guard_sysreg)
+    var keyed = c_option_parser()
+    test.expect_ok(keyed.feed(core.string_bytes("-mbranch-protection=pac-ret+leaf+b-key")))
+    assert(keyed.options.code.sign_return == 2 && keyed.options.code.sign_with_b_key && !keyed.options.code.branch_targets)
+    let refused: [StaticString; 16] = ["-Wa,-march=armv7-a", "-Wa,-march=armv8.5", "-Wa,-march=armv8.5-a+", "-Wa,-march=armv8.5-a+CRC",
+        "-mbranch-protection=leaf", "-mbranch-protection=bti+leaf", "-mbranch-protection=gcs", "-msign-return-address=some",
+        "-mstack-protector-guard-reg=x18", "-mstack-protector-guard-offset=-8", "-fpatchable-function-entry=2,3", "-fpatchable-function-entry=",
+        "-fmin-function-alignment=6", "-fzero-call-used-regs=most", "-ftrivial-auto-var-init=ones", "-fsanitize=address"]
+    for argument in refused {
+        var one = c_option_parser()
+        assert(test.expect_err(one.feed(core.string_bytes(argument))).code == .invalid_option)
+    }
+    var level = c_option_parser()
+    test.expect_ok(level.feed(core.string_bytes("-Wimplicit-fallthrough=6")))
+    assert(level.options.unknown_warnings.count() == 1)
+}
+
+@test func tamale_sanitizer_options() {
+    var parser = c_option_parser()
+    let given: [StaticString; 13] = ["-fsanitize=kernel-address,shadow-call-stack", "-fsanitize-coverage=trace-pc", "-fsanitize-coverage=trace-cmp",
+        "-fasan-shadow-offset=0xdfff800000000000", "--param", "asan-stack=1", "--param=asan-instrumentation-with-call-threshold=10000",
+        "--param", "asan-kernel-mem-intrinsic-prefix=1", "--param=hwasan-mapping-offset=0xefff800000000000", "-fno-sanitize-coverage=trace-cmp",
+        "-mbranch-protection=standard", "-mbranch-protection=none"]
+    for argument in given { test.expect_ok(parser.feed(core.string_bytes(argument))) }
+    test.expect_ok(parser.feed(core.string_bytes("kpando.c")))
+    test.expect_ok(parser.finish())
+    let code = parser.options.code
+    assert(code.sanitize == sanitize_address | sanitize_coverage && code.shadow_call_stack)
+    assert(!code.branch_targets && code.sign_return == 0)
+    let parameters = code.sanitizer_parameters
+    assert(parameters.given == (u32(1) << u32(13)) | 0x02 | 0x01 | 0x10 | 0x200)
+    assert(parameters.values[13] == 0xdfff800000000000 && parameters.values[1] == 1 && parameters.values[0] == 10000 && parameters.values[9] == 0xefff800000000000)
+    var ended = c_option_parser()
+    let changed: [StaticString; 3] = ["-fsanitize=thread", "-fsanitize=shadow-call-stack", "-fno-sanitize=all"]
+    for argument in changed { test.expect_ok(ended.feed(core.string_bytes(argument))) }
+    assert(ended.options.code.sanitize == 0 && !ended.options.code.shadow_call_stack)
+    let refused: [StaticString; 10] = ["-fsanitize=address", "-fsanitize=undefined", "-fsanitize=kernel-address,kernel-hwaddress", "--param=asan-stack=2",
+        "--param=min-pagesize=0", "--param=asan-stack", "-fasan-shadow-offset=0xdfffz", "-fsanitize-coverage=trace-div",
+        "--param=asan-instrumentation-with-call-threshold=4294967296", "-fno-sanitize=memory"]
+    for argument in refused {
+        var one = c_option_parser()
+        assert(test.expect_err(one.feed(core.string_bytes(argument))).code == .invalid_option)
+    }
+    var split = c_option_parser()
+    test.expect_ok(split.feed(core.string_bytes("--param")))
+    assert(test.expect_err(split.feed(core.string_bytes("tsan-distinguish-volatile=3"))).code == .invalid_option)
+}
+
+@test func takoradi_frame_limit() {
+    var policy = warning_defaults()
+    assert(!policy.shows(warning_frame_larger_than))
+    assert(policy.apply(core.string_bytes("frame-larger-than=2048")) && policy.shows(warning_frame_larger_than) && policy.frame_limit == 2048)
+    assert(!policy.is_error(warning_frame_larger_than))
+    assert(policy.apply(core.string_bytes("error")) && policy.is_error(warning_frame_larger_than))
+    assert(policy.apply(core.string_bytes("no-error=frame-larger-than")) && !policy.is_error(warning_frame_larger_than))
+    assert(policy.apply(core.string_bytes("no-frame-larger-than")) && !policy.shows(warning_frame_larger_than))
+    assert(!policy.apply(core.string_bytes("frame-larger-than")) && !policy.apply(core.string_bytes("frame-larger-than=big")))
+    assert(policy.apply(core.string_bytes("missing-declarations")) && policy.shows(warning_missing_declarations))
+    assert(policy.apply(core.string_bytes("error=date-time")) && policy.shows(warning_date_time) && policy.is_error(warning_date_time))
+}
+
+@test func keta_attribute_warning() {
+    var policy = warning_defaults()
+    assert(policy.shows(warning_attribute_warning) && !policy.is_error(warning_attribute_warning))
+    assert(policy.apply(core.string_bytes("error")) && policy.is_error(warning_attribute_warning))
+    assert(policy.apply(core.string_bytes("no-attribute-warning")) && !policy.shows(warning_attribute_warning))
+    assert(core.bytes_equal(core.string_bytes(warning_name(warning_attribute_warning)), core.string_bytes("attribute-warning")))
+}
+
+@test func aflao_macro_prefix_map() {
+    var parser = c_option_parser()
+    test.expect_ok(parser.feed(core.string_bytes("-fmacro-prefix-map=/home/kofi/linux/=")))
+    test.expect_ok(parser.feed(core.string_bytes("-fmacro-prefix-map=/a=b=c")))
+    assert(parser.options.macro_prefix_maps.count() == 4)
+    assert(core.bytes_equal(parser.options.bytes(parser.options.macro_prefix_maps[0]), core.string_bytes("/home/kofi/linux/")))
+    assert(parser.options.bytes(parser.options.macro_prefix_maps[1]).count == 0)
+    assert(core.bytes_equal(parser.options.bytes(parser.options.macro_prefix_maps[2]), core.string_bytes("/a")))
+    assert(core.bytes_equal(parser.options.bytes(parser.options.macro_prefix_maps[3]), core.string_bytes("b=c")))
+    var bare = c_option_parser()
+    assert(test.expect_err(bare.feed(core.string_bytes("-fmacro-prefix-map=/nothing"))).code == .invalid_option)
+}
+
+@test func koforidua_kernel_probe_options() {
+    var parser = c_option_parser()
+    test.expect_ok(parser.feed(core.string_bytes("-fstrict-flex-arrays=3")))
+    assert(parser.options.strict_flex_arrays == 3)
+    test.expect_ok(parser.feed(core.string_bytes("-fno-strict-flex-arrays")))
+    assert(parser.options.strict_flex_arrays == 0)
+    test.expect_ok(parser.feed(core.string_bytes("-fstrict-flex-arrays")))
+    assert(parser.options.strict_flex_arrays == 3)
+    let accepted: [StaticString; 7] = ["-fzero-init-padding-bits=all", "-fzero-init-padding-bits=unions", "-fzero-init-padding-bits=standard",
+        "-fno-allow-store-data-races", "-fallow-store-data-races", "-fno-stack-clash-protection", "-fno-conserve-stack"]
+    for option in accepted { test.expect_ok(parser.feed(core.string_bytes(option))) }
+    let refused: [StaticString; 4] = ["-fstrict-flex-arrays=4", "-fstrict-flex-arrays=", "-fzero-init-padding-bits=some", "-fstack-clash-protection"]
+    for option in refused {
+        var other = c_option_parser()
+        _ = test.expect_err(other.feed(core.string_bytes(option)))
+    }
+}
+
+@test func sunyani_undefined_behaviour_checks() {
+    var parser = c_option_parser()
+    test.expect_ok(parser.feed(core.string_bytes("-fsanitize=shift,bounds-strict")))
+    assert(parser.options.checks == check_shift_exponent | check_shift_base | check_bounds | check_bounds_strict)
+    test.expect_ok(parser.feed(core.string_bytes("-fno-sanitize=shift-base")))
+    test.expect_ok(parser.feed(core.string_bytes("-fsanitize=array-bounds,integer-divide-by-zero,unreachable,bool,enum")))
+    assert(parser.options.checks == check_all ^ check_shift_base)
+    test.expect_ok(parser.feed(core.string_bytes("-fno-sanitize=undefined")))
+    assert(parser.options.checks == 0)
+    var whole = c_option_parser()
+    _ = test.expect_err(whole.feed(core.string_bytes("-fsanitize=undefined")))
+    var other = c_option_parser()
+    _ = test.expect_err(other.feed(core.string_bytes("-fsanitize=vla-bound")))
+}

@@ -1,0 +1,292 @@
+import core
+import hlcc_core
+
+struct Numbers {
+    var places: core.Buffer<u32>
+    var what: core.Buffer<u64>
+    var left: core.Buffer<u32>
+    var right: core.Buffer<u32>
+    var value: core.Buffer<u32>
+    mutating func find(_ what: u64, _ left: u32, _ right: u32) -> Int {
+        let mask = self.places.count() - 1
+        var mixed = what &* 0x9e37_79b9_7f4a_7c15
+        mixed = (mixed ^ (mixed >> 29)) &+ u64(left) &* 0xbf58_476d_1ce4_e5b9
+        mixed = (mixed ^ (mixed >> 31)) &+ u64(right) &* 0x94d0_49bb_1331_11eb
+        var place = Int(truncating: (mixed ^ (mixed >> 32)) & u64(mask))
+        while self.places[place] != 0 {
+            let entry = Int(self.places[place]) - 1
+            if self.what[entry] == what && self.left[entry] == left && self.right[entry] == right { return entry }
+            place = (place + 1) & mask
+        }
+        self.what.append(what)
+        self.left.append(left)
+        self.right.append(right)
+        self.value.append(0)
+        self.places[place] = u32(self.what.count())
+        return self.what.count() - 1
+    }
+}
+
+func computes(_ made: hlcc_core.Instruction) -> Bool {
+    if made.overflow == .checked { return false }
+    switch made.opcode {
+    case .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .compare,
+         .extend, .truncate, .offset, .pointer_to_integer, .integer_to_pointer,
+         .float_add, .float_subtract, .float_multiply, .float_divide, .float_negate, .float_compare, .float_convert, .integer_to_float,
+         .float_to_integer, .float_saturate, .byte_swap, .leading_zeros, .trailing_zeros, .reduce_add:
+        return true
+    default: return false
+    }
+}
+func reads_two(_ opcode: hlcc_core.Opcode) -> Bool {
+    switch opcode {
+    case .extend, .truncate, .pointer_to_integer, .integer_to_pointer, .float_negate, .float_convert, .integer_to_float, .float_to_integer, .float_saturate,
+         .byte_swap, .leading_zeros, .trailing_zeros, .reduce_add: return false
+    default: return true
+    }
+}
+
+func writes_nothing(_ made: hlcc_core.Instruction) -> Bool {
+    if computes(made) { return true }
+    switch made.opcode {
+    case .parameter, .constant, .slot, .global_address, .function_address, .load, .jump, .branch, .multiway, .dispatch, .ret, .unreachable,
+         .splat, .reinterpret, .table_lookup, .polynomial_multiply, .is_constant, .frame_address, .return_address, .piece, .extract, .part, .join, .select, .float_fused:
+        return true
+    default: return false
+    }
+}
+const load_number: u64 = 30
+func opcode_number(_ opcode: hlcc_core.Opcode) -> u64 {
+    switch opcode {
+    case .constant: return 1
+    case .add: return 2
+    case .subtract: return 3
+    case .multiply: return 4
+    case .divide: return 5
+    case .remainder: return 6
+    case .bit_and: return 7
+    case .bit_or: return 8
+    case .bit_xor: return 9
+    case .shift_left: return 10
+    case .shift_right: return 11
+    case .compare: return 12
+    case .extend: return 13
+    case .truncate: return 14
+    case .offset: return 15
+    case .pointer_to_integer: return 16
+    case .integer_to_pointer: return 17
+    case .float_add: return 18
+    case .float_subtract: return 19
+    case .float_multiply: return 20
+    case .float_divide: return 21
+    case .float_negate: return 22
+    case .float_compare: return 23
+    case .float_convert: return 24
+    case .integer_to_float: return 25
+    case .float_to_integer: return 26
+    case .float_saturate: return 35
+    case .global_address: return 27
+    case .function_address: return 28
+    case .byte_swap: return 31
+    case .leading_zeros: return 32
+    case .trailing_zeros: return 33
+    case .reduce_add: return 34
+    case .load: return load_number
+    default: return 0
+    }
+}
+
+func kind_of(_ made: hlcc_core.Instruction) -> u64 {
+    var flags: u64 = 0
+    if made.signed { flags = 1 }
+    // Wrapping and undefined overflow share a key. The earlier expression always runs first,
+    // so undefined overflow there already makes the path undefined.
+    var predicate: u64 = 0
+    switch made.predicate {
+    case .equal: predicate = 0
+    case .not_equal: predicate = 1
+    case .less: predicate = 2
+    case .less_equal: predicate = 3
+    case .greater: predicate = 4
+    case .greater_equal: predicate = 5
+    }
+    return opcode_number(made.opcode) | (predicate << 16) | (flags << 24) | (u64(made.ty.index) << 32)
+}
+
+func number(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: inout Edit) {
+    let blocks = f.blocks.count()
+    let count = f.instructions.count()
+    if blocks == 0 || count < 2 { return }
+    let shape = shape_of(f)
+    let reached = shape.order.count()
+    var home = core.buffer_repeating<u32>(0, count: count + 1)
+    for block in 0..<blocks {
+        for index in Int(f.blocks[block].first)..<Int(f.blocks[block].first) + Int(f.blocks[block].count) { home[index + 1] = u32(block) }
+    }
+    var size = 16
+    while size < count * 4 { size = size * 2 }
+    var table = Numbers(places: core.buffer_repeating<u32>(0, count: size), what: core.buffer<u64>(capacity: count), left: core.buffer<u32>(capacity: count),
+        right: core.buffer<u32>(capacity: count), value: core.buffer<u32>(capacity: count))
+    var shared = core.buffer<u32>(capacity: 64)
+    var last_memory: u32 = 0
+    var last_address: u32 = 0
+    var last_memory_of: u32 = 0
+    var last_number: u64 = 0
+    var last_bits: u32 = 0
+    var copy_to: u32 = 0
+    var copy_from: u32 = 0
+    var copy_size: u64 = 0
+    var copy_memory: u32 = 0
+    let load_kind = load_number
+    var before = core.buffer_repeating<u32>(no_block, count: blocks)
+    var memory_after = core.buffer_repeating<u32>(0, count: blocks)
+    var memory_kept = core.buffer_repeating<u32>(0, count: blocks)
+    var out = core.buffer<Way>(capacity: 8)
+    for at in 0..<reached {
+        let from = shape.order[at]
+        ways(f, last_of(f.blocks[Int(from)]), &out)
+        for which in 0..<out.count() {
+            let target = Int(out[which].target) - 1
+            if target >= 0 && target < blocks && shape.incoming[target] == 1 { before[target] = from }
+        }
+    }
+    for at in 0..<reached {
+        let block = Int(shape.order[at])
+        last_memory += 1
+        var memory = last_memory
+        var taken: [u32; 2] = [0, 0]
+        if before[block] != no_block {
+            taken[0] = memory_after[Int(before[block])]
+            taken[1] = memory_kept[Int(before[block])]
+        }
+        var near: [u32; 3] = [u32(block), no_block, no_block]
+        if before[block] != no_block {
+            near[1] = before[block]
+            if before[Int(near[1])] != no_block { near[2] = before[Int(near[1])] }
+        }
+        for index in Int(f.blocks[block].first)..<Int(f.blocks[block].first) + Int(f.blocks[block].count) {
+            let made = f.instructions[index]
+            let value = u32(index) + 1
+            if made.opcode == .constant {
+                let entry = table.find(kind_of(made), made.a, made.b)
+                while shared.count() <= entry { shared.append(0) }
+                let first = table.value[entry]
+                if first == 0 { table.value[entry] = value; continue }
+                if shared[entry] == 0 {
+                    if home[Int(first)] == 0 { shared[entry] = first }
+                    else {
+                        shared[entry] = edit.constant(made.ty, u64(truncating: made.immediate()))
+                        edit.replace[Int(first)] = shared[entry]
+                        edit.dropped[Int(first) - 1] = true
+                    }
+                }
+                edit.replace[Int(value)] = shared[entry]
+                edit.dropped[index] = true
+                edit.changed = true
+                continue
+            }
+            if made.opcode == .global_address || made.opcode == .function_address {
+                let entry = table.find(kind_of(made), made.a, made.b)
+                let first = table.value[entry]
+                if first != 0 && (home[Int(first)] == near[0] || home[Int(first)] == near[1] || home[Int(first)] == near[2]) {
+                    edit.replace[Int(value)] = first
+                    edit.dropped[index] = true
+                    edit.changed = true
+                } else { table.value[entry] = value }
+                continue
+            }
+            if computes(made) {
+                var left = edit.resolve(made.a)
+                var right: u32 = 0
+                if reads_two(made.opcode) { right = edit.resolve(made.b) }
+                let either = made.opcode == .add || made.opcode == .multiply || made.opcode == .bit_and || made.opcode == .bit_or || made.opcode == .bit_xor ||
+                    (made.opcode == .compare && (made.predicate == .equal || made.predicate == .not_equal))
+                if either && left > right {
+                    let exchanged = left
+                    left = right
+                    right = exchanged
+                }
+                let entry = table.find(kind_of(made), left, right)
+                let first = table.value[entry]
+                if first != 0 && (home[Int(first)] == near[0] || home[Int(first)] == near[1] || home[Int(first)] == near[2]) {
+                    edit.replace[Int(value)] = first
+                    edit.dropped[index] = true
+                    edit.changed = true
+                } else { table.value[entry] = value }
+                continue
+            }
+            if made.opcode == .load {
+                if made.volatile || made.atomic != .none { continue }
+                let entry = table.find(load_kind | (u64(made.ty.index) << 32), edit.resolve(made.a), memory)
+                var first = table.value[entry]
+                for state in taken {
+                    if first != 0 || state == 0 { continue }
+                    first = table.value[table.find(load_kind | (u64(made.ty.index) << 32), edit.resolve(made.a), state)]
+                    if first != 0 { table.value[entry] = first }
+                }
+                if first == 0 && last_address == edit.resolve(made.a) && last_memory_of == memory && last_address != 0 && module.types.is_integer(made.ty) {
+                    let bits = module.types.bits(made.ty, module.target)
+                    if bits >= 8 && bits < last_bits && (bits & 7) == 0 {
+                        first = edit.constant(made.ty, masked(last_number, bits))
+                        table.value[entry] = first
+                    }
+                }
+                if first == 0 && copy_to != 0 && copy_memory == memory && module.types.is_integer(made.ty) {
+                    let bits = module.types.bits(made.ty, module.target)
+                    let from = based(f, edit, made.a)
+                    let source = based(f, edit, copy_from)
+                    let size = u64((bits + 7) / 8)
+                    if from.known && source.known && from.base == copy_to && bits != 0 && bits <= 64 && from.distance <= copy_size && size <= copy_size - from.distance {
+                        if case .some(let bytes) = constant_bytes(f, module, source.base, source.distance &+ from.distance, size) {
+                            first = edit.constant(made.ty, masked(bytes, bits))
+                        }
+                    }
+                }
+                if first != 0 {
+                    edit.replace[Int(value)] = first
+                    edit.dropped[index] = true
+                    edit.changed = true
+                } else { table.value[entry] = value }
+                continue
+            }
+            if writes_nothing(made) { continue }
+            last_memory += 1
+            memory = last_memory
+            taken = [0, 0]
+            if made.opcode == .copy && !made.volatile {
+                copy_to = 0
+                if case .some(let what) = f.triple(Int(made.b)) {
+                    if case .some(let size) = constant_of(f, edit, what.second) {
+                        copy_to = edit.resolve(made.a)
+                        copy_from = what.first
+                        copy_size = size
+                        copy_memory = memory
+                    }
+                }
+            }
+            if made.opcode == .store && !made.volatile && made.atomic == .none {
+                if case .some(let what) = f.pair(Int(made.b)) {
+                    let stored = edit.resolve(what.first)
+                    last_address = 0
+                    if case .some(let number) = constant_of(f, edit, what.first) {
+                        var stored_type = hlcc_core.TypeId()
+                        if stored >= made_constant { stored_type = edit.constants[Int(stored - made_constant)].ty }
+                        else if stored != 0 && stored <= edit.count { stored_type = f.instructions[Int(stored) - 1].ty }
+                        if stored_type.index != 0 && module.types.is_integer(stored_type) && module.types.bits(stored_type, module.target) <= 64 {
+                            last_address = edit.resolve(made.a)
+                            last_memory_of = memory
+                            last_number = number
+                            last_bits = module.types.bits(stored_type, module.target)
+                        }
+                    }
+                    if stored != 0 && stored <= edit.count {
+                        let entry = table.find(load_kind | (u64(f.instructions[Int(stored) - 1].ty.index) << 32), edit.resolve(made.a), memory)
+                        table.value[entry] = stored
+                    }
+                }
+            }
+        }
+        memory_after[block] = memory
+        memory_kept[block] = taken[0]
+    }
+}

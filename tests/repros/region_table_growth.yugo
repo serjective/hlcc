@@ -1,0 +1,94 @@
+import core
+import io
+import system
+import text
+
+func number(_ data: borrowing core.Array<core.Array<u8>>, _ index: Int) -> Int {
+    guard case .ok(let view) = text.validate(data[index].span()) else { return -1 }
+    guard case .ok(let value) = text.parse_integer<Int>(view) else { return -1 }
+    return value
+}
+struct Cvor: core.Columnar {
+    var kind: u32
+    var a: u32
+    var b: u32
+}
+@inline(.never)
+func grow_buffers(_ count: Int) -> u64 {
+    var kinds = core.buffer<u32>(capacity: 4)
+    var lefts = core.buffer<u32>(capacity: 4)
+    var rights = core.buffer<u32>(capacity: 4)
+    for i in 0..<count {
+        kinds.append(u32(i % 61))
+        lefts.append(u32(i))
+        rights.append(u32(i) &+ 67)
+    }
+    var sum: u64 = 0
+    for v in kinds.span() { sum = sum &+ u64(v) }
+    for v in lefts.span() { sum = sum &+ u64(v) }
+    for v in rights.span() { sum = sum &+ u64(v) }
+    return sum
+}
+@inline(.never)
+func grow_region(_ count: Int) -> u64 {
+    var sum: u64 = 0
+    region accra {
+        var kinds = accra.vector<u32>(capacity: 4)
+        var lefts = accra.vector<u32>(capacity: 4)
+        var rights = accra.vector<u32>(capacity: 4)
+        for i in 0..<count {
+            kinds.append(u32(i % 61))
+            lefts.append(u32(i))
+            rights.append(u32(i) &+ 67)
+        }
+        for v in kinds.span() { sum = sum &+ u64(v) }
+        for v in lefts.span() { sum = sum &+ u64(v) }
+        for v in rights.span() { sum = sum &+ u64(v) }
+    }
+    return sum
+}
+@inline(.never)
+func fill_columns(_ rows: inout core.Columns<Cvor>, _ count: Int) -> u64 {
+    for i in 0..<count {
+        rows.append(Cvor(kind: u32(i % 61), a: u32(i), b: u32(i) &+ 67))
+    }
+    var sum: u64 = 0
+    for row in borrow rows { sum = sum &+ u64(row.kind) &+ u64(row.a) &+ u64(row.b) }
+    return sum
+}
+@inline(.never)
+func grow_local_columns(_ count: Int) -> u64 {
+    var sum: u64 = 0
+    region tema {
+        var rows = tema.columns<Cvor>(capacity: 4)
+        for i in 0..<count {
+            rows.append(Cvor(kind: u32(i % 61), a: u32(i), b: u32(i) &+ 67))
+        }
+        for row in borrow rows { sum = sum &+ u64(row.kind) &+ u64(row.a) &+ u64(row.b) }
+    }
+    return sum
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else { return 2 }
+    if args.count() != 4 { return 2 }
+    let mode = number(args, 1)
+    let count = number(args, 2)
+    let rounds = number(args, 3)
+    if mode < 0 || mode > 4 || count < 1 || count > 16000000 || rounds < 1 || rounds > 100000 { return 2 }
+    var sum: u64 = 0
+    for _ in 0..<rounds {
+        if mode == 0 { sum = sum &+ grow_buffers(count) }
+        else if mode == 1 { sum = sum &+ grow_region(count) }
+        else if mode == 4 { sum = sum &+ grow_local_columns(count) }
+        else if mode == 2 {
+            var rows = core.columns<Cvor>(capacity: 4)
+            sum = sum &+ fill_columns(&rows, count)
+        } else {
+            let arena = core.arena(capacity: count * 64 + 65536)
+            guard case .some(var rows) = core.try_columns<Cvor>(capacity: 4, allocator: core.arena_allocator(arena)) else { return 3 }
+            sum = sum &+ fill_columns(&rows, count)
+        }
+    }
+    print(sum)
+    return 0
+}

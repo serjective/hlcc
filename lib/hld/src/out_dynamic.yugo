@@ -1,0 +1,1208 @@
+import core
+
+struct VersionNeed {
+    let file: u32
+    let library_index: u16
+    let index: u16
+    let name: u32
+    let hash: u32
+}
+
+struct TlsDescriptor {
+    let file: u32
+    let symbol: u32
+    let addend: u64
+    let id: SymId
+    let initial_exec: Bool = false
+    let target: SymId = SymId()
+    let pair: u8 = 0
+}
+
+struct CopiedVariable {
+    let file: u32
+    let symbol: u32
+    let size: u64
+    let alignment: u64
+    var offset: u64 = 0
+    let read_only: Bool = false
+    var section: u32 = 0
+}
+let copy_definer: u32 = 0xffff_fffe
+
+struct Reserved {
+    var section: u32 = 0
+    var base: u64 = 0
+}
+struct DynamicPlan {
+    var interpreter: core.Buffer<u8>
+    var symbols: core.Buffer<SymId>
+    var names: core.Buffer<u32>
+    var definers: core.Buffer<u64>
+    var first_export: u32 = 0
+    var index: core.Buffer<u32>
+    var library_type: core.Buffer<u8>
+    var library_version: core.Buffer<u16>
+    var strings: core.Buffer<u8>
+    var needed: core.Buffer<u32>
+    var needed_names: core.Buffer<u32>
+    var versions: core.Buffer<VersionNeed>
+    var plt: core.Buffer<SymId>
+    var plt_entry: core.Buffer<u32>
+    var first_relocation: core.Buffer<u64>
+    var data_relocations: u64 = 0
+    var got_relocations: u64 = 0
+    var relr_count: core.Buffer<u64>
+    var relr_total: u64 = 0
+    var relr: Reserved = Reserved()
+    var relr_table: core.Buffer<u64>
+    var interp: Reserved = Reserved()
+    var dynsym: Reserved = Reserved()
+    var dynstr: Reserved = Reserved()
+    var hash: Reserved = Reserved()
+    var sysv_hash: Reserved = Reserved()
+    var versym: Reserved = Reserved()
+    var verneed: Reserved = Reserved()
+    var rela: Reserved = Reserved()
+    var rela_plt: Reserved = Reserved()
+    var plt_code: Reserved = Reserved()
+    var plt_slots: Reserved = Reserved()
+    var dynamic: Reserved = Reserved()
+    var dynamic_entries: Int = 0
+    var buckets: u32 = 1
+    var bloom_words: u32 = 1
+    var exported: u32 = 0
+    var soname: core.Buffer<u8>
+    var init_name: core.Buffer<u8>
+    var fini_name: core.Buffer<u8>
+    var runpath: core.Buffer<u8>
+    var new_tags: Bool = true
+    var soname_at: u32 = 0
+    var runpath_at: u32 = 0
+    var descriptors: core.Buffer<TlsDescriptor>
+    var descriptor_entry: core.Buffer<u32>
+    var descriptor_first: core.Buffer<u32>
+    var pair_entry: core.Buffer<u32>
+    var module_pair: u32 = 0
+    var static_tls: Bool = false
+    var text_relocations: Bool = false
+    var script: VersionScript
+    var has_script: Bool = false
+    var lists: core.Buffer<VersionScript>
+    var list_symbolic: Bool = false
+    var list_data: Bool = false
+    var symvers: Bool = false
+    var export_version: core.Buffer<u16>
+    var output_name: core.Buffer<u8>
+    var version_names: core.Buffer<u32>
+    var verdef: Reserved = Reserved()
+    var copies: core.Buffer<CopiedVariable>
+    var copy_of: core.Buffer<u32>
+    var copy_section: u32 = 0
+}
+func dynamic_plan() -> DynamicPlan {
+    return DynamicPlan(interpreter: core.buffer<u8>(capacity: 32), symbols: core.buffer<SymId>(capacity: 0),
+        names: core.buffer<u32>(capacity: 0), definers: core.buffer<u64>(capacity: 0), index: core.buffer<u32>(capacity: 0),
+        library_type: core.buffer<u8>(capacity: 0), library_version: core.buffer<u16>(capacity: 0), strings: core.buffer<u8>(capacity: 0),
+        needed: core.buffer<u32>(capacity: 0), needed_names: core.buffer<u32>(capacity: 0), versions: core.buffer<VersionNeed>(capacity: 0),
+        plt: core.buffer<SymId>(capacity: 0), plt_entry: core.buffer<u32>(capacity: 0), first_relocation: core.buffer<u64>(capacity: 0), relr_count: core.buffer<u64>(capacity: 0), relr_table: core.buffer<u64>(capacity: 0),
+        soname: core.buffer<u8>(capacity: 0), init_name: copied(core.string_bytes("_init")), fini_name: copied(core.string_bytes("_fini")), runpath: core.buffer<u8>(capacity: 0), descriptors: core.buffer<TlsDescriptor>(capacity: 0),
+        descriptor_entry: core.buffer<u32>(capacity: 0), descriptor_first: core.buffer<u32>(capacity: 0), pair_entry: core.buffer<u32>(capacity: 0), script: empty_version_script(), lists: core.buffer<VersionScript>(capacity: 0),
+        export_version: core.buffer<u16>(capacity: 0), output_name: core.buffer<u8>(capacity: 0), version_names: core.buffer<u32>(capacity: 0),
+        copies: core.buffer<CopiedVariable>(capacity: 0), copy_of: core.buffer<u32>(capacity: 0))
+}
+
+func copied(_ bytes: ReadSpan<u8>) -> core.Buffer<u8> {
+    var out = core.buffer<u8>(capacity: bytes.count)
+    for byte in bytes { out.append(byte) }
+    return consume out
+}
+
+func gnu_hash(_ name: ReadSpan<u8>) -> u32 {
+    var h: u32 = 5381
+    for byte in name { h = h &* 33 &+ u32(byte) }
+    return h
+}
+
+func elf_hash(_ name: ReadSpan<u8>) -> u32 {
+    var h: u32 = 0
+    for byte in name {
+        h = (h << 4) &+ u32(byte)
+        let g = h & 0xf000_0000
+        if g != 0 { h = h ^ (g >> 24) }
+        h = h & ~g
+    }
+    return h
+}
+extension Link {
+    func is_absolute_symbol(_ file: Int, _ number: Int) -> Bool {
+        let id = self.global_of(file, number)
+        if id.index != 0 { return self.symbol_flags[Int(id.index)] & symbol_absolute != 0 }
+        let input = self.files[file].bytes
+        return self.files[file].object.symbol_section(input.span(), number) == section_index_absolute
+    }
+
+    func dynamic_need(_ file: Int, _ number: Int, _ kind: u32, _ flags: u64) -> u8 {
+        if !self.dynamic || !reloc_is_word(self.machine, kind) || flags & flag_alloc == 0 { return 0 }
+        let id = self.global_of(file, number)
+        if self.canonical(id) && !self.position_independent() { return 0 }
+        if self.preemptible(id) { return 2 }
+        if !self.position_independent() || self.is_undefined(file, number) || self.is_absolute_symbol(file, number) { return 0 }
+        return 1
+    }
+
+    func descriptor_index(_ file: Int, _ number: Int, _ addend: u64, limit: Int, initial_exec: Bool = false, pair: u8 = 0) -> Int {
+        if pair == 2 { return Int(self.dyn.module_pair) - 1 }
+        if pair != 0 {
+            let id = self.global_of(file, number)
+            if id.index != 0 { return Int(self.dyn.pair_entry[Int(id.index)]) - 1 }
+            for i in Int(self.dyn.descriptor_first[file])..<limit {
+                let d = self.dyn.descriptors[i]
+                if d.pair == pair && d.file == u32(file) && d.symbol == u32(number) { return i }
+            }
+            return -1
+        }
+        let id = self.global_of(file, number)
+        if !initial_exec && id.index != 0 && addend == 0 { return Int(self.dyn.descriptor_entry[Int(id.index)]) - 1 }
+        for i in Int(self.dyn.descriptor_first[file])..<limit {
+            let d = self.dyn.descriptors[i]
+            if d.pair == 0 && d.file == u32(file) && d.symbol == u32(number) && d.addend == addend && d.id.index == 0 && d.initial_exec == initial_exec { return i }
+        }
+        return -1
+    }
+
+    func is_empty_bound(_ id: SymId) -> Bool {
+        if self.request_section != 0 { return false }
+        for k in 0..<self.linker_symbols.count() {
+            if self.linker_symbols[k].symbol != id { continue }
+            switch self.linker_symbols[k].value {
+            case .requests_start: return true
+            case .requests_end: return true
+            default: return false
+            }
+        }
+        return false
+    }
+
+    func direct_form(_ file: Int, _ number: Int, _ kind: u32, _ code: ReadSpan<u8>, _ offset: Int) -> u8 {
+        let form = reloc_got_form(self.machine, kind, code, offset)
+        if form == 0 { return 0 }
+        let id = self.global_of(file, number)
+        if id.index == 0 || self.preemptible(id) || self.imported(id) || self.is_undefined(file, number) || self.is_absolute_symbol(file, number) { return 0 }
+        return form
+    }
+
+    func symbol_size(_ file: Int, _ number: Int) -> u64 {
+        let bytes = self.files[file].bytes.span()
+        let entry = Int(self.files[file].object.symbols) + number * elf_symbol_size
+        if self.files[file].object.symbol_section(bytes, number) != section_index_undefined { return le64(bytes, entry + 16) }
+        let id = self.global_of(file, number)
+        if id.index == 0 { return 0 }
+        let value = self.symbols.claim_of(id)
+        if value == claim_none { return 0 }
+        let owner = Int(claim_file(value))
+        if owner >= self.files.count() { return 0 }
+        let theirs = self.files[owner].bytes.span()
+        for s in self.files[owner].object.first_global..<self.files[owner].object.symbol_count {
+            if self.global_id(owner, s) != id || self.files[owner].object.symbol_section(theirs, s) == section_index_undefined { continue }
+            return le64(theirs, Int(self.files[owner].object.symbols) + s * elf_symbol_size + 16)
+        }
+        return 0
+    }
+
+    func got_needs_relocation(_ id: SymId) -> Bool {
+        if self.preemptible(id) { return true }
+        if self.is_empty_bound(id) { return false }
+        return self.position_independent() && !self.unbound(id) && self.symbol_flags[Int(id.index)] & symbol_absolute == 0
+    }
+
+    func descriptor_address(_ index: Int) -> u64 {
+        let got = self.outputs[Int(self.got_section) - 1]
+        return got.address + self.got_start + u64((self.got.count() + self.tls_got.count()) * 8 + index * 16)
+    }
+
+    func plt_address(_ id: SymId) -> u64 {
+        let code = self.outputs[Int(self.dyn.plt_code.section) - 1]
+        return code.address + self.dyn.plt_code.base + u64(plt_header_size(self.machine)) + u64(self.dyn.plt_entry[Int(id.index)] - 1) * u64(self.stub_size())
+    }
+
+    func variant_pcs(_ id: SymId) -> Bool {
+        if self.machine != elf_machine_aarch64 { return false }
+        if self.imported(id) { return self.dyn.library_type[Int(id.index)] & 0x80 != 0 }
+        let position = Int(self.dyn.index[Int(id.index)]) - 1
+        if position < 0 || position >= self.dyn.definers.count() { return false }
+        let definer = self.dyn.definers[position]
+        let f = Int(definer >> 32)
+        if f >= self.files.count() { return false }
+        return self.files[f].bytes.span()[Int(self.files[f].object.symbols) + Int(definer & 0xffff_ffff) * elf_symbol_size + 5] & 0x80 != 0
+    }
+
+    func dynamic_name(_ id: SymId) -> ReadSpan<u8> from self {
+        let name = self.symbols.name_of(id, self.files)
+        if !self.dyn.symvers { return name }
+        return name[0..<version_suffix(name).base]
+    }
+    mutating func add_dynamic_symbol(_ id: SymId, definer: u64) {
+        self.dyn.symbols.append(id)
+        self.dyn.definers.append(definer)
+        self.dyn.index[Int(id.index)] = u32(self.dyn.symbols.count())
+    }
+    mutating func add_dynamic_string(_ text: ReadSpan<u8>) -> u32 {
+        let at = u32(self.dyn.strings.count())
+        for byte in text { self.dyn.strings.append(byte) }
+        self.dyn.strings.append(0)
+        return at
+    }
+
+    mutating func check_version_names() {
+        if !self.no_undefined_version || !self.dyn.has_script { return }
+        for p in 0..<self.dyn.script.patterns.count() {
+            let pattern = self.dyn.script.patterns[p]
+            if pattern.wildcard || pattern.local || pattern.cxx { continue }
+            let id = self.symbols.find(self.dyn.script.pattern_text(p), self.files)
+            if id.index != 0 {
+                let owner = self.symbols.claim_of(id)
+                if owner != claim_none && claim_rank(owner) < rank_lazy { continue }
+            }
+            self.problems.append(Problem(code: .undefined_symbol, message: "version script names a symbol the link does not define",
+                number: i64(pattern.at), input: version_script_input))
+        }
+    }
+
+    public func version_script_text() -> ReadSpan<u8> from self { return self.dyn.script.text.span() }
+
+    func dynamic_candidates(_ f: Int) -> core.Buffer<u32> {
+        var found = core.buffer<u32>(capacity: 0)
+        if !self.files[f].live || self.files[f].shared { return consume found }
+        let every = self.dyn.has_script || self.export_dynamic || self.shared || self.dyn.lists.count() != 0 || self.dyn.list_data
+        for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+            let id = self.global_id(f, s)
+            if id.index == 0 { continue }
+            let bits = self.symbol_flags[Int(id.index)]
+            if bits & (symbol_imported | symbol_canonical) != 0 { found.append(u32(s)); continue }
+            if bits & (symbol_exported | symbol_hidden) != 0 { continue }
+            if !every && bits & symbol_shared_mention == 0 { continue }
+            if Int(claim_file(self.symbols.claim_of(id))) != f || self.defines(f, s) == 0 { continue }
+            found.append(u32(s))
+        }
+        return consume found
+    }
+    mutating func choose_dynamic_symbols(_ workers: borrowing Pool) {
+        if !self.dynamic { return }
+        let count = self.symbols.count() + 1
+        self.dyn.index = core.buffer_zeroed<u32>(count: count)
+        self.dyn.library_type = core.buffer_zeroed<u8>(count: count)
+        self.dyn.export_version = core.buffer_zeroed<u16>(count: count)
+        self.dyn.library_version = core.buffer_zeroed<u16>(count: count)
+        if self.no_dynamic_symbols { return }
+        for f in 0..<self.files.count() {
+            if !self.files[f].shared || !self.files[f].needed { continue }
+            self.dyn.needed.append(u32(f))
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            let versions = self.files[f].object.versions
+            for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+                let id = self.global_id(f, s)
+                if !self.imported(id) || Int(claim_file(self.symbols.claim_of(id))) != f || self.defines(f, s) == 0 { continue }
+                let symbol = library_symbol(bytes, self.files[f].object.symbols, versions, s)
+                self.dyn.library_type[Int(id.index)] = symbol.kind
+                self.dyn.library_version[Int(id.index)] = symbol.version
+            }
+        }
+        var use = 0
+        while use + 1 < self.versioned_uses.count() {
+            let id = Int(self.versioned_uses[use])
+            let found = self.versioned_uses[use + 1]
+            let f = version_high(found)
+            let symbol = library_symbol(self.files[f].bytes.span(), self.files[f].object.symbols,
+                self.files[f].object.versions, version_low(found))
+            self.dyn.library_type[id] = symbol.kind
+            self.dyn.library_version[id] = symbol.version
+            self.dyn.symvers = true
+            use += 2
+        }
+        let file_count = self.files.count()
+        var candidates = core.buffer<core.Buffer<u32>>(capacity: file_count)
+        for _ in 0..<file_count { candidates.append(core.buffer<u32>(capacity: 0)) }
+        let lists = slots_of(&candidates)
+        let sift = { [link = borrow self, to = lists] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end {
+                let found = link.pointee.dynamic_candidates(f)
+                if found.count() != 0 { to.put(f, consume found) }
+            }
+            return ()
+        }
+        each(workers, count: file_count, grain: 8, sift)
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            for c in 0..<candidates[f].count() {
+                let s = Int(candidates[f][c])
+                let id = self.global_id(f, s)
+                if self.imported(id) && !self.canonical(id) && self.dyn.index[Int(id.index)] == 0 { self.add_dynamic_symbol(id, definer: 0) }
+            }
+        }
+        var exports = core.buffer<SymId>(capacity: 64)
+        var definers = core.buffer<u64>(capacity: 64)
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            for c in 0..<candidates[f].count() {
+                let s = Int(candidates[f][c])
+                let id = self.global_id(f, s)
+                if id.index == 0 || Int(claim_file(self.symbols.claim_of(id))) != f || self.defines(f, s) == 0 { continue }
+                var bits = self.symbol_flags[Int(id.index)]
+                if bits & symbol_exported != 0 || bits & symbol_hidden != 0 { continue }
+                let name = self.symbols.name_of(id, self.files)
+                var given = false
+                var own_version: u16 = 1
+                if self.shared {
+                    let file_bytes = self.files[f].bytes.span()
+                    var raw = name
+                    if case .ok(let spelling) = self.files[f].object.symbol_name(file_bytes, s) {
+                        raw = spelling
+                    }
+                    let parts = version_suffix(raw)
+                    let has_version = parts.base < raw.count
+                    let hidden_version = parts.version - parts.base == 1
+                    if hidden_version { self.dyn.symvers = true }
+                    let version = raw[parts.version..<raw.count]
+                    if has_version && version.count != 0 {
+                        own_version = self.dyn.script.node_index(version)
+                        if own_version == 0 {
+                            self.problems.append(Problem(code: .unsupported_input,
+                                message: "symbol's version (.symver) is not one a version script defines", input: u32(f + 1), symbol: id.index))
+                            continue
+                        }
+                        if hidden_version { own_version = own_version | 0x8000 }
+                    }
+                    given = has_version
+                }
+                if given { self.dyn.export_version[Int(id.index)] = own_version }
+                if self.dyn.has_script {
+                    let asked = name[0..<version_suffix(name).base]
+                    let (matched, local, index) = self.dyn.script.version_of(asked)
+                    if matched && local {
+                        self.symbol_flags[Int(id.index)] = bits | symbol_hidden
+                        continue
+                    }
+                    if matched && !given { self.dyn.export_version[Int(id.index)] = index }
+                }
+                let kind = self.files[f].bytes.span()[Int(self.files[f].object.symbols) + s * elf_symbol_size + 4] & 0x0f
+                if !self.export_dynamic && !self.shared && bits & symbol_shared_mention == 0 && !self.listed_dynamic(id, kind: kind) { continue }
+                bits = self.symbol_flags[Int(id.index)]
+                var marked = bits | symbol_exported
+                if self.shared {
+                    let function = kind == 2 || kind == 10
+                    let weak = self.files[f].bytes.span()[Int(self.files[f].object.symbols) + s * elf_symbol_size + 4] >> 4 == 2
+                    var bound = self.symbolic == 1 || (self.symbolic == 2 && function) || self.dyn.list_symbolic ||
+                        (self.symbolic == 3 && !weak) || (self.symbolic == 4 && function && !weak)
+                    if bound && self.listed_dynamic(id, kind: kind) { bound = false }
+                    if bits & symbol_protected == 0 && !bound { marked = marked | symbol_preemptible }
+                    if kind == 10 && marked & symbol_preemptible == 0 {
+                        self.problems.append(Problem(code: .unsupported_input,
+                            message: "exported indirect function (IFUNC) that a shared library binds to itself (protected, or -Bsymbolic)",
+                            input: u32(f + 1), symbol: id.index))
+                    }
+                }
+                self.symbol_flags[Int(id.index)] = marked
+                exports.append(id)
+                definers.append((u64(f) << 32) | u64(s))
+            }
+        }
+        // A .symver alias can leave both kofi and kofi@V1 at one address. Exporting plain
+        // kofi too would also make it the default version.
+        if self.dyn.symvers {
+            var dropped = false
+            for i in 0..<exports.count() {
+                let version = self.dyn.export_version[Int(exports[i].index)]
+                if version & 0x8000 == 0 || definers[i] >> 32 >= u64(self.files.count()) { continue }
+                let name = self.symbols.name_of(exports[i], self.files)
+                let parts = version_suffix(name)
+                if parts.base == name.count { continue }
+                let base = self.symbols.find(name[0..<parts.base], self.files)
+                if base.index == 0 || self.symbol_flags[Int(base.index)] & symbol_exported == 0 { continue }
+                var same = false
+                for k in 0..<exports.count() {
+                    if exports[k] != base || definers[k] >> 32 != definers[i] >> 32 { continue }
+                    let f = Int(definers[i] >> 32)
+                    let bytes = self.files[f].bytes.span()
+                    let one = Int(definers[i] & 0xffff_ffff)
+                    let other = Int(definers[k] & 0xffff_ffff)
+                    let table = Int(self.files[f].object.symbols)
+                    same = self.files[f].object.symbol_section(bytes, one) == self.files[f].object.symbol_section(bytes, other) &&
+                        le64(bytes, table + one * elf_symbol_size + 8) == le64(bytes, table + other * elf_symbol_size + 8)
+                }
+                if !same { continue }
+                self.symbol_flags[Int(base.index)] = (self.symbol_flags[Int(base.index)] & ~(symbol_exported | symbol_preemptible)) | symbol_hidden
+                dropped = true
+            }
+            if dropped {
+                var kept = core.buffer<SymId>(capacity: exports.count())
+                var kept_definers = core.buffer<u64>(capacity: exports.count())
+                for i in 0..<exports.count() {
+                    if self.symbol_flags[Int(exports[i].index)] & symbol_exported == 0 { continue }
+                    kept.append(exports[i])
+                    kept_definers.append(definers[i])
+                }
+                exports = consume kept
+                definers = consume kept_definers
+            }
+        }
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            for c in 0..<candidates[f].count() {
+                let s = Int(candidates[f][c])
+                let id = self.global_id(f, s)
+                if !self.canonical(id) || self.symbol_flags[Int(id.index)] & symbol_exported != 0 { continue }
+                self.symbol_flags[Int(id.index)] = self.symbol_flags[Int(id.index)] | symbol_exported
+                exports.append(id)
+                definers.append(0)
+            }
+        }
+        if self.dyn.copies.count() != 0 {
+            for c in 0..<self.dyn.copies.count() {
+                let owner = Int(self.dyn.copies[c].file)
+                for t in self.files[owner].object.first_global..<self.files[owner].object.symbol_count {
+                    let alias = self.global_id(owner, t)
+                    if alias.index == 0 || self.dyn.copy_of[Int(alias.index)] != u32(c + 1) { continue }
+                    if self.symbol_flags[Int(alias.index)] & symbol_exported != 0 { continue }
+                    self.symbol_flags[Int(alias.index)] = self.symbol_flags[Int(alias.index)] | symbol_exported
+                    exports.append(alias)
+                    definers.append((u64(copy_definer) << 32) | u64(c))
+                }
+            }
+        }
+        for i in 0..<self.linker_symbols.count() {
+            let id = self.linker_symbols[i].symbol
+            let bits = self.symbol_flags[Int(id.index)]
+            if bits & symbol_exported != 0 || bits & symbol_hidden != 0 { continue }
+            if self.dyn.has_script {
+                let (matched, local, index) = self.dyn.script.version_of(self.symbols.name_of(id, self.files))
+                if matched && local {
+                    self.symbol_flags[Int(id.index)] = bits | symbol_hidden
+                    continue
+                }
+                if matched { self.dyn.export_version[Int(id.index)] = index }
+            }
+            var assigned = false
+            if case .script(_) = self.linker_symbols[i].value { assigned = self.shared }
+            if !self.export_dynamic && !assigned && bits & symbol_shared_mention == 0 { continue }
+            self.symbol_flags[Int(id.index)] = bits | symbol_exported
+            exports.append(id)
+            definers.append((u64(linker_file) << 32) | u64(i))
+        }
+        let exported = u32(exports.count())
+        self.dyn.buckets = exported / 4
+        if self.dyn.buckets == 0 { self.dyn.buckets = 1 }
+        var words: u32 = 1
+        while words * 64 < exported * 12 { words = words * 2 }
+        self.dyn.bloom_words = words
+        var hashes = core.buffer<u32>(capacity: exports.count())
+        var per_bucket = core.buffer_zeroed<u32>(count: Int(self.dyn.buckets) + 1)
+        for i in 0..<exports.count() {
+            let h = gnu_hash(self.dynamic_name(exports[i]))
+            hashes.append(h)
+            per_bucket[Int(h % self.dyn.buckets) + 1] += 1
+        }
+        for b in 1..<per_bucket.count() { per_bucket[b] += per_bucket[b - 1] }
+        var sorted = core.buffer_zeroed<u32>(count: exports.count())
+        for i in 0..<exports.count() {
+            let b = Int(hashes[i] % self.dyn.buckets)
+            sorted[Int(per_bucket[b])] = u32(i)
+            per_bucket[b] += 1
+        }
+        self.dyn.first_export = u32(self.dyn.symbols.count() + 1)
+        for i in 0..<sorted.count() { self.add_dynamic_symbol(exports[Int(sorted[i])], definer: definers[Int(sorted[i])]) }
+        self.dyn.exported = u32(exports.count())
+    }
+
+    mutating func plan_dynamic() {
+        if !self.dynamic { return }
+        if !self.no_dynamic_symbols {
+            self.dyn.strings.append(0)
+            for n in 0..<self.dyn.needed.count() {
+                let text = copied(self.needed_name(Int(self.dyn.needed[n])))
+                let name = self.add_dynamic_string(text.span())
+                self.dyn.needed_names.append(name)
+            }
+            if self.dyn.soname.count() != 0 {
+                let text = copied(self.dyn.soname.span())
+                self.dyn.soname_at = self.add_dynamic_string(text.span())
+            }
+            self.filter_at.clear()
+            var filter = 0
+            while filter < self.filters.count() {
+                var end = filter + 1
+                while self.filters[end] != 0 { end += 1 }
+                let all = self.filters.span()
+                let text = copied(all[filter + 1..<end])
+                let name = self.add_dynamic_string(text.span())
+                self.filter_at.append(name)
+                filter = end + 1
+            }
+            if self.dyn.runpath.count() != 0 {
+                let text = copied(self.dyn.runpath.span())
+                self.dyn.runpath_at = self.add_dynamic_string(text.span())
+            }
+            if self.dyn.script.nodes.count() != 0 {
+                var at = self.dyn.soname_at
+                if self.dyn.soname.count() == 0 {
+                    let base = copied(self.dyn.output_name.span())
+                    at = self.add_dynamic_string(base.span())
+                }
+                self.dyn.version_names.append(at)
+                for n in 0..<self.dyn.script.nodes.count() {
+                    let text = copied(self.dyn.script.node_name(n))
+                    let name = self.add_dynamic_string(text.span())
+                    self.dyn.version_names.append(name)
+                }
+            }
+            for i in 0..<self.dyn.symbols.count() {
+                let text = copied(self.dynamic_name(self.dyn.symbols[i]))
+                let name = self.add_dynamic_string(text.span())
+                self.dyn.names.append(name)
+            }
+            for i in 0..<self.dyn.symbols.count() {
+                let id = self.dyn.symbols[i]
+                if !self.imported(id) { continue }
+                let version = self.dyn.library_version[Int(id.index)]
+                if version < 2 { continue }
+                let owner = claim_file(self.symbols.claim_of(id))
+                var known = false
+                for v in 0..<self.dyn.versions.count() {
+                    if self.dyn.versions[v].file == owner && self.dyn.versions[v].library_index == version { known = true }
+                }
+                if known { continue }
+                if Int(version) >= self.files[Int(owner)].object.version_names.count() || self.files[Int(owner)].object.version_names[Int(version)] == 0 {
+                    self.problems.append(Problem(code: .malformed_input, message: "symbol version is not defined by its library", number: i64(version),
+                        input: owner + 1, symbol: id.index))
+                    continue
+                }
+                let named = self.files[Int(owner)].object.version_names[Int(version)]
+                let bytes = self.files[Int(owner)].bytes.span()
+                let text = copied(named_text(bytes, named))
+                let at = self.add_dynamic_string(text.span())
+                let first = 2 + self.dyn.script.nodes.count()
+                self.dyn.versions.append(VersionNeed(file: owner, library_index: version, index: u16(self.dyn.versions.count() + first), name: at, hash: elf_hash(text.span())))
+            }
+        }
+        for i in 0..<self.got.count() {
+            if self.packs_relative_entry(self.got[i]) { self.dyn.relr_total += 1 }
+            else if self.got_needs_relocation(self.got[i]) { self.dyn.got_relocations += 1 }
+        }
+        if self.dyn.relr_total != 0 { self.need_relr_version() }
+        var definitions = 0
+        var libraries_with_versions: u64 = 0
+        if !self.no_dynamic_symbols { (definitions, libraries_with_versions) = self.reserve_symbol_tables() }
+        self.dyn.got_relocations += u64(self.tls_got.count()) + u64(self.dyn.descriptors.count()) + u64(self.dyn.copies.count())
+        for i in 0..<self.dyn.descriptors.count() {
+            let d = self.dyn.descriptors[i]
+            if d.pair == 1 && d.target.index != 0 && self.preemptible(d.target) { self.dyn.got_relocations += 1 }
+        }
+        if self.dyn.relr_total != 0 {
+            self.dyn.relr = self.reserve_at(".relr.dyn", kind: section_relr, flags: flag_alloc, size: 0, alignment: 8)
+        }
+        let relocations = self.dyn.got_relocations + self.dyn.data_relocations + u64(self.indirect_total())
+        if relocations != 0 {
+            self.dyn.rela = self.reserve_at(".rela.dyn", kind: section_rela, flags: flag_alloc, size: relocations * u64(elf_rela_size), alignment: 8)
+        }
+        let calls = u64(self.dyn.plt.count())
+        if calls != 0 {
+            self.dyn.rela_plt = self.reserve_at(".rela.plt", kind: section_rela, flags: flag_alloc, size: calls * u64(elf_rela_size), alignment: 8)
+            self.dyn.plt_code = self.reserve_at(".plt", kind: section_progbits, flags: flag_alloc | flag_exec, size: u64(plt_header_size(self.machine)) + calls * u64(self.stub_size()),
+                alignment: 16)
+            self.dyn.plt_slots = self.reserve_at(".got.plt", kind: section_progbits, flags: flag_alloc | flag_write, size: 24 + calls * 8, alignment: 8)
+        }
+        if !self.no_dynamic_symbols {
+            var tags = core.buffer<u64>(capacity: 64)
+            self.dynamic_tags(&tags)
+            self.dyn.dynamic_entries = tags.count() / 2
+            self.dyn.dynamic = self.reserve_at(".dynamic", kind: section_dynamic, flags: flag_alloc | flag_write, size: u64(tags.count()) * 8, alignment: 8)
+            self.link_section(self.dyn.dynsym, to: self.dyn.dynstr, info: 1, entry_size: u64(elf_symbol_size))
+            if self.dyn.hash.section != 0 { self.link_section(self.dyn.hash, to: self.dyn.dynsym, info: 0, entry_size: 0) }
+            if self.dyn.sysv_hash.section != 0 { self.link_section(self.dyn.sysv_hash, to: self.dyn.dynsym, info: 0, entry_size: 4) }
+            if self.dyn.versym.section != 0 { self.link_section(self.dyn.versym, to: self.dyn.dynsym, info: 0, entry_size: 2) }
+            if definitions != 0 { self.link_section(self.dyn.verdef, to: self.dyn.dynstr, info: u32(definitions + 1), entry_size: 0) }
+            if self.dyn.verneed.section != 0 { self.link_section(self.dyn.verneed, to: self.dyn.dynstr, info: u32(libraries_with_versions), entry_size: 0) }
+        }
+        if self.dyn.rela.section != 0 { self.link_section(self.dyn.rela, to: self.dyn.dynsym, info: 0, entry_size: u64(elf_rela_size)) }
+        if self.dyn.relr.section != 0 { self.link_section(self.dyn.relr, to: Reserved(), info: 0, entry_size: 8) }
+        if calls != 0 { self.link_section(self.dyn.rela_plt, to: self.dyn.dynsym, info: 0, entry_size: u64(elf_rela_size)) }
+        if self.dyn.dynamic.section != 0 { self.link_section(self.dyn.dynamic, to: self.dyn.dynstr, info: 0, entry_size: 16) }
+    }
+
+    mutating func reserve_symbol_tables() -> (Int, u64) {
+        let entries = u64(self.dyn.symbols.count() + 1)
+        self.dyn.dynsym = self.reserve_at(".dynsym", kind: section_dynsym, flags: flag_alloc, size: entries * u64(elf_symbol_size), alignment: 8)
+        self.dyn.dynstr = self.reserve_at(".dynstr", kind: section_strtab, flags: flag_alloc, size: u64(self.dyn.strings.count()), alignment: 1)
+        if self.hash_style & 1 != 0 {
+            self.dyn.hash = self.reserve_at(".gnu.hash", kind: section_gnu_hash, flags: flag_alloc,
+                size: 16 + u64(self.dyn.bloom_words) * 8 + u64(self.dyn.buckets) * 4 + u64(self.dyn.exported) * 4, alignment: 8)
+        }
+        if self.hash_style & 2 != 0 {
+            self.dyn.sysv_hash = self.reserve_at(".hash", kind: section_hash, flags: flag_alloc,
+                size: u64(2 + self.sysv_buckets() + self.dyn.symbols.count() + 1) * 4, alignment: 4)
+        }
+        let definitions = self.dyn.script.nodes.count()
+        var libraries_with_versions: u64 = 0
+        for n in 0..<self.dyn.needed.count() {
+            var any = false
+            for v in 0..<self.dyn.versions.count() { if self.dyn.versions[v].file == self.dyn.needed[n] { any = true } }
+            if any { libraries_with_versions += 1 }
+        }
+        if definitions != 0 || libraries_with_versions != 0 {
+            self.dyn.versym = self.reserve_at(".gnu.version", kind: section_gnu_versym, flags: flag_alloc, size: entries * 2, alignment: 2)
+        }
+        if definitions != 0 {
+            var parents: u64 = 0
+            for n in 0..<definitions { if self.dyn.script.nodes[n].parent_length != 0 { parents += 1 } }
+            self.dyn.verdef = self.reserve_at(".gnu.version_d", kind: section_gnu_verdef, flags: flag_alloc,
+                size: u64(definitions + 1) * 28 + parents * 8, alignment: 8)
+        }
+        if libraries_with_versions != 0 {
+            self.dyn.verneed = self.reserve_at(".gnu.version_r", kind: section_gnu_verneed, flags: flag_alloc,
+                size: libraries_with_versions * 16 + u64(self.dyn.versions.count()) * 16, alignment: 8)
+        }
+        return (definitions, libraries_with_versions)
+    }
+
+    mutating func need_relr_version() {
+        for n in 0..<self.dyn.needed.count() {
+            let owner = self.dyn.needed[n]
+            let names = self.files[Int(owner)].object.version_names.count()
+            for v in 2..<names {
+                let named = self.files[Int(owner)].object.version_names[v]
+                if named == 0 { continue }
+                let bytes = self.files[Int(owner)].bytes.span()
+                let text = named_text(bytes, named)
+                if !core.bytes_equal(text, core.string_bytes("GLIBC_ABI_DT_RELR")) { continue }
+                for k in 0..<self.dyn.versions.count() {
+                    if self.dyn.versions[k].file == owner && self.dyn.versions[k].library_index == u16(v) { return }
+                }
+                let copy = copied(text)
+                let at = self.add_dynamic_string(copy.span())
+                let first = 2 + self.dyn.script.nodes.count()
+                self.dyn.versions.append(VersionNeed(file: owner, library_index: u16(v), index: u16(self.dyn.versions.count() + first),
+                    name: at, hash: elf_hash(copy.span())))
+                return
+            }
+        }
+    }
+
+    func write_gnu_hash(_ image: ImageBytes) {
+        let hash = self.reserved_offset(self.dyn.hash)
+        let exported = self.dyn.symbols.count() + 1 - Int(self.dyn.first_export)
+        image.put32(hash, self.dyn.buckets); image.put32(hash + 4, self.dyn.first_export)
+        image.put32(hash + 8, self.dyn.bloom_words); image.put32(hash + 12, 26)
+        let bloom = hash + 16
+        let buckets = bloom + Int(self.dyn.bloom_words) * 8
+        let chains = buckets + Int(self.dyn.buckets) * 4
+        var filter = core.buffer_zeroed<u64>(count: Int(self.dyn.bloom_words))
+        for e in 0..<exported {
+            let position = Int(self.dyn.first_export) - 1 + e
+            let h = gnu_hash(self.dynamic_name(self.dyn.symbols[position]))
+            let word = Int((h / 64) % self.dyn.bloom_words)
+            filter[word] = filter[word] | (u64(1) << u64(h % 64)) | (u64(1) << u64((h >> 26) % 64))
+            let bucket = Int(h % self.dyn.buckets)
+            if image.get(buckets + bucket * 4) == 0 && image.get(buckets + bucket * 4 + 1) == 0 && image.get(buckets + bucket * 4 + 2) == 0 &&
+                image.get(buckets + bucket * 4 + 3) == 0 {
+                image.put32(buckets + bucket * 4, u32(position + 1))
+            }
+            var last = true
+            if e + 1 < exported {
+                let next = gnu_hash(self.dynamic_name(self.dyn.symbols[position + 1]))
+                last = next % self.dyn.buckets != h % self.dyn.buckets
+            }
+            image.put32(chains + e * 4, if last { h | 1 } else { h & ~1 })
+        }
+        for w in 0..<filter.count() { image.put64(bloom + w * 8, filter[w]) }
+    }
+
+    func write_sysv_hash(_ image: ImageBytes) {
+        let hash = self.reserved_offset(self.dyn.sysv_hash)
+        let symbols = self.dyn.symbols.count() + 1
+        let buckets = self.sysv_buckets()
+        image.put32(hash, u32(buckets)); image.put32(hash + 4, u32(symbols))
+        let bucket_at = hash + 8
+        let chain_at = bucket_at + buckets * 4
+        var first = core.buffer_zeroed<u32>(count: buckets)
+        var position = Int(self.dyn.first_export) - 1
+        while position < self.dyn.symbols.count() {
+            let name = self.dynamic_name(self.dyn.symbols[position])
+            let bucket = Int(elf_hash(name)) % buckets
+            image.put32(chain_at + (position + 1) * 4, first[bucket])
+            first[bucket] = u32(position + 1)
+            position += 1
+        }
+        for b in 0..<buckets { image.put32(bucket_at + b * 4, first[b]) }
+    }
+    func sysv_buckets() -> Int {
+        let exported = self.dyn.symbols.count() + 1 - Int(self.dyn.first_export)
+        if exported < 1 { return 1 }
+        return exported
+    }
+    mutating func reserve_at(_ name: StaticString, kind: u32, flags: u64, size: u64, alignment: u64) -> Reserved {
+        let (section, base) = self.reserve(name, kind: kind, flags: flags, size: size, alignment: alignment)
+        return Reserved(section: section, base: base)
+    }
+    mutating func link_section(_ section: Reserved, to: Reserved, info: u32, entry_size: u64) {
+        self.outputs[Int(section.section) - 1].link = to.section
+        self.outputs[Int(section.section) - 1].info = info
+        self.outputs[Int(section.section) - 1].entry_size = entry_size
+    }
+    func reserved_address(_ place: Reserved) -> u64 {
+        if place.section == 0 { return 0 }
+        return self.outputs[Int(place.section) - 1].address + place.base
+    }
+    func reserved_offset(_ place: Reserved) -> Int {
+        return Int(self.outputs[Int(place.section) - 1].offset + place.base)
+    }
+
+    func own_address(_ name: StaticString) -> Optional<u64> {
+        let id = self.symbols.find(core.string_bytes(name), self.files)
+        if id.index == 0 || self.unbound(id) || self.imported(id) || self.values.count() == 0 { return .none }
+        return .some(self.values[Int(id.index) - 1])
+    }
+
+    func dynamic_tags(_ tags: inout core.Buffer<u64>) {
+        for n in 0..<self.dyn.needed.count() {
+            tags.append(1)
+            if n < self.dyn.needed_names.count() { tags.append(u64(self.dyn.needed_names[n])) } else { tags.append(0) }
+        }
+        if self.dyn.soname.count() != 0 { tags.append(14); tags.append(u64(self.dyn.soname_at)) }
+        var filter = 0
+        var number = 0
+        while filter < self.filters.count() {
+            if self.filters[filter] == 1 { tags.append(0x7fff_fffd) } else { tags.append(0x7fff_ffff) }
+            var at: u64 = 0
+            if number < self.filter_at.count() { at = u64(self.filter_at[number]) }
+            tags.append(at)
+            number += 1
+            filter += 1
+            while self.filters[filter] != 0 { filter += 1 }
+            filter += 1
+        }
+        if self.dyn.runpath.count() != 0 {
+            if self.dyn.new_tags { tags.append(29) } else { tags.append(15) }
+            tags.append(u64(self.dyn.runpath_at))
+        }
+        let kinds: [u64; 2] = [12, 13]
+        for k in 0..<2 {
+            var name = self.dyn.init_name.span()
+            if k == 1 { name = self.dyn.fini_name.span() }
+            let id = self.symbols.find(name, self.files)
+            if id.index != 0 && !self.unbound(id) && !self.imported(id) {
+                var address: u64 = 0
+                if self.values.count() != 0 { address = self.values[Int(id.index) - 1] }
+                tags.append(kinds[k]); tags.append(address)
+            }
+        }
+        let arrays: [u32; 3] = [section_init_array, section_fini_array, section_preinit_array]
+        let array_tags: [u64; 6] = [25, 27, 26, 28, 32, 33]
+        for k in 0..<3 {
+            for i in 0..<self.outputs.count() {
+                if self.outputs[i].kind != arrays[k] || self.outputs[i].size == 0 { continue }
+                tags.append(array_tags[k * 2]); tags.append(self.outputs[i].address)
+                tags.append(array_tags[k * 2 + 1]); tags.append(self.outputs[i].size)
+                break
+            }
+        }
+        if self.dyn.hash.section != 0 { tags.append(0x6fff_fef5); tags.append(self.reserved_address(self.dyn.hash)) }
+        if self.dyn.sysv_hash.section != 0 { tags.append(4); tags.append(self.reserved_address(self.dyn.sysv_hash)) }
+        tags.append(5); tags.append(self.reserved_address(self.dyn.dynstr))
+        tags.append(6); tags.append(self.reserved_address(self.dyn.dynsym))
+        tags.append(10); tags.append(u64(self.dyn.strings.count()))
+        tags.append(11); tags.append(u64(elf_symbol_size))
+        if !self.shared { tags.append(21); tags.append(0) }
+        if self.dyn.plt.count() != 0 {
+            // Calls using a variant PCS need eager binding because the lazy resolver may
+            // clobber their argument registers.
+            var variant = false
+            for i in 0..<self.dyn.plt.count() { if self.variant_pcs(self.dyn.plt[i]) { variant = true } }
+            if variant { tags.append(0x7000_0005); tags.append(0) }
+            tags.append(3); tags.append(self.reserved_address(self.dyn.plt_slots))
+            tags.append(2); tags.append(u64(self.dyn.plt.count() * elf_rela_size))
+            tags.append(20); tags.append(7)
+            tags.append(23); tags.append(self.reserved_address(self.dyn.rela_plt))
+        }
+        if self.dyn.rela.section != 0 {
+            let total = self.dyn.got_relocations + self.dyn.data_relocations + u64(self.indirect_total())
+            tags.append(7); tags.append(self.reserved_address(self.dyn.rela))
+            tags.append(8); tags.append(total * u64(elf_rela_size))
+            tags.append(9); tags.append(u64(elf_rela_size))
+        }
+        if self.dyn.relr.section != 0 {
+            tags.append(dt_relr); tags.append(self.reserved_address(self.dyn.relr))
+            tags.append(dt_relrsz); tags.append(self.outputs[Int(self.dyn.relr.section) - 1].size)
+            tags.append(dt_relrent); tags.append(8)
+        }
+        var dt_flags: u64 = 0
+        if self.shared && self.symbolic == 1 {
+            tags.append(16); tags.append(0)
+            dt_flags = dt_flags | 0x02
+        }
+        if self.dyn.text_relocations {
+            tags.append(22); tags.append(0)
+            dt_flags = dt_flags | 0x04
+        }
+        if self.bind_now { dt_flags = dt_flags | 0x08 }
+        if self.dyn.static_tls { dt_flags = dt_flags | 0x10 }
+        dt_flags = dt_flags | self.dynamic_flags
+        if dt_flags != 0 { tags.append(30); tags.append(dt_flags) }
+        var flags: u64 = self.dynamic_flags_1
+        if self.bind_now { flags = flags | 0x01 }
+        if self.pie { flags = flags | 0x0800_0000 }
+        if flags != 0 { tags.append(0x6fff_fffb); tags.append(flags) }
+        if self.dyn.verneed.section != 0 {
+            tags.append(0x6fff_fffe); tags.append(self.reserved_address(self.dyn.verneed))
+            tags.append(0x6fff_ffff); tags.append(u64(self.outputs[Int(self.dyn.verneed.section) - 1].info))
+        }
+        if self.dyn.verdef.section != 0 {
+            tags.append(0x6fff_fffc); tags.append(self.reserved_address(self.dyn.verdef))
+            tags.append(0x6fff_fffd); tags.append(u64(self.dyn.script.nodes.count() + 1))
+        }
+        if self.dyn.versym.section != 0 { tags.append(0x6fff_fff0); tags.append(self.reserved_address(self.dyn.versym)) }
+        tags.append(0); tags.append(0)
+    }
+
+    func export_place(_ position: Int) -> (u32, u64) {
+        let id = self.dyn.symbols[position]
+        let value = self.values[Int(id.index) - 1]
+        let definer = self.dyn.definers[position]
+        let file = definer >> 32
+        if file == u64(linker_file) { return (self.header_number(self.section_containing(value)), value) }
+        if file == u64(copy_definer) { return (self.header_number(self.dyn.copies[Int(definer & 0xffff_ffff)].section), value) }
+        if self.common_of[Int(id.index)] != 0 { return (self.header_number(self.common_section), value) }
+        let f = Int(file)
+        let s = Int(definer & 0xffff_ffff)
+        let input = self.files[f].bytes
+        let section = self.files[f].object.symbol_section(input.span(), s)
+        if section == section_index_absolute || section >= section_index_reserved { return (section_index_absolute, value) }
+        if self.symbol_flags[Int(id.index)] & symbol_exported != 0 && self.indirect_index(id) >= 0 {
+            return (self.header_number(self.stub_section), value)
+        }
+        let place = self.files[f].places[Int(section)]
+        return (self.header_number(place.section), value)
+    }
+
+    func section_containing(_ address: u64) -> u32 {
+        for i in 0..<self.outputs.count() {
+            let row = self.outputs[i]
+            if row.flags & flag_alloc != 0 && row.address <= address && address <= row.address + row.size { return u32(i + 1) }
+        }
+        return 0
+    }
+    func indirect_index(_ id: SymId) -> Int {
+        for i in 0..<self.indirect.count() { if self.indirect[i] == id { return i } }
+        return -1
+    }
+
+    func write_dynamic(_ image: ImageBytes) {
+        if !self.dynamic { return }
+        if self.no_dynamic_symbols { return }
+        if self.dyn.interp.section != 0 { image.put_bytes(self.reserved_offset(self.dyn.interp), self.dyn.interpreter.span()) }
+        image.put_bytes(self.reserved_offset(self.dyn.dynstr), self.dyn.strings.span())
+        let (thread_start, _) = self.thread_image()
+        let symbols = self.reserved_offset(self.dyn.dynsym)
+        let versioned = self.dyn.versym.section != 0
+        var versions = 0
+        if versioned { versions = self.reserved_offset(self.dyn.versym); image.put(versions, 0); image.put(versions + 1, 0) }
+        for i in 0..<self.dyn.symbols.count() {
+            let id = self.dyn.symbols[i]
+            let at = symbols + (i + 1) * elf_symbol_size
+            image.put32(at, self.dyn.names[i])
+            if self.imported(id) {
+                var kind = self.dyn.library_type[Int(id.index)] & 0x0f
+                if kind == 10 { kind = 2 }
+                image.put(at + 5, self.dyn.library_type[Int(id.index)] & 0x80)
+                var binding: u8 = 1
+                if self.symbol_flags[Int(id.index)] & symbol_strong_use == 0 { binding = 2 }
+                image.put(at + 4, (binding << 4) | kind)
+                if self.canonical(id) { image.put64(at + 8, self.plt_address(id)) }
+                var version: u16 = 1
+                let wanted = self.dyn.library_version[Int(id.index)]
+                let owner = claim_file(self.symbols.claim_of(id))
+                for v in 0..<self.dyn.versions.count() {
+                    if self.dyn.versions[v].file == owner && self.dyn.versions[v].library_index == wanted { version = self.dyn.versions[v].index }
+                }
+                if versioned { image.put(versions + (i + 1) * 2, u8(truncating: version)); image.put(versions + (i + 1) * 2 + 1, u8(truncating: version >> 8)) }
+                continue
+            }
+            let (section, value) = self.export_place(i)
+            var info: u8 = 16
+            var size: u64 = 0
+            var other: u8 = 0
+            if self.symbol_flags[Int(id.index)] & symbol_protected != 0 { other = 3 }
+            let definer = self.dyn.definers[i]
+            if definer >> 32 == u64(copy_definer) {
+                let copy = self.dyn.copies[Int(definer & 0xffff_ffff)]
+                let library = self.files[Int(copy.file)].bytes.span()
+                info = library[Int(self.files[Int(copy.file)].object.symbols) + Int(copy.symbol) * elf_symbol_size + 4]
+                size = copy.size
+            } else if definer >> 32 != u64(linker_file) {
+                let f = Int(definer >> 32)
+                let entry = Int(self.files[f].object.symbols) + Int(definer & 0xffff_ffff) * elf_symbol_size
+                let bytes = self.files[f].bytes.span()
+                info = bytes[entry + 4]
+                size = le64(bytes, entry + 16)
+                other = other | (bytes[entry + 5] & 0x80)
+                if info & 0x0f == 10 && self.indirect_index(id) >= 0 { info = (info & 0xf0) | 2 }
+            } else if case .script(let k) = self.linker_symbols[Int(definer & 0xffff_ffff)].value {
+                info = (info & 0xf0) | self.script_layout.symbols[k].kind
+            }
+            var written = value
+            if info & 0x0f == 6 { written = value &- thread_start }
+            image.put(at + 4, info)
+            image.put(at + 5, other)
+            image.put(at + 6, u8(truncating: section)); image.put(at + 7, u8(truncating: section >> 8))
+            image.put64(at + 8, written)
+            image.put64(at + 16, size)
+            var version = self.dyn.export_version[Int(id.index)]
+            if version == 0 { version = 1 }
+            if versioned { image.put(versions + (i + 1) * 2, u8(truncating: version)); image.put(versions + (i + 1) * 2 + 1, u8(truncating: version >> 8)) }
+        }
+        if self.dyn.verdef.section != 0 {
+            var at = self.reserved_offset(self.dyn.verdef)
+            let total = self.dyn.script.nodes.count() + 1
+            for k in 0..<total {
+                var parent = -1
+                if k > 0 && self.dyn.script.nodes[k - 1].parent_length != 0 {
+                    let wanted = self.dyn.script.text.span()
+                    let node = self.dyn.script.nodes[k - 1]
+                    let name = wanted[Int(node.parent)..<Int(node.parent) + Int(node.parent_length)]
+                    for m in 0..<self.dyn.script.nodes.count() { if core.bytes_equal(self.dyn.script.node_name(m), name) { parent = m } }
+                }
+                var names = 1
+                if parent >= 0 { names = 2 }
+                let size = 20 + names * 8
+                let strings = self.dyn.strings.span()
+                let start = Int(self.dyn.version_names[k])
+                var end = start
+                while strings[end] != 0 { end += 1 }
+                image.put(at, 1)
+                if k == 0 { image.put(at + 2, 1) }
+                image.put(at + 4, u8(truncating: u32(k + 1))); image.put(at + 5, u8(truncating: u32(k + 1) >> 8))
+                image.put(at + 6, u8(names))
+                image.put32(at + 8, elf_hash(strings[start..<end]))
+                image.put32(at + 12, 20)
+                image.put32(at + 16, if k + 1 == total { 0 } else { u32(size) })
+                image.put32(at + 20, self.dyn.version_names[k])
+                if parent >= 0 {
+                    image.put32(at + 24, 8)
+                    image.put32(at + 28, self.dyn.version_names[parent + 1])
+                }
+                at += size
+            }
+        }
+        if self.dyn.hash.section != 0 { self.write_gnu_hash(image) }
+        if self.dyn.sysv_hash.section != 0 { self.write_sysv_hash(image) }
+        if self.dyn.verneed.section != 0 {
+            var at = self.reserved_offset(self.dyn.verneed)
+            var libraries = 0
+            for n in 0..<self.dyn.needed.count() {
+                var count = 0
+                for v in 0..<self.dyn.versions.count() { if self.dyn.versions[v].file == self.dyn.needed[n] { count += 1 } }
+                if count != 0 { libraries += 1 }
+            }
+            var done = 0
+            for n in 0..<self.dyn.needed.count() {
+                var count = 0
+                for v in 0..<self.dyn.versions.count() { if self.dyn.versions[v].file == self.dyn.needed[n] { count += 1 } }
+                if count == 0 { continue }
+                done += 1
+                image.put(at, 1); image.put(at + 2, u8(count)); image.put(at + 3, 0)
+                image.put32(at + 4, self.dyn.needed_names[n]); image.put32(at + 8, 16)
+                image.put32(at + 12, if done == libraries { 0 } else { u32(16 + count * 16) })
+                var aux = at + 16
+                var written = 0
+                for v in 0..<self.dyn.versions.count() {
+                    let need = self.dyn.versions[v]
+                    if need.file != self.dyn.needed[n] { continue }
+                    written += 1
+                    image.put32(aux, need.hash)
+                    image.put(aux + 6, u8(truncating: need.index)); image.put(aux + 7, u8(truncating: need.index >> 8))
+                    image.put32(aux + 8, need.name)
+                    image.put32(aux + 12, if written == count { 0 } else { 16 })
+                    aux += 16
+                }
+                at = aux
+            }
+        }
+        if self.dyn.plt.count() != 0 {
+            let code = self.reserved_offset(self.dyn.plt_code)
+            let start = self.reserved_address(self.dyn.plt_code)
+            let slots = self.reserved_offset(self.dyn.plt_slots)
+            let slot_address = self.reserved_address(self.dyn.plt_slots)
+            let guarded = self.branch_targets()
+            let header = plt_header_size(self.machine)
+            write_plt_header(self.machine, image, at: code, address: start, slots: slot_address, guarded: guarded)
+            image.put64(slots, self.reserved_address(self.dyn.dynamic))
+            let requests = self.reserved_offset(self.dyn.rela_plt)
+            for i in 0..<self.dyn.plt.count() {
+                let size = self.stub_size()
+                let slot = slot_address + 24 + u64(i * 8)
+                _ = write_plt_entry(self.machine, image, at: code + header + i * size, address: start + u64(header + i * size), slot: slot, index: u32(i), guarded: guarded)
+                image.put64(slots + 24 + i * 8, start)
+                let request = requests + i * elf_rela_size
+                image.put64(request, slot)
+                image.put64(request + 8, (u64(self.dyn.index[Int(self.dyn.plt[i].index)]) << 32) | u64(dynamic_jump_slot(self.machine)))
+                image.put64(request + 16, 0)
+            }
+        }
+        var tags = core.buffer<u64>(capacity: 64)
+        self.dynamic_tags(&tags)
+        let dynamic = self.reserved_offset(self.dyn.dynamic)
+        for i in 0..<tags.count() { image.put64(dynamic + i * 8, tags[i]) }
+    }
+
+    func write_relocation(_ image: ImageBytes, _ index: u64, place: u64, info: u64, addend: u64) {
+        let at = self.reserved_offset(self.dyn.rela) + Int(index) * elf_rela_size
+        write_rela(image, at, place, info, addend)
+    }
+}
+
+@verify
+@inline(.always) func write_rela(_ image: ImageBytes, _ at: Int, _ place: u64, _ info: u64, _ addend: u64)
+    requires 0 <= image.count && 0 <= at && at <= image.count - 24
+    requires raw_writable(image.base, at, 24) && raw_initialized(image.base, at, 24)
+    modifies raw_bytes(image.base, at, 24)
+    ensures encodes_le64(raw_bytes(image.base, at, 8), place)
+    ensures encodes_le64(raw_bytes(image.base, at + 8, 8), info)
+    ensures encodes_le64(raw_bytes(image.base, at + 16, 8), addend)
+{
+    image.put64(at, place)
+    image.put64(at + 8, info)
+    image.put64(at + 16, addend)
+}
+
+extension Link {
+    func takes_address_directly(_ kind: u32, _ flags: u64) -> Bool {
+        if flags & flag_alloc == 0 || reloc_is_none(self.machine, kind) || reloc_uses_got(self.machine, kind) || reloc_is_call(self.machine, kind) ||
+            reloc_is_thread_local(self.machine, kind) { return false }
+        return !(reloc_is_word(self.machine, kind) && flags & flag_write != 0)
+    }
+
+    func library_definition(_ file: Int, _ id: SymId) -> Int {
+        for s in self.files[file].object.first_global..<self.files[file].object.symbol_count {
+            if self.global_id(file, s) == id && self.defines(file, s) != 0 { return s }
+        }
+        return -1
+    }
+
+    func direct_uses(_ f: Int) -> core.Buffer<u32> {
+        var uses = core.buffer<u32>(capacity: 0)
+        if !self.files[f].live || self.files[f].shared { return consume uses }
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        var last: u32 = 0
+        for s in 0..<self.files[f].object.sections.count() {
+            let row = self.files[f].object.sections[s]
+            if row.relocations == 0 || row.flags & flag_alloc == 0 { continue }
+            if self.discarded.count() != 0 && self.discarded[self.files[f].sections_at + s] != 0 { continue }
+            let table = self.files[f].object.sections[Int(row.relocations)]
+            for r in 0..<Int(table.size) / elf_rela_size {
+                let info = le64(bytes, Int(table.offset) + r * elf_rela_size + 8)
+                let symbol = Int(info >> 32)
+                if symbol >= self.files[f].object.symbol_count { continue }
+                let id = self.global_of(f, symbol)
+                if !self.imported(id) || !self.takes_address_directly(u32(truncating: info), row.flags) { continue }
+                if id.index == last { continue }
+                last = id.index
+                uses.append(id.index)
+            }
+        }
+        return consume uses
+    }
+    mutating func plan_direct_uses(_ workers: borrowing Pool) {
+        if !self.dynamic || self.shared { return }
+        self.dyn.copy_of = core.buffer_zeroed<u32>(count: self.symbols.count() + 1)
+        let files = self.files.count()
+        var found = core.buffer<core.Buffer<u32>>(capacity: files)
+        for _ in 0..<files { found.append(core.buffer<u32>(capacity: 0)) }
+        let lists = slots_of(&found)
+        let look = { [link = borrow self, to = lists] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end {
+                let uses = link.pointee.direct_uses(f)
+                if uses.count() != 0 { to.put(f, consume uses) }
+            }
+            return ()
+        }
+        each(workers, count: files, grain: 8, look)
+        for f in 0..<files {
+            for i in 0..<found[f].count() {
+                let id = SymId(index: found[f][i])
+                if self.symbol_flags[Int(id.index)] & (symbol_copied | symbol_canonical) != 0 { continue }
+                self.plan_direct_use(id)
+            }
+        }
+        for c in 0..<self.dyn.copies.count() {
+            if self.dyn.copies[c].read_only && self.relro {
+                let (section, offset) = self.reserve(".data.rel.ro", kind: section_progbits, flags: flag_alloc | flag_write,
+                    size: self.dyn.copies[c].size, alignment: self.dyn.copies[c].alignment)
+                self.dyn.copies[c].section = section
+                self.dyn.copies[c].offset = offset
+                continue
+            }
+            let (section, offset) = self.reserve(".bss", kind: section_nobits, flags: flag_alloc | flag_write,
+                size: self.dyn.copies[c].size, alignment: self.dyn.copies[c].alignment)
+            self.dyn.copy_section = section
+            self.dyn.copies[c].section = section
+            self.dyn.copies[c].offset = offset
+        }
+    }
+    mutating func plan_direct_use(_ id: SymId) {
+        let owner = Int(claim_file(self.symbols.claim_of(id)))
+        let s = self.library_definition(owner, id)
+        if s < 0 { return }
+        let input = self.files[owner].bytes
+        let bytes = input.span()
+        let entry = Int(self.files[owner].object.symbols) + s * elf_symbol_size
+        let kind = bytes[entry + 4] & 0x0f
+        if kind == 6 { return }
+        if kind == 2 || kind == 10 {
+            self.symbol_flags[Int(id.index)] = self.symbol_flags[Int(id.index)] | symbol_canonical
+            return
+        }
+        // A protected variable cannot be copied: its library reads and writes its
+        // own, and would never see the program's copy (GNU ld refuses this too).
+        if bytes[entry + 5] & 3 == 3 {
+            self.problems.append(Problem(code: .unsupported_input,
+                message: "code that is not position-independent uses a shared library's protected variable (it cannot be copied): recompile with -fPIC",
+                input: u32(owner + 1), symbol: id.index))
+            return
+        }
+        let section = Int(self.files[owner].object.symbol_section(bytes, s))
+        let value = le64(bytes, entry + 8)
+        var alignment: u64 = 16
+        var read_only = false
+        if section > 0 && section < self.files[owner].object.sections.count() {
+            let row = self.files[owner].object.sections[section]
+            alignment = row.alignment
+            if alignment == 0 { alignment = 1 }
+            while alignment > 1 && (value &- row.address) % alignment != 0 { alignment = alignment / 2 }
+            let name = self.files[owner].object.section_name(bytes, section)
+            read_only = row.flags & flag_write == 0 || starts_with(name, ".data.rel.ro")
+        }
+        self.dyn.copies.append(CopiedVariable(file: u32(owner), symbol: u32(s), size: le64(bytes, entry + 16), alignment: alignment,
+            read_only: read_only))
+        let group = u32(self.dyn.copies.count())
+        for t in self.files[owner].object.first_global..<self.files[owner].object.symbol_count {
+            let alias = self.global_id(owner, t)
+            if alias.index == 0 || self.defines(owner, t) == 0 || Int(claim_file(self.symbols.claim_of(alias))) != owner { continue }
+            let other = Int(self.files[owner].object.symbols) + t * elf_symbol_size
+            let other_kind = bytes[other + 4] & 0x0f
+            if other_kind == 2 || other_kind == 10 || other_kind == 6 { continue }
+            if le64(bytes, other + 8) != value || Int(self.files[owner].object.symbol_section(bytes, t)) != section { continue }
+            if self.dyn.copy_of[Int(alias.index)] != 0 { continue }
+            self.dyn.copy_of[Int(alias.index)] = group
+            let bits = self.symbol_flags[Int(alias.index)]
+            self.symbol_flags[Int(alias.index)] = (bits & ~symbol_imported) | symbol_copied
+        }
+    }
+
+    func copy_address(_ id: SymId) -> u64 {
+        let group = Int(self.dyn.copy_of[Int(id.index)]) - 1
+        return self.outputs[Int(self.dyn.copies[group].section) - 1].address + self.dyn.copies[group].offset
+    }
+    func canonical(_ id: SymId) -> Bool {
+        return id.index != 0 && self.symbol_flags[Int(id.index)] & symbol_canonical != 0
+    }
+}

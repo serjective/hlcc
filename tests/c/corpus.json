@@ -1,0 +1,115 @@
+{
+ "schema": 1,
+ "items": [
+  {
+   "name": "sqlite-amalgamation-3.47.2",
+   "url": "https://www.sqlite.org/2024/sqlite-amalgamation-3470200.zip",
+   "sha256": "aa73d8748095808471deaa8e6f34aa700e37f2f787f4425744f53fdd15a89c40",
+   "format": "zip",
+   "prefix": "sqlite-amalgamation-3470200/",
+   "extract": [
+    "sqlite3.c",
+    "sqlite3.h",
+    "shell.c",
+    "sqlite3ext.h"
+   ]
+  },
+  {
+   "name": "zlib-1.3.1",
+   "url": "https://zlib.net/fossils/zlib-1.3.1.tar.gz",
+   "sha256": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23",
+   "format": "tar.gz",
+   "prefix": "zlib-1.3.1/",
+   "extract": "*"
+  },
+  {
+   "name": "cjson-1.7.18",
+   "url": "https://github.com/DaveGamble/cJSON/archive/refs/tags/v1.7.18.tar.gz",
+   "sha256": "3aa806844a03442c00769b83e99970be70fbef03735ff898f4811dd03b9f5ee5",
+   "format": "tar.gz",
+   "prefix": "cJSON-1.7.18/",
+   "extract": [
+    "cJSON.c",
+    "cJSON.h"
+   ]
+  },
+  {
+   "name": "lua-5.4.7",
+   "url": "https://www.lua.org/ftp/lua-5.4.7.tar.gz",
+   "sha256": "9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30",
+   "format": "tar.gz",
+   "prefix": "lua-5.4.7/",
+   "extract": "*"
+  },
+  {
+   "name": "lua-5.4.7-tests",
+   "url": "https://www.lua.org/tests/lua-5.4.7-tests.tar.gz",
+   "sha256": "8a4898ffe4c7613c8009327a0722db7a41ef861d526c77c5b46114e59ebf811e",
+   "format": "tar.gz",
+   "prefix": "lua-5.4.7-tests/",
+   "extract": "*"
+  },
+  {
+   "name": "c-testsuite-5c72756",
+   "url": "https://github.com/c-testsuite/c-testsuite/archive/5c7275656d751de0e68b2d340a95b5681858ed07.tar.gz",
+   "sha256": "010008bf4b5671f947ae7e8d693a1c959a4a4d795fa7227c0abb1f95de45f7e7",
+   "format": "tar.gz",
+   "prefix": "c-testsuite-5c7275656d751de0e68b2d340a95b5681858ed07/",
+   "extract": "*"
+  },
+  {
+   "name": "mir-1.0.0-c-tests",
+   "url": "https://github.com/vnmakarov/mir/archive/refs/tags/v1.0.0.tar.gz",
+   "sha256": "fdc934db5c858ee9aa77c09e21a3ed19ddc243ae441eb4c9b08e79b203c34055",
+   "format": "tar.gz",
+   "prefix": "mir-1.0.0/c-tests/",
+   "extract": "*"
+  },
+  {
+   "name": "bzip2-1.0.8",
+   "url": "https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz",
+   "sha256": "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269",
+   "format": "tar.gz",
+   "prefix": "bzip2-1.0.8/",
+   "extract": "*"
+  },
+  {
+   "name": "zstd-1.5.6",
+   "url": "https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz",
+   "sha256": "8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1",
+   "format": "tar.gz",
+   "prefix": "zstd-1.5.6/",
+   "extract": "*"
+  },
+  {
+   "name": "tinycc-0.9.27",
+   "url": "https://github.com/TinyCC/tinycc/archive/refs/tags/release_0_9_27.tar.gz",
+   "sha256": "439760025dcb2df0281566bb2b98fead52cb6bafa697f2147d94d2222ef71363",
+   "format": "tar.gz",
+   "prefix": "tinycc-release_0_9_27/",
+   "extract": "*"
+  },
+  {
+   "name": "quickjs-2025-09-13",
+   "url": "https://bellard.org/quickjs/quickjs-2025-09-13.tar.xz",
+   "sha256": "6f1f322aea3bb3a90858db85c9fe717013fde4df7dfcafe2f57e78f5bb4b4a0c",
+   "format": "tar.xz",
+   "prefix": "quickjs-2025-09-13/",
+   "extract": "*"
+  }
+ ],
+ "synthetic": [
+  {
+   "name": "lex-1m.c",
+   "bytes": 1000000,
+   "seed": 67,
+   "sha256": "e0f5568fc5beeae56d147884adee1a750af787c4dd44b93af5559659a9cb0f46"
+  },
+  {
+   "name": "lex-10m.c",
+   "bytes": 10000000,
+   "seed": 67,
+   "sha256": "14d71bf295d01b0a0fce480ab562dc6be561846e5887af73d6cdf2e764fb685c"
+  }
+ ]
+}

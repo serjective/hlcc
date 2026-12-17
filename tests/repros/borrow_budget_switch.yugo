@@ -1,0 +1,939 @@
+import core
+import io
+// Borrow analysis budget: 130 switch arms, each with one indexed store into a
+// Buffer reached through an inout struct, exceed the per-function relation-facts
+// limit (128) and were rejected with E0900 at Yugo adca785 (129 arms passed).
+// Accepted at 5a7faa6, where the limit is reached at 780 such arms (HL-YUGO-006).
+enum Vrsta: u16 {
+    case k0
+    case k1
+    case k2
+    case k3
+    case k4
+    case k5
+    case k6
+    case k7
+    case k8
+    case k9
+    case k10
+    case k11
+    case k12
+    case k13
+    case k14
+    case k15
+    case k16
+    case k17
+    case k18
+    case k19
+    case k20
+    case k21
+    case k22
+    case k23
+    case k24
+    case k25
+    case k26
+    case k27
+    case k28
+    case k29
+    case k30
+    case k31
+    case k32
+    case k33
+    case k34
+    case k35
+    case k36
+    case k37
+    case k38
+    case k39
+    case k40
+    case k41
+    case k42
+    case k43
+    case k44
+    case k45
+    case k46
+    case k47
+    case k48
+    case k49
+    case k50
+    case k51
+    case k52
+    case k53
+    case k54
+    case k55
+    case k56
+    case k57
+    case k58
+    case k59
+    case k60
+    case k61
+    case k62
+    case k63
+    case k64
+    case k65
+    case k66
+    case k67
+    case k68
+    case k69
+    case k70
+    case k71
+    case k72
+    case k73
+    case k74
+    case k75
+    case k76
+    case k77
+    case k78
+    case k79
+    case k80
+    case k81
+    case k82
+    case k83
+    case k84
+    case k85
+    case k86
+    case k87
+    case k88
+    case k89
+    case k90
+    case k91
+    case k92
+    case k93
+    case k94
+    case k95
+    case k96
+    case k97
+    case k98
+    case k99
+    case k100
+    case k101
+    case k102
+    case k103
+    case k104
+    case k105
+    case k106
+    case k107
+    case k108
+    case k109
+    case k110
+    case k111
+    case k112
+    case k113
+    case k114
+    case k115
+    case k116
+    case k117
+    case k118
+    case k119
+    case k120
+    case k121
+    case k122
+    case k123
+    case k124
+    case k125
+    case k126
+    case k127
+    case k128
+    case k129
+}
+struct Parser {
+    var nodes: core.Buffer<u32>
+    var extra: core.Buffer<u32>
+    var stack: core.Buffer<u32>
+    var depth: u32 = 0
+}
+func push(_ p: inout Parser, _ v: u32) -> u32 {
+    p.nodes.append(v)
+    return u32(p.nodes.count())
+}
+func step(_ p: inout Parser, _ kind: Vrsta, _ x: u32) -> u32 {
+    var result: u32 = 0
+    switch kind {
+        case .k0:
+            let a0 = push(&p, x &+ 0)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k1:
+            let a0 = push(&p, x &+ 1)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k2:
+            let a0 = push(&p, x &+ 2)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k3:
+            let a0 = push(&p, x &+ 3)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k4:
+            let a0 = push(&p, x &+ 4)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k5:
+            let a0 = push(&p, x &+ 5)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k6:
+            let a0 = push(&p, x &+ 6)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k7:
+            let a0 = push(&p, x &+ 7)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k8:
+            let a0 = push(&p, x &+ 8)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k9:
+            let a0 = push(&p, x &+ 9)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k10:
+            let a0 = push(&p, x &+ 10)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k11:
+            let a0 = push(&p, x &+ 11)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k12:
+            let a0 = push(&p, x &+ 12)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k13:
+            let a0 = push(&p, x &+ 13)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k14:
+            let a0 = push(&p, x &+ 14)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k15:
+            let a0 = push(&p, x &+ 15)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k16:
+            let a0 = push(&p, x &+ 16)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k17:
+            let a0 = push(&p, x &+ 17)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k18:
+            let a0 = push(&p, x &+ 18)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k19:
+            let a0 = push(&p, x &+ 19)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k20:
+            let a0 = push(&p, x &+ 20)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k21:
+            let a0 = push(&p, x &+ 21)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k22:
+            let a0 = push(&p, x &+ 22)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k23:
+            let a0 = push(&p, x &+ 23)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k24:
+            let a0 = push(&p, x &+ 24)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k25:
+            let a0 = push(&p, x &+ 25)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k26:
+            let a0 = push(&p, x &+ 26)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k27:
+            let a0 = push(&p, x &+ 27)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k28:
+            let a0 = push(&p, x &+ 28)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k29:
+            let a0 = push(&p, x &+ 29)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k30:
+            let a0 = push(&p, x &+ 30)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k31:
+            let a0 = push(&p, x &+ 31)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k32:
+            let a0 = push(&p, x &+ 32)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k33:
+            let a0 = push(&p, x &+ 33)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k34:
+            let a0 = push(&p, x &+ 34)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k35:
+            let a0 = push(&p, x &+ 35)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k36:
+            let a0 = push(&p, x &+ 36)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k37:
+            let a0 = push(&p, x &+ 37)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k38:
+            let a0 = push(&p, x &+ 38)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k39:
+            let a0 = push(&p, x &+ 39)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k40:
+            let a0 = push(&p, x &+ 40)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k41:
+            let a0 = push(&p, x &+ 41)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k42:
+            let a0 = push(&p, x &+ 42)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k43:
+            let a0 = push(&p, x &+ 43)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k44:
+            let a0 = push(&p, x &+ 44)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k45:
+            let a0 = push(&p, x &+ 45)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k46:
+            let a0 = push(&p, x &+ 46)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k47:
+            let a0 = push(&p, x &+ 47)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k48:
+            let a0 = push(&p, x &+ 48)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k49:
+            let a0 = push(&p, x &+ 49)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k50:
+            let a0 = push(&p, x &+ 50)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k51:
+            let a0 = push(&p, x &+ 51)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k52:
+            let a0 = push(&p, x &+ 52)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k53:
+            let a0 = push(&p, x &+ 53)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k54:
+            let a0 = push(&p, x &+ 54)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k55:
+            let a0 = push(&p, x &+ 55)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k56:
+            let a0 = push(&p, x &+ 56)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k57:
+            let a0 = push(&p, x &+ 57)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k58:
+            let a0 = push(&p, x &+ 58)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k59:
+            let a0 = push(&p, x &+ 59)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k60:
+            let a0 = push(&p, x &+ 60)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k61:
+            let a0 = push(&p, x &+ 61)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k62:
+            let a0 = push(&p, x &+ 62)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k63:
+            let a0 = push(&p, x &+ 63)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k64:
+            let a0 = push(&p, x &+ 64)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k65:
+            let a0 = push(&p, x &+ 65)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k66:
+            let a0 = push(&p, x &+ 66)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k67:
+            let a0 = push(&p, x &+ 67)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k68:
+            let a0 = push(&p, x &+ 68)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k69:
+            let a0 = push(&p, x &+ 69)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k70:
+            let a0 = push(&p, x &+ 70)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k71:
+            let a0 = push(&p, x &+ 71)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k72:
+            let a0 = push(&p, x &+ 72)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k73:
+            let a0 = push(&p, x &+ 73)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k74:
+            let a0 = push(&p, x &+ 74)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k75:
+            let a0 = push(&p, x &+ 75)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k76:
+            let a0 = push(&p, x &+ 76)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k77:
+            let a0 = push(&p, x &+ 77)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k78:
+            let a0 = push(&p, x &+ 78)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k79:
+            let a0 = push(&p, x &+ 79)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k80:
+            let a0 = push(&p, x &+ 80)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k81:
+            let a0 = push(&p, x &+ 81)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k82:
+            let a0 = push(&p, x &+ 82)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k83:
+            let a0 = push(&p, x &+ 83)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k84:
+            let a0 = push(&p, x &+ 84)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k85:
+            let a0 = push(&p, x &+ 85)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k86:
+            let a0 = push(&p, x &+ 86)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k87:
+            let a0 = push(&p, x &+ 87)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k88:
+            let a0 = push(&p, x &+ 88)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k89:
+            let a0 = push(&p, x &+ 89)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k90:
+            let a0 = push(&p, x &+ 90)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k91:
+            let a0 = push(&p, x &+ 91)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k92:
+            let a0 = push(&p, x &+ 92)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k93:
+            let a0 = push(&p, x &+ 93)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k94:
+            let a0 = push(&p, x &+ 94)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k95:
+            let a0 = push(&p, x &+ 95)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k96:
+            let a0 = push(&p, x &+ 96)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k97:
+            let a0 = push(&p, x &+ 97)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k98:
+            let a0 = push(&p, x &+ 98)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k99:
+            let a0 = push(&p, x &+ 99)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k100:
+            let a0 = push(&p, x &+ 100)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k101:
+            let a0 = push(&p, x &+ 101)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k102:
+            let a0 = push(&p, x &+ 102)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k103:
+            let a0 = push(&p, x &+ 103)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k104:
+            let a0 = push(&p, x &+ 104)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k105:
+            let a0 = push(&p, x &+ 105)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k106:
+            let a0 = push(&p, x &+ 106)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k107:
+            let a0 = push(&p, x &+ 107)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k108:
+            let a0 = push(&p, x &+ 108)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k109:
+            let a0 = push(&p, x &+ 109)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k110:
+            let a0 = push(&p, x &+ 110)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k111:
+            let a0 = push(&p, x &+ 111)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k112:
+            let a0 = push(&p, x &+ 112)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k113:
+            let a0 = push(&p, x &+ 113)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k114:
+            let a0 = push(&p, x &+ 114)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k115:
+            let a0 = push(&p, x &+ 115)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k116:
+            let a0 = push(&p, x &+ 116)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k117:
+            let a0 = push(&p, x &+ 117)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k118:
+            let a0 = push(&p, x &+ 118)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k119:
+            let a0 = push(&p, x &+ 119)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k120:
+            let a0 = push(&p, x &+ 120)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k121:
+            let a0 = push(&p, x &+ 121)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k122:
+            let a0 = push(&p, x &+ 122)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k123:
+            let a0 = push(&p, x &+ 123)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k124:
+            let a0 = push(&p, x &+ 124)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k125:
+            let a0 = push(&p, x &+ 125)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k126:
+            let a0 = push(&p, x &+ 126)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k127:
+            let a0 = push(&p, x &+ 127)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k128:
+            let a0 = push(&p, x &+ 128)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+        case .k129:
+            let a0 = push(&p, x &+ 129)
+            p.extra.append(a0)
+            if p.stack.count() > 0 { p.stack[0] = a0 } else { p.stack.append(a0) }
+            result = result &+ a0
+            p.depth = p.depth &+ 1
+    }
+    return result
+}
+func main() -> Int {
+    var p = Parser(nodes: core.buffer<u32>(capacity: 16), extra: core.buffer<u32>(capacity: 16), stack: core.buffer<u32>(capacity: 16))
+    print(step(&p, .k0, 67))
+    return 0
+}

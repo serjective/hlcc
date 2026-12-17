@@ -1,0 +1,65 @@
+import core
+import digest
+import test
+
+func hex16(_ digest: [u8; 16]) -> core.Buffer<u8> {
+    var text = core.buffer<u8>(capacity: 32)
+    let digits = core.string_bytes("0123456789abcdef")
+    for i in 0..<16 {
+        text.append(digits[Int(digest[i] >> 4)])
+        text.append(digits[Int(digest[i] & 0x0f)])
+    }
+    return consume text
+}
+
+@test func dixcove_md5_matches_the_standard_vectors() {
+    assert(core.bytes_equal(hex16(md5(core.string_bytes(""))).span(), core.string_bytes("d41d8cd98f00b204e9800998ecf8427e")))
+    assert(core.bytes_equal(hex16(md5(core.string_bytes("abc"))).span(), core.string_bytes("900150983cd24fb0d6963f7d28e17f72")))
+    assert(core.bytes_equal(hex16(md5(core.string_bytes("message digest"))).span(), core.string_bytes("f96b697d7cb7938d525a2f31aaf161d0")))
+    assert(core.bytes_equal(hex16(md5(core.string_bytes("12345678901234567890123456789012345678901234567890123456789012345678901234567890"))).span(),
+        core.string_bytes("57edf4a22be3c955ac49da2e2107b67a")))
+    assert(core.bytes_equal(hex16(md5(core.string_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"))).span(),
+        core.string_bytes("d174ab98d277d9f5a5611c2c9f419d9f")))
+    var many = core.buffer<u8>(capacity: 64)
+    for _ in 0..<64 { many.append(97) }
+    assert(core.bytes_equal(hex16(md5(many.span())).span(), core.string_bytes("014842d480b571495a4a0363793f7367")))
+    many.clear()
+    for _ in 0..<56 { many.append(97) }
+    assert(core.bytes_equal(hex16(md5(many.span())).span(), core.string_bytes("3b0c8ac703f828b04c6c197006d17218")))
+}
+@test func agogo_the_build_id_is_the_digest_asked_for_or_the_bytes_given() {
+    let object = kente_object(flags: 0x2, core.static_bytes(b"\x01\0\0\0"), main: true)
+    for style in 0..<4 {
+        var linked = link()
+        linked.strip = true
+        linked.build_id = true
+        var size = 20
+        if style == 1 { linked.build_id_md5 = true; size = 16 }
+        if style == 2 { linked.build_id_sha256 = true; size = 32 }
+        if style == 3 { linked.set_build_id(core.static_bytes(b"\x67\xab\xcd\xef\x01")); size = 5 }
+        _ = test.expect_ok(linked.add_object(handle(object)))
+        let image = test.expect_some(linked.link_executable(entry: named("main"), pool(threads: 2)))
+        let bytes = image.span()
+        assert(linked.problems.count() == 0)
+        let note = linked.outputs[output_named(linked, ".note.gnu.build-id")]
+        let at = Int(note.offset)
+        assert(Int(note.size) == 16 + (size + 3) / 4 * 4 && le32(bytes, at) == 4 && Int(le32(bytes, at + 4)) == size && le32(bytes, at + 8) == 3)
+        var cleared = core.buffer<u8>(capacity: bytes.count)
+        for byte in bytes { cleared.append(byte) }
+        for i in 0..<size { cleared[at + 16 + i] = 0 }
+        if style == 1 {
+            let wanted = md5(cleared.span())
+            for i in 0..<16 { assert(bytes[at + 16 + i] == wanted[i]) }
+        }
+        if style == 2 {
+            let wanted = test.expect_ok(digest.sha256(cleared.span()))
+            for i in 0..<32 { assert(bytes[at + 16 + i] == wanted[i]) }
+        }
+        if style == 3 { assert(core.bytes_equal(bytes[at + 16..<at + 21], core.static_bytes(b"\x67\xab\xcd\xef\x01")) && bytes[at + 21] == 0) }
+        var found = false
+        for i in 0..<linked.segments.count() {
+            if linked.segments[i].kind == segment_note { found = linked.segments[i].file_size == note.size }
+        }
+        assert(found)
+    }
+}

@@ -1,0 +1,240 @@
+import core
+import raw
+
+struct MachFrame {
+    var address: Int = 0
+    var length: Int = 0
+    var encoding: u32 = 0
+    var personality: Int = 0
+    var lsda: Int = 0
+}
+struct MachPointers {
+    var fixes: core.Buffer<MachFix>
+    var fdes: core.Buffer<u32>
+}
+extension MachLink {
+    func value_of(_ f: Int, _ id: Int) -> Result<Int, Problem> {
+        if id > 0 { return .ok(self.targets[id].address) }
+        let sec = self.objects[f].sections[-id - 1]
+        if sec.output < 0 { return .err(malformed("reference to a non-loaded section")) }
+        return .ok(self.absolute(sec))
+    }
+    mutating func prepare(_ workers: borrowing Pool, _ fixes: inout core.Buffer<MachFix>, _ frames: inout core.Buffer<MachFrame>) -> Result<(), Problem> {
+        for i in 0..<self.got.count() {
+            let id = self.got[i]
+            let t = self.targets[id]
+            fixes.append(MachFix(place: self.got_address(i) - self.pagezero, id: if t.file == -1 { id } else { 0 }, add: 0, value: t.address))
+        }
+        let count = self.batches.count() - 1
+        if count == 0 { return .ok(()) }
+        var jobs = core.buffer<Result<MachPointers, Problem>>(capacity: count)
+        for _ in 0..<count { jobs.append(.err(malformed("missing pointer batch"))) }
+        var rows = core.replace(&self.rels, core.buffer<MachRel>(capacity: 0))
+        let slots = slots_of(&rows)
+        let unwind = slots_of(&frames)
+        let outputs = slots_of(&jobs)
+        let apply = { [link = borrow self, work = slots, records = unwind, results = outputs]
+            (a: Int, end: Int, w: Int) -> () in
+            for i in a..<end { results.put(i, link.pointee.prepare_batch(i, work, records)) }
+            return ()
+        }
+        each(workers, count: count, grain: 1, apply)
+        self.rels = consume rows
+        for i in 0..<count {
+            let part = core.replace(&jobs[i], .err(malformed("taken")))?
+            for fix in part.fixes.span() { fixes.append(fix) }
+            for ix in part.fdes.span() { self.fdes.append(ix) }
+        }
+        return .ok(())
+    }
+    func prepare_batch(_ batch: Int, _ rows: Slots<MachRel>, _ frames: Slots<MachFrame>) -> Result<MachPointers, Problem> {
+        var fixes = core.buffer<MachFix>(capacity: 0)
+        var fdes = core.buffer<u32>(capacity: 0)
+        for k in self.batches[batch]..<self.batches[batch + 1] {
+            let i = Int(self.pointers[k])
+            // The decoder emits each index exactly once. Check it before
+            // reading from the detached, non-growing relocation store.
+            if i >= rows.count { return .err(malformed("invalid pointer index")) }
+            var r = MachRel(input: 0, ordinal: 0, kind: 0, width: 0, position: 0, target: 0, secondary: 0, place: 0, operand: 0)
+            unsafe { r = *raw.offset(rows.base, by: i) }
+            if r.width == 0 { continue }
+            let sec = self.objects[r.file()].sections[r.section()]
+            let t = self.targets[core.max(0, r.id())]
+            let imported = r.id() > 0 && t.file == -1
+            var to = self.value_of(r.file(), r.id())?
+            if r.id() < 0 && self.objects[r.file()].sections[-r.id() - 1].atoms != 0 {
+                let target = self.objects[r.file()].sections[-r.id() - 1]
+                if r.add() < 0 || r.add() > target.size { return .err(malformed("local relocation outside subsection")) }
+                let moved = self.moved(target, r.add())
+                if moved < 0 {
+                    if sec.unwind() && r.offset() % 32 == 0 { r.width = 0; rows.put(i, r); continue }
+                    return .err(malformed("reference to discarded atom"))
+                }
+                to = (to &+ moved) &- r.add()
+            }
+            if sec.unwind() {
+                if r.width != 8 || r.kind != 0 || r.minus() != 0 { return .err(malformed("bad unwind relocation", r.offset())) }
+                let slot = sec.at + r.offset() / 32
+                if slot < 0 || slot >= frames.count { return .err(malformed("invalid compact unwind slot")) }
+                var frame = MachFrame()
+                unsafe { frame = *raw.offset(frames.base, by: slot) }
+                let b = self.files[r.file()].bytes.span()
+                let pos = sec.offset + r.offset()
+                if r.offset() % 32 == 0 {
+                    frame.address = (to &+ r.add()) &- self.pagezero
+                    frame.length = Int(le32(b, pos + 8))
+                    frame.encoding = le32(b, pos + 12)
+                } else if r.offset() % 32 == 16 && t.got >= 0 {
+                    frame.personality = self.got_address(t.got) - self.pagezero
+                } else if r.offset() % 32 == 24 {
+                    frame.lsda = (to &+ r.add()) &- self.pagezero
+                } else { return .err(malformed("unknown compact unwind field", pos)) }
+                frames.put(slot, frame)
+                r.width = 0
+                rows.put(i, r)
+                continue
+            }
+            let place = self.absolute(sec) - self.pagezero + Int(r.place)
+            r.place = u32(place)
+            to = to &+ r.add()
+            if r.minus() != 0 {
+                if imported || self.targets[r.minus()].file == -1 { return .err(unsupported("difference with imported symbol")) }
+                if option_is(sec.name.span(), "__eh_frame") { fdes.append(u32(i)) }
+                to = to &- self.targets[r.minus()].address
+                if r.width == 4 && !signed_fits(i64(to), 32) { return .err(mach_range(place)) }
+            } else {
+                if sec.flags & 0xff == 19 && r.offset() % 24 == 16 {
+                    if self.tls < 0 || to < self.tls { return .err(malformed("invalid TLV template offset", place)) }
+                    to -= self.tls
+                } else if imported || (r.id() < 0 || t.section != 0) {
+                    if r.width != 8 || self.outputs[sec.output].segment == 1 {
+                        return .err(unsupported("absolute fixup outside writable 64-bit data", place))
+                    }
+                    fixes.append(MachFix(place: place, id: if imported { r.id() } else { 0 }, add: r.add(), value: to))
+                    r.width = 0
+                }
+            }
+            r.operand = to
+            rows.put(i, r)
+        }
+        return .ok(MachPointers(fixes: consume fixes, fdes: consume fdes))
+    }
+    func patch(_ image: ImageBytes, _ r: MachRel) -> Bool {
+        if r.width == 0 { return true }
+        if r.kind == 0 {
+            if r.width == 8 { image.put64(Int(r.place), u64(truncating: r.operand)) }
+            else { image.put32(Int(r.place), u32(truncating: r.operand)) }
+            return true
+        }
+        let sec = self.objects[r.file()].sections[r.section()]
+        let pc = self.absolute(sec) + Int(r.place)
+        let at = pc - self.pagezero
+        let t = self.targets[r.id()]
+        var to = t.address
+        if r.kind >= 5 { to = self.got_address(t.got) }
+        if r.kind == 2 && t.file == -1 { to = self.pagezero + self.outputs[self.stub_sec].start + t.stub * 12 }
+        to = to &+ r.add()
+        let word = le32(self.files[r.file()].bytes.span(), sec.offset + r.offset())
+        var delta = to &- pc
+        if r.kind == 2 {
+            if r.island() != 0 {
+                let thunk = self.absolute(sec) + r.island()
+                if !signed_fits(i64((to >> 12) - (thunk >> 12)), 21) || to & 3 != 0 || to < 0 { return false }
+                aarch64_write_thunk(image, at: thunk - self.pagezero, address: u64(thunk), to: u64(to))
+                delta = thunk - pc
+            }
+            if !signed_fits(i64(delta), 28) || delta & 3 != 0 { return false }
+            image.put32(at, (word & 0xfc000000) | (u32(truncating: delta >> 2) & 0x3ffffff))
+        } else if r.kind == 7 {
+            if !signed_fits(i64(delta), 32) { return false }
+            image.put32(at, u32(truncating: delta))
+        } else if r.kind == 3 || r.kind == 5 || r.kind == 8 {
+            let pages = (to >> 12) - (pc >> 12)
+            if word & 0x9f000000 != 0x90000000 || !signed_fits(i64(pages), 21) { return false }
+            image.put32(at, u32(with_adr(u64(word), u64(truncating: pages))))
+        } else {
+            var scale = 0
+            if word & 0x3b000000 == 0x39000000 {
+                scale = Int(word >> 30)
+                if scale == 0 && word & 0x04800000 == 0x04800000 { scale = 4 }
+            } else if word & 0x7fc00000 != 0x11000000 { return false }
+            if (to & ((1 << scale) - 1)) != 0 { return false }
+            image.put32(at, (word & ~u32(0x3ffc00)) | (u32((to & 0xfff) >> scale) << 10))
+        }
+        return true
+    }
+    func write_code(_ image: ImageBytes, _ pool: borrowing Pool, _ fixes: borrowing core.Buffer<MachFix>) -> Result<(), Problem> {
+        var chunks = core.buffer<MachChunk>(capacity: self.files.count())
+        for f in 0..<self.files.count() {
+            if !self.files[f].live { continue }
+            for s in 0..<self.objects[f].sections.count() {
+                let sec = self.objects[f].sections[s]
+                if sec.output < 0 || sec.folded || mach_zero(sec.flags) { continue }
+                if sec.atoms != 0 {
+                    var i = sec.first
+                    while i < sec.first + sec.atoms {
+                        let part = self.atoms[i]
+                        i += 1
+                        if !part.live { continue }
+                        var end = part.end
+                        while i < sec.first + sec.atoms && end - part.begin < 262144 {
+                            let next = self.atoms[i]
+                            if !next.live || next.begin != end || next.placed != part.placed + (end - part.begin) { break }
+                            end = next.end
+                            i += 1
+                        }
+                        chunks.append(MachChunk(file: f, section: s, begin: part.begin, end: end, dest: part.placed))
+                    }
+                    continue
+                }
+                var pos = 0
+                while pos < sec.size {
+                    let end = core.min(sec.size, pos + 262144)
+                    chunks.append(MachChunk(file: f, section: s, begin: pos, end: end, dest: pos))
+                    pos = end
+                }
+            }
+        }
+        let copy = { [link = borrow self, out = image, jobs = borrow chunks] (a: Int, end: Int, worker: Int) -> () in
+            for i in a..<end {
+                let job = jobs.pointee[i]
+                let sec = link.pointee.objects[job.file].sections[job.section]
+                let at = link.pointee.absolute(sec) - link.pointee.pagezero + job.dest
+                let bytes = link.pointee.files[job.file].bytes.span()
+                out.put_bytes(at, bytes[sec.offset + job.begin..<sec.offset + job.end])
+            }
+            return ()
+        }
+        each(pool, count: chunks.count(), grain: 1, copy)
+        for i in 0..<self.stubs.count() {
+            let slot = self.targets[self.stubs[i]].got
+            let to = self.got_address(slot)
+            let p = self.outputs[self.stub_sec].start + i * 12
+            let pages = (to >> 12) - ((self.pagezero + p) >> 12)
+            if !signed_fits(i64(pages), 21) { return .err(mach_range(p)) }
+            image.put32(p, u32(with_adr(0x90000010, u64(truncating: pages))))
+            image.put32(p + 4, 0xf9400210 | (u32(to & 0xfff) << 7))
+            image.put32(p + 8, 0xd61f0200)
+        }
+        var failures = core.buffer_repeating<Int>(-1, count: (self.rels.count() + 1023) / 1024)
+        let slots = slots_of(&failures)
+        let patch = { [link = borrow self, out = image, bad = slots] (a: Int, end: Int, worker: Int) -> () in
+            for i in a..<end {
+                let r = link.pointee.rels[i]
+                if !link.pointee.patch(out, r) { bad.put(a / 1024, i); break }
+            }
+            return ()
+        }
+        each(pool, count: self.rels.count(), grain: 1024, patch)
+        for problem in failures.span() { if problem >= 0 { let r = self.rels[problem]; return .err(Problem(code: .relocation_range, message: "ARM64 relocation out of range", number: i64(r.offset()), input: self.files[r.file()].origin, symbol: if r.id() > 0 && r.id() <= self.names.count() { u32(r.id()) } else { 0 })) } }
+        let fix = { [rows = borrow fixes, out = image] (a: Int, end: Int, worker: Int) -> () in
+            for i in a..<end {
+                let row = rows.pointee[i]
+                out.put64(row.place, u64(truncating: row.value))
+            }
+            return ()
+        }
+        each(pool, count: fixes.count(), grain: 1024, fix)
+        return .ok(())
+    }
+}

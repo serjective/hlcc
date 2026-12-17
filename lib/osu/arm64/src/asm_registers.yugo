@@ -1,0 +1,99 @@
+import core
+
+// Generated from MRS and MSR instructions. The packed register number stores op0 minus two,
+// then op1, CRn, CRm and op2.
+const system_register_count: Int = 460
+func system_names_0() -> [StaticString; 48] {
+    return ["actlr_el1", "actlr_el2", "actlr_el3", "afsr0_el1", "afsr0_el12", "afsr0_el2", "afsr1_el1", "afsr1_el12", "afsr1_el2", "aidr_el1", "allint", "amair_el1", "amair_el12", "amair_el2", "amcntenclr0_el0", "amcntenclr1_el0", "amcntenset0_el0", "amcntenset1_el0", "amcr_el0", "amuserenr_el0", "apdakeyhi_el1", "apdakeylo_el1", "apdbkeyhi_el1", "apdbkeylo_el1", "apgakeyhi_el1", "apgakeylo_el1", "apiakeyhi_el1", "apiakeylo_el1", "apibkeyhi_el1", "apibkeylo_el1", "ccsidr2_el1", "ccsidr_el1", "clidr_el1", "cntfrq_el0", "cnthctl_el2", "cnthp_ctl_el2", "cnthp_cval_el2", "cnthp_tval_el2", "cnthv_ctl_el2", "cnthv_cval_el2", "cnthv_tval_el2", "cntkctl_el1", "cntkctl_el12", "cntp_ctl_el0", "cntp_ctl_el02", "cntp_cval_el0", "cntp_cval_el02", "cntp_tval_el0"]
+}
+func system_fields_0() -> [u32; 48] {
+    return [0x4081, 0x6081, 0x7081, 0x4288, 0x6a88, 0x6288, 0x4289, 0x6a89, 0x6289, 0x4807, 0x4218, 0x4518, 0x6d18, 0x6518, 0x5e94, 0x5e98, 0x5e95, 0x5e99, 0x5e90, 0x5e93, 0x4111, 0x4110, 0x4113, 0x4112, 0x4119, 0x4118, 0x4109, 0x4108, 0x410b, 0x410a, 0x4802, 0x4800, 0x4801, 0x5f00, 0x6708, 0x6711, 0x6712, 0x6710, 0x6719, 0x671a, 0x6718, 0x4708, 0x6f08, 0x5f11, 0x6f11, 0x5f12, 0x6f12, 0x5f10]
+}
+func system_names_1() -> [StaticString; 48] {
+    return ["cntp_tval_el02", "cntpct_el0", "cntpoff_el2", "cntps_ctl_el1", "cntps_cval_el1", "cntps_tval_el1", "cntv_ctl_el0", "cntv_ctl_el02", "cntv_cval_el0", "cntv_cval_el02", "cntv_tval_el0", "cntv_tval_el02", "cntvct_el0", "cntvoff_el2", "contextidr_el1", "contextidr_el12", "contextidr_el2", "cpacr_el1", "cpacr_el12", "cptr_el2", "cptr_el3", "csselr_el1", "ctr_el0", "currentel", "dacr32_el2", "daif", "dbgauthstatus_el1", "dbgbcr0_el1", "dbgbcr10_el1", "dbgbcr11_el1", "dbgbcr12_el1", "dbgbcr13_el1", "dbgbcr14_el1", "dbgbcr15_el1", "dbgbcr1_el1", "dbgbcr2_el1", "dbgbcr3_el1", "dbgbcr4_el1", "dbgbcr5_el1", "dbgbcr6_el1", "dbgbcr7_el1", "dbgbcr8_el1", "dbgbcr9_el1", "dbgbvr0_el1", "dbgbvr10_el1", "dbgbvr11_el1", "dbgbvr12_el1", "dbgbvr13_el1"]
+}
+func system_fields_1() -> [u32; 48] {
+    return [0x6f10, 0x5f01, 0x6706, 0x7f11, 0x7f12, 0x7f10, 0x5f19, 0x6f19, 0x5f1a, 0x6f1a, 0x5f18, 0x6f18, 0x5f02, 0x6703, 0x4681, 0x6e81, 0x6681, 0x4082, 0x6882, 0x608a, 0x708a, 0x5000, 0x5801, 0x4212, 0x6180, 0x5a11, 0x03f6, 0x0005, 0x0055, 0x005d, 0x0065, 0x006d, 0x0075, 0x007d, 0x000d, 0x0015, 0x001d, 0x0025, 0x002d, 0x0035, 0x003d, 0x0045, 0x004d, 0x0004, 0x0054, 0x005c, 0x0064, 0x006c]
+}
+func system_names_2() -> [StaticString; 48] {
+    return ["dbgbvr14_el1", "dbgbvr15_el1", "dbgbvr1_el1", "dbgbvr2_el1", "dbgbvr3_el1", "dbgbvr4_el1", "dbgbvr5_el1", "dbgbvr6_el1", "dbgbvr7_el1", "dbgbvr8_el1", "dbgbvr9_el1", "dbgclaimclr_el1", "dbgclaimset_el1", "dbgdtr_el0", "dbgdtrrx_el0", "dbgdtrtx_el0", "dbgprcr_el1", "dbgvcr32_el2", "dbgwcr0_el1", "dbgwcr10_el1", "dbgwcr11_el1", "dbgwcr12_el1", "dbgwcr13_el1", "dbgwcr14_el1", "dbgwcr15_el1", "dbgwcr1_el1", "dbgwcr2_el1", "dbgwcr3_el1", "dbgwcr4_el1", "dbgwcr5_el1", "dbgwcr6_el1", "dbgwcr7_el1", "dbgwcr8_el1", "dbgwcr9_el1", "dbgwvr0_el1", "dbgwvr10_el1", "dbgwvr11_el1", "dbgwvr12_el1", "dbgwvr13_el1", "dbgwvr14_el1", "dbgwvr15_el1", "dbgwvr1_el1", "dbgwvr2_el1", "dbgwvr3_el1", "dbgwvr4_el1", "dbgwvr5_el1", "dbgwvr6_el1", "dbgwvr7_el1"]
+}
+func system_fields_2() -> [u32; 48] {
+    return [0x0074, 0x007c, 0x000c, 0x0014, 0x001c, 0x0024, 0x002c, 0x0034, 0x003c, 0x0044, 0x004c, 0x03ce, 0x03c6, 0x1820, 0x1828, 0x1828, 0x00a4, 0x2038, 0x0007, 0x0057, 0x005f, 0x0067, 0x006f, 0x0077, 0x007f, 0x000f, 0x0017, 0x001f, 0x0027, 0x002f, 0x0037, 0x003f, 0x0047, 0x004f, 0x0006, 0x0056, 0x005e, 0x0066, 0x006e, 0x0076, 0x007e, 0x000e, 0x0016, 0x001e, 0x0026, 0x002e, 0x0036, 0x003e]
+}
+func system_names_3() -> [StaticString; 48] {
+    return ["dbgwvr8_el1", "dbgwvr9_el1", "dczid_el0", "disr_el1", "dit", "dlr_el0", "dspsr_el0", "elr_el1", "elr_el12", "elr_el2", "elr_el3", "erridr_el1", "errselr_el1", "erxaddr_el1", "erxctlr_el1", "erxfr_el1", "erxmisc0_el1", "erxmisc1_el1", "erxstatus_el1", "esr_el1", "esr_el12", "esr_el2", "esr_el3", "far_el1", "far_el12", "far_el2", "far_el3", "fpcr", "fpexc32_el2", "fpmr", "fpsr", "gcr_el1", "gcscr_el1", "gcscre0_el1", "gcspr_el0", "gcspr_el1", "gmid_el1", "hacr_el2", "hafgrtr_el2", "hcr_el2", "hcrx_el2", "hdfgrtr_el2", "hdfgwtr_el2", "hfgitr_el2", "hfgrtr_el2", "hfgwtr_el2", "hpfar_el2", "hstr_el2"]
+}
+func system_fields_3() -> [u32; 48] {
+    return [0x0046, 0x004e, 0x5807, 0x4609, 0x5a15, 0x5a29, 0x5a28, 0x4201, 0x6a01, 0x6201, 0x7201, 0x4298, 0x4299, 0x42a3, 0x42a1, 0x42a0, 0x42a8, 0x42a9, 0x42a2, 0x4290, 0x6a90, 0x6290, 0x7290, 0x4300, 0x6b00, 0x6300, 0x7300, 0x5a20, 0x6298, 0x5a22, 0x5a21, 0x4086, 0x4128, 0x412a, 0x5929, 0x4129, 0x4804, 0x608f, 0x618e, 0x6088, 0x6092, 0x618c, 0x618d, 0x608e, 0x608c, 0x608d, 0x6304, 0x608b]
+}
+func system_names_4() -> [StaticString; 48] {
+    return ["icc_ap0r0_el1", "icc_ap1r0_el1", "icc_asgi1r_el1", "icc_bpr0_el1", "icc_bpr1_el1", "icc_ctlr_el1", "icc_dir_el1", "icc_eoir0_el1", "icc_eoir1_el1", "icc_hppir0_el1", "icc_hppir1_el1", "icc_iar0_el1", "icc_iar1_el1", "icc_igrpen0_el1", "icc_igrpen1_el1", "icc_nmiar1_el1", "icc_pmr_el1", "icc_rpr_el1", "icc_sgi0r_el1", "icc_sgi1r_el1", "icc_sre_el1", "icc_sre_el2", "icc_sre_el3", "ich_ap0r0_el2", "ich_ap1r0_el2", "ich_eisr_el2", "ich_elrsr_el2", "ich_hcr_el2", "ich_lr0_el2", "ich_lr1_el2", "ich_lr2_el2", "ich_lr3_el2", "ich_misr_el2", "ich_vmcr_el2", "ich_vtr_el2", "id_aa64afr0_el1", "id_aa64afr1_el1", "id_aa64dfr0_el1", "id_aa64dfr1_el1", "id_aa64isar0_el1", "id_aa64isar1_el1", "id_aa64isar2_el1", "id_aa64isar3_el1", "id_aa64mmfr0_el1", "id_aa64mmfr1_el1", "id_aa64mmfr2_el1", "id_aa64mmfr3_el1", "id_aa64mmfr4_el1"]
+}
+func system_fields_4() -> [u32; 48] {
+    return [0x4644, 0x4648, 0x465e, 0x4643, 0x4663, 0x4664, 0x4659, 0x4641, 0x4661, 0x4642, 0x4662, 0x4640, 0x4660, 0x4666, 0x4667, 0x464d, 0x4230, 0x465b, 0x465f, 0x465d, 0x4665, 0x664d, 0x7665, 0x6640, 0x6648, 0x665b, 0x665d, 0x6658, 0x6660, 0x6661, 0x6662, 0x6663, 0x665a, 0x665f, 0x6659, 0x402c, 0x402d, 0x4028, 0x4029, 0x4030, 0x4031, 0x4032, 0x4033, 0x4038, 0x4039, 0x403a, 0x403b, 0x403c]
+}
+func system_names_5() -> [StaticString; 48] {
+    return ["id_aa64pfr0_el1", "id_aa64pfr1_el1", "id_aa64pfr2_el1", "id_aa64smfr0_el1", "id_aa64zfr0_el1", "id_afr0_el1", "id_dfr0_el1", "id_dfr1_el1", "id_isar0_el1", "id_isar1_el1", "id_isar2_el1", "id_isar3_el1", "id_isar4_el1", "id_isar5_el1", "id_isar6_el1", "id_mmfr0_el1", "id_mmfr1_el1", "id_mmfr2_el1", "id_mmfr3_el1", "id_mmfr4_el1", "id_mmfr5_el1", "id_pfr0_el1", "id_pfr1_el1", "id_pfr2_el1", "ifsr32_el2", "isr_el1", "lorc_el1", "lorea_el1", "lorid_el1", "lorn_el1", "lorsa_el1", "mair_el1", "mair_el12", "mair_el2", "mair_el3", "mdccint_el1", "mdccsr_el0", "mdcr_el2", "mdcr_el3", "mdrar_el1", "mdscr_el1", "midr_el1", "mpam0_el1", "mpam1_el1", "mpam2_el2", "mpamidr_el1", "mpidr_el1", "mvfr0_el1"]
+}
+func system_fields_5() -> [u32; 48] {
+    return [0x4020, 0x4021, 0x4022, 0x4025, 0x4024, 0x400b, 0x400a, 0x401d, 0x4010, 0x4011, 0x4012, 0x4013, 0x4014, 0x4015, 0x4017, 0x400c, 0x400d, 0x400e, 0x400f, 0x4016, 0x401e, 0x4008, 0x4009, 0x401c, 0x6281, 0x4608, 0x4523, 0x4521, 0x4527, 0x4522, 0x4520, 0x4510, 0x6d10, 0x6510, 0x7510, 0x0010, 0x1808, 0x6089, 0x7099, 0x0080, 0x0012, 0x4000, 0x4529, 0x4528, 0x6528, 0x4524, 0x4005, 0x4018]
+}
+func system_names_6() -> [StaticString; 48] {
+    return ["mvfr1_el1", "mvfr2_el1", "nzcv", "osdlr_el1", "osdtrrx_el1", "osdtrtx_el1", "oseccr_el1", "oslar_el1", "oslsr_el1", "pan", "par_el1", "pir_el1", "pir_el12", "pir_el2", "pire0_el1", "pire0_el12", "pmccfiltr_el0", "pmccntr_el0", "pmceid0_el0", "pmceid1_el0", "pmcntenclr_el0", "pmcntenset_el0", "pmcr_el0", "pmevcntr0_el0", "pmevcntr10_el0", "pmevcntr11_el0", "pmevcntr12_el0", "pmevcntr13_el0", "pmevcntr14_el0", "pmevcntr15_el0", "pmevcntr16_el0", "pmevcntr17_el0", "pmevcntr18_el0", "pmevcntr19_el0", "pmevcntr1_el0", "pmevcntr20_el0", "pmevcntr21_el0", "pmevcntr22_el0", "pmevcntr23_el0", "pmevcntr24_el0", "pmevcntr25_el0", "pmevcntr26_el0", "pmevcntr27_el0", "pmevcntr28_el0", "pmevcntr29_el0", "pmevcntr2_el0", "pmevcntr30_el0", "pmevcntr3_el0"]
+}
+func system_fields_6() -> [u32; 48] {
+    return [0x4019, 0x401a, 0x5a10, 0x009c, 0x0002, 0x001a, 0x0032, 0x0084, 0x008c, 0x4213, 0x43a0, 0x4513, 0x6d13, 0x6513, 0x4512, 0x6d12, 0x5f7f, 0x5ce8, 0x5ce6, 0x5ce7, 0x5ce2, 0x5ce1, 0x5ce0, 0x5f40, 0x5f4a, 0x5f4b, 0x5f4c, 0x5f4d, 0x5f4e, 0x5f4f, 0x5f50, 0x5f51, 0x5f52, 0x5f53, 0x5f41, 0x5f54, 0x5f55, 0x5f56, 0x5f57, 0x5f58, 0x5f59, 0x5f5a, 0x5f5b, 0x5f5c, 0x5f5d, 0x5f42, 0x5f5e, 0x5f43]
+}
+func system_names_7() -> [StaticString; 48] {
+    return ["pmevcntr4_el0", "pmevcntr5_el0", "pmevcntr6_el0", "pmevcntr7_el0", "pmevcntr8_el0", "pmevcntr9_el0", "pmevtyper0_el0", "pmevtyper10_el0", "pmevtyper11_el0", "pmevtyper12_el0", "pmevtyper13_el0", "pmevtyper14_el0", "pmevtyper15_el0", "pmevtyper16_el0", "pmevtyper17_el0", "pmevtyper18_el0", "pmevtyper19_el0", "pmevtyper1_el0", "pmevtyper20_el0", "pmevtyper21_el0", "pmevtyper22_el0", "pmevtyper23_el0", "pmevtyper24_el0", "pmevtyper25_el0", "pmevtyper26_el0", "pmevtyper27_el0", "pmevtyper28_el0", "pmevtyper29_el0", "pmevtyper2_el0", "pmevtyper30_el0", "pmevtyper3_el0", "pmevtyper4_el0", "pmevtyper5_el0", "pmevtyper6_el0", "pmevtyper7_el0", "pmevtyper8_el0", "pmevtyper9_el0", "pmintenclr_el1", "pmintenset_el1", "pmmir_el1", "pmovsclr_el0", "pmovsset_el0", "pmselr_el0", "pmswinc_el0", "pmuserenr_el0", "pmxevcntr_el0", "pmxevtyper_el0", "por_el0"]
+}
+func system_fields_7() -> [u32; 48] {
+    return [0x5f44, 0x5f45, 0x5f46, 0x5f47, 0x5f48, 0x5f49, 0x5f60, 0x5f6a, 0x5f6b, 0x5f6c, 0x5f6d, 0x5f6e, 0x5f6f, 0x5f70, 0x5f71, 0x5f72, 0x5f73, 0x5f61, 0x5f74, 0x5f75, 0x5f76, 0x5f77, 0x5f78, 0x5f79, 0x5f7a, 0x5f7b, 0x5f7c, 0x5f7d, 0x5f62, 0x5f7e, 0x5f63, 0x5f64, 0x5f65, 0x5f66, 0x5f67, 0x5f68, 0x5f69, 0x44f2, 0x44f1, 0x44f6, 0x5ce3, 0x5cf3, 0x5ce5, 0x5ce4, 0x5cf0, 0x5cea, 0x5ce9, 0x5d14]
+}
+func system_names_8() -> [StaticString; 48] {
+    return ["por_el1", "revidr_el1", "rgsr_el1", "rmr_el1", "rndr", "rndrrs", "rvbar_el1", "scr_el3", "sctlr2_el1", "sctlr2_el2", "sctlr_el1", "sctlr_el12", "sctlr_el2", "sctlr_el3", "scxtnum_el0", "scxtnum_el1", "smcr_el1", "smcr_el2", "smidr_el1", "smpri_el1", "smprimap_el2", "sp_el0", "sp_el1", "sp_el2", "spsel", "spsr_abt", "spsr_el1", "spsr_el12", "spsr_el2", "spsr_el3", "spsr_fiq", "spsr_irq", "spsr_und", "ssbs", "svcr", "tco", "tcr2_el1", "tcr2_el12", "tcr2_el2", "tcr_el1", "tcr_el12", "tcr_el2", "tcr_el3", "tfsr_el1", "tfsr_el12", "tfsr_el2", "tfsre0_el1", "tpidr2_el0"]
+}
+func system_fields_8() -> [u32; 48] {
+    return [0x4514, 0x4006, 0x4085, 0x4602, 0x5920, 0x5921, 0x4601, 0x7088, 0x4083, 0x6083, 0x4080, 0x6880, 0x6080, 0x7080, 0x5e87, 0x4687, 0x4096, 0x6096, 0x4806, 0x4094, 0x6095, 0x4208, 0x6208, 0x7208, 0x4210, 0x6219, 0x4200, 0x6a00, 0x6200, 0x7200, 0x621b, 0x6218, 0x621a, 0x5a16, 0x5a12, 0x5a17, 0x4103, 0x6903, 0x6103, 0x4102, 0x6902, 0x6102, 0x7102, 0x42b0, 0x6ab0, 0x62b0, 0x42b1, 0x5e85]
+}
+func system_names_9() -> [StaticString; 28] {
+    return ["tpidr_el0", "tpidr_el1", "tpidr_el2", "tpidr_el3", "tpidrro_el0", "trfcr_el1", "trfcr_el2", "ttbr0_el1", "ttbr0_el12", "ttbr0_el2", "ttbr0_el3", "ttbr1_el1", "ttbr1_el12", "ttbr1_el2", "uao", "vbar_el1", "vbar_el12", "vbar_el2", "vbar_el3", "vdisr_el2", "vmpidr_el2", "vpidr_el2", "vsesr_el2", "vtcr_el2", "vttbr_el2", "zcr_el1", "zcr_el12", "zcr_el2"]
+}
+func system_fields_9() -> [u32; 28] {
+    return [0x5e82, 0x4684, 0x6682, 0x7682, 0x5e83, 0x4091, 0x6091, 0x4100, 0x6900, 0x6100, 0x7100, 0x4101, 0x6901, 0x6101, 0x4214, 0x4600, 0x6e00, 0x6600, 0x7600, 0x6609, 0x6005, 0x6000, 0x6293, 0x610a, 0x6108, 0x4090, 0x6890, 0x6090]
+}
+
+func system_register_named(_ name: ReadSpan<u8>) -> Optional<u32> {
+    let names_0 = system_names_0()
+    let fields_0 = system_fields_0()
+    for index in 0..<48 { if core.bytes_equal(name, core.string_bytes(names_0[index])) { return .some(fields_0[index]) } }
+    let names_1 = system_names_1()
+    let fields_1 = system_fields_1()
+    for index in 0..<48 { if core.bytes_equal(name, core.string_bytes(names_1[index])) { return .some(fields_1[index]) } }
+    let names_2 = system_names_2()
+    let fields_2 = system_fields_2()
+    for index in 0..<48 { if core.bytes_equal(name, core.string_bytes(names_2[index])) { return .some(fields_2[index]) } }
+    let names_3 = system_names_3()
+    let fields_3 = system_fields_3()
+    for index in 0..<48 { if core.bytes_equal(name, core.string_bytes(names_3[index])) { return .some(fields_3[index]) } }
+    let names_4 = system_names_4()
+    let fields_4 = system_fields_4()
+    for index in 0..<48 { if core.bytes_equal(name, core.string_bytes(names_4[index])) { return .some(fields_4[index]) } }
+    let names_5 = system_names_5()
+    let fields_5 = system_fields_5()
+    for index in 0..<48 { if core.bytes_equal(name, core.string_bytes(names_5[index])) { return .some(fields_5[index]) } }
+    let names_6 = system_names_6()
+    let fields_6 = system_fields_6()
+    for index in 0..<48 { if core.bytes_equal(name, core.string_bytes(names_6[index])) { return .some(fields_6[index]) } }
+    let names_7 = system_names_7()
+    let fields_7 = system_fields_7()
+    for index in 0..<48 { if core.bytes_equal(name, core.string_bytes(names_7[index])) { return .some(fields_7[index]) } }
+    let names_8 = system_names_8()
+    let fields_8 = system_fields_8()
+    for index in 0..<48 { if core.bytes_equal(name, core.string_bytes(names_8[index])) { return .some(fields_8[index]) } }
+    let names_9 = system_names_9()
+    let fields_9 = system_fields_9()
+    for index in 0..<28 { if core.bytes_equal(name, core.string_bytes(names_9[index])) { return .some(fields_9[index]) } }
+    return .none
+}

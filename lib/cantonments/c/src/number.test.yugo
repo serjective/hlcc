@@ -1,0 +1,73 @@
+import core
+import test
+import hlcc_core
+
+func integer_of(_ text: StaticString, _ standard: hlcc_core.Standard = .c17) -> IntegerConstant {
+    return parse_integer(core.string_bytes(text), Dialect(standard: standard))
+}
+@test func bursa_integer_constants() {
+    assert(integer_of("67") == IntegerConstant(valid: true, value: 67))
+    assert(integer_of("0") == IntegerConstant(valid: true, value: 0) && integer_of("00").radix == 8)
+    assert(integer_of("0x43") == IntegerConstant(valid: true, value: 67, radix: 16))
+    assert(integer_of("0X4a").value == 74 && integer_of("0103") == IntegerConstant(valid: true, value: 67, radix: 8))
+    assert(integer_of("67u") == IntegerConstant(valid: true, value: 67, unsigned_suffix: true))
+    assert(integer_of("67UL") == IntegerConstant(valid: true, value: 67, unsigned_suffix: true, long_suffix: 1))
+    assert(integer_of("67llu") == IntegerConstant(valid: true, value: 67, unsigned_suffix: true, long_suffix: 2))
+    assert(integer_of("67LL").long_suffix == 2 && integer_of("67lU").unsigned_suffix)
+    assert(!integer_of("67lL").valid && !integer_of("67uu").valid && !integer_of("67lul").valid && !integer_of("67x").valid)
+    assert(!integer_of("08").valid && !integer_of("0x").valid && !integer_of("0xg").valid && !integer_of("").valid)
+    assert(integer_of("0b1000011", .c23) == IntegerConstant(valid: true, value: 67, radix: 2))
+    assert(!integer_of("0b1000011", .c17).valid && !integer_of("0b", .c23).valid && !integer_of("0b2", .c23).valid)
+    assert(integer_of("1'000'000", .c23).value == 1000000 && integer_of("0x4'3", .c23).value == 67)
+    assert(!integer_of("1'000", .c17).valid && !integer_of("1''0", .c23).valid && !integer_of("10'", .c23).valid)
+    assert(integer_of("18446744073709551615") == IntegerConstant(valid: true, value: 18446744073709551615))
+    assert(integer_of("18446744073709551616").overflow && integer_of("0xFFFFFFFFFFFFFFFF").value == 18446744073709551615)
+    assert(integer_of("0x10000000000000000").overflow && !integer_of("0xFFFFFFFFFFFFFFFF").overflow)
+    assert(integer_of("1.5").floating && integer_of("1e3").floating && integer_of("0x1p3").floating && integer_of(".5").floating)
+    assert(!integer_of("0xe").floating && integer_of("0xe").value == 14 && !integer_of("1.5").valid)
+}
+@test func ada_wide_bit_precise_literals() {
+    let boundary = integer_of("18'446'744'073'709'551'616uwb", .c23)
+    assert(boundary.valid && boundary.bit_precise && boundary.unsigned_suffix && !boundary.overflow && boundary.high == 1 && boundary.value == 0)
+    let largest = integer_of("340282366920938463463374607431768211455WBU", .c23)
+    assert(largest.valid && !largest.overflow && largest.high == ~u64(0) && largest.value == ~u64(0))
+    assert(integer_of("340282366920938463463374607431768211456uwb", .c23).overflow)
+    assert(integer_of("0x100000000000000000000000000000000uwb", .c23).overflow)
+    assert(integer_of("0x10000000000000000ULL", .c23).overflow)
+}
+
+@test func edirne_character_constants() {
+    assert(parse_character(core.string_bytes("'a'")) == CharacterConstant(valid: true, value: 97))
+    assert(parse_character(core.string_bytes("'\\n'")).value == 10 && parse_character(core.string_bytes("'\\\\'")).value == 92)
+    assert(parse_character(core.string_bytes("'\\''")).value == 39 && parse_character(core.string_bytes("'\\0'")).value == 0)
+    assert(parse_character(core.string_bytes("'\\103'")).value == 67 && parse_character(core.string_bytes("'\\x43'")).value == 67)
+    assert(parse_character(core.string_bytes("'\\xff'")).value == -1 && parse_character(core.string_bytes("'\\377'")).value == -1)
+    assert(!parse_character(core.string_bytes("'ab'")).valid && !parse_character(core.string_bytes("''")).valid)
+    assert(!parse_character(core.string_bytes("'\\q'")).valid && !parse_character(core.string_bytes("'\\x'")).valid)
+    assert(!parse_character(core.string_bytes("'\\400'")).valid && !parse_character(core.string_bytes("'a")).valid)
+}
+
+func hex_bits(_ spelling: StaticString) -> u64 {
+    let parsed = parse_floating(core.string_bytes(spelling))
+    assert(parsed.valid)
+    if parsed.suffix == 1 { return u64(core.bit_pattern32(f32(parsed.value))) }
+    return core.bit_pattern(parsed.value)
+}
+@test func ada_hexadecimal_floating_rounding() {
+    assert(hex_bits("0x1.00000000000008p0") == 0x3ff0000000000000)
+    assert(hex_bits("0x1.00000000000018p0") == 0x3ff0000000000002)
+    assert(hex_bits("0x1.00000000000008000001p0") == 0x3ff0000000000001)
+    assert(hex_bits("0x1.000001000000000001p0F") == 0x3f800001)
+    assert(hex_bits("0x1.000003p0f") == 0x3f800002)
+    assert(hex_bits("0x1.0000000000000000p-1075") == 0)
+    assert(hex_bits("0x1.0000000000000001p-1075") == 1)
+    assert(hex_bits("0x3p-1075") == 2)
+    assert(hex_bits("0x1.fffffffffffffp-1023") == 0x0010000000000000)
+    assert(hex_bits("0x1.fffffep-127f") == 0x00800000)
+    assert(hex_bits("0x1.fffffep127f") == 0x7f7fffff)
+    assert(hex_bits("0x1.ffffffp127f") == 0x7f800000)
+    assert(hex_bits("0x1.fffffffffffff8p1023") == 0x7ff0000000000000)
+    assert(hex_bits("0x0p+999999999999999999999") == 0)
+    assert(hex_bits("0x8p-999999999999999999999") == 0)
+    assert(!parse_floating(core.string_bytes("0x1.0p-")).valid)
+}

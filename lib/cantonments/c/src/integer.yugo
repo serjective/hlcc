@@ -1,0 +1,536 @@
+import core
+import hlcc_core
+
+spec func integer_high(_ kind: CTypeKind, _ char_signed: Bool) -> MathInt {
+    switch kind {
+    case .boolean: return 1
+    case .char: if char_signed { return 0x7f } else { return 0xff }
+    case .signed_char: return 0x7f
+    case .unsigned_char: return 0xff
+    case .short: return 0x7fff
+    case .unsigned_short: return 0xffff
+    case .int: return 0x7fff_ffff
+    case .unsigned_int: return 0xffff_ffff
+    case .long: return 0x7fff_ffff_ffff_ffff
+    case .long_long: return 0x7fff_ffff_ffff_ffff
+    case .unsigned_long: return 0xffff_ffff_ffff_ffff
+    case .unsigned_long_long: return 0xffff_ffff_ffff_ffff
+    case .int128: return 0x8000_0000_0000_0000 * 0x1_0000_0000_0000_0000 - 1
+    case .unsigned_int128: return 0x1_0000_0000_0000_0000 * 0x1_0000_0000_0000_0000 - 1
+    default: return 0
+    }
+}
+spec func integer_low(_ kind: CTypeKind, _ char_signed: Bool) -> MathInt {
+    switch kind {
+    case .char: if char_signed { return -0x80 } else { return 0 }
+    case .signed_char: return -0x80
+    case .short: return -0x8000
+    case .int: return -0x8000_0000
+    case .long: return -0x8000_0000_0000_0000
+    case .long_long: return -0x8000_0000_0000_0000
+    case .int128: return -(0x8000_0000_0000_0000 * 0x1_0000_0000_0000_0000)
+    default: return 0
+    }
+}
+
+spec func integer_signed(_ kind: CTypeKind, _ char_signed: Bool) -> Bool {
+    return integer_low(kind, char_signed) < 0
+}
+
+spec func integer_represents(_ wide: CTypeKind, _ narrow: CTypeKind, _ char_signed: Bool) -> Bool {
+    return integer_low(wide, char_signed) <= integer_low(narrow, char_signed) &&
+        integer_high(narrow, char_signed) <= integer_high(wide, char_signed)
+}
+
+spec func integer_rank(_ kind: CTypeKind) -> MathInt {
+    switch kind {
+    case .boolean: return 1
+    case .char: return 2
+    case .signed_char: return 2
+    case .unsigned_char: return 2
+    case .short: return 3
+    case .unsigned_short: return 3
+    case .int: return 4
+    case .unsigned_int: return 4
+    case .long: return 5
+    case .unsigned_long: return 5
+    case .long_long: return 6
+    case .unsigned_long_long: return 6
+    case .int128: return 7
+    case .unsigned_int128: return 7
+    default: return 0
+    }
+}
+
+spec func integer_unsigned_of(_ kind: CTypeKind) -> CTypeKind {
+    switch kind {
+    case .signed_char: return .unsigned_char
+    case .short: return .unsigned_short
+    case .int: return .unsigned_int
+    case .long: return .unsigned_long
+    case .long_long: return .unsigned_long_long
+    case .int128: return .unsigned_int128
+    default: return kind
+    }
+}
+
+spec func integer_promotion(_ kind: CTypeKind, _ char_signed: Bool) -> CTypeKind {
+    if integer_rank(kind) == 0 || integer_rank(kind) >= integer_rank(.int) { return kind }
+    if integer_represents(.int, kind, char_signed) { return .int }
+    return .unsigned_int
+}
+
+spec func integer_common(_ x: CTypeKind, _ y: CTypeKind, _ char_signed: Bool) -> CTypeKind {
+    if x == y { return x }
+    if integer_signed(x, char_signed) == integer_signed(y, char_signed) {
+        if integer_rank(x) >= integer_rank(y) { return x }
+        return y
+    }
+    if integer_signed(x, char_signed) { return integer_mixed(x, y, char_signed) }
+    return integer_mixed(y, x, char_signed)
+}
+spec func integer_mixed(_ signed: CTypeKind, _ unsigned: CTypeKind, _ char_signed: Bool) -> CTypeKind {
+    if integer_rank(unsigned) >= integer_rank(signed) { return unsigned }
+    if integer_represents(signed, unsigned, char_signed) { return signed }
+    return integer_unsigned_of(signed)
+}
+
+spec func integer_conversion(_ a: CTypeKind, _ b: CTypeKind, _ char_signed: Bool) -> CTypeKind {
+    if integer_rank(a) == 0 || integer_rank(b) == 0 { return .invalid }
+    return integer_common(integer_promotion(a, char_signed), integer_promotion(b, char_signed), char_signed)
+}
+
+spec func constant_candidate(_ kind: CTypeKind, _ decimal: Bool, _ unsigned_suffix: Bool, _ longs: MathInt) -> Bool {
+    switch kind {
+    case .int: return !unsigned_suffix && longs == 0
+    case .unsigned_int: return (unsigned_suffix || !decimal) && longs == 0
+    case .long: return !unsigned_suffix && longs <= 1
+    case .unsigned_long: return (unsigned_suffix || !decimal) && longs <= 1
+    case .long_long: return !unsigned_suffix
+    case .unsigned_long_long: return unsigned_suffix || !decimal
+    default: return false
+    }
+}
+spec func constant_fits(_ kind: CTypeKind, _ value: MathInt, _ decimal: Bool, _ unsigned_suffix: Bool, _ longs: MathInt) -> Bool {
+    return constant_candidate(kind, decimal, unsigned_suffix, longs) && value <= integer_high(kind, true)
+}
+
+spec func constant_kind(_ value: MathInt, _ decimal: Bool, _ unsigned_suffix: Bool, _ longs: MathInt) -> CTypeKind {
+    if constant_fits(.int, value, decimal, unsigned_suffix, longs) { return .int }
+    if constant_fits(.unsigned_int, value, decimal, unsigned_suffix, longs) { return .unsigned_int }
+    if constant_fits(.long, value, decimal, unsigned_suffix, longs) { return .long }
+    if constant_fits(.unsigned_long, value, decimal, unsigned_suffix, longs) { return .unsigned_long }
+    if constant_fits(.long_long, value, decimal, unsigned_suffix, longs) { return .long_long }
+    if constant_fits(.unsigned_long_long, value, decimal, unsigned_suffix, longs) { return .unsigned_long_long }
+    return .invalid
+}
+
+proof func ranks_follow_the_standard(_ kind: CTypeKind)
+    ensures integer_rank(integer_unsigned_of(kind)) == integer_rank(kind)
+    ensures integer_rank(.char) == integer_rank(.signed_char)
+    ensures integer_rank(kind) > 0 && kind != .boolean ==> integer_rank(kind) > integer_rank(.boolean)
+    ensures integer_rank(.long_long) > integer_rank(.long) && integer_rank(.long) > integer_rank(.int)
+    ensures integer_rank(.int) > integer_rank(.short) && integer_rank(.short) > integer_rank(.signed_char)
+{}
+proof func greater_rank_holds_more(_ wide: CTypeKind, _ narrow: CTypeKind, _ char_signed: Bool)
+    requires integer_rank(narrow) > 0 && integer_rank(wide) >= integer_rank(narrow)
+    requires integer_signed(wide, char_signed) == integer_signed(narrow, char_signed)
+    ensures integer_represents(wide, narrow, char_signed)
+{}
+proof func promotion_keeps_values(_ kind: CTypeKind, _ char_signed: Bool)
+    requires integer_rank(kind) > 0
+    ensures integer_represents(integer_promotion(kind, char_signed), kind, char_signed)
+    ensures integer_rank(integer_promotion(kind, char_signed)) >= integer_rank(.int)
+    ensures integer_promotion(integer_promotion(kind, char_signed), char_signed) == integer_promotion(kind, char_signed)
+{}
+proof func conversion_is_symmetric(_ a: CTypeKind, _ b: CTypeKind, _ char_signed: Bool)
+    ensures integer_conversion(a, b, char_signed) == integer_conversion(b, a, char_signed)
+{}
+proof func conversion_keeps_values(_ a: CTypeKind, _ b: CTypeKind, _ char_signed: Bool)
+    requires integer_rank(a) > 0 && integer_rank(b) > 0
+    ensures integer_rank(integer_conversion(a, b, char_signed)) >= integer_rank(.int)
+    ensures integer_signed(integer_conversion(a, b, char_signed), char_signed) ==>
+        integer_represents(integer_conversion(a, b, char_signed), a, char_signed) &&
+        integer_represents(integer_conversion(a, b, char_signed), b, char_signed)
+    ensures integer_high(a, char_signed) <= integer_high(integer_conversion(a, b, char_signed), char_signed)
+    ensures integer_high(b, char_signed) <= integer_high(integer_conversion(a, b, char_signed), char_signed)
+{}
+proof func constant_kind_holds_the_value(_ value: MathInt, _ decimal: Bool, _ unsigned_suffix: Bool, _ longs: MathInt)
+    requires value >= 0
+    ensures constant_kind(value, decimal, unsigned_suffix, longs) != .invalid ==>
+        value <= integer_high(constant_kind(value, decimal, unsigned_suffix, longs), true)
+    ensures decimal && !unsigned_suffix ==> integer_signed(constant_kind(value, decimal, unsigned_suffix, longs), true) ||
+        constant_kind(value, decimal, unsigned_suffix, longs) == .invalid
+    ensures unsigned_suffix ==> !integer_signed(constant_kind(value, decimal, unsigned_suffix, longs), true)
+{}
+
+@verify
+func ctype_scalar_bytes(_ kind: CTypeKind) -> u64
+    ensures integer_rank(kind) > 0 && kind != .boolean ==>
+        integer_high(kind, true) - integer_low(kind, true) == integer_span(MathInt(result)) - 1
+    ensures integer_rank(kind) > 0 ==> result > 0
+{
+    switch kind {
+    case .boolean, .char, .signed_char, .unsigned_char: return 1
+    case .short, .unsigned_short: return 2
+    case .float16: return 2
+    case .int, .unsigned_int, .float: return 4
+    case .long, .unsigned_long, .long_long, .unsigned_long_long, .double: return 8
+    case .int128, .unsigned_int128: return 16
+    default: return 0
+    }
+}
+
+spec func integer_span(_ bytes: MathInt) -> MathInt {
+    if bytes == 1 { return 0x100 }
+    if bytes == 2 { return 0x1_0000 }
+    if bytes == 4 { return 0x1_0000_0000 }
+    if bytes == 8 { return 0x1_0000_0000_0000_0000 }
+    if bytes == 16 { return 0x1_0000_0000_0000_0000 * 0x1_0000_0000_0000_0000 }
+    return 0
+}
+
+@verify
+func ctype_builtin_rank(_ kind: CTypeKind) -> u32
+    ensures MathInt(result) == integer_rank(kind)
+{
+    switch kind {
+    case .boolean: return 1
+    case .char, .signed_char, .unsigned_char: return 2
+    case .short, .unsigned_short: return 3
+    case .int, .unsigned_int: return 4
+    case .long, .unsigned_long: return 5
+    case .long_long, .unsigned_long_long: return 6
+    case .int128, .unsigned_int128: return 7
+    default: return 0
+    }
+}
+
+@verify
+func ctype_kind_signed(_ kind: CTypeKind, _ char_signed: Bool) -> Bool
+    ensures result == integer_signed(kind, char_signed)
+{
+    switch kind {
+    case .signed_char, .short, .int, .long, .long_long, .int128: return true
+    case .char: return char_signed
+    default: return false
+    }
+}
+
+@verify
+func ctype_promoted_kind(_ kind: CTypeKind, _ char_signed: Bool) -> CTypeKind
+    ensures result == integer_promotion(kind, char_signed)
+{
+    let rank = ctype_builtin_rank(kind)
+    if rank != 0 && rank < 4 { return .int }
+    return kind
+}
+
+@verify
+func ctype_unsigned_kind(_ kind: CTypeKind) -> CTypeKind
+    ensures result == integer_unsigned_of(kind)
+{
+    switch kind {
+    case .signed_char: return .unsigned_char
+    case .short: return .unsigned_short
+    case .int: return .unsigned_int
+    case .long: return .unsigned_long
+    case .long_long: return .unsigned_long_long
+    case .int128: return .unsigned_int128
+    default: return kind
+    }
+}
+
+@verify
+func ctype_mixed_sign(_ signed: CTypeKind, _ unsigned: CTypeKind, _ char_signed: Bool) -> CTypeKind
+    requires integer_rank(signed) >= 4 && integer_rank(unsigned) >= 4
+    requires integer_signed(signed, char_signed) && !integer_signed(unsigned, char_signed)
+    ensures result == integer_mixed(signed, unsigned, char_signed)
+{
+    if ctype_builtin_rank(unsigned) >= ctype_builtin_rank(signed) { return unsigned }
+    if ctype_scalar_bytes(signed) > ctype_scalar_bytes(unsigned) { return signed }
+    return ctype_unsigned_kind(signed)
+}
+
+@verify
+func ctype_arithmetic_kind(_ a: CTypeKind, _ b: CTypeKind, _ char_signed: Bool) -> CTypeKind
+    ensures result == integer_conversion(a, b, char_signed)
+{
+    if ctype_builtin_rank(a) == 0 || ctype_builtin_rank(b) == 0 { return .invalid }
+    let x = ctype_promoted_kind(a, char_signed)
+    let y = ctype_promoted_kind(b, char_signed)
+    if x == y { return x }
+    let x_signed = ctype_kind_signed(x, char_signed)
+    if x_signed == ctype_kind_signed(y, char_signed) {
+        if ctype_builtin_rank(x) >= ctype_builtin_rank(y) { return x }
+        return y
+    }
+    if x_signed { return ctype_mixed_sign(x, y, char_signed) }
+    return ctype_mixed_sign(y, x, char_signed)
+}
+
+@verify
+func integer_constant_kind(_ value: u64, _ decimal: Bool, _ unsigned_suffix: Bool, _ long_suffix: u32) -> CTypeKind
+    ensures result == constant_kind(MathInt(value), decimal, unsigned_suffix, MathInt(long_suffix))
+{
+    if unsigned_suffix {
+        if long_suffix == 0 && value <= 0xffff_ffff { return .unsigned_int }
+        if long_suffix <= 1 { return .unsigned_long }
+        return .unsigned_long_long
+    }
+    if long_suffix == 0 && value <= 0x7fff_ffff { return .int }
+    if long_suffix == 0 && !decimal && value <= 0xffff_ffff { return .unsigned_int }
+    if long_suffix <= 1 && value <= 0x7fff_ffff_ffff_ffff { return .long }
+    if long_suffix <= 1 && !decimal { return .unsigned_long }
+    if value <= 0x7fff_ffff_ffff_ffff { return .long_long }
+    if decimal { return .invalid }
+    return .unsigned_long_long
+}
+
+proof func low_bits_read_as_the_wrapped_value(_ word: MathInt, _ kept: MathInt, _ width: MathInt)
+    requires width == 8 || width == 16 || width == 32
+    requires 0 <= word && word < 0x1_0000_0000_0000_0000 && kept == word % hlcc_core.two_to(width)
+    ensures hlcc_core.wrap(kept, 64, false) == hlcc_core.wrap(word, width, false)
+    ensures 2 * kept < hlcc_core.two_to(width) ==> hlcc_core.wrap(kept, 64, true) == hlcc_core.wrap(word, width, true)
+    ensures 2 * kept >= hlcc_core.two_to(width) ==>
+        hlcc_core.wrap(kept + 0x1_0000_0000_0000_0000 - hlcc_core.two_to(width), 64, true) == hlcc_core.wrap(word, width, true)
+{}
+@verify
+func integer_in_width(_ bits: u64, _ width: u64, _ signed: Bool) -> u64
+    ensures width == 8 || width == 16 || width == 32 || width >= 64 ==>
+        hlcc_core.word_value(result, signed) == hlcc_core.wrap(MathInt(bits), MathInt(width), signed)
+    ensures width >= 64 ==> result == bits
+{
+    if width >= 64 {
+        proof { assert(hlcc_core.two_to(MathInt(width)) == 0x1_0000_0000_0000_0000) }
+        return bits
+    }
+    if width == 0 { return 0 }
+    let mask: u64 = (1 << width) - 1
+    let kept = bits & mask
+    let filled = kept | ~mask
+    // At each width the mask is a constant, and the solver knows what masking,
+    // shifting and filling the high bits with ones do to the number.
+    proof {
+        if width == 8 {
+            assert(mask == 0xff)
+            assert(MathInt(kept) == MathInt(bits) % 0x100)
+            assert((kept >> 7 != 0) == (kept >= 0x80))
+            assert(MathInt(filled) == MathInt(kept) + 0xffff_ffff_ffff_ff00)
+            assert(MathInt(kept) == MathInt(bits) % hlcc_core.two_to(MathInt(width)))
+            assert((kept >> (width - 1) != 0) == (2 * MathInt(kept) >= hlcc_core.two_to(MathInt(width))))
+            assert(MathInt(filled) == MathInt(kept) + 0x1_0000_0000_0000_0000 - hlcc_core.two_to(MathInt(width)))
+            low_bits_read_as_the_wrapped_value(MathInt(bits), MathInt(kept), MathInt(width))
+        }
+        if width == 16 {
+            assert(mask == 0xffff)
+            assert(MathInt(kept) == MathInt(bits) % 0x1_0000)
+            assert((kept >> 15 != 0) == (kept >= 0x8000))
+            assert(MathInt(filled) == MathInt(kept) + 0xffff_ffff_ffff_0000)
+            assert(MathInt(kept) == MathInt(bits) % hlcc_core.two_to(MathInt(width)))
+            assert((kept >> (width - 1) != 0) == (2 * MathInt(kept) >= hlcc_core.two_to(MathInt(width))))
+            assert(MathInt(filled) == MathInt(kept) + 0x1_0000_0000_0000_0000 - hlcc_core.two_to(MathInt(width)))
+            low_bits_read_as_the_wrapped_value(MathInt(bits), MathInt(kept), MathInt(width))
+        }
+        if width == 32 {
+            assert(mask == 0xffff_ffff)
+            assert(MathInt(kept) == MathInt(bits) % 0x1_0000_0000)
+            assert((kept >> 31 != 0) == (kept >= 0x8000_0000))
+            assert(MathInt(filled) == MathInt(kept) + 0xffff_ffff_0000_0000)
+            assert(MathInt(kept) == MathInt(bits) % hlcc_core.two_to(MathInt(width)))
+            assert((kept >> (width - 1) != 0) == (2 * MathInt(kept) >= hlcc_core.two_to(MathInt(width))))
+            assert(MathInt(filled) == MathInt(kept) + 0x1_0000_0000_0000_0000 - hlcc_core.two_to(MathInt(width)))
+            low_bits_read_as_the_wrapped_value(MathInt(bits), MathInt(kept), MathInt(width))
+        }
+    }
+    if signed && kept >> (width - 1) != 0 { return filled }
+    return kept
+}
+
+spec func folds_to(_ result: Optional<u64>, _ value: MathInt) -> Bool {
+    switch result {
+    case .some(let word): return MathInt(word) == hlcc_core.wrap_unsigned(value, 64)
+    case .none: return false
+    }
+}
+spec func one_if(_ holds: Bool) -> u64 {
+    if holds { return 1 }
+    return 0
+}
+proof func word_reads_as_converted(_ word: u64)
+    ensures hlcc_core.word_value(word, false) == MathInt(word)
+    ensures hlcc_core.word_value(word, true) == MathInt(i64(truncating: word))
+{}
+proof func multiples_drop(_ value: MathInt, _ times: MathInt)
+    ensures hlcc_core.wrap_unsigned(value + 0x1_0000_0000_0000_0000 * times, 64) == hlcc_core.wrap_unsigned(value, 64)
+{}
+proof func products_agree(_ x: MathInt, _ y: MathInt, _ a: MathInt, _ b: MathInt)
+    requires a == x || a == x - 0x1_0000_0000_0000_0000
+    requires b == y || b == y - 0x1_0000_0000_0000_0000
+    ensures hlcc_core.wrap_unsigned(a * b, 64) == hlcc_core.wrap_unsigned(x * y, 64)
+{
+    if a != x && b != y {
+        assert(a * b == x * y + 0x1_0000_0000_0000_0000 * (0x1_0000_0000_0000_0000 - x - y))
+        multiples_drop(x * y, 0x1_0000_0000_0000_0000 - x - y)
+    } else if a != x {
+        assert(a * b == x * y + 0x1_0000_0000_0000_0000 * (-y))
+        multiples_drop(x * y, -y)
+    } else if b != y {
+        assert(a * b == x * y + 0x1_0000_0000_0000_0000 * (-x))
+        multiples_drop(x * y, -x)
+    }
+}
+
+@verify
+func fold_sum(_ kind: ExprKind, _ left: u64, _ right: u64, _ signed: Bool) -> u64
+    ensures kind == .add ==> MathInt(result) == hlcc_core.wrap_unsigned(hlcc_core.word_value(left, signed) + hlcc_core.word_value(right, signed), 64)
+    ensures kind == .subtract ==> MathInt(result) == hlcc_core.wrap_unsigned(hlcc_core.word_value(left, signed) - hlcc_core.word_value(right, signed), 64)
+    ensures kind == .multiply ==> MathInt(result) == hlcc_core.wrap_unsigned(hlcc_core.word_value(left, signed) * hlcc_core.word_value(right, signed), 64)
+{
+    proof { word_reads_as_converted(left); word_reads_as_converted(right) }
+    if kind == .add { return left &+ right }
+    if kind == .subtract { return left &- right }
+    let product = left &* right
+    proof {
+        assert(MathInt(product) == hlcc_core.wrap_unsigned(MathInt(left) * MathInt(right), 64))
+        products_agree(MathInt(left), MathInt(right), hlcc_core.word_value(left, signed), hlcc_core.word_value(right, signed))
+    }
+    return product
+}
+
+@verify
+func fold_quotient(_ divide: Bool, _ left: u64, _ right: u64, _ signed: Bool) -> Optional<u64>
+    ensures (result == .none) == (right == 0 || (signed && hlcc_core.word_value(left, true) == -0x8000_0000_0000_0000 && hlcc_core.word_value(right, true) == -1))
+    ensures divide && result != .none ==> folds_to(result, hlcc_core.word_value(left, signed) / hlcc_core.word_value(right, signed))
+    ensures !divide && result != .none ==> folds_to(result, hlcc_core.word_value(left, signed) % hlcc_core.word_value(right, signed))
+{
+    proof { word_reads_as_converted(left); word_reads_as_converted(right) }
+    let a = i64(truncating: left)
+    let b = i64(truncating: right)
+    if right == 0 || (signed && b == -1 && a == -0x8000_0000_0000_0000) { return .none }
+    if signed {
+        if divide { return .some(u64(truncating: a / b)) }
+        return .some(u64(truncating: a % b))
+    }
+    if divide { return .some(left / right) }
+    return .some(left % right)
+}
+proof func remainder_stands(_ product: MathInt, _ word: MathInt, _ other: MathInt, _ times: MathInt)
+    requires 0 <= word && word == product % 0x1_0000_0000_0000_0000
+    requires other == product + 0x1_0000_0000_0000_0000 * times
+    ensures word == hlcc_core.wrap_unsigned(other, 64)
+{
+    multiples_drop(product, times)
+}
+
+@verify
+func fold_shift(_ to_left: Bool, _ left: u64, _ right: u64, _ signed: Bool, _ width: u64) -> Optional<u64>
+    ensures (result == .none) == (right >= width || right >= 64)
+    ensures to_left && result != .none ==>
+        folds_to(result, hlcc_core.word_value(left, signed) * hlcc_core.two_to(MathInt(right)))
+    ensures !to_left && result != .none ==>
+        folds_to(result, hlcc_core.floor_shift(hlcc_core.word_value(left, signed), MathInt(right)))
+{
+    if right >= width || right >= 64 { return .none }
+    proof { word_reads_as_converted(left) }
+    if to_left {
+        let shifted = left << right
+        proof {
+            hlcc_core.shift_left_multiplies(left, right)
+            let power = hlcc_core.two_to(MathInt(right))
+            if signed && left >= 0x8000_0000_0000_0000 {
+                assert(hlcc_core.word_value(left, signed) == MathInt(left) - 0x1_0000_0000_0000_0000)
+                assert(hlcc_core.word_value(left, signed) * power == MathInt(left) * power + 0x1_0000_0000_0000_0000 * (-power))
+                remainder_stands(MathInt(left) * power, MathInt(shifted), hlcc_core.word_value(left, signed) * power, -power)
+            } else {
+                assert(hlcc_core.word_value(left, signed) == MathInt(left))
+                remainder_stands(MathInt(left) * power, MathInt(shifted), hlcc_core.word_value(left, signed) * power, 0)
+            }
+        }
+        return .some(shifted)
+    }
+    if signed {
+        let a = i64(truncating: left)
+        let by = i64(right)
+        let shifted = a >> by
+        let word = u64(truncating: shifted)
+        proof {
+            hlcc_core.signed_shift_right_floors(a, by)
+            assert(MathInt(by) == MathInt(right))
+            assert(MathInt(shifted) == hlcc_core.floor_shift(hlcc_core.word_value(left, true), MathInt(right)))
+            assert(MathInt(word) == hlcc_core.wrap_unsigned(MathInt(shifted), 64))
+        }
+        return .some(word)
+    }
+    let shifted = left >> right
+    proof {
+        hlcc_core.shift_right_divides(left, right)
+        assert(hlcc_core.two_to(MathInt(right)) >= 1)
+        assert(MathInt(shifted) == hlcc_core.floor_shift(MathInt(left), MathInt(right)))
+        assert(MathInt(shifted) == hlcc_core.wrap_unsigned(MathInt(shifted), 64))
+    }
+    return .some(shifted)
+}
+
+@verify
+func fold_comparison(_ kind: ExprKind, _ left: u64, _ right: u64, _ signed: Bool) -> u64
+    ensures kind == .equal ==> result == one_if(left == right)
+    ensures kind == .not_equal ==> result == one_if(left != right)
+    ensures kind == .less ==> result == one_if(hlcc_core.word_value(left, signed) < hlcc_core.word_value(right, signed))
+    ensures kind == .less_equal ==> result == one_if(hlcc_core.word_value(left, signed) <= hlcc_core.word_value(right, signed))
+    ensures kind == .greater ==> result == one_if(hlcc_core.word_value(left, signed) > hlcc_core.word_value(right, signed))
+    ensures kind == .greater_equal ==> result == one_if(hlcc_core.word_value(left, signed) >= hlcc_core.word_value(right, signed))
+{
+    proof { word_reads_as_converted(left); word_reads_as_converted(right) }
+    let a = i64(truncating: left)
+    let b = i64(truncating: right)
+    var holds = false
+    switch kind {
+    case .equal: holds = left == right
+    case .not_equal: holds = left != right
+    case .less: if signed { holds = a < b } else { holds = left < right }
+    case .less_equal: if signed { holds = a <= b } else { holds = left <= right }
+    case .greater: if signed { holds = a > b } else { holds = left > right }
+    default: if signed { holds = a >= b } else { holds = left >= right }
+    }
+    if holds { return 1 }
+    return 0
+}
+
+@verify
+func fold_binary(_ kind: ExprKind, _ left: u64, _ right: u64, _ signed: Bool, _ width: u64) -> Optional<u64>
+    ensures kind == .add ==> folds_to(result, hlcc_core.word_value(left, signed) + hlcc_core.word_value(right, signed))
+    ensures kind == .subtract ==> folds_to(result, hlcc_core.word_value(left, signed) - hlcc_core.word_value(right, signed))
+    ensures kind == .multiply ==> folds_to(result, hlcc_core.word_value(left, signed) * hlcc_core.word_value(right, signed))
+    ensures kind == .bit_and ==> result == .some(left & right)
+    ensures kind == .bit_or ==> result == .some(left | right)
+    ensures kind == .bit_xor ==> result == .some(left ^ right)
+    ensures kind == .divide || kind == .remainder ==> (result == .none) == (right == 0 ||
+        (signed && hlcc_core.word_value(left, true) == -0x8000_0000_0000_0000 && hlcc_core.word_value(right, true) == -1))
+    ensures kind == .divide && result != .none ==>
+        folds_to(result, hlcc_core.word_value(left, signed) / hlcc_core.word_value(right, signed))
+    ensures kind == .remainder && result != .none ==>
+        folds_to(result, hlcc_core.word_value(left, signed) % hlcc_core.word_value(right, signed))
+    ensures kind == .shift_left || kind == .shift_right ==> (result == .none) == (right >= width || right >= 64)
+    ensures kind == .shift_left && result != .none ==>
+        folds_to(result, hlcc_core.word_value(left, signed) * hlcc_core.two_to(MathInt(right)))
+    ensures kind == .shift_right && result != .none ==>
+        folds_to(result, hlcc_core.floor_shift(hlcc_core.word_value(left, signed), MathInt(right)))
+    ensures kind == .equal ==> result == .some(one_if(left == right))
+    ensures kind == .not_equal ==> result == .some(one_if(left != right))
+    ensures kind == .less ==> result == .some(one_if(hlcc_core.word_value(left, signed) < hlcc_core.word_value(right, signed)))
+    ensures kind == .less_equal ==> result == .some(one_if(hlcc_core.word_value(left, signed) <= hlcc_core.word_value(right, signed)))
+    ensures kind == .greater ==> result == .some(one_if(hlcc_core.word_value(left, signed) > hlcc_core.word_value(right, signed)))
+    ensures kind == .greater_equal ==> result == .some(one_if(hlcc_core.word_value(left, signed) >= hlcc_core.word_value(right, signed)))
+{
+    proof { word_reads_as_converted(left); word_reads_as_converted(right) }
+    switch kind {
+    case .add, .subtract, .multiply: return .some(fold_sum(kind, left, right, signed))
+    case .bit_and: return .some(left & right)
+    case .bit_xor: return .some(left ^ right)
+    case .bit_or: return .some(left | right)
+    case .divide, .remainder: return fold_quotient(kind == .divide, left, right, signed)
+    case .shift_left, .shift_right: return fold_shift(kind == .shift_left, left, right, signed, width)
+    default: return .some(fold_comparison(kind, left, right, signed))
+    }
+}

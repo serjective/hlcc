@@ -1,0 +1,308 @@
+import core
+import hlcc_core
+import osu_core
+
+const own_general: u32 = 19
+const own_float: u32 = 8
+
+extension DebugCompiler {
+    mutating func plan_registers(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Result<(), hlcc_core.Diagnostic> {
+        let count = f.instructions.count()
+        self.fixed.clear()
+        for _ in 0..<count + 1 { self.fixed.append(0) }
+        self.saved_pairs = 0
+        self.passing = false
+        self.may_tail = false
+        self.tail_done = false
+        if !self.optimized || self.bare { return .ok(()) }
+        self.may_tail = self.tails && self.frame_is_private(f, module)
+        self.leaf = !self.leaf_refused && self.calls_nothing(f, module)
+        var first_general = own_general
+        var general = 10
+        if self.leaf { first_general = 0; general = 8 }
+        for made in f.instructions.span() {
+            if made.opcode == .stack_allocate || made.opcode == .stack_save || made.opcode == .stack_restore { first_general = own_general + 1; general = 9 }
+        }
+        self.reads.first.clear()
+        self.reads.values.clear()
+        self.classes.clear()
+        self.early.clear()
+        for _ in 0..<count + 1 { self.classes.append(osu_core.class_none); self.early.append(0) }
+        for index in 0..<count {
+            self.reads.first.append(u32(self.reads.values.count()))
+            self.read_by(f, index)
+            for position in 0..<self.operands.count() {
+                let value = self.operands[position]
+                self.reads.values.append(value)
+            }
+        }
+        self.reads.first.append(u32(self.reads.values.count()))
+        var calls_before = core.buffer_repeating<u32>(0, count: count + 1)
+        var crosses = core.buffer_repeating<u8>(0, count: count + 1)
+        for block in f.blocks.span() {
+            let first = Int(block.first)
+            var calls: u32 = 0
+            for index in first..<first + Int(block.count) {
+                for position in Int(self.reads.first[index])..<Int(self.reads.first[index + 1]) {
+                    let value = Int(self.reads.values[position])
+                    if value > first && value <= index && calls_before[value] != calls { crosses[value] = 1 }
+                }
+                calls_before[index + 1] = calls
+                let opcode = f.instructions[index].opcode
+                if opcode == .jump || opcode == .branch {
+                    var skip = Int(self.reads.first[index])
+                    if opcode == .branch { skip += 1 }
+                    for position in skip..<Int(self.reads.first[index + 1]) { crosses[Int(self.reads.values[position])] = 1 }
+                }
+                if opcode == .call || opcode == .call_indirect || opcode == .copy || opcode == .fill { calls += 1 }
+            }
+        }
+        self.changing.clear()
+        let may_pass = !self.passing_refused && !module.types.is_variadic(f.signature)
+        if may_pass { for index in 0..<count { self.changing.append(self.changes(f, module, index)) } }
+        var pinned = core.buffer<u8>(capacity: 0)
+        if may_pass && !self.leaf { pinned = self.pinned_at_calls(f, module)? }
+        var any = false
+        for value in 1..<count + 1 {
+            let made = f.instructions[value - 1]
+            if !module.types.is_value(made.ty) || self.remaining[value] == 0 { continue }
+            if self.escapes[value] == 0 && crosses[value] == 0 {
+                if value >= pinned.count() || pinned[value] == 0 { continue }
+                pinned[value] = pinned[value] | osu_core.pinned_only
+            }
+            let float_constant = made.opcode == .constant && (self.kinds[value] == 1 || self.kinds[value] == 2) && !self.general_only
+            if (made.opcode == .constant && self.kinds[value] != kind_vector && !float_constant) || made.opcode == .slot || made.opcode == .function_address { continue }
+            if float_constant { self.classes[value] = osu_core.class_vector; any = true; continue }
+            if made.opcode == .global_address && !module.globals[Int(made.a) - 1].thread_local { continue }
+            // These instructions write their result before consuming every input. Sharing
+            // the last input's register would clobber it.
+            if made.opcode == .atomic_update || made.opcode == .atomic_replace || (made.opcode == .load && self.strict) { self.early[value] = 1 }
+            let sort = self.kinds[value]
+            if sort == kind_general { self.classes[value] = osu_core.class_general; any = true }
+            else if (sort == 1 || sort == 2) && !self.general_only { self.classes[value] = osu_core.class_float; any = true }
+            // Calls preserve only the low 64 bits of v8–v15. A live 128-bit vector cannot
+            // rely on that save.
+            else if sort == kind_vector && !self.general_only { self.classes[value] = osu_core.class_vector; any = true }
+        }
+        if !any { return .ok(()) }
+        var preferred = core.buffer_repeating<u8>(0, count: count + 1)
+        var arrives_in: [u32; 8] = [0; 8]
+        if self.leaf {
+            var assigner = Assigner(apple: module.target.system() == .macos)
+            let indirect = module.types.has_indirect_result(f.signature)
+            for index in 0..<module.types.parameter_count(f.signature) {
+                if index == 0 && indirect { continue }
+                let ty = module.types.parameter(f.signature, index)
+                let sort = scalar_class(ty, module)
+                if sort == kind_none || sort == kind_wide { self.leaf = false; break }
+                let from = assigner.next(module.types.bits(ty, module.target), sort != 0, variable: false)
+                if from.kind == passed_general && from.at < 8 { preferred[index + 1] = u8(from.at + 1); arrives_in[Int(from.at)] = u32(index) + 1 }
+            }
+        }
+        if !self.leaf && first_general == 0 { first_general = own_general; general = 10 }
+        var passing = 0
+        var float_passing = 0
+        if may_pass {
+            float_passing = 8
+            if !self.leaf { passing = 8 }
+            self.passing = true
+        }
+        if passing == 0 { pinned.clear() }
+        var assignment = osu_core.assign_registers(f, self.reads, self.classes, self.early, general: general, float: 8, preferred: preferred,
+            changing: self.changing, passing: passing, float_passing: float_passing, pinned: pinned)
+        if self.leaf && assignment.sound {
+            var clear = true
+            for register in 0..<8 {
+                let parameter = Int(arrives_in[register])
+                if parameter == 0 { continue }
+                let given = Int(assignment.register[parameter])
+                if given != 0 && given - 1 != register && given <= 8 && arrives_in[given - 1] != 0 { clear = false }
+            }
+            if !clear {
+                self.leaf = false
+                first_general = own_general
+                general = 10
+                let none = core.buffer<u8>(capacity: 0)
+                assignment = osu_core.assign_registers(f, self.reads, self.classes, self.early, general: general, float: 8, preferred: none,
+                    changing: none, passing: 0, pinned: none)
+            }
+        }
+        for value in 1..<pinned.count() {
+            if (pinned[value] & osu_core.pinned_only) == 0 { continue }
+            if Int(assignment.register[value]) != osu_core.passing_first + Int(pinned[value] & 0x7f) { assignment.register[value] = 0 }
+            if assignment.register[value] == 0 { self.classes[value] = osu_core.class_none }
+        }
+        if !assignment.sound {
+            return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's register allocation gave one register to two values that are live together, in function '{}'",
+                subject: f.name))
+        }
+        for value in 1..<count + 1 {
+            let given = u32(assignment.register[value])
+            if given == 0 { continue }
+            if (self.classes[value] == osu_core.class_float || self.classes[value] == osu_core.class_vector) && Int(given) > osu_core.passing_first {
+                self.fixed[value] = u8(32 + Int(given) - osu_core.passing_first)
+            } else if self.classes[value] == osu_core.class_float {
+                let register = own_float + given - 1
+                self.fixed[value] = u8(32 + register + 1)
+                self.saved_pairs = self.saved_pairs | (u32(0x100) << ((register - own_float) / 2))
+            } else if Int(given) > osu_core.passing_first {
+                self.fixed[value] = u8(Int(given) - osu_core.passing_first)
+            } else {
+                let register = first_general + given - 1
+                self.fixed[value] = u8(register + 1)
+                if !self.leaf { self.saved_pairs = self.saved_pairs | (u32(1) << ((register - own_general) / 2)) }
+            }
+            self.held_in[value] = self.fixed[value]
+        }
+        return .ok(())
+    }
+
+    func frame_is_private(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Bool {
+        if module.types.is_variadic(f.signature) { return false }
+        for made in f.instructions.span() {
+            switch made.opcode {
+            case .slot, .stack_allocate, .stack_save, .stack_restore, .frame_address, .return_address, .variable_arguments, .argument_record,
+                 .register_read, .assembly, .assembly_branch:
+                return false
+            default: continue
+            }
+        }
+        return true
+    }
+
+    func is_last_call(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Bool {
+        if !self.may_tail || self.protected || self.keeps_arguments || self.zeroing != 0 || self.clearing != 0 { return false }
+        if Int(value) >= f.instructions.count() { return false }
+        let next = f.instructions[Int(value)]
+        if next.opcode != .ret || next.b != 0 { return false }
+        if next.a == 0 { return module.types.result_pieces(f.signature) <= 1 && !module.types.is_value(module.types.result(f.signature)) }
+        return next.a == value && module.types.is_value(made.ty)
+    }
+
+    mutating func pinned_at_calls(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Result<core.Buffer<u8>, hlcc_core.Diagnostic> {
+        let count = f.instructions.count()
+        var pinned = core.buffer_repeating<u8>(0, count: count + 1)
+        var read_there = core.buffer_repeating<u8>(0, count: count + 1)
+        for index in 0..<count {
+            if self.changing[index] == 0 { continue }
+            for position in Int(self.reads.first[index])..<Int(self.reads.first[index + 1]) {
+                let value = Int(self.reads.values[position])
+                if value != 0 && value <= count && read_there[value] < 2 { read_there[value] += 1 }
+            }
+        }
+        var passing = core.buffer<Passed>(capacity: 8)
+        for index in 0..<count {
+            let made = f.instructions[index]
+            if made.opcode != .call && made.opcode != .call_indirect { continue }
+            var signature = hlcc_core.TypeId()
+            var at = Int(made.b)
+            if made.opcode == .call { signature = module.functions[Int(made.a) - 1].signature }
+            else { signature = hlcc_core.TypeId(index: f.pool[at]); at += 1 }
+            guard case .some(let list) = f.list(at) else { continue }
+            _ = self.assign(list.first, list.count, signature, f, module, &passing)?
+            for position in 0..<list.count {
+                let argument = Int(f.pool[list.first + position])
+                let to = passing[position]
+                if argument == 0 || argument > count || to.kind != passed_general || to.at >= 8 { continue }
+                if read_there[argument] != 1 || self.kinds[argument] != kind_general { continue }
+                if made.opcode == .call_indirect && argument == Int(made.a) { continue }
+                pinned[argument] = u8(to.at + 1)
+            }
+        }
+        for index in 0..<count {
+            if self.changing[index] == 0 { continue }
+            let made = f.instructions[index]
+            let value = index + 1
+            let returned = (made.opcode == .call || made.opcode == .call_indirect) && self.kinds[value] == kind_general && module.types.is_value(made.ty) &&
+                module.types.result_pieces(self.signature_called(made, f, module)) <= 1
+            if !returned { pinned[value] = 0; continue }
+            if read_there[value] == 0 { pinned[value] = 1 } else if pinned[value] != 1 { pinned[value] = 0 }
+        }
+        return .ok(consume pinned)
+    }
+
+    func signature_called(_ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> hlcc_core.TypeId {
+        if made.opcode == .call { return module.functions[Int(made.a) - 1].signature }
+        return hlcc_core.TypeId(index: f.pool[Int(made.b)])
+    }
+
+    mutating func note_call() {
+        self.called = true
+        if !self.expected { self.unexpected = true }
+    }
+
+    func changes(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ index: Int) -> u8 {
+        let made = f.instructions[index]
+        if self.kinds[index + 1] == kind_wide || made.atomic != .none { return 1 }
+        for position in Int(self.reads.first[index])..<Int(self.reads.first[index + 1]) {
+            let value = Int(self.reads.values[position])
+            if value != 0 && value < self.kinds.count() && self.kinds[value] == kind_wide { return 1 }
+        }
+        switch made.opcode {
+        case .call, .call_indirect, .copy, .fill, .assembly, .assembly_branch, .register_read, .atomic_update, .atomic_replace,
+             .stack_allocate, .stack_save, .stack_restore, .variable_arguments, .argument_record, .piece:
+            return 1
+        case .global_address:
+            if module.globals[Int(made.a) - 1].thread_local { return 1 }
+        case .ret:
+            if made.b != 0 { return 1 }
+        default: return 0
+        }
+        return 0
+    }
+
+    func calls_nothing(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Bool {
+        if module.types.is_variadic(f.signature) || module.types.result_pieces(f.signature) > 1 { return false }
+        for index in 0..<f.instructions.count() {
+            let made = f.instructions[index]
+            if self.kinds[index + 1] == kind_wide || made.atomic != .none { return false }
+            switch made.opcode {
+            case .call, .call_indirect, .copy, .fill, .assembly, .assembly_branch, .register_read, .atomic_update, .atomic_replace,
+                 .stack_allocate, .stack_save, .stack_restore, .variable_arguments, .argument_record, .piece:
+                return false
+            case .global_address:
+                if module.globals[Int(made.a) - 1].thread_local { return false }
+            case .ret:
+                if made.b != 0 { return false }
+            default: continue
+            }
+        }
+        return true
+    }
+
+    func landing(_ value: u32, _ temporary: u32) -> u32 {
+        if self.fixed[Int(value)] != 0 { return (u32(self.fixed[Int(value)]) - 1) & 0x1f }
+        return temporary
+    }
+
+    mutating func arrive(_ value: u32, _ register: u32) {
+        let own = self.fixed[Int(value)]
+        if own == 0 { self.keep(value, register); return }
+        if u32(own) - 1 != register { self.put(enc_mov(true, u32(own) - 1, register)) }
+    }
+    mutating func arrive_float(_ value: u32, _ register: u32) {
+        let own = self.fixed[Int(value)]
+        if own == 0 { self.keep_float(value, register); return }
+        if u32(own) - 33 != register { self.put(enc_vector_move(u32(own) - 33, register)) }
+    }
+
+    mutating func push_saved() -> u32 {
+        var pushed: u32 = 0
+        for pair in 0..<12 {
+            if (self.saved_pairs & (u32(1) << u32(pair))) == 0 { continue }
+            if pair < 5 { self.put(enc_push_pair(own_general + 1 + u32(pair) * 2, own_general + u32(pair) * 2, register_stack, -2)) }
+            else { self.put(enc_push_pair_float(own_float + 1 + u32(pair - 8) * 2, own_float + u32(pair - 8) * 2, register_stack, -2)) }
+            pushed += 16
+        }
+        return pushed
+    }
+    mutating func load_saved() {
+        var units: i64 = 0
+        for pair in 0..<12 {
+            if (self.saved_pairs & (u32(1) << u32(pair))) == 0 { continue }
+            units -= 2
+            if pair < 5 { self.put(enc_load_pair(own_general + 1 + u32(pair) * 2, own_general + u32(pair) * 2, register_frame, units)) }
+            else { self.put(enc_load_pair_float(own_float + 1 + u32(pair - 8) * 2, own_float + u32(pair - 8) * 2, register_frame, units)) }
+        }
+    }
+}

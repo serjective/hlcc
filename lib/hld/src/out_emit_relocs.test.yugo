@@ -1,0 +1,68 @@
+import core
+import test
+
+func symtab_name(_ linked: borrowing Link, _ bytes: ReadSpan<u8>, _ index: u64) -> ReadSpan<u8> from bytes {
+    let symbols = linked.outputs[Int(linked.symtab_section) - 1]
+    let strings = linked.outputs[Int(linked.strtab_section) - 1]
+    let at = Int(strings.offset) + Int(le32(bytes, Int(symbols.offset) + Int(index) * 24))
+    var end = at
+    while bytes[end] != 0 { end += 1 }
+    return bytes[at..<end]
+}
+
+@test func kade_emitted_relocations_name_globals_and_section_symbols() {
+    let first = kumasi_for_collector()
+    let second = accra_for_collector()
+    var linked = link()
+    linked.gc_sections = true
+    linked.emit_relocs = true
+    _ = test.expect_ok(linked.add_object(handle(first)))
+    _ = test.expect_ok(linked.add_object(handle(second)))
+    let image = test.expect_some(linked.link_executable(entry: named("main"), pool(threads: 2)))
+    assert(linked.problems.count() == 0)
+    let bytes = image.span()
+    let rela = linked.outputs[output_named(linked, ".rela.text")]
+    let text = output_named(linked, ".text")
+    assert(rela.flags & flag_alloc == 0 && rela.kind == section_rela && rela.info == linked.header_number(u32(text + 1)))
+    assert(rela.link == linked.symtab_section)
+    let main = test.expect_some(linked.address_of(named("main")))
+    var found_used = false
+    var found_kept = false
+    for r in 0..<Int(rela.size) / 24 {
+        let at = Int(rela.offset) + r * 24
+        let place = le64(bytes, at)
+        let info = le64(bytes, at + 8)
+        let index = info >> 32
+        if place == main && u32(truncating: info) == aarch64_call26 {
+            assert(core.bytes_equal(symtab_name(linked, bytes, index), core.string_bytes("used")) && le64(bytes, at + 16) == 0)
+            found_used = true
+        }
+        if place == main + 8 && u32(truncating: info) == aarch64_adr_prel_pg_hi21 {
+            let symbols = linked.outputs[Int(linked.symtab_section) - 1]
+            let entry = Int(symbols.offset) + Int(index) * 24
+            let rodata = linked.outputs[output_named(linked, ".rodata")]
+            assert(bytes[entry + 4] == 3 && le64(bytes, entry + 8) == rodata.address)
+            let target = rodata.address + le64(bytes, at + 16)
+            let word = u64(le32(bytes, Int(linked.outputs[text].offset + (place - linked.outputs[text].address))))
+            var pages = ((word >> 5) & 0x7_ffff) << 2 | ((word >> 29) & 3)
+            if pages & 0x10_0000 != 0 { pages = pages | 0xffff_ffff_ffe0_0000 }
+            assert((place & ~u64(0xfff)) &+ (pages << 12) == target & ~u64(0xfff))
+            found_kept = true
+        }
+    }
+    assert(found_used && found_kept)
+    let symbols = linked.outputs[Int(linked.symtab_section) - 1]
+    assert(bytes[Int(symbols.offset) + 24 + 4] == 3 && linked.first_global_entry > 1)
+}
+@test func ofankor_emit_relocs_with_strip_all_is_refused() {
+    let first = kumasi_for_collector()
+    let second = accra_for_collector()
+    var linked = link()
+    linked.gc_sections = true
+    linked.emit_relocs = true
+    linked.strip = true
+    _ = test.expect_ok(linked.add_object(handle(first)))
+    _ = test.expect_ok(linked.add_object(handle(second)))
+    test.expect_none(linked.link_executable(entry: named("main"), pool(threads: 2)))
+    assert(linked.problems.count() == 1 && linked.problems[0].code == .unsupported_input)
+}

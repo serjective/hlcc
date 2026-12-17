@@ -1,0 +1,112 @@
+import core
+
+// The slot publishes these five fields together. Only the separate atomic
+// claim changes after publication. The name stays in the original input.
+struct SymbolKey: ZeroValid {
+    let file: u32
+    let at: u32
+    let length: u32
+    let pool: u32
+    let hash: u64
+}
+
+@verify
+@inline(.always) func symbol_key(_ file: u32, _ at: u32, _ length: u32,
+                                 _ pool: u32, _ hash: u64) -> SymbolKey
+    ensures result.file == file && result.at == at && result.length == length
+    ensures result.pool == pool && result.hash == hash
+{
+    return SymbolKey(file: file, at: at, length: length, pool: pool, hash: hash)
+}
+
+spec func key_fits(_ key: SymbolKey, _ files: Seq<InputFile>) -> Bool {
+    return MathInt(key.file) < files.count &&
+        MathInt(key.at) + MathInt(key.length) <= MathInt(files[MathInt(key.file)].bytes.count)
+}
+
+@verify
+@inline(.always) func published_name(_ key: borrowing SymbolKey,
+                                    _ files: borrowing core.Buffer<InputFile>) -> ReadSpan<u8> from files
+    requires 0 < core.contents(files).count
+    requires key_fits(key, core.contents(files))
+    requires raw_readable(core.contents(files)[MathInt(key.file)].bytes.base, 0,
+        core.contents(files)[MathInt(key.file)].bytes.count)
+    ensures snapshot(result) == raw_bytes(core.contents(files)[MathInt(key.file)].bytes.base,
+        MathInt(key.at), MathInt(key.length))
+{
+    return files[Int(key.file)].bytes.symbol_name(key.at, key.length)
+}
+
+@verify
+@inline(.always) func published_match(_ key: borrowing SymbolKey, _ hash: u64, _ pool: u32,
+                                     _ name: ReadSpan<u8>, _ files: borrowing core.Buffer<InputFile>) -> Bool
+    requires 0 < core.contents(files).count
+    requires key_fits(key, core.contents(files))
+    requires raw_readable(core.contents(files)[MathInt(key.file)].bytes.base, 0,
+        core.contents(files)[MathInt(key.file)].bytes.count)
+    ensures result == (key.hash == hash && key.pool == pool &&
+        raw_bytes(core.contents(files)[MathInt(key.file)].bytes.base,
+            MathInt(key.at), MathInt(key.length)) == snapshot(name))
+{
+    if !matches_header(key.hash, key.pool, hash, pool) { return false }
+    return name_matches(files[Int(key.file)].bytes, key.at, key.length, name)
+}
+
+@verify
+@inline(.always) func row_index(_ id: SymId, _ count: Int) -> Int
+    requires 0 < id.index && MathInt(id.index) <= MathInt(count)
+    ensures 0 <= result && result < count
+    ensures MathInt(result) + 1 == MathInt(id.index)
+{
+    if id.index == 0 || Int(id.index) > count { core.panic("symbol number out of range") }
+    return Int(id.index) - 1
+}
+
+@verify
+@inline(.always) func global_slice_end(_ start: Int, _ first: Int, _ count: Int) -> Int
+    requires 0 <= start && 0 <= first && first <= count
+    requires MathInt(start) + MathInt(count) - MathInt(first) <= 0x7fff_ffff_ffff_ffff
+    ensures MathInt(result) == MathInt(start) + MathInt(count) - MathInt(first)
+    ensures start <= result
+{
+    return global_slot(start, first, count)
+}
+
+proof func separate_global_ids(_ start: Int, _ first: Int, _ count: Int, _ number: Int,
+                               _ later: Int, _ next_first: Int, _ next_number: Int)
+    requires 0 <= start && 0 <= first && first <= number && number < count
+    requires MathInt(start) + MathInt(count) - MathInt(first) <= MathInt(later)
+    requires 0 <= next_first && next_first <= next_number
+    ensures (MathInt(start) + MathInt(number) - MathInt(first)) * 8 + 8 <=
+        (MathInt(later) + MathInt(next_number) - MathInt(next_first)) * 8
+{}
+
+extension Cells {
+    @verify
+    @inline(.always) func put_global(_ start: Int, _ first: Int, _ number: Int, _ id: SymId)
+        requires 0 <= start && 0 <= first && first <= number
+        requires MathInt(start) + MathInt(number) - MathInt(first) < MathInt(self.count)
+        requires raw_aligned(self.base, 8)
+        requires raw_writable(self.base, (MathInt(start) + MathInt(number) - MathInt(first)) * 8, 8)
+        requires raw_initialized(self.base, (MathInt(start) + MathInt(number) - MathInt(first)) * 8, 8)
+        modifies raw_bytes(self.base, (MathInt(start) + MathInt(number) - MathInt(first)) * 8, 8)
+        ensures encodes_le64(raw_bytes(self.base,
+            (MathInt(start) + MathInt(number) - MathInt(first)) * 8, 8), u64(id.index))
+    {
+        self.put(global_slot(start, first, number), u64(id.index))
+    }
+}
+
+const name_batch_limit: Int = 16
+
+@verify
+@inline(.always) func name_batch_size(_ start: Int, _ count: Int) -> Int
+    requires 0 <= start && start < count
+    ensures 1 <= result && result <= 16
+    ensures MathInt(start) + MathInt(result) <= MathInt(count)
+    ensures result == 16 || MathInt(start) + MathInt(result) == MathInt(count)
+{
+    let available = count - start
+    if available < name_batch_limit { return available }
+    return name_batch_limit
+}

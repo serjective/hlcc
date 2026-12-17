@@ -1,0 +1,17 @@
+import core
+import io
+
+func main() -> Int {
+    var total: u32 = 0
+    region kumasi {
+        var bindings = kumasi.map<u32, u32>(capacity: 16)
+        for i in 0..<67 { bindings.insert(u32(i), u32(i) * 2) }
+        for entry in bindings.entries() { total = total &+ entry.key().pointee &+ entry.value().pointee }
+        for i in 0..<60 { _ = bindings.remove(u32(i)) }
+        total = total &+ u32(bindings.count()) * 100000
+        for entry in bindings.entries() { total = total &+ entry.key().pointee }
+        if bindings.contains(59) || !bindings.contains(60) { total = 0 }
+    }
+    print(total)
+    return 0
+}

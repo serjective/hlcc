@@ -1,0 +1,416 @@
+import core
+import raw
+
+// Positive targets index MachLink.targets. A negative target encodes the negated one-based
+// section ordinal of a local relocation.
+struct MachRel: ZeroValid {
+    let input: u32
+    let ordinal: u8
+    let kind: u8
+    var width: u8
+    let position: u32
+    let target: i32
+    var secondary: u32
+    var place: u32
+    // prepare_batch consumes the addend of a pointer and replaces it with
+    // the resolved word. Instruction addends survive until patch.
+    var operand: Int
+    @inline(.always) func file() -> Int { return Int(self.input) }
+    @inline(.always) func section() -> Int { return Int(self.ordinal) }
+    @inline(.always) func offset() -> Int { return Int(self.position) }
+    @inline(.always) func id() -> Int { return Int(self.target) }
+    @inline(.always) func minus() -> Int { return if self.kind == 0 { Int(self.secondary) } else { 0 } }
+    @inline(.always) func island() -> Int { return Int(self.secondary) }
+    @inline(.always) func add() -> Int { return self.operand }
+}
+struct MachFix {
+    let place: Int
+    let id: Int
+    let add: Int
+    var value: Int
+}
+func mach_range(_ at: Int) -> Problem {
+    return Problem(code: .relocation_range, message: "Mach-O relocation is misaligned or out of range", number: i64(at))
+}
+struct MachInterval { let start: Int; let end: Int }
+struct MachRange {
+    let first: Int
+    let end: Int
+    let ordered: Bool
+    let exceptions: Int
+    var requests: core.Buffer<u32>
+    var pointers: core.Buffer<u32>
+}
+struct MachLiteral {
+    let data: InputBytes
+    let output: Int
+    let at: Int
+}
+extension MachLink {
+    // Most producers emit all locations in increasing or decreasing order.
+    // Sort only a section that fails that cheap proof of disjointness.
+    func disjoint(_ rows: borrowing core.Buffer<MachRel>, _ begin: Int, _ end: Int) -> Bool {
+        var spans = core.buffer<MachInterval>(capacity: end - begin)
+        for i in begin..<end {
+            let row = rows[i]
+            if row.width != 0 { spans.append(MachInterval(start: row.offset(), end: row.offset() + Int(row.width))) }
+        }
+        var less = { [] (a: borrowing MachInterval, b: borrowing MachInterval) -> Bool in return a.start < b.start }
+        core.sort(spans.mutable_span(), &less)
+        for n in 1..<spans.count() { if spans[n].start < spans[n - 1].end { return false } }
+        return true
+    }
+    func decode(_ f: Int, _ s: Int, _ first: Int, _ end: Int, _ dest: Int, _ rows: Slots<MachRel>) -> Result<MachRange, Problem> {
+        let sec = self.objects[f].sections[s]
+        let b = self.files[f].bytes.span()
+        var requests = core.buffer<u32>(capacity: 0)
+        var pointers = core.buffer<u32>(capacity: 0)
+        let unwind = sec.unwind()
+        var exceptions = 0
+        var low = sec.size
+        var high = 0
+        var ordered = true
+        var n = first
+        while n < end {
+            let index = dest + n - first
+            let p = sec.rel + n * 8
+            let offset = Int(le32(b, p))
+            var word = le32(b, p + 4)
+            var kind = word >> 28
+            var add = 0
+            var minus = 0
+            n += 1
+            if kind == 10 || kind == 1 {
+                if n == end || le32(b, p + 8) != u32(offset) { return .err(malformed("broken relocation pair", p)) }
+                let next = le32(b, p + 12)
+                if kind == 10 {
+                    if word & 0xf000000 != 0x4000000 || (next >> 28 != 3 && next >> 28 != 4 && next >> 28 != 2) {
+                        return .err(malformed("bad ARM64_RELOC_ADDEND pair", p))
+                    }
+                    add = Int(i32(truncating: word << 8) >> 8)
+                } else {
+                    let symbol = Int(word & 0xffffff)
+                    if word & 0x9000000 != 0x8000000 || next >> 28 != 0 || (word ^ next) & 0x6000000 != 0 ||
+                        symbol >= self.objects[f].symbols.count() { return .err(malformed("bad ARM64_RELOC_SUBTRACTOR pair", p)) }
+                    minus = self.target(f, symbol)
+                }
+                word = next; kind = next >> 28; n += 1
+            }
+            let width = 1 << Int((word >> 25) & 3)
+            if offset + width > sec.size || width < 4 || (kind != 0 && width != 4) {
+                return .err(malformed("relocation outside section or wrong width", p))
+            }
+            if kind != 0 && unwind { return .err(malformed("instruction in compact unwind", p)) }
+            if kind > 9 { return .err(unsupported("unsupported ARM64 relocation", Int(kind))) }
+            let pc = kind == 2 || kind == 3 || kind == 5 || kind == 7 || kind == 8
+            if pc != (word & 0x1000000 != 0) { return .err(malformed("wrong relocation PC-relative bit", p)) }
+            let number = Int(word & 0xffffff)
+            var id = -number
+            if word & 0x8000000 != 0 {
+                if number >= self.objects[f].symbols.count() { return .err(malformed("invalid relocation symbol", p)) }
+                id = self.target(f, number)
+            } else if number == 0 || number > self.objects[f].sections.count() || kind != 0 {
+                return .err(malformed("invalid local relocation target", p))
+            }
+            let at = sec.offset + offset
+            if kind == 0 {
+                if width == 8 { add = Int(truncating: le64(b, at)) }
+                else { add = Int(i32(truncating: le32(b, at))) }
+                if id < 0 { add = add &- self.objects[f].sections[number - 1].addr }
+            } else if kind == 2 {
+                let instruction = le32(b, at)
+                if instruction & 0x7c000000 != 0x14000000 { return .err(malformed("branch relocation on non-branch", at)) }
+                add += Int(i32(truncating: instruction << 6) >> 4)
+            }
+            if offset < high && offset + width > low { ordered = false }
+            low = core.min(low, offset); high = core.max(high, offset + width)
+            var position = offset
+            if sec.atoms != 0 {
+                let atom = self.atoms[self.atom(sec, offset)]
+                if offset + width > atom.end { return .err(malformed("relocation crosses atom boundary")) }
+                if !atom.live {
+                    if id > 0 && self.targets[id].file == -1 && self.targets[id].library == 0 && !self.targets[id].weak {
+                        return .err(self.missing(id))
+                    }
+                    continue
+                }
+                position = atom.placed + (offset - atom.begin)
+            }
+            if unwind && offset % 32 == 24 { exceptions += 1 }
+            if kind == 0 { pointers.append(u32(index)) }
+            if id > 0 && (kind >= 5 || (unwind && offset % 32 == 16) || self.targets[id].file == -1) {
+                requests.append(u32(index))
+            }
+            rows.put(index, MachRel(input: u32(f), ordinal: u8(s), kind: u8(kind), width: u8(width),
+                position: u32(offset), target: i32(id), secondary: u32(minus), place: u32(position), operand: add))
+        }
+        return .ok(MachRange(first: low, end: high, ordered: ordered, exceptions: exceptions,
+            requests: consume requests, pointers: consume pointers))
+    }
+    mutating func scan(_ pool: borrowing Pool) -> Result<(), Problem> {
+        var total = 0
+        var jobs = core.buffer<MachChunk>(capacity: 64)
+        var results = core.buffer<Result<MachRange, Problem>>(capacity: 64)
+        for f in 0..<self.files.count() {
+            if !self.files[f].live { continue }
+            for s in 0..<self.objects[f].sections.count() {
+                let sec = self.objects[f].sections[s]
+                if sec.metadata() { continue }
+                total += sec.count
+                var i = 0
+                while i < sec.count {
+                    var stop = core.min(i + 2048, sec.count)
+                    if stop < sec.count {
+                        let kind = le32(self.files[f].bytes.span(), sec.rel + stop * 8 - 4) >> 28
+                        if kind == 1 || kind == 10 { stop += 1 }
+                    }
+                    jobs.append(MachChunk(file: f, section: s, begin: i, end: stop, dest: total - sec.count + i))
+                    results.append(.err(malformed("missing relocation block")))
+                    i = stop
+                }
+            }
+        }
+        if total > LinkLimits().symbols { return .err(Problem(code: .input_limit, message: "too many relocations")) }
+        var rows = core.buffer_zeroed<MachRel>(count: total)
+        let slots_out = slots_of(&rows)
+        let slots = slots_of(&results)
+        let run = { [link = borrow self, work = borrow jobs, out = slots, decoded = slots_out] (begin: Int, end: Int, worker: Int) -> () in
+            for i in begin..<end {
+                let job = work.pointee[i]
+                out.put(i, link.pointee.decode(job.file, job.section, job.begin, job.end, job.dest, decoded))
+            }
+            return ()
+        }
+        each(pool, count: jobs.count(), grain: 1, run)
+        self.requests = core.buffer<u32>(capacity: total / 16)
+        self.pointers = core.buffer<u32>(capacity: total / 4)
+        self.batches.append(0)
+        var sections = 0
+        var i = 0
+        while i < jobs.count() {
+            let job = jobs[i]
+            let sec = self.objects[job.file].sections[job.section]
+            var low = sec.size
+            var high = 0
+            var ordered = true
+            while i < jobs.count() && jobs[i].dest < job.dest + sec.count {
+                let range = core.replace(&results[i], .err(malformed("taken")))?
+                self.lsdas += range.exceptions
+                for ix in range.requests.span() { self.requests.append(ix) }
+                for ix in range.pointers.span() { self.pointers.append(ix) }
+                if !range.ordered || (range.first < high && range.end > low) { ordered = false }
+                low = core.min(low, range.first); high = core.max(high, range.end)
+                i += 1
+            }
+            if self.plan.dead {
+                jobs[sections] = MachChunk(file: job.file, section: job.section, begin: job.dest, end: job.dest + sec.count)
+                sections += 1
+            }
+            // Group whole input sections. All fields of a given unwind
+            // record must be updated by the same worker.
+            if self.pointers.count() - self.batches[self.batches.count() - 1] >= 512 {
+                self.batches.append(self.pointers.count())
+            }
+            if !ordered && !self.disjoint(rows, job.dest, job.dest + sec.count) {
+                return .err(malformed("overlapping Mach-O relocations", sec.rel))
+            }
+        }
+        if self.pointers.count() > self.batches[self.batches.count() - 1] {
+            self.batches.append(self.pointers.count())
+        }
+        self.rels = consume rows
+        self.mark("decode relocations")
+        if self.plan.dead {
+            jobs.truncate(count: sections)
+            self.mark_live(pool, jobs)?
+        }
+        return .ok(())
+    }
+    mutating func request_slots() -> Result<(), Problem> {
+        for ix in self.requests.span() {
+            let r = self.rels[Int(ix)]
+            if r.width == 0 { continue }
+            let t = self.targets[r.id()]
+            let imported = t.file == -1
+            if imported && t.library == 0 && !t.weak { return .err(self.missing(r.id())) }
+            self.targets[r.id()].referenced = true
+            let stub = r.kind == 2 && imported
+            let personality = r.kind == 0 && r.offset() % 32 == 16 && self.objects[r.file()].sections[r.section()].unwind()
+            if stub || r.kind >= 5 || personality {
+                if t.got < 0 { self.targets[r.id()].got = self.got.count(); self.got.append(r.id()) }
+                if stub && t.stub < 0 { self.targets[r.id()].stub = self.stubs.count(); self.stubs.append(r.id()) }
+            } else if imported && r.kind != 0 { return .err(unsupported("direct page reference to a dylib symbol")) }
+        }
+        return .ok(())
+    }
+    mutating func section(_ segment: Int, _ name: InputBytes, _ flags: u32, _ alignment: Int) -> Int {
+        for i in 0..<self.outputs.count() {
+            if self.outputs[i].segment == segment && core.bytes_equal(self.outputs[i].name.span(), name.span()) {
+                self.outputs[i].alignment = core.max(self.outputs[i].alignment, alignment)
+                return i
+            }
+        }
+        let index = self.outputs.count()
+        self.outputs.append(MachOutput(name: name, segment: segment, flags: flags, alignment: alignment))
+        return index
+    }
+    mutating func collect_sections() -> Result<(), Problem> {
+        _ = self.section(1, mach_text("__text"), 0x80000400, 4)
+        var capacity = 16
+        if self.stubs.count() > 0 {
+            // Put stubs beside the code so large read-only tables do not
+            // force otherwise reachable calls to use an island.
+            self.stub_sec = self.section(1, mach_text("__stubs"), 0x80000408, 4)
+            self.outputs[self.stub_sec].size = self.stubs.count() * 12
+        }
+        for f in 0..<self.objects.count() {
+            if self.files[f].live { capacity += self.objects[f].sections.count() }
+        }
+        var mask = 0x0f
+        while mask < capacity * 2 { mask = mask * 2 + 1 }
+        var table = core.buffer_zeroed<Int>(count: mask + 1)
+        var literals = core.buffer<MachLiteral>(capacity: self.files.count())
+        for f in 0..<self.objects.count() {
+            if !self.files[f].live { continue }
+            for s in 0..<self.objects[f].sections.count() {
+                let sec = self.objects[f].sections[s]
+                if sec.metadata() { continue }
+                if option_is(sec.name.span(), "__got") || option_is(sec.name.span(), "__stubs") ||
+                    option_is(sec.name.span(), "__unwind_info") {
+                    return .err(unsupported("input uses a reserved synthetic section", s))
+                }
+                if sec.unwind() {
+                    if sec.size % 32 != 0 { return .err(malformed("invalid compact unwind table")) }
+                    self.objects[f].sections[s].at = self.unwinds
+                    self.unwinds += sec.size / 32
+                    continue
+                }
+                var segment = 3
+                if option_is(sec.segment.span(), "__TEXT") { segment = 1 }
+                else if option_is(sec.segment.span(), "__DATA_CONST") || option_is(sec.name.span(), "__const") { segment = 2 }
+                else if !option_is(sec.segment.span(), "__DATA") { return .err(unsupported("unsupported Mach-O segment", s)) }
+                if sec.flags & 0xff == 19 { self.thread_vars = true }
+                let code = segment == 1 && sec.flags & 0x80000400 != 0 && (option_is(sec.name.span(), "__StaticInit") || option_is(sec.name.span(), "__textcoal_nt"))
+                let index = self.section(segment, if code { mach_text("__text") } else { sec.name }, sec.flags, sec.align)
+                if self.outputs[index].flags & 0xff != sec.flags & 0xff { return .err(unsupported("conflicting Mach-O section types")) }
+                let at = mach_up(self.outputs[index].size, sec.align)
+                self.objects[f].sections[s].output = index
+                let kind = sec.flags & 0xff
+                if segment == 1 && sec.size != 0 && sec.count == 0 && index != 0 &&
+                    (kind == 2 || kind == 3 || kind == 4 || kind == 14) {
+                    let data = self.files[f].bytes.part(sec.offset, sec.size)
+                    var slot = Int((name_hash(data.span()) ^ u64(index)) & u64(mask))
+                    var prior = -1
+                    while table[slot] != 0 {
+                        let candidate = literals[table[slot] - 1]
+                        if candidate.output == index && candidate.at % sec.align == 0 &&
+                            core.bytes_equal(candidate.data.span(), data.span()) { prior = candidate.at; break }
+                        slot = (slot + 1) & mask
+                    }
+                    if prior >= 0 {
+                        self.objects[f].sections[s].at = prior
+                        self.objects[f].sections[s].folded = true
+                        continue
+                    }
+                    literals.append(MachLiteral(data: data, output: index, at: at))
+                    table[slot] = literals.count()
+                }
+                self.objects[f].sections[s].at = at
+                self.outputs[index].size = at + sec.output_size()
+            }
+        }
+        for i in 0..<self.entries.count() {
+            let id = self.entries[i]
+            let t = self.targets[id]
+            if t.file < 0 { continue }
+            let sym = self.objects[t.file].symbols[t.number]
+            if !sym.common() { continue }
+            let alignment = 1 << Int((sym.desc >> 8) & 0x0f)
+            let index = self.section(3, mach_text("__common"), 1, alignment)
+            let at = mach_up(self.outputs[index].size, alignment)
+            self.targets[id].address = at
+            self.targets[id].section = index
+            self.outputs[index].size = at + sym.value
+        }
+        if self.got.count() > 0 {
+            self.got_sec = self.section(2, mach_text("__got"), 6, 8)
+            self.outputs[self.got_sec].size = self.got.count() * 8
+        }
+        if self.unwinds > 0 {
+            self.unwind = self.section(1, mach_text("__unwind_info"), 0, 4)
+            self.outputs[self.unwind].size = 64 + (self.unwinds + self.lsdas) * 8 + ((self.unwinds + 509) / 510) * 20
+        }
+        if self.outputs.count() > 255 { return .err(Problem(code: .input_limit, message: "too many output sections")) }
+        return .ok(())
+    }
+    func absolute(_ section: MachSection) -> Int { return self.pagezero + self.outputs[section.output].start + section.at }
+    func got_address(_ slot: Int) -> Int { return self.pagezero + self.outputs[self.got_sec].start + slot * 8 }
+    mutating func layout(_ workers: borrowing Pool) -> Result<(), Problem> {
+        self.tls = -1
+        self.header = self.commands(ImageBytes(base: nil, count: 0), mach_empty_edit())
+        var cursor = mach_up(self.header + (if self.plan.chains { 16 } else { 0 }), 16)
+        var number = 0
+        for seg in 1..<4 {
+            if seg != 1 { self.boundaries[seg] = cursor }
+            self.file_ends[seg] = cursor
+            for rank in 0..<5 {
+                for i in 0..<self.outputs.count() {
+                    let section = self.outputs[i]
+                    if section.segment != seg || mach_rank(section) != rank { continue }
+                    cursor = mach_up(cursor, section.alignment)
+                    number += 1
+                    self.outputs[i].number = number
+                    self.outputs[i].start = cursor
+                    let kind = section.flags & 0xff
+                    if (kind == 17 || kind == 18) && self.tls < 0 { self.tls = self.pagezero + cursor }
+                    cursor += section.size
+                    if !mach_zero(section.flags) { self.file_ends[seg] = cursor }
+                }
+            }
+            cursor = mach_up(cursor, 16384)
+            self.file_ends[seg] = mach_up(self.file_ends[seg], 16384)
+        }
+        // Trailing __DATA zero-fill occupies memory only. __LINKEDIT
+        // follows it in memory but immediately follows the last disk page.
+        self.boundaries[4] = cursor
+        self.linkedit = self.file_ends[3]
+        if cursor > 0xffffffff { return .err(Problem(code: .input_limit, message: "Mach-O exceeds 32-bit file offsets")) }
+        // The output layout is immutable here. Each job has exclusive
+        // access to its own target range, including during island relayout.
+        var targets = core.replace(&self.targets, core.buffer<MachTarget>(capacity: 0))
+        let slots = slots_of(&targets)
+        let place = { [link = borrow self, rows = slots] (a: Int, end: Int, w: Int) -> () in
+            for id in core.max(1, a)..<end {
+                var t = MachTarget()
+                unsafe { t = *raw.offset(rows.base, by: id) }
+                if t.file < 0 { continue }
+                let sym = link.pointee.objects[t.file].symbols[t.number]
+                if sym.common() {
+                    t.address += link.pointee.pagezero + link.pointee.outputs[t.section].start
+                    t.section = link.pointee.outputs[t.section].number
+                } else if sym.section >= 0 {
+                    let sec = link.pointee.objects[t.file].sections[sym.section]
+                    if sec.output < 0 { continue }
+                    let offset = link.pointee.moved(sec, sym.value - sec.addr)
+                    if offset < 0 { continue }
+                    t.address = link.pointee.absolute(sec) + offset
+                    t.section = link.pointee.outputs[sec.output].number
+                } else { t.address = sym.value }
+                rows.put(id, t)
+            }
+            return ()
+        }
+        each(workers, count: targets.count(), grain: 512, place)
+        self.targets = consume targets
+        return .ok(())
+    }
+}
+struct MachChunk { let file: Int; let section: Int; let begin: Int; let end: Int; let dest: Int = 0 }
+func mach_rank(_ out: MachOutput) -> Int {
+    let kind = out.flags & 0xff
+    if kind == 17 { return 2 }
+    if kind == 18 { return 3 }
+    if mach_zero(out.flags) { return 4 }
+    if kind == 19 { return 1 }
+    return 0
+}

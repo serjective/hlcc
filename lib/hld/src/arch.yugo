@@ -1,0 +1,285 @@
+import core
+
+public func machine_is_linked(_ machine: u16) -> Bool { return machine == elf_machine_aarch64 || machine == elf_machine_x86_64 }
+
+public func machine_of_emulation(_ name: ReadSpan<u8>) -> u16 {
+    if core.bytes_equal(name, core.string_bytes("aarch64linux")) || core.bytes_equal(name, core.string_bytes("aarch64elf")) { return elf_machine_aarch64 }
+    if core.bytes_equal(name, core.string_bytes("elf_x86_64")) { return elf_machine_x86_64 }
+    return 0
+}
+
+@inline(.always) func reloc_width(_ machine: u16, _ kind: u32) -> Int {
+    if machine == elf_machine_aarch64 { return aarch64_width(kind) }
+    if machine == elf_machine_x86_64 { return x86_64_width(kind) }
+    return 0
+}
+
+@inline(.always) func reloc_is_none(_ machine: u16, _ kind: u32) -> Bool {
+    return kind == 0
+}
+// State the ELF numbers literally in the contracts so a wrong dispatch constant fails verification.
+spec func debug_width(_ machine: u16, _ kind: MathInt) -> MathInt {
+    if (machine == 62 && kind == 1) || (machine == 183 && kind == 257) { return 8 }
+    if (machine == 62 && kind == 10) || (machine == 183 && kind == 258) { return 4 }
+    return 0
+}
+
+@verify
+@inline(.always) func reloc_is_word(_ machine: u16, _ kind: u32) -> Bool
+    ensures result == (debug_width(machine, MathInt(kind)) == 8)
+{
+    if machine == elf_machine_x86_64 { return kind == x86_64_64 }
+    return machine == elf_machine_aarch64 && kind == aarch64_abs64
+}
+
+@verify
+@inline(.always) func plain_width(_ machine: u16, _ kind: u32) -> Int
+    ensures MathInt(result) == debug_width(machine, MathInt(kind))
+{
+    if reloc_is_word(machine, kind) { return 8 }
+    if machine == elf_machine_x86_64 && kind == x86_64_32 { return 4 }
+    if machine == elf_machine_aarch64 && kind == aarch64_abs32 { return 4 }
+    return 0
+}
+
+func reloc_is_narrow_absolute(_ machine: u16, _ kind: u32) -> Bool {
+    if machine == elf_machine_x86_64 { return kind == x86_64_32 || kind == x86_64_32s || kind == x86_64_16 || kind == x86_64_8 }
+    return machine == elf_machine_aarch64 &&
+        (kind == aarch64_abs32 || kind == aarch64_abs16 || (kind >= aarch64_movw_uabs_g0 && kind <= aarch64_movw_uabs_g3))
+}
+
+@inline(.always) func reloc_is_call(_ machine: u16, _ kind: u32) -> Bool {
+    if machine == elf_machine_x86_64 { return kind == x86_64_plt32 || kind == x86_64_pltoff64 }
+    return machine == elf_machine_aarch64 && (kind == aarch64_call26 || kind == aarch64_jump26)
+}
+
+func reloc_is_branch(_ machine: u16, _ kind: u32) -> Bool {
+    return machine == elf_machine_aarch64 && aarch64_is_branch(kind)
+}
+
+@inline(.always) func reloc_is_size(_ machine: u16, _ kind: u32) -> Bool {
+    return machine == elf_machine_x86_64 && (kind == x86_64_size32 || kind == x86_64_size64)
+}
+
+@inline(.always) func reloc_uses_got(_ machine: u16, _ kind: u32) -> Bool {
+    if machine == elf_machine_x86_64 { return x86_64_uses_got(kind) }
+    return machine == elf_machine_aarch64 && aarch64_uses_got(kind)
+}
+
+func reloc_is_initial_exec(_ machine: u16, _ kind: u32) -> Bool {
+    if machine == elf_machine_x86_64 { return kind == x86_64_gottpoff }
+    return machine == elf_machine_aarch64 && (kind == aarch64_tlsie_adr_gottprel_page21 || kind == aarch64_tlsie_ld64_gottprel_lo12_nc)
+}
+
+func reloc_is_general_dynamic(_ machine: u16, _ kind: u32) -> Bool {
+    if machine == elf_machine_aarch64 { return kind == aarch64_tlsgd_adr_page21 || kind == aarch64_tlsgd_add_lo12_nc }
+    return machine == elf_machine_x86_64 && kind == x86_64_tlsgd
+}
+func reloc_is_local_dynamic(_ machine: u16, _ kind: u32) -> Bool { return machine == elf_machine_x86_64 && kind == x86_64_tlsld }
+
+func reloc_is_module_offset(_ machine: u16, _ kind: u32) -> Bool {
+    return machine == elf_machine_x86_64 && (kind == x86_64_dtpoff32 || kind == x86_64_dtpoff64)
+}
+
+func reloc_is_descriptor(_ machine: u16, _ kind: u32) -> Bool {
+    if machine == elf_machine_x86_64 { return x86_64_is_descriptor(kind) }
+    return machine == elf_machine_aarch64 && aarch64_is_descriptor(kind)
+}
+
+func reloc_reaches_library_tls(_ machine: u16, _ kind: u32) -> Bool {
+    if machine == elf_machine_x86_64 { return kind == x86_64_gottpoff }
+    return machine == elf_machine_aarch64 && aarch64_reaches_library_tls(kind)
+}
+
+func reloc_is_thread_local(_ machine: u16, _ kind: u32) -> Bool {
+    if machine == elf_machine_x86_64 { return x86_64_is_thread_local(kind) }
+    return machine == elf_machine_aarch64 && aarch64_is_thread_local(kind)
+}
+
+@inline(.always) func reloc_patch(_ machine: u16, _ kind: u32, old: u64, _ input: RelocationInput, fit: inout Fit) -> u64 {
+    if machine == elf_machine_aarch64 { return aarch64_patch(kind, old: old, input, fit: &fit) }
+    if machine == elf_machine_x86_64 { return x86_64_patch(kind, old: old, input, fit: &fit) }
+    fit = .unknown
+    return old
+}
+
+func reloc_library_tls_patch(_ machine: u16, _ kind: u32, old: u64, entry: u64, place: u64, addend: u64, fit: inout Fit) -> u64 {
+    if machine == elf_machine_aarch64 { return aarch64_library_tls_patch(kind, old: old, entry: entry, place: place, fit: &fit) }
+    if machine == elf_machine_x86_64 { return x86_64_entry_patch(kind, old: old, entry: entry, place: place, addend: addend, fit: &fit) }
+    fit = .unknown
+    return old
+}
+
+func reloc_descriptor_patch(_ machine: u16, _ kind: u32, old: u64, entry: u64, place: u64, addend: u64, fit: inout Fit) -> u64 {
+    if machine == elf_machine_aarch64 { return aarch64_descriptor_patch(kind, old: old, entry: entry, place: place, fit: &fit) }
+    if machine == elf_machine_x86_64 { return x86_64_entry_patch(kind, old: old, entry: entry, place: place, addend: addend, fit: &fit) }
+    fit = .unknown
+    return old
+}
+
+@inline(.always) func reloc_entry_addend(_ machine: u16, _ kind: u32, _ addend: u64) -> u64 {
+    if machine == elf_machine_x86_64 && x86_64_addend_is_bias(kind) { return 0 }
+    return addend
+}
+
+func reloc_form(_ machine: u16, _ kind: u32, _ code: ReadSpan<u8>, _ offset: Int, library: Bool) -> u8 {
+    if machine == elf_machine_x86_64 { return x86_64_form(kind, code, offset, library: library) }
+    if machine == elf_machine_aarch64 { return aarch64_form(kind, code, offset, library: library) }
+    return 0
+}
+
+@inline(.always) func reloc_has_form(_ machine: u16, _ kind: u32) -> Bool {
+    if machine == elf_machine_aarch64 { return kind == aarch64_tlsgd_adr_page21 || kind == aarch64_tlsgd_add_lo12_nc }
+    return machine == elf_machine_x86_64 && x86_64_is_thread_local(kind) && kind != x86_64_tpoff32 && kind != x86_64_tpoff64 && kind != x86_64_dtpoff64
+}
+
+func reloc_form_takes_next(_ machine: u16, _ form: u8) -> Bool {
+    if machine == elf_machine_aarch64 { return form == aarch64_form_gd_add_le || form == aarch64_form_gd_add_ie }
+    return machine == elf_machine_x86_64 && x86_64_form_takes_next(form)
+}
+
+@inline(.always) func reloc_takes_next(_ machine: u16, _ kind: u32) -> Bool {
+    if machine == elf_machine_aarch64 { return kind == aarch64_tlsgd_add_lo12_nc }
+    return machine == elf_machine_x86_64 && (kind == x86_64_tlsgd || kind == x86_64_tlsld)
+}
+
+func reloc_form_uses_entry(_ machine: u16, _ form: u8) -> Bool {
+    if machine == elf_machine_aarch64 { return form == aarch64_form_gd_page_ie || form == aarch64_form_gd_add_ie }
+    return machine == elf_machine_x86_64 && x86_64_form_uses_entry(form)
+}
+
+func reloc_rewrite(_ machine: u16, _ image: ImageBytes, _ position: Int, _ form: u8, _ code: ReadSpan<u8>, _ offset: Int,
+                   place: u64, thread_offset: u64, entry: u64, fit: inout Fit) {
+    if machine == elf_machine_x86_64 { x86_64_rewrite(image, position, form, code, offset, X86Rewrite(place: place, thread_offset: thread_offset, entry: entry), fit: &fit) }
+    if machine == elf_machine_aarch64 { aarch64_rewrite(image, position, form, place: place, thread_offset: thread_offset, entry: entry, fit: &fit) }
+}
+
+@inline(.always) func reloc_got_form(_ machine: u16, _ kind: u32, _ code: ReadSpan<u8>, _ offset: Int) -> u8 {
+    if machine == elf_machine_x86_64 { return x86_64_got_form(kind, code, offset) }
+    return 0
+}
+func reloc_got_rewrite(_ machine: u16, _ image: ImageBytes, _ position: Int, _ form: u8, target: u64, place: u64, fit: inout Fit) {
+    if machine == elf_machine_x86_64 { x86_64_got_rewrite(image, position, form, target: target, place: place, fit: &fit) }
+}
+
+@inline(.always) func branch_past(_ machine: u16, _ address: u64) -> u64 {
+    if machine == elf_machine_aarch64 { return address + 4 }
+    return address
+}
+
+func branch_reach(_ machine: u16) -> u64 {
+    if machine == elf_machine_aarch64 { return aarch64_branch_reach }
+    return 0
+}
+
+@inline(.always) func branch_fits(_ machine: u16, _ target: u64, _ place: u64) -> Bool {
+    if machine != elf_machine_aarch64 { return true }
+    let distance = target &- place
+    return distance & 3 == 0 && (distance < aarch64_branch_reach || distance >= 0 &- aarch64_branch_reach)
+}
+
+func thunk_size(_ machine: u16) -> u64 {
+    if machine == elf_machine_aarch64 { return aarch64_thunk_size }
+    return 0
+}
+func write_thunk(_ machine: u16, _ image: ImageBytes, at position: Int, address: u64, to target: u64) {
+    if machine == elf_machine_aarch64 { aarch64_write_thunk(image, at: position, address: address, to: target) }
+}
+
+func dynamic_relative(_ machine: u16) -> u32 { if machine == elf_machine_aarch64 { return aarch64_relative }; if machine == elf_machine_x86_64 { return x86_64_relative }; return 0 }
+
+func dynamic_symbolic(_ machine: u16) -> u32 { if machine == elf_machine_aarch64 { return aarch64_abs64 }; if machine == elf_machine_x86_64 { return x86_64_64 }; return 0 }
+
+func dynamic_glob_dat(_ machine: u16) -> u32 { if machine == elf_machine_aarch64 { return aarch64_glob_dat }; if machine == elf_machine_x86_64 { return x86_64_glob_dat }; return 0 }
+
+func dynamic_jump_slot(_ machine: u16) -> u32 { if machine == elf_machine_aarch64 { return aarch64_jump_slot }; if machine == elf_machine_x86_64 { return x86_64_jump_slot }; return 0 }
+
+func dynamic_copy(_ machine: u16) -> u32 { if machine == elf_machine_aarch64 { return aarch64_copy }; if machine == elf_machine_x86_64 { return x86_64_copy }; return 0 }
+
+func dynamic_thread_offset(_ machine: u16) -> u32 { if machine == elf_machine_aarch64 { return aarch64_tls_tprel64 }; if machine == elf_machine_x86_64 { return x86_64_tpoff64 }; return 0 }
+
+func dynamic_module(_ machine: u16) -> u32 { if machine == elf_machine_aarch64 { return aarch64_tls_dtpmod }; if machine == elf_machine_x86_64 { return x86_64_dtpmod64 }; return 0 }
+func dynamic_module_offset(_ machine: u16) -> u32 { if machine == elf_machine_aarch64 { return aarch64_tls_dtprel }; if machine == elf_machine_x86_64 { return x86_64_dtpoff64 }; return 0 }
+
+func dynamic_descriptor(_ machine: u16) -> u32 { if machine == elf_machine_aarch64 { return aarch64_tlsdesc }; if machine == elf_machine_x86_64 { return x86_64_tlsdesc }; return 0 }
+
+func dynamic_irelative(_ machine: u16) -> u32 { if machine == elf_machine_aarch64 { return aarch64_irelative }; if machine == elf_machine_x86_64 { return x86_64_irelative }; return 0 }
+
+func plt_header_size(_ machine: u16) -> Int {
+    if machine == elf_machine_aarch64 { return 32 }
+    if machine == elf_machine_x86_64 { return x86_64_plt_header_size }
+    return 0
+}
+func plt_entry_size(_ machine: u16, guarded: Bool) -> Int {
+    if machine == elf_machine_aarch64 {
+        if guarded { return 24 }
+        return 16
+    }
+    if machine == elf_machine_x86_64 { return x86_64_plt_entry_size }
+    return 0
+}
+
+func write_plt_header(_ machine: u16, _ image: ImageBytes, at: Int, address: u64, slots: u64, guarded: Bool) {
+    if machine == elf_machine_aarch64 { aarch64_write_plt_header(image, at: at, address: address, slots: slots, guarded: guarded) }
+    if machine == elf_machine_x86_64 { x86_64_write_plt_header(image, at: at, address: address, slots: slots) }
+}
+
+func write_plt_entry(_ machine: u16, _ image: ImageBytes, at: Int, address: u64, slot: u64, index: u32, guarded: Bool) -> u32 {
+    if machine == elf_machine_aarch64 { return aarch64_write_plt_entry(image, at: at, address: address, slot: slot, guarded: guarded) }
+    if machine == elf_machine_x86_64 { return x86_64_write_plt_entry(image, at: at, address: address, slot: slot, index: index) }
+    return 0
+}
+
+public func machine_page_size(_ machine: u16) -> u64 {
+    if machine == elf_machine_aarch64 { return 0x1_0000 }
+    return 0x1000
+}
+
+func machine_interpreter(_ machine: u16) -> StaticString {
+    if machine == elf_machine_aarch64 { return "/lib/ld-linux-aarch64.so.1" }
+    if machine == elf_machine_x86_64 { return "/lib64/ld-linux-x86-64.so.2" }
+    return ""
+}
+// AArch64 places TLS after a 16-byte thread control block. x86-64 addresses it with negative
+// offsets. Both preserve the image's offset modulo its alignment.
+@inline(.always) func thread_bias(_ machine: u16, _ start: u64, _ alignment: u64, _ size: u64) -> u64 {
+    if machine == elf_machine_aarch64 { return 16 + ((start &- 16) & (alignment - 1)) }
+    if machine == elf_machine_x86_64 { return 0 &- size &- ((0 &- start &- size) & (alignment - 1)) }
+    return 0
+}
+
+func thread_module_base(_ machine: u16, _ start: u64, _ bias: u64, shared: Bool) -> u64 {
+    if machine == elf_machine_x86_64 && !shared { return start &- bias }
+    return start
+}
+
+func offset_table_is_slots(_ machine: u16) -> Bool { return machine == elf_machine_x86_64 }
+
+func section_is_far(_ machine: u16, _ flags: u64) -> Bool { return machine == elf_machine_x86_64 && flags & flag_x86_64_large != 0 }
+
+func section_far_flags(_ machine: u16) -> u64 {
+    if machine == elf_machine_x86_64 { return flag_x86_64_large }
+    return 0
+}
+
+func machine_level_property(_ machine: u16) -> u32 {
+    if machine == elf_machine_x86_64 { return x86_isa_1_needed }
+    return 0
+}
+
+func machine_feature_property(_ machine: u16) -> u32 {
+    if machine == elf_machine_aarch64 { return 0xc000_0000 }
+    if machine == elf_machine_x86_64 { return x86_feature_1_and }
+    return 0
+}
+func machine_guard_feature(_ machine: u16) -> u32 {
+    if machine == elf_machine_aarch64 || machine == elf_machine_x86_64 { return 1 }
+    return 0
+}
+
+func machine_property_merge(_ machine: u16, _ kind: u32) -> u8 {
+    if kind == machine_feature_property(machine) { return 1 }
+    if machine == elf_machine_x86_64 && kind >= x86_or_low && kind <= x86_or_high { return 2 }
+    if machine == elf_machine_x86_64 && kind >= x86_or_and_low && kind <= x86_or_and_high { return 3 }
+    return 0
+}

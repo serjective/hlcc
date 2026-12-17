@@ -1,0 +1,235 @@
+import core
+import hlcc_core
+
+public struct ExprId: core.Equatable, core.Format { public let index: u32 = 0 }
+public struct StmtId: core.Equatable, core.Format { public let index: u32 = 0 }
+public struct DeclId: core.Equatable, core.Format { public let index: u32 = 0 }
+public enum ExprKind: u8, core.Equatable, core.Format {
+    // Integers store the low half in a and the high half in b. Strings and declarations use
+    // a as a string index or DeclId.
+    case integer; case string; case declaration
+    // A folded 128-bit integer. a indexes four u32 words, low first.
+    case wide_integer
+    // Floating literals split the binary64 pattern across a (low) and b (high).
+    case floating
+    case negate; case bit_not; case logical_not; case address_of; case dereference
+    case pre_increment; case pre_decrement; case post_increment; case post_decrement
+    case convert
+    case add; case subtract; case multiply; case divide; case remainder
+    case shift_left; case shift_right; case bit_and; case bit_xor; case bit_or
+    case less; case less_equal; case greater; case greater_equal; case equal; case not_equal
+    case logical_and; case logical_or; case comma
+    case pointer_add; case pointer_subtract; case pointer_difference
+    case assign
+    case compound_add; case compound_subtract; case compound_multiply; case compound_divide; case compound_remainder
+    case compound_shift_left; case compound_shift_right; case compound_and; case compound_xor; case compound_or
+    case member
+    // A bit-field of the record a: b is a pool position holding the byte
+    // offset of its storage unit, its bit offset in the unit and its width.
+    case bit_field
+    // a is the condition, b a pool position holding [then, else].
+    case conditional
+    // a is the callee, b a pool position holding [count, arguments...].
+    case call
+    case va_start; case va_arg; case va_copy
+    // b selects byte swap (1), leading or trailing zeros (2 or 3), population count (4) or
+    // the one-based lowest set bit (5).
+    case bits
+    case is_constant
+    case table_lookup; case polynomial_multiply
+    case lanes_to_float
+    case lanes_to_integer
+    case lanes_fused
+    case unreachable
+    case barrier
+    case allocate
+    // a indexes [operation, left, right, destination] in the pool. Operations 0, 1 and 2
+    // mean add, subtract and multiply.
+    case overflow
+    case label_address
+    // The address of the running call's frame (a is 0) or the address it
+    // returns to (a is 1).
+    case frame_address
+    // a indexes [what, pointer, first operand, second operand, ordering, failure ordering,
+    // update, mode, scale] in the pool. See Collect.atomic.
+    case atomic
+    // Reuse the original condition value in test ?: other to avoid evaluating test twice.
+    case held
+    // "({ statements })": a is the block (a StmtId); b is the value of its
+    // last statement when that is an expression, which is then the value of
+    // the whole, and zero otherwise.
+    case statement
+    case compound_literal
+}
+public enum Conversion: u8, core.Equatable, core.Format {
+    case none
+    case load
+    case array_to_pointer; case function_to_pointer
+    case integer
+    case to_boolean
+    case pointer_to_integer; case integer_to_pointer
+    case pointer
+    case floating; case integer_to_floating; case floating_to_integer
+    case to_void
+    case splat; case reinterpret
+}
+public const expr_lvalue: u8 = 0x01
+// A runtime union access can be valid even when it cannot supply the
+// value of a named or compound literal constant.
+const expr_inactive: u8 = 0x02
+public struct ExprRow {
+    public let kind: ExprKind
+    public let conversion: Conversion = .none
+    public let flags: u8 = 0
+    public let ty: QualType = QualType()
+    public let loc: u32 = 0
+    public let a: u32 = 0
+    public let b: u32 = 0
+}
+public enum StmtKind: u8, core.Equatable, core.Format {
+    case empty
+    case expression
+    // a is a pool position holding [count, statements...].
+    case compound
+    case declaration
+    // a is the condition, b a pool position holding [then, else] (else may be 0).
+    case branch
+    case while_loop; case do_loop
+    // a is a pool position holding [initial statement, condition, step, body];
+    // any of the first three may be 0.
+    case for_loop
+    case return_value
+    case break_loop; case continue_loop
+    // a is the promoted controlling value, b a pool position holding
+    // [body, count, the case and default statements of this switch...].
+    case switch_on
+    // a indexes the first and last case values, each two u32 words (four
+    // for wide_case), low first. b is the labelled statement.
+    case case_label
+    case default_label
+    case label
+    case goto_label
+    case goto_computed
+    // a indexes [template, operand count, clobber count, operands..., clobbers..., label
+    // count, labels...]. Each operand holds kind, flags, expression and a register name or
+    // tied output number. Template and clobber strings use one-based offsets. Label
+    // numbering starts after the last operand.
+    case assembly
+}
+public struct StmtRow {
+    public let kind: StmtKind
+    public let wide_case: Bool = false
+    public let loc: u32 = 0
+    public let a: u32 = 0
+    public var b: u32 = 0
+}
+public enum DeclKind: u8, core.Equatable, core.Format { case variable; case parameter; case function }
+public enum StorageClass: u8, core.Equatable, core.Format { case none; case external; case local; case automatic; case register }
+public const decl_defined: u8 = 0x01
+public const decl_file_scope: u8 = 0x02
+public const decl_aggregate: u8 = 0x04
+// An inline definition supplies no external definition unless a file-scope declaration uses
+// extern or omits inline (C99 6.7.4).
+public const decl_inline_definition: u8 = 0x08
+public const decl_not_inline: u8 = 0x10
+public const decl_needs_temporaries: u8 = 0x20
+public const decl_thread_local: u8 = 0x40
+public const decl_mark_referenced: u8 = 0x01
+public const decl_mark_unused: u8 = 0x02
+public const decl_mark_inline: u8 = 0x04
+public const decl_mark_noreturn: u8 = 0x08
+public const decl_mark_written: u8 = 0x10
+public const decl_mark_read: u8 = 0x20
+// A "visibility" attribute: hidden, default (said outright, so that
+// -fvisibility does not change it), or both bits for protected.
+public const decl_mark_hidden: u8 = 0x40
+public const decl_mark_default: u8 = 0x80
+public struct DeclRow {
+    public var constant: Bool = false
+    public var attributes: CAttributes = CAttributes()
+    public var marks: u8 = 0
+    public let kind: DeclKind
+    public var storage: StorageClass = .none
+    public var flags: u8 = 0
+    public var name: hlcc_core.SymbolId
+    public var ty: QualType
+    public let loc: u32 = 0
+    // variable: the initializer ExprId, or 0; with decl_aggregate, a pool
+    // position holding [3 * count, (offset, ExprId, bytes)...].
+    // function: the body StmtId, or 0.
+    public var a: u32 = 0
+    // function: a pool position holding [count, parameter DeclIds...], or 0.
+    // For a definition a second list follows it: the numbers of the labels
+    // whose address is taken.
+    // constexpr aggregate: one plus the pool position of the list of
+    // (byte offset, union type index, selected field index), or zero.
+    public var b: u32 = 0
+    public var label: u32 = 0
+    public var alias: u32 = 0
+    public var alias_ty: QualType = QualType()
+    public var aligned: u32 = 0
+    public var weak: Bool = false
+    public var extra: u8 = 0
+    public var section: u32 = 0
+    public var alias_of: u32 = 0
+    public var priority: u32 = 65535
+    public var defined_at: u32 = 0
+    public var patchable: u32 = 0
+    public var zeroing: u8 = 0
+    public var unsanitized: u8 = 0
+    public var unchecked: u16 = 0
+    public var complains: u8 = 0
+    public var complaint: u32 = 0
+    public var cleanup: u32 = 0
+}
+public const decl_extra_used: u8 = 0x01
+public const decl_extra_constructor: u8 = 0x02
+public const decl_extra_destructor: u8 = 0x04
+public const decl_extra_always_inline: u8 = 0x08
+public const decl_extra_noinline: u8 = 0x10
+public const decl_extra_naked: u8 = 0x20
+public const decl_extra_no_shadow_stack: u8 = 0x40
+public struct Ast {
+    public var exprs: core.Buffer<ExprRow>
+    public var stmts: core.Buffer<StmtRow>
+    public var decls: core.Buffer<DeclRow>
+    public var pool: core.Buffer<u32>
+    public var top: core.Buffer<u32>
+    public var string_bytes: core.Buffer<u8>
+    public var string_starts: core.Buffer<u32>
+    public var labels: core.Buffer<u8>
+    public var assembly: core.Buffer<u8>
+    public mutating func expr(_ row: ExprRow) -> ExprId {
+        self.exprs.append(row)
+        return ExprId(index: u32(self.exprs.count()))
+    }
+    public mutating func stmt(_ row: StmtRow) -> StmtId {
+        self.stmts.append(row)
+        return StmtId(index: u32(self.stmts.count()))
+    }
+    public mutating func decl(_ row: DeclRow) -> DeclId {
+        self.decls.append(row)
+        return DeclId(index: u32(self.decls.count()))
+    }
+    public func expr_row(_ id: ExprId) -> ExprRow { return self.exprs[Int(id.index) - 1] }
+    public func stmt_row(_ id: StmtId) -> StmtRow { return self.stmts[Int(id.index) - 1] }
+    public func decl_row(_ id: DeclId) -> DeclRow { return self.decls[Int(id.index) - 1] }
+
+    public mutating func list(_ values: ReadSpan<u32>) -> u32 {
+        let at = u32(self.pool.count())
+        self.pool.append(u32(values.count))
+        for value in values { self.pool.append(value) }
+        return at
+    }
+    public mutating func pair(_ first: u32, _ second: u32) -> u32 {
+        let at = u32(self.pool.count())
+        self.pool.append(first)
+        self.pool.append(second)
+        return at
+    }
+}
+public func ast() -> Ast {
+    return Ast(exprs: core.buffer<ExprRow>(capacity: 256), stmts: core.buffer<StmtRow>(capacity: 64),
+        decls: core.buffer<DeclRow>(capacity: 64), pool: core.buffer<u32>(capacity: 64), top: core.buffer<u32>(capacity: 32),
+        string_bytes: core.buffer<u8>(capacity: 256), string_starts: core.buffer<u32>(capacity: 16), labels: core.buffer<u8>(capacity: 64), assembly: core.buffer<u8>(capacity: 0))
+}

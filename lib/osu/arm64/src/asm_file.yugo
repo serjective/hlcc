@@ -1,0 +1,866 @@
+import core
+import hlcc_core
+import osu_core
+
+struct AsmAttribute {
+    let name_first: u32
+    let name_count: u32
+    var global: Bool = false
+    var weak: Bool = false
+    var hidden: Bool = false
+    var kept: Bool = false
+    var local: Bool = false
+    var sort: osu_core.SymbolSort = .unknown
+    var size: u64 = 0
+    var size_from: AsmOperand = AsmOperand()
+}
+
+func elf_kind_of(_ name: ReadSpan<u8>, _ flags: ReadSpan<u8>, nobits: Bool) -> osu_core.SectionKind {
+    var writes = false
+    var runs = false
+    var thread = false
+    for byte in flags {
+        if byte == b'w' { writes = true }
+        if byte == b'x' { runs = true }
+        if byte == b'T' { thread = true }
+    }
+    if flags.count == 0 {
+        let prefixes: [StaticString; 8] = [".text", ".rodata", ".data.rel.ro", ".data", ".bss", ".tdata", ".tbss", ".init_array"]
+        let kinds: [osu_core.SectionKind; 8] = [.text, .constants, .relocated, .data, .zeroed, .thread_data, .thread_zeroed, .starters]
+        for index in 0..<8 {
+            let prefix = core.string_bytes(prefixes[index])
+            if name.count >= prefix.count && core.bytes_equal(name[0..<prefix.count], prefix) { return kinds[index] }
+        }
+        if name.count >= 11 && core.bytes_equal(name[0..<11], core.string_bytes(".fini_array")) { return .finishers }
+        if name.count >= 6 && core.bytes_equal(name[0..<6], core.string_bytes(".debug")) { return .debug }
+        return .constants
+    }
+    if runs { return .text }
+    if thread { if nobits { return .thread_zeroed } else { return .thread_data } }
+    if writes { if nobits { return .zeroed } else { return .data } }
+    return .constants
+}
+
+func macho_kind_of(_ name: ReadSpan<u8>) -> osu_core.SectionKind {
+    let said: [StaticString; 9] = ["pure_instructions", "zerofill", "mod_init_funcs", "thread_local_variables", "thread_local_regular",
+        "thread_local_zerofill", "__compact_unwind", "__DWARF,", "__DATA,__const"]
+    let kinds: [osu_core.SectionKind; 9] = [.text, .zeroed, .starters, .thread_variables, .thread_data, .thread_zeroed, .unwind, .debug, .relocated]
+    for index in 0..<9 {
+        let part = core.string_bytes(said[index])
+        if part.count > name.count { continue }
+        for start in 0..<(name.count - part.count + 1) {
+            if core.bytes_equal(name[start..<start + part.count], part) { return kinds[index] }
+        }
+    }
+    if name.count >= 13 && core.bytes_equal(name[0..<13], core.string_bytes("__TEXT,__text")) { return .text }
+    if name.count >= 12 && core.bytes_equal(name[0..<12], core.string_bytes("__DATA,__bss")) { return .zeroed }
+    if name.count >= 7 && core.bytes_equal(name[0..<7], core.string_bytes("__DATA,")) { return .data }
+    return .constants
+}
+
+struct AsmPart {
+    let base: u32
+    let number: i64
+    let section: u32
+}
+
+struct StreamMark {
+    let text: Int
+    let labels: Int
+    let pending: Int
+    let literals: Int
+    let attributes: Int
+    let parts: Int
+    let macros: Int
+    let parameters: Int
+    let late: Int
+    let late_data: Int
+    let alternate: Bool
+    let constants: Int
+    let aliases: Int
+    let names: Int
+    let counter: u32
+    let gotos: u32
+    let current: u32
+    let code: u32
+    var sizes: core.Buffer<u32>
+}
+
+func empty_stream() -> AsmFile {
+    let none: [u8; 0] = []
+    return AsmFile(parts: core.buffer<AsmPart>(capacity: 0), asm: assembler(none[0..<0]), attributes: core.buffer<AsmAttribute>(capacity: 0), pushed: core.buffer<u32>(capacity: 0),
+        macros: core.buffer<AsmMacro>(capacity: 0), parameters: core.buffer<AsmParameter>(capacity: 0), inputs: core.buffer<AsmInput>(capacity: 0),
+        branches: core.buffer<u8>(capacity: 0), renamed: core.buffer<AsmOperand>(capacity: 0), late: core.buffer<u32>(capacity: 0))
+}
+struct AsmFile {
+    var parts: core.Buffer<AsmPart>
+    var asm: Assembler
+    var attributes: core.Buffer<AsmAttribute>
+    var pushed: core.Buffer<u32>
+    var before: u32 = 0
+    var region: u32 = 0xffff_ffff
+    var warned: Bool = false
+    var macros: core.Buffer<AsmMacro>
+    var parameters: core.Buffer<AsmParameter>
+    var inputs: core.Buffer<AsmInput>
+    var branches: core.Buffer<u8>
+    var counter: u32 = 0
+    var renamed: core.Buffer<AsmOperand>
+    var late: core.Buffer<u32>
+    var late_section: u32 = 0
+    var late_offset: u32 = 0
+    var alternate: Bool = false
+
+    mutating func attribute(_ word: AsmOperand) -> Int {
+        let all = self.asm.cursor.text.span()
+        let name = all[Int(word.name_first)..<Int(word.name_first) + Int(word.name_count)]
+        for index in 0..<self.attributes.count() {
+            let known = self.attributes[index]
+            if core.bytes_equal(all[Int(known.name_first)..<Int(known.name_first) + Int(known.name_count)], name) { return index }
+        }
+        self.attributes.append(AsmAttribute(name_first: word.name_first, name_count: word.name_count))
+        return self.attributes.count() - 1
+    }
+    func said_of(_ name: ReadSpan<u8>) -> AsmAttribute {
+        let all = self.asm.cursor.text.span()
+        for known in self.attributes.span() {
+            if core.bytes_equal(all[Int(known.name_first)..<Int(known.name_first) + Int(known.name_count)], name) { return known }
+        }
+        return AsmAttribute(name_first: 0, name_count: 0)
+    }
+}
+
+func temporary_label(_ name: ReadSpan<u8>, elf: Bool) -> Bool {
+    var digits = true
+    for byte in name { if byte < 48 || byte > 57 { digits = false } }
+    if digits { return true }
+    if elf { return name.count >= 2 && name[0] == b'.' && name[1] == b'L' }
+    return name[0] == b'L'
+}
+extension DebugCompiler {
+    func file_problem(_ message: StaticString) -> hlcc_core.Diagnostic { return hlcc_core.Diagnostic(code: .unsupported, message: message, number: self.asm_line) }
+
+    mutating func file_section(_ file: inout AsmFile, _ section: osu_core.SectionId) {
+        file.before = self.text.index
+        self.enter_section(section)
+        file.asm.section = section.index
+        let at = Int(section.index) - 1
+        file.asm.in_code = self.object.sections[at].kind == .text
+        if osu_core.takes_no_file_room(self.object.sections[at].kind) && self.object.sections[at].zero_size != 0 {
+            for _ in 0..<self.object.sections[at].zero_size { self.code.append(0) }
+            self.object.sections[at].zero_size = 0
+        }
+    }
+
+    mutating func file_directive(_ file: inout AsmFile, _ made: inout [u32; 11]) -> Result<(), hlcc_core.Diagnostic> {
+        let word = file.asm.left_word
+        if file.asm.cursor.equals(word, ".text") { self.file_section(&file, self.main_text); return .ok(()) }
+        if file.asm.cursor.equals(word, ".data") { self.file_section(&file, self.section_of(.data, &made)); return .ok(()) }
+        if file.asm.cursor.equals(word, ".bss") { self.file_section(&file, self.section_of(.zeroed, &made)); return .ok(()) }
+        if file.asm.cursor.equals(word, ".section") || file.asm.cursor.equals(word, ".pushsection") {
+            if file.asm.cursor.equals(word, ".pushsection") { file.pushed.append(self.text.index) }
+            file.asm.cursor.spaces()
+            let first = file.asm.cursor.at
+            var kind = osu_core.SectionKind.constants
+            var name_end = file.asm.cursor.end
+            var name_first = first
+            if self.elf {
+                if file.asm.cursor.take(34) {
+                    name_first = file.asm.cursor.at
+                    while file.asm.cursor.more() && file.asm.cursor.peek() != 34 { file.asm.cursor.at += 1 }
+                    name_end = file.asm.cursor.at
+                    _ = file.asm.cursor.take(34)
+                    file.asm.cursor.spaces()
+                } else {
+                    while file.asm.cursor.more() && file.asm.cursor.peek() != b',' && file.asm.cursor.peek() != 32 && file.asm.cursor.peek() != 9 { file.asm.cursor.at += 1 }
+                    name_end = file.asm.cursor.at
+                    file.asm.cursor.spaces()
+                }
+                var flags_first = name_end
+                var flags_end = name_end
+                var nobits = false
+                if file.asm.cursor.take(b',') && file.asm.cursor.take(34) {
+                    flags_first = file.asm.cursor.at
+                    while file.asm.cursor.more() && file.asm.cursor.peek() != 34 { file.asm.cursor.at += 1 }
+                    flags_end = file.asm.cursor.at
+                    for index in file.asm.cursor.at..<file.asm.cursor.end {
+                        if index + 5 < file.asm.cursor.end && file.asm.cursor.text[index] == b'n' && file.asm.cursor.text[index + 1] == b'o' && file.asm.cursor.text[index + 2] == b'b' { nobits = true }
+                    }
+                }
+                let all = file.asm.cursor.text.span()
+                kind = elf_kind_of(all[name_first..<name_end], all[flags_first..<flags_end], nobits: nobits)
+            } else {
+                while name_end > first && (file.asm.cursor.text[name_end - 1] == 32 || file.asm.cursor.text[name_end - 1] == 9) { name_end -= 1 }
+                let all = file.asm.cursor.text.span()
+                kind = macho_kind_of(all[first..<name_end])
+            }
+            if name_end == name_first { return .err(self.file_problem("Osu's assembler needs a section's name (line {#} of the assembly text)")) }
+            var name = core.buffer<u8>(capacity: name_end - name_first)
+            for index in name_first..<name_end { name.append(file.asm.cursor.text[index]) }
+            var section = osu_core.SectionId()
+            let spelled = name.span()
+            if self.elf {
+                if core.bytes_equal(spelled, core.string_bytes(".note.GNU-stack")) { return .ok(()) }
+                if core.bytes_equal(spelled, core.string_bytes(osu_core.elf_section_name(kind))) { section = self.section_of(kind, &made) }
+            } else if kind == .text && spelled.count >= 13 && core.bytes_equal(spelled[0..<13], core.string_bytes("__TEXT,__text")) { section = self.main_text }
+            else if (kind == .constants && core.bytes_equal(spelled, core.string_bytes("__TEXT,__const"))) ||
+                (kind == .relocated && core.bytes_equal(spelled, core.string_bytes("__DATA,__const"))) ||
+                (kind == .data && core.bytes_equal(spelled, core.string_bytes("__DATA,__data"))) ||
+                kind == .starters || kind == .unwind || kind == .thread_variables || kind == .thread_data { section = self.section_of(kind, &made) }
+            if section.index == 0 { section = self.object.named_section(kind, spelled) }
+            if kind == .text && self.object.sections[Int(section.index) - 1].alignment < 4 { self.object.sections[Int(section.index) - 1].alignment = 4 }
+            self.file_section(&file, section)
+            return .ok(())
+        }
+        if file.asm.cursor.equals(word, ".popsection") || file.asm.cursor.equals(word, ".previous") {
+            var back = file.before
+            if file.asm.cursor.equals(word, ".popsection") {
+                if file.pushed.count() == 0 { return .err(self.file_problem("Osu's assembler found .popsection without .pushsection (line {#} of the assembly text)")) }
+                back = file.pushed[file.pushed.count() - 1]
+                _ = file.pushed.pop()
+            }
+            if back != 0 { self.file_section(&file, osu_core.SectionId(index: back)) }
+            return .ok(())
+        }
+        let saying: [StaticString; 10] = [".globl", ".global", ".weak", ".weak_definition", ".weak_reference", ".hidden", ".private_extern", ".local",
+            ".no_dead_strip", ".extern"]
+        for index in 0..<10 {
+            if !file.asm.cursor.equals(word, saying[index]) { continue }
+            while true {
+                let name = file.asm.cursor.word()
+                if name.name_count == 0 { return .err(self.file_problem("Osu's assembler needs a name after a directive about names (line {#} of the assembly text)")) }
+                let at = file.attribute(name)
+                if index <= 1 { file.attributes[at].global = true }
+                else if index <= 4 { file.attributes[at].weak = true; file.attributes[at].global = true }
+                else if index <= 6 { file.attributes[at].hidden = true; if index == 6 { file.attributes[at].global = true } }
+                else if index == 7 { file.attributes[at].local = true }
+                else if index == 8 { file.attributes[at].kept = true }
+                if !file.asm.cursor.take(b',') { break }
+            }
+            return .ok(())
+        }
+        if file.asm.cursor.equals(word, ".type") {
+            let name = file.asm.cursor.word()
+            let at = file.attribute(name)
+            _ = file.asm.cursor.take(b',')
+            file.asm.cursor.spaces()
+            var function = false
+            var object = false
+            for index in file.asm.cursor.at..<file.asm.cursor.end {
+                let byte = lower(file.asm.cursor.text[index])
+                if byte == b'f' { function = true }
+                if byte == b'o' && index + 1 < file.asm.cursor.end && lower(file.asm.cursor.text[index + 1]) == b'b' { object = true }
+            }
+            if object { file.attributes[at].sort = .object } else if function { file.attributes[at].sort = .function }
+            return .ok(())
+        }
+        if file.asm.cursor.equals(word, ".size") {
+            let name = file.asm.cursor.word()
+            let at = file.attribute(name)
+            _ = file.asm.cursor.take(b',')
+            file.asm.cursor.spaces()
+            let size_begin = file.asm.cursor.at
+            if case .some(let size) = self.file_number(&file) {
+                file.asm.cursor.spaces()
+                if !file.asm.cursor.more() { file.attributes[at].size = u64(truncating: size); return .ok(()) }
+            }
+            file.asm.cursor.at = size_begin
+            let here = file.asm.cursor.at
+            if !(file.asm.cursor.peek() == b'.' && !is_name_byte(file.asm.cursor.peek_at(1))) {
+                let between = file.asm.cursor.symbol()
+                if between.kind == operand_name && between.less_count != 0 { file.attributes[at].size_from = between; return .ok(()) }
+                file.asm.cursor.at = here
+            }
+            if file.asm.cursor.take(b'.') && file.asm.cursor.take(b'-') {
+                let from = file.asm.cursor.word()
+                let all = file.asm.cursor.text.span()
+                for label in file.asm.labels.span() {
+                    if label.section == self.text.index && core.bytes_equal(file.asm.name(label.name_first, label.name_count), all[Int(from.name_first)..<Int(from.name_first) + Int(from.name_count)]) {
+                        file.attributes[at].size = u64(self.code.count()) - u64(label.offset)
+                    }
+                }
+                return .ok(())
+            }
+            let between = file.asm.cursor.symbol()
+            if between.kind == operand_name && between.less_count != 0 { file.attributes[at].size_from = between; return .ok(()) }
+            return .err(self.file_problem("Osu's assembler does not understand a .size (line {#} of the assembly text)"))
+        }
+        if file.asm.cursor.equals(word, ".base64") {
+            while true {
+                if !file.asm.cursor.take(34) { return .err(self.file_problem("Osu's assembler needs a string in quotes (line {#} of the assembly text)")) }
+                var bits: u32 = 0
+                var held: u32 = 0
+                while file.asm.cursor.more() && file.asm.cursor.peek() != 34 {
+                    let letter = file.asm.cursor.peek()
+                    file.asm.cursor.at += 1
+                    var six: u32 = 64
+                    if letter >= 65 && letter <= 90 { six = u32(letter - 65) } else if letter >= 97 && letter <= 122 { six = u32(letter - 97) + 26 }
+                    else if letter >= 48 && letter <= 57 { six = u32(letter - 48) + 52 } else if letter == b'+' { six = 62 } else if letter == b'/' { six = 63 }
+                    else if letter == b'=' { continue }
+                    else { return .err(self.file_problem("Osu's assembler found a letter that is not base64's (line {#} of the assembly text)")) }
+                    bits = (bits << 6) | six
+                    held += 6
+                    if held >= 8 { held -= 8; self.code.append(u8(truncating: bits >> held)); bits = bits & ((u32(1) << held) - 1) }
+                }
+                if !file.asm.cursor.take(34) { return .err(self.file_problem("Osu's assembler needs a string in quotes (line {#} of the assembly text)")) }
+                if !file.asm.cursor.take(b',') { break }
+            }
+            return .ok(())
+        }
+        if file.asm.cursor.equals(word, ".zero") || file.asm.cursor.equals(word, ".space") || file.asm.cursor.equals(word, ".skip") {
+            guard case .some(let count) = self.file_number(&file) else { return .err(self.file_problem("Osu's assembler needs a number of bytes (line {#} of the assembly text)")) }
+            var fill: u8 = 0
+            if file.asm.cursor.take(b',') { if case .some(let value) = file.asm.cursor.expression(0) { fill = u8(truncating: u64(truncating: value)) } }
+            if count < 0 || count > 0x4000_0000 { return .err(self.file_problem("Osu's assembler does not make that much room (line {#} of the assembly text)")) }
+            for _ in 0..<count { self.code.append(fill) }
+            return .ok(())
+        }
+        if file.asm.cursor.equals(word, ".set") || file.asm.cursor.equals(word, ".equ") {
+            let name = file.asm.cursor.word()
+            _ = file.asm.cursor.take(b',')
+            file.asm.cursor.spaces()
+            let from = file.asm.cursor.at
+            let value = self.file_value(&file, 0)
+            file.asm.cursor.spaces()
+            if !value.ok || file.asm.cursor.more() || value.base < 0 || value.base > 1 {
+                file.asm.cursor.at = from
+                let other = file.asm.cursor.word()
+                file.asm.cursor.spaces()
+                if other.name_count != 0 && !file.asm.cursor.more() {
+                    file.renamed.append(name)
+                    file.renamed.append(other)
+                    return .ok(())
+                }
+                file.late.append(name.name_first)
+                file.late.append(name.name_count)
+                file.late.append(u32(from))
+                file.late.append(u32(file.asm.cursor.end))
+                file.late.append(self.text.index)
+                file.late.append(u32(self.code.count()))
+                file.asm.cursor.at = file.asm.cursor.end
+                return .ok(())
+            }
+            if value.base == 0 {
+                file.asm.cursor.constants.append(AsmConstant(name_first: name.name_first, name_count: name.name_count, value: value.value))
+                return .ok(())
+            }
+            if value.value < 0 || value.value > 0x7fff_ffff { return .err(self.file_problem("Osu's assembler cannot put a name there (line {#} of the assembly text)")) }
+            file.asm.labels.append(AsmLabel(name_first: name.name_first, name_count: name.name_count, offset: u32(value.value), section: value.section))
+            return .ok(())
+        }
+        if file.asm.cursor.equals(word, ".zerofill") || file.asm.cursor.equals(word, ".tbss") || file.asm.cursor.equals(word, ".comm") || file.asm.cursor.equals(word, ".lcomm") {
+            var kind = osu_core.SectionKind.zeroed
+            if file.asm.cursor.equals(word, ".tbss") { kind = .thread_zeroed }
+            if file.asm.cursor.equals(word, ".zerofill") { _ = file.asm.cursor.word(); _ = file.asm.cursor.take(b','); _ = file.asm.cursor.word(); _ = file.asm.cursor.take(b',') }
+            let name = file.asm.cursor.word()
+            _ = file.asm.cursor.take(b',')
+            guard case .some(let size) = file.asm.cursor.expression(0) else { return .err(self.file_problem("Osu's assembler needs the size of zeroed room (line {#} of the assembly text)")) }
+            var power: i64 = 0
+            if file.asm.cursor.take(b',') { if case .some(let given) = file.asm.cursor.expression(0) { power = given } }
+            if file.asm.cursor.equals(word, ".comm") {
+                let at = file.attribute(name)
+                if !file.attributes[at].local { return .err(self.file_problem("Osu's assembler does not make common symbols (.comm without .local) (line {#} of the assembly text)")) }
+                if self.elf {
+                    var bytes = power
+                    power = 0
+                    while bytes > 1 { bytes = bytes >> 1; power += 1 }
+                }
+            }
+            if size < 0 || size > 0x4000_0000 || power < 0 || power > 15 { return .err(self.file_problem("Osu's assembler does not make that much room (line {#} of the assembly text)")) }
+            let back = self.text
+            let section = self.section_of(kind, &made)
+            self.file_section(&file, section)
+            let alignment = u32(1) << u32(power)
+            if alignment > self.object.sections[Int(section.index) - 1].alignment { self.object.sections[Int(section.index) - 1].alignment = alignment }
+            while (u32(self.code.count()) & (alignment - 1)) != 0 { self.code.append(0) }
+            file.asm.labels.append(AsmLabel(name_first: name.name_first, name_count: name.name_count, offset: u32(self.code.count()), section: section.index))
+            for _ in 0..<size { self.code.append(0) }
+            self.file_section(&file, back)
+            return .ok(())
+        }
+        if file.asm.cursor.equals(word, ".data_region") { file.region = self.here(); return .ok(()) }
+        if file.asm.cursor.equals(word, ".end_data_region") {
+            if file.region != 0xffff_ffff { self.object.data_ranges.append(osu_core.DataRange(section: self.text, first: file.region, end: self.here())) }
+            file.region = 0xffff_ffff
+            return .ok(())
+        }
+        if file.asm.cursor.equals(word, ".ltorg") || file.asm.cursor.equals(word, ".pool") { return self.file_pool(&file) }
+        if file.asm.cursor.equals(word, ".org") {
+            let value = self.file_value(&file, 0)
+            if !value.ok || value.base < 0 || value.base > 1 || (value.base == 1 && value.section != self.text.index) {
+                return .err(self.file_problem("Osu's assembler cannot work out where an .org goes (line {#} of the assembly text)"))
+            }
+            if value.value < i64(self.code.count()) || value.value > 0x4000_0000 { return .err(self.file_problem("Osu's assembler found an .org that goes back, or too far (line {#} of the assembly text)")) }
+            while i64(self.code.count()) < value.value { self.code.append(0) }
+            return .ok(())
+        }
+        if file.asm.cursor.equals(word, ".fill") {
+            guard case .some(let times) = self.file_number(&file) else { return .err(self.file_problem("Osu's assembler needs how many times to fill (line {#} of the assembly text)")) }
+            var size: i64 = 1
+            var value: i64 = 0
+            if file.asm.cursor.take(b',') { if case .some(let given) = self.file_number(&file) { size = given } }
+            if file.asm.cursor.take(b',') { if case .some(let given) = self.file_number(&file) { value = given } }
+            if times < 0 || size < 0 || size > 8 || times * size > 0x4000_0000 { return .err(self.file_problem("Osu's assembler does not make that much room (line {#} of the assembly text)")) }
+            for _ in 0..<times {
+                var rest = u64(truncating: value)
+                for _ in 0..<size { self.code.append(u8(truncating: rest)); rest = rest >> 8 }
+            }
+            return .ok(())
+        }
+        if file.asm.cursor.equals(word, ".subsection") {
+            if !self.elf { return .err(self.file_problem("Osu's assembler has no subsections for Mach-O (line {#} of the assembly text)")) }
+            guard case .some(let number) = self.file_number(&file) else { return .err(self.file_problem("Osu's assembler needs a subsection's number (line {#} of the assembly text)")) }
+            var base = self.text.index
+            for part in file.parts.span() { if part.section == base { base = part.base } }
+            var section = base
+            if number != 0 {
+                section = 0
+                for part in file.parts.span() { if part.base == base && part.number == number { section = part.section } }
+                if section == 0 {
+                    let kind = self.object.sections[Int(base) - 1].kind
+                    var name = core.buffer<u8>(capacity: 32)
+                    if self.object.sections[Int(base) - 1].name_count != 0 { for byte in self.object.section_name(Int(base) - 1) { name.append(byte) } }
+                    else { for byte in core.string_bytes(osu_core.elf_section_name(kind)) { name.append(byte) } }
+                    section = self.object.another_section(kind, name.span()).index
+                    self.object.sections[Int(section) - 1].alignment = 1
+                    if kind == .text { self.object.sections[Int(section) - 1].alignment = 4 }
+                    file.parts.append(AsmPart(base: base, number: number, section: section))
+                }
+            }
+            self.file_section(&file, osu_core.SectionId(index: section))
+            return .ok(())
+        }
+        if file.asm.cursor.equals(word, ".reloc") {
+            let place = self.file_value(&file, 0)
+            if !place.ok || place.base < 0 || place.base > 1 || (place.base == 1 && place.section != self.text.index) {
+                return .err(self.file_problem("Osu's assembler needs the place of a .reloc as a number or a label of the section (line {#} of the assembly text)"))
+            }
+            let offset = place.value
+            _ = file.asm.cursor.take(b',')
+            file.asm.cursor.spaces()
+            let kind = file.asm.cursor.word()
+            _ = file.asm.cursor.take(b',')
+            let named = file.asm.cursor.symbol()
+            var patch = patch_none
+            if file.asm.cursor.equals(kind, "r_aarch64_prel32") { patch = patch_distance32 } else if file.asm.cursor.equals(kind, "r_aarch64_prel64") { patch = patch_distance64 }
+            else if file.asm.cursor.equals(kind, "r_aarch64_abs32") { patch = patch_absolute32 } else if file.asm.cursor.equals(kind, "r_aarch64_abs64") { patch = patch_absolute64 }
+            var width: i64 = 4
+            if patch == patch_distance64 || patch == patch_absolute64 { width = 8 }
+            file.asm.cursor.spaces()
+            if !self.elf || patch == patch_none || named.kind != operand_name || named.ask != ask_address || named.less_count != 0 || file.asm.cursor.more() ||
+                offset < 0 || offset + width > i64(self.code.count()) {
+                return .err(self.file_problem("Osu's assembler takes a .reloc of four or eight bytes already written, absolute or from the place, to a symbol (line {#} of the assembly text)"))
+            }
+            file.asm.pending.append(AsmPending(at: u32(offset), patch: patch, name_first: named.name_first, name_count: named.name_count, addend: named.value,
+                section: self.text.index, order: u32(file.asm.labels.count())))
+            return .ok(())
+        }
+        let passed: [StaticString; 13] = [".file", ".loc", ".ident", ".addrsig", ".addrsig_sym", ".subsections_via_symbols", ".build_version", ".loh", ".arch",
+            ".cpu", ".arch_extension", ".end", ".macosx_version_min"]
+        for name in passed { if file.asm.cursor.equals(word, name) { return .ok(()) } }
+        if word.name_count > 5 && file.asm.cursor.text[Int(word.name_first) + 1] == b'c' && file.asm.cursor.text[Int(word.name_first) + 2] == b'f' && file.asm.cursor.text[Int(word.name_first) + 3] == b'i' {
+            if !file.warned {
+                file.warned = true
+                self.warnings.append(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's assembler does not make call-frame records from .cfi directives yet: this assembly has no unwind information",
+                    severity: .warning))
+            }
+            return .ok(())
+        }
+        return .err(self.file_problem("Osu's assembler does not know a directive of this assembly text (line {#} of the assembly text)"))
+    }
+
+    mutating func file_pool(_ file: inout AsmFile) -> Result<(), hlcc_core.Diagnostic> {
+        var aligned = false
+        for index in 0..<file.asm.literals.count() {
+            let literal = file.asm.literals[index]
+            if literal.placed || literal.section != self.text.index { continue }
+            if !aligned {
+                aligned = true
+                while (self.code.count() & 7) != 0 { self.code.append(0) }
+                if self.object.sections[Int(self.text.index) - 1].alignment < 8 { self.object.sections[Int(self.text.index) - 1].alignment = 8 }
+            }
+            self.asm_line = file.asm.line_of(Int(literal.name_first))
+            let here = i64(self.code.count())
+            if !apply_patch(&self.code, literal.at, patch_branch19, here) { return .err(self.file_problem("Osu's assembler cannot reach a pooled value from its load; a .ltorg nearer would help")) }
+            var bytes = 4
+            if literal.wide { bytes = 8 }
+            var rest: u64 = 0
+            if literal.name_count != 0 {
+                var patch = patch_absolute32
+                if literal.wide { patch = patch_absolute64 }
+                file.asm.pending.append(AsmPending(at: u32(self.code.count()), patch: patch, name_first: literal.name_first, name_count: literal.name_count, addend: literal.value,
+                    section: self.text.index, order: literal.order))
+            } else { rest = u64(truncating: literal.value) }
+            for _ in 0..<bytes { self.code.append(u8(truncating: rest)); rest = rest >> 8 }
+            file.asm.literals[index].placed = true
+        }
+        return .ok(())
+    }
+
+    mutating func file_number(_ file: inout AsmFile) -> Optional<i64> {
+        let value = self.file_value(&file, 0)
+        if !value.ok || value.base != 0 { return .none }
+        return .some(value.value)
+    }
+
+    mutating func file_run(_ file: inout AsmFile, _ made: inout [u32; 11]) -> Result<(), hlcc_core.Diagnostic> {
+        while file.inputs.count() != 0 {
+            let top = file.inputs.count() - 1
+            let at = Int(file.inputs[top].at)
+            let end = Int(file.inputs[top].end)
+            if at >= end { _ = file.inputs.pop(); continue }
+            let stop = file.asm.statement_end(at, end)
+            file.inputs[top].at = u32(stop + 1)
+            self.asm_line = file.inputs[top].line
+            if stop < end && file.asm.cursor.text[stop] == 10 { file.inputs[top].line += 1 }
+            self.file_statement(&file, &made, at, stop)?
+        }
+        return .ok(())
+    }
+
+    mutating func assemble_file(_ file: inout AsmFile, _ made: inout [u32; 11]) -> Result<(), hlcc_core.Diagnostic> {
+        self.file_section(&file, self.main_text)
+        file.inputs.append(AsmInput(at: 0, end: u32(file.asm.cursor.text.count())))
+        self.file_run(&file, &made)?
+        if file.branches.count() != 0 { return .err(self.file_problem("Osu's assembler found an .if without its .endif (line {#} of the assembly text)")) }
+        self.enter_section(self.main_text)
+        return .ok(())
+    }
+
+    mutating func end_file(_ file: inout AsmFile) -> Result<(), hlcc_core.Diagnostic> {
+        for index in 0..<file.asm.literals.count() {
+            let literal = file.asm.literals[index]
+            if literal.placed { continue }
+            self.file_section(&file, osu_core.SectionId(index: literal.section))
+            self.file_pool(&file)?
+        }
+        for index in 0..<file.late.count() / 6 {
+            self.asm_line = file.asm.line_of(Int(file.late[index * 6 + 2]))
+            file.asm.cursor.at = Int(file.late[index * 6 + 2])
+            file.asm.cursor.end = Int(file.late[index * 6 + 3])
+            file.late_section = file.late[index * 6 + 4]
+            file.late_offset = file.late[index * 6 + 5]
+            let value = self.file_value(&file, 0)
+            file.late_section = 0
+            file.asm.cursor.spaces()
+            if !value.ok || file.asm.cursor.more() || value.base < 0 || value.base > 1 {
+                return .err(self.file_problem("Osu's assembler gives a name only a number or a place of its own text (line {#} of the assembly text)"))
+            }
+            if value.base == 0 { file.asm.cursor.constants.append(AsmConstant(name_first: file.late[index * 6], name_count: file.late[index * 6 + 1], value: value.value)); continue }
+            if value.value < 0 || value.value > 0x7fff_ffff { return .err(self.file_problem("Osu's assembler cannot put a name there (line {#} of the assembly text)")) }
+            file.asm.labels.append(AsmLabel(name_first: file.late[index * 6], name_count: file.late[index * 6 + 1], offset: u32(value.value), section: value.section))
+        }
+        file.late.clear()
+        for index in 0..<file.asm.late_data.count() / 5 {
+            self.asm_line = file.asm.line_of(Int(file.asm.late_data[index * 5 + 3]))
+            file.asm.cursor.at = Int(file.asm.late_data[index * 5 + 3])
+            file.asm.cursor.end = Int(file.asm.late_data[index * 5 + 4])
+            file.late_section = file.asm.late_data[index * 5]
+            file.late_offset = file.asm.late_data[index * 5 + 1]
+            let value = self.file_value(&file, 0)
+            file.late_section = 0
+            file.asm.cursor.spaces()
+            if !value.ok || file.asm.cursor.more() || value.base != 0 {
+                return .err(self.file_problem("Osu's assembler cannot work out this data, even with the whole text read (line {#} of the assembly text)"))
+            }
+            var rest = u64(truncating: value.value)
+            let section = file.asm.late_data[index * 5]
+            for step in 0..<Int(file.asm.late_data[index * 5 + 2]) {
+                let at = Int(file.asm.late_data[index * 5 + 1]) + step
+                if section == self.text.index { self.code[at] = u8(truncating: rest) } else { self.object.sections[Int(section) - 1].bytes[at] = u8(truncating: rest) }
+                rest = rest >> 8
+            }
+        }
+        file.asm.late_data.clear()
+        self.enter_section(self.main_text)
+        return .ok(())
+    }
+
+    mutating func stream_run(_ text: ReadSpan<u8>, _ made_by: hlcc_core.Instruction) -> Result<(), hlcc_core.Diagnostic> {
+        var file = core.replace(&self.stream, empty_stream())
+        var made = self.made_sections
+        let home = self.text
+        let semicolons = file.asm.semicolon_comments
+        file.asm.semicolon_comments = false
+        self.file_section(&file, home)
+        let first = file.asm.cursor.text.count()
+        for byte in text { file.asm.cursor.text.append(byte) }
+        file.asm.cursor.text.append(10)
+        blank_comments(&file.asm.cursor.text, first)
+        let open = file.branches.count()
+        let waiting = file.asm.literals.count()
+        let strings = file.asm.strings.count()
+        file.inputs.append(AsmInput(at: u32(first), end: u32(file.asm.cursor.text.count())))
+        if case .err(let problem) = self.file_run(&file, &made) {
+            return .err(hlcc_core.Diagnostic(code: problem.code, message: problem.message, span: made_by.span, number: problem.number))
+        }
+        if file.branches.count() != open { return .err(hlcc_core.Diagnostic(code: .unsupported, message: "Osu's assembler found an .if without its .endif in an asm statement", span: made_by.span)) }
+        if self.text != home { return .err(hlcc_core.Diagnostic(code: .unsupported, message: "Osu found an asm statement that ends in another section than it began in", span: made_by.span)) }
+        if file.asm.literals.count() != waiting {
+            return .err(hlcc_core.Diagnostic(code: .unsupported, message: "Osu's assembler keeps no pool of values for an asm statement (\"ldr x0, =value\")", span: made_by.span))
+        }
+        var at = strings
+        while at + 2 < file.asm.strings.count() {
+            if file.asm.strings[at] == home.index {
+                self.object.string_ranges.append(osu_core.DataRange(section: home, first: file.asm.strings[at + 1], end: file.asm.strings[at + 2]))
+            }
+            at += 3
+        }
+        file.asm.strings.truncate(count: strings)
+        file.asm.semicolon_comments = semicolons
+        file.asm.in_code = true
+        self.made_sections = made
+        self.stream = consume file
+        self.stream_used = true
+        return .ok(())
+    }
+    // How far the module's assembly text and the sections have come, so
+    // that a function can be compiled again from here.
+    mutating func stream_mark() -> StreamMark {
+        var sizes = core.buffer<u32>(capacity: self.object.sections.count())
+        for section in 0..<self.object.sections.count() { sizes.append(u32(self.object.sections[section].bytes.count())) }
+        return StreamMark(text: self.stream.asm.cursor.text.count(), labels: self.stream.asm.labels.count(), pending: self.stream.asm.pending.count(),
+            literals: self.stream.asm.literals.count(), attributes: self.stream.attributes.count(), parts: self.stream.parts.count(),
+            macros: self.stream.macros.count(), parameters: self.stream.parameters.count(), late: self.stream.late.count(), late_data: self.stream.asm.late_data.count(), alternate: self.stream.alternate, constants: self.stream.asm.cursor.constants.count(),
+            aliases: self.stream.asm.cursor.aliases.count(), names: self.stream.asm.macro_names.count(), counter: self.stream.counter,
+            gotos: self.goto_count, current: self.text.index, code: u32(self.code.count()), sizes: consume sizes)
+    }
+    mutating func stream_back(_ mark: borrowing StreamMark) {
+        self.stream.asm.cursor.text.truncate(count: mark.text)
+        self.stream.asm.labels.truncate(count: mark.labels)
+        self.stream.asm.pending.truncate(count: mark.pending)
+        self.stream.asm.literals.truncate(count: mark.literals)
+        self.stream.attributes.truncate(count: mark.attributes)
+        self.stream.parts.truncate(count: mark.parts)
+        self.stream.macros.truncate(count: mark.macros)
+        self.stream.parameters.truncate(count: mark.parameters)
+        self.stream.late.truncate(count: mark.late)
+        self.stream.asm.late_data.truncate(count: mark.late_data)
+        self.stream.alternate = mark.alternate
+        self.stream.asm.cursor.constants.truncate(count: mark.constants)
+        self.stream.asm.cursor.aliases.truncate(count: mark.aliases)
+        self.stream.asm.macro_names.truncate(count: mark.names)
+        self.stream.counter = mark.counter
+        self.goto_count = mark.gotos
+        for section in 0..<self.object.sections.count() {
+            if u32(section) + 1 == self.text.index { continue }
+            var was: u32 = 0
+            if section < mark.sizes.count() { was = mark.sizes[section] }
+            if u32(section) + 1 == mark.current { was = mark.code }
+            if self.object.sections[section].bytes.count() > Int(was) { self.object.sections[section].bytes.truncate(count: Int(was)) }
+        }
+    }
+
+    mutating func file_symbol(_ file: borrowing AsmFile, _ name: ReadSpan<u8>) -> osu_core.ObjectSymbolId {
+        let found = self.object.find_symbol(name)
+        if found.index != 0 { return found }
+        let said = file.said_of(name)
+        let none: [u8; 0] = []
+        return self.object.symbol(name, prefix: none[0..<0], external: true, weak: said.weak, hidden: said.hidden, kept: said.kept)
+    }
+
+    func piece_of(_ file: borrowing AsmFile, _ section: u32, _ offset: u32) -> Int {
+        var found = -1
+        var found_offset: u32 = 0
+        for position in 0..<file.asm.labels.count() {
+            let label = file.asm.labels[position]
+            if label.section != section || label.offset > offset || temporary_label(file.asm.name(label.name_first, label.name_count), elf: false) { continue }
+            if found < 0 || label.offset >= found_offset { found = position; found_offset = label.offset }
+        }
+        return found
+    }
+
+    mutating func finish_file(_ file: borrowing AsmFile) -> Result<(), hlcc_core.Diagnostic> {
+        for index in 0..<self.object.sections.count() {
+            if osu_core.takes_no_file_room(self.object.sections[index].kind) && self.object.sections[index].bytes.count() != 0 {
+                for byte in self.object.sections[index].bytes.span() {
+                    if byte != 0 { return .err(self.file_problem("Osu's assembler found data in a section that holds only zeros (line {#} of the assembly text)")) }
+                }
+                self.object.sections[index].zero_size += u64(self.object.sections[index].bytes.count())
+                self.object.sections[index].bytes.clear()
+            }
+        }
+        var symbol_of = core.buffer_repeating<u32>(0, count: file.asm.labels.count())
+        for index in 0..<file.asm.labels.count() {
+            let label = file.asm.labels[index]
+            let name = file.asm.name(label.name_first, label.name_count)
+            if temporary_label(name, elf: self.elf) { continue }
+            var said = file.said_of(name)
+            if said.size_from.less_count != 0 {
+                var from: i64 = -1
+                var to: i64 = -1
+                for other in file.asm.labels.span() {
+                    let spelled = file.asm.name(other.name_first, other.name_count)
+                    if core.bytes_equal(spelled, file.asm.name(said.size_from.name_first, said.size_from.name_count)) { from = i64(other.offset) }
+                    if core.bytes_equal(spelled, file.asm.name(said.size_from.less_first, said.size_from.less_count)) { to = i64(other.offset) }
+                }
+                if from < 0 || to < 0 || from < to { return .err(self.file_problem("Osu's assembler cannot work out a .size between these labels")) }
+                said.size = u64(from - to)
+            }
+            var symbol = self.object.find_symbol(name)
+            if symbol.index == 0 {
+                let none: [u8; 0] = []
+                symbol = self.object.symbol(name, prefix: none[0..<0], external: said.global, weak: said.weak, hidden: said.hidden, kept: said.kept)
+            } else if self.object.symbols[Int(symbol.index) - 1].section.index != 0 {
+                return .err(self.file_problem("Osu's assembler found a label that is defined twice (line {#} of the assembly text)"))
+            } else {
+                self.object.symbols[Int(symbol.index) - 1].external = said.global
+                self.object.symbols[Int(symbol.index) - 1].weak = said.weak
+                self.object.symbols[Int(symbol.index) - 1].hidden = said.hidden
+            }
+            self.object.define(symbol, osu_core.SectionId(index: label.section), u64(label.offset))
+            if said.sort != .unknown || said.size != 0 { self.object.describe(symbol, said.sort, said.size) }
+            symbol_of[index] = symbol.index
+        }
+        for index in 0..<file.asm.pending.count() {
+            let wanted = file.asm.pending[index]
+            self.asm_line = file.asm.line_of(Int(wanted.name_first))
+            let name = file.asm.name(wanted.name_first, wanted.name_count)
+            if wanted.patch == patch_difference {
+                let from = file.asm.find_label(wanted.name_first, wanted.name_count, wanted.order)
+                let to = file.asm.find_label(wanted.less_first, wanted.less_count, wanted.order)
+                if from < 0 && to >= 0 && file.asm.labels[to].section == wanted.section && self.elf && (wanted.scale == 4 || wanted.scale == 8) {
+                    var kind = osu_core.RelocationKind.relative32
+                    if wanted.scale == 8 { kind = .relative64 }
+                    self.object.relocate(osu_core.SectionId(index: wanted.section), wanted.at, self.file_symbol(file, name), kind,
+                        addend: wanted.addend + i64(wanted.at) - i64(file.asm.labels[to].offset))
+                    continue
+                }
+                if from < 0 || to < 0 || file.asm.labels[from].section != file.asm.labels[to].section {
+                    return .err(self.file_problem("Osu's assembler measures only between two labels of one section yet (line {#} of the assembly text)"))
+                }
+                var rest = u64(truncating: i64(file.asm.labels[from].offset) - i64(file.asm.labels[to].offset) + wanted.addend)
+                for step in 0..<Int(wanted.scale) { self.object.sections[Int(wanted.section) - 1].bytes[Int(wanted.at) + step] = u8(truncating: rest); rest = rest >> 8 }
+                continue
+            }
+            if name.count == 1 && name[0] == b'.' {
+                if !apply_patch(&self.object.sections[Int(wanted.section) - 1].bytes, wanted.at, wanted.patch, i64(wanted.at) + wanted.addend) {
+                    return .err(self.file_problem("Osu's assembler cannot reach a place from where it is used (line {#} of the assembly text)"))
+                }
+                continue
+            }
+            var target: Optional<u32> = file.asm.label_for(wanted)
+            var global = false
+            let label_index = file.asm.find_label(wanted.name_first, wanted.name_count, wanted.order)
+            if wanted.patch == patch_piece {
+                guard label_index < 0, case .some(let number) = file.asm.cursor.constant(Int(wanted.name_first), Int(wanted.name_count)) else {
+                    return .err(self.file_problem("Osu's assembler does not know this name's number (line {#} of the assembly text)"))
+                }
+                let at = Int(wanted.at)
+                var bits = u64(truncating: number)
+                var word = u32(self.object.sections[Int(wanted.section) - 1].bytes[at]) | (u32(self.object.sections[Int(wanted.section) - 1].bytes[at + 1]) << 8) |
+                    (u32(self.object.sections[Int(wanted.section) - 1].bytes[at + 2]) << 16) | (u32(self.object.sections[Int(wanted.section) - 1].bytes[at + 3]) << 24)
+                if (wanted.scale & 4) != 0 && number < 0 && (word & 0x6000_0000) == 0x4000_0000 { bits = ~bits; word = word & ~u32(0x4000_0000) }
+                word = (word & ~u32(0x001f_ffe0)) | (u32((bits >> (u64(wanted.scale & 3) * 16)) & 0xffff) << 5)
+                for step in 0..<4 { self.object.sections[Int(wanted.section) - 1].bytes[at + step] = u8(truncating: word >> u32(step * 8)) }
+                continue
+            }
+            if wanted.patch == patch_number && label_index >= 0 {
+                return .err(self.file_problem("Osu's assembler makes a name's address or distance only as four or eight bytes (line {#} of the assembly text)"))
+            }
+            if label_index < 0 && (wanted.patch == patch_absolute32 || wanted.patch == patch_absolute64 || wanted.patch == patch_number) {
+                if case .some(let number) = file.asm.cursor.constant(Int(wanted.name_first), Int(wanted.name_count)) {
+                    var rest = u64(truncating: number &+ wanted.addend)
+                    var bytes = 4
+                    if wanted.patch == patch_absolute64 { bytes = 8 }
+                    if wanted.patch == patch_number { bytes = Int(wanted.scale) }
+                    for step in 0..<bytes { self.object.sections[Int(wanted.section) - 1].bytes[Int(wanted.at) + step] = u8(truncating: rest); rest = rest >> 8 }
+                    continue
+                }
+            }
+            if wanted.patch == patch_number {
+                return .err(self.file_problem("Osu's assembler makes a name's address or distance only as four or eight bytes (line {#} of the assembly text)"))
+            }
+            if label_index >= 0 { global = file.said_of(name).global }
+            let near = wanted.patch == patch_load19 || wanted.patch == patch_branch19 || wanted.patch == patch_branch14 || wanted.patch == patch_address21 || wanted.patch == patch_distance32 || wanted.patch == patch_distance64
+            let jump = wanted.patch == patch_jump26 || wanted.patch == patch_call26
+            // Mach-O's linker can move code at symbol boundaries, so only jumps to local
+            // labels can be resolved here.
+            var settled = !global
+            if !self.elf && label_index >= 0 {
+                settled = temporary_label(name, elf: false) ||
+                    self.piece_of(file, wanted.section, wanted.at) == self.piece_of(file, file.asm.labels[label_index].section, file.asm.labels[label_index].offset)
+            }
+            if case .some(let offset) = target {
+                if near || (jump && settled) {
+                    if !apply_patch(&self.object.sections[Int(wanted.section) - 1].bytes, wanted.at, wanted.patch, i64(offset) + wanted.addend) {
+                        return .err(self.file_problem("Osu's assembler cannot reach a label from where it is used (line {#} of the assembly text)"))
+                    }
+                    continue
+                }
+            }
+            target = .none
+            var symbol = osu_core.ObjectSymbolId()
+            if label_index >= 0 {
+                if symbol_of[label_index] == 0 {
+                    let label = file.asm.labels[label_index]
+                    let none: [u8; 0] = []
+                    var own = core.buffer<u8>(capacity: 24)
+                    for byte in core.string_bytes(".Lhlcc.asm.") { own.append(byte) }
+                    put_number(&own, u64(label_index))
+                    var spelled = file.asm.name(label.name_first, label.name_count)
+                    if spelled[0] >= 48 && spelled[0] <= 57 { spelled = own.span() }
+                    let made = self.object.symbol(spelled, prefix: none[0..<0], external: false)
+                    self.object.define(made, osu_core.SectionId(index: label.section), u64(label.offset))
+                    symbol_of[label_index] = made.index
+                }
+                symbol = osu_core.ObjectSymbolId(index: symbol_of[label_index])
+            } else { symbol = self.file_symbol(file, name) }
+            var kind = osu_core.RelocationKind.branch26
+            switch wanted.patch {
+            case patch_call26: kind = .branch26
+            case patch_jump26: kind = .jump26
+            case patch_page21: kind = .page21
+            case patch_low12: kind = .page_offset
+            case patch_got_page21: kind = .got_page21
+            case patch_got_low12: kind = .got_page_offset
+            case patch_thread_page21: kind = .thread_page21
+            case patch_thread_low12: kind = .thread_page_offset
+            case patch_absolute64: kind = .absolute64
+            case patch_absolute32: kind = .absolute32
+            case patch_distance32: kind = .relative32
+            case patch_distance64: kind = .relative64
+            case patch_branch19: kind = .near19
+            case patch_branch14: kind = .near14
+            case patch_address21: kind = .address21
+            case patch_load19: kind = .load19
+            case patch_low12_access:
+                let kinds: [osu_core.RelocationKind; 5] = [.offset_access1, .offset_access2, .offset_access4, .offset_access8, .offset_access16]
+                kind = kinds[Int(core.min(wanted.scale, 4))]
+            default: return .err(self.file_problem("Osu's assembler cannot leave a reference of this assembly text for the linker (line {#} of the assembly text)"))
+            }
+            if !self.elf && (kind == .absolute32 || kind == .relative32 || kind == .relative64 || kind == .near19 || kind == .near14 || kind == .address21 || kind == .load19) { return .err(self.file_problem("Osu's assembler cannot write this reference to a symbol for Mach-O (line {#} of the assembly text)")) }
+            if !self.elf && wanted.addend != 0 && kind != .absolute64 { return .err(self.file_problem("Osu's assembler does not yet add to a symbol in an instruction for Mach-O (line {#} of the assembly text)")) }
+            self.object.relocate(osu_core.SectionId(index: wanted.section), wanted.at, symbol, kind, addend: wanted.addend)
+        }
+        var pair = 0
+        while pair + 1 < file.renamed.count() {
+            let name = file.asm.name(file.renamed[pair].name_first, file.renamed[pair].name_count)
+            let other = self.object.find_symbol(file.asm.name(file.renamed[pair + 1].name_first, file.renamed[pair + 1].name_count))
+            pair += 2
+            if other.index == 0 || self.object.symbols[Int(other.index) - 1].section.index == 0 {
+                return .err(self.file_problem("Osu's assembler found a .set to a name that nothing in the file defines"))
+            }
+            let said = file.said_of(name)
+            var symbol = self.object.find_symbol(name)
+            if symbol.index == 0 {
+                let none: [u8; 0] = []
+                symbol = self.object.symbol(name, prefix: none[0..<0], external: said.global || said.weak, weak: said.weak, hidden: said.hidden, kept: said.kept)
+            } else if self.object.symbols[Int(symbol.index) - 1].section.index != 0 {
+                return .err(self.file_problem("Osu's assembler found a .set of a name that is defined already"))
+            } else {
+                self.object.symbols[Int(symbol.index) - 1].external = said.global || said.weak
+                self.object.symbols[Int(symbol.index) - 1].weak = said.weak
+            }
+            let placed = self.object.symbols[Int(other.index) - 1]
+            self.object.define(symbol, placed.section, placed.offset)
+            self.object.describe(symbol, placed.sort, placed.size)
+        }
+        for said in file.attributes.span() {
+            let all = file.asm.cursor.text.span()
+            let symbol = self.object.find_symbol(all[Int(said.name_first)..<Int(said.name_first) + Int(said.name_count)])
+            if symbol.index != 0 && self.object.symbols[Int(symbol.index) - 1].section.index == 0 && said.weak { self.object.symbols[Int(symbol.index) - 1].weak = true }
+        }
+        return .ok(())
+    }
+}

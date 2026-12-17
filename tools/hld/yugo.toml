@@ -1,0 +1,16 @@
+[package]
+name = "hld_tool"
+version = "0.1.0"
+kind = "executable"
+yugo = "0.1"
+description = "The standalone hld executable; also built by the root build graph"
+[dependencies]
+hld = { path = "../../lib/hld" }
+
+[profile.debug]
+optimization = 0
+overflow-checks = true
+
+[profile.release]
+optimization = 2
+overflow-checks = true

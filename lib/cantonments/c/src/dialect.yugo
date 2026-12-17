@@ -1,0 +1,61 @@
+import core
+import hlcc_core
+
+public struct Dialect: core.Equatable, core.Format {
+    public let standard: hlcc_core.Standard
+    public let gnu: Bool = false
+    // The text is assembly that only passes through the preprocessor: a
+    // quote without its partner is no mistake there.
+    public let assembler: Bool = false
+    public let comments: Bool = false
+
+    func reach() -> u32 {
+        if self.gnu { return core.max(self.rank(), 3) }
+        return self.rank()
+    }
+
+    public func rank() -> u32 {
+        switch self.standard {
+        case .c89: return 0
+        case .c99: return 1
+        case .c11: return 2
+        case .c17: return 3
+        case .c23: return 4
+        }
+    }
+
+    public func line_comments() -> Bool { return self.reach() >= 1 }
+
+    public func trigraphs() -> Bool { return self.rank() <= 3 }
+    public func hexadecimal_floats() -> Bool { return self.reach() >= 1 }
+    public func universal_character_names() -> Bool { return self.reach() >= 1 }
+    public func unicode_literals() -> Bool { return self.reach() >= 2 }
+    public func binary_literals() -> Bool { return self.reach() >= 4 || self.gnu }
+    public func digit_separators() -> Bool { return self.reach() >= 4 }
+
+    public func implicit_int() -> Bool { return self.rank() == 0 }
+    public func old_style_definitions() -> Bool { return self.rank() <= 3 }
+    public func long_long() -> Bool { return self.reach() >= 1 }
+    public func mixed_declarations() -> Bool { return self.reach() >= 1 }
+    public func variable_length_arrays() -> Bool { return self.reach() >= 1 }
+    public func inline_functions() -> Bool { return self.reach() >= 1 }
+    public func restrict_qualifier() -> Bool { return self.reach() >= 1 }
+    public func generic_selection() -> Bool { return self.reach() >= 2 }
+    public func static_assertions() -> Bool { return self.reach() >= 2 }
+    public func anonymous_members() -> Bool { return self.reach() >= 2 }
+    public func attributes() -> Bool { return self.reach() >= 4 }
+    public func bit_precise_integers() -> Bool { return self.reach() >= 4 }
+    public func typeof_operators() -> Bool { return self.reach() >= 4 }
+
+    public func plain_keywords() -> Bool { return self.reach() >= 4 }
+
+    public func version_macro() -> i64 {
+        switch self.standard {
+        case .c89: return 0
+        case .c99: return 199901
+        case .c11: return 201112
+        case .c17: return 201710
+        case .c23: return 202311
+        }
+    }
+}

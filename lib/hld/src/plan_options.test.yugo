@@ -1,0 +1,434 @@
+import core
+import test
+
+func arguments_of(_ words: borrowing core.Buffer<StaticString>) -> core.Array<core.Array<u8>> {
+    var all = core.buffer<core.Array<u8>>(capacity: words.count())
+    for i in 0..<words.count() {
+        var one = core.buffer<u8>(capacity: 16)
+        for byte in core.string_bytes(words[i]) { one.append(byte) }
+        all.append(core.freeze(consume one))
+    }
+    return core.freeze(consume all)
+}
+func plan_of(_ words: borrowing core.Buffer<StaticString>) -> Result<LinkPlan, PlanError> {
+    let arguments = arguments_of(words)
+    return read_plan(arguments, first: 0)
+}
+func refusal_is(_ words: borrowing core.Buffer<StaticString>, _ message: StaticString, at: u32) -> Bool {
+    switch plan_of(words) {
+    case .ok(_): return false
+    case .err(let refused): return refused.argument == at && core.bytes_equal(core.string_bytes(refused.message), core.string_bytes(message))
+    }
+}
+
+@test func winneba_the_compiler_drivers_command_line_is_understood() {
+    var words = core.buffer<StaticString>(capacity: 40)
+    for word in ["-plugin", "/usr/libexec/gcc/liblto_plugin.so", "-plugin-opt=-pass-through=-lgcc", "--build-id", "--hash-style=gnu",
+        "--as-needed", "-Bstatic", "-X", "-EL", "-maarch64linux", "--fix-cortex-a53-843419", "-z", "relro", "-o", "akwaaba", "crt1.o",
+        "-L/usr/lib/gcc", "-L", "/usr/lib", "hello.o", "--no-fix-cortex-a53-843419", "--start-group", "-lgcc", "-l", "c", "--end-group", "crtn.o"] {
+        words.append(word)
+    }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.build_id && plan.relro && !plan.version && plan.output.argument == 14 && plan.entry.argument == 0)
+    assert(!plan.fix_843419 && plan.discard_locals && !plan.strip)
+    assert(plan.search.count() == 2 && plan.search[0].argument == 16 && plan.search[0].from == 2 && plan.search[1].argument == 18 && plan.search[1].from == 0)
+    assert(plan.inputs.count() == 5)
+    assert(plan.inputs[0].kind == .file && plan.inputs[0].text.argument == 15 && plan.inputs[1].text.argument == 19)
+    assert(plan.inputs[2].kind == .library && plan.inputs[2].text.argument == 22 && plan.inputs[2].text.from == 2)
+    assert(plan.inputs[3].kind == .library && plan.inputs[3].text.argument == 24 && plan.inputs[3].text.from == 0)
+    assert(plan.inputs[4].kind == .file && plan.inputs[4].text.argument == 26)
+}
+
+@test func tamale_the_dynamic_command_line_is_understood() {
+    var words = core.buffer<StaticString>(capacity: 48)
+    for word in ["--build-id", "--eh-frame-hdr", "--hash-style=gnu", "--as-needed", "-dynamic-linker", "/lib/ld-linux-aarch64.so.1",
+        "-X", "-EL", "-maarch64linux", "--fix-cortex-a53-843419", "-pie", "-z", "now", "-z", "relro", "-o", "h", "Scrt1.o", "crti.o",
+        "crtbeginS.o", "hello.o", "-lgcc", "--push-state", "--no-as-needed", "-Bstatic", "-lgcc_s", "--pop-state", "-lc", "crtn.o"] {
+        words.append(word)
+    }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.pie && plan.bind_now && plan.relro && plan.eh_frame_hdr && plan.fix_843419 && !plan.static_link && !plan.export_dynamic)
+    assert(plan.interpreter.argument == 5 && plan.inputs.count() == 8)
+    assert(plan.inputs[0].text.argument == 17 && plan.inputs[0].as_needed && !plan.inputs[0].static_only)
+    assert(plan.inputs[4].kind == .library && plan.inputs[4].as_needed)
+    assert(plan.inputs[5].kind == .library && !plan.inputs[5].as_needed && plan.inputs[5].static_only)
+    assert(plan.inputs[6].as_needed && !plan.inputs[6].static_only && plan.inputs[7].as_needed)
+    words.clear(); words.append("--pop-state")
+    assert(refusal_is(words, "--pop-state without --push-state", at: 0))
+    words.clear(); words.append("--hash-style=both")
+    assert(test.expect_ok(plan_of(words)).hash_style == 3)
+    words.clear(); words.append("-hash-style=sysv")
+    assert(test.expect_ok(plan_of(words)).hash_style == 2)
+    words.append("--hash-style=gnu")
+    assert(test.expect_ok(plan_of(words)).hash_style == 1)
+    words.clear(); words.append("-static"); words.append("-pie")
+    assert(refusal_is(words, "-static with -pie, without --no-dynamic-linker (a static position-independent executable is -static-pie)", at: 0))
+    words.append("--no-dynamic-linker")
+    assert(test.expect_ok(plan_of(words)).no_interpreter && test.expect_ok(plan_of(words)).pie)
+    words.clear(); words.append("--sysroot=/srv/kumasi")
+    let rooted = test.expect_ok(plan_of(words))
+    assert(rooted.sysroot.argument == 0 && rooted.sysroot.from == 10)
+    words.clear(); words.append("-export-dynamic")
+    assert(test.expect_ok(plan_of(words)).export_dynamic)
+    words.clear(); words.append("--dynamic-linker=/lib/ld-akwaaba.so.67"); words.append("-E"); words.append("-z"); words.append("lazy")
+    let other = test.expect_ok(plan_of(words))
+    assert(other.interpreter.argument == 0 && other.interpreter.from == 17 && other.export_dynamic && !other.bind_now && !other.pie)
+}
+
+@test func axim_the_shared_library_command_line_is_understood() {
+    var words = core.buffer<StaticString>(capacity: 40)
+    for word in ["--build-id", "--eh-frame-hdr", "--hash-style=gnu", "--as-needed", "-shared", "-X", "-EL", "-maarch64linux",
+        "--fix-cortex-a53-843419", "-z", "relro", "-o", "libk.so", "crti.o", "crtbeginS.o", "k.o", "-lgcc", "--push-state", "--as-needed",
+        "-lgcc_s", "--pop-state", "-lc", "crtendS.o", "crtn.o", "-soname", "libk.so.1", "-rpath", "/opt/kumasi/lib", "-rpath=$ORIGIN",
+        "-z", "defs", "-Bsymbolic-functions", "--disable-new-dtags"] {
+        words.append(word)
+    }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.shared && !plan.pie && plan.soname.argument == 25 && plan.rpaths.count() == 2 && plan.rpaths[0].argument == 27)
+    assert(plan.rpaths[1].argument == 28 && plan.rpaths[1].from == 7 && plan.no_undefined && plan.symbolic == 2 && !plan.new_tags)
+    words.clear(); words.append("-shared"); words.append("-pie")
+    assert(refusal_is(words, "-shared makes a shared library, which is neither an executable (-pie) nor static", at: 0))
+    words.clear(); words.append("-Bshareable"); words.append("-h"); words.append("libama.so.67"); words.append("-Bsymbolic")
+    let other = test.expect_ok(plan_of(words))
+    assert(other.shared && other.soname.argument == 2 && other.symbolic == 1 && other.new_tags)
+}
+@test func shkoder_every_other_option_is_refused_by_name() {
+    var words = core.buffer<StaticString>(capacity: 4)
+    words.append("kofi.o"); words.append("--frobnicate")
+    assert(refusal_is(words, "unknown option", at: 1))
+    words.clear(); words.append("-o")
+    assert(refusal_is(words, "option needs a value", at: 0))
+    words.clear(); words.append("-m"); words.append("elf64lriscv")
+    assert(refusal_is(words, "unsupported emulation", at: 1))
+    words.clear(); words.append("-melf64lriscv")
+    assert(refusal_is(words, "unsupported emulation", at: 0))
+    words.clear(); words.append("-z"); words.append("kente"); words.append("ama.o")
+    assert(refusal_is(words, "unknown -z option", at: 1))
+    for word in ["--print-gc-sections", "--sort-section=name", "-Trodata-segment=0x10000", "-EB", "--build-id=tamale", "--hash-style=67", "--cref", "--just-symbols=kofi.o"] {
+        words.clear(); words.append("yaa.o"); words.append(word)
+        assert(refusal_is(words, "unknown option", at: 1))
+    }
+    words.clear(); words.append("--gc-sections"); words.append("esi.o")
+    assert(test.expect_ok(plan_of(words)).gc_sections)
+    words.append("--no-gc-sections")
+    assert(!test.expect_ok(plan_of(words)).gc_sections)
+    words.clear(); words.append("--no-fix-cortex-a53-843419"); words.append("esi.o"); words.append("--fix-cortex-a53-843419")
+    assert(test.expect_ok(plan_of(words)).fix_843419)
+    words.clear(); words.append("--fix-cortex-a53-843419"); words.append("esi.o"); words.append("--no-fix-cortex-a53-843419")
+    assert(!test.expect_ok(plan_of(words)).fix_843419)
+    for word in ["--threads=0", "--threads=six", "--threads=6700"] {
+        words.clear(); words.append(word)
+        assert(!refusal_is(words, "unknown option", at: 0) && test.expect_err(plan_of(words)).argument == 0)
+    }
+    words.clear(); words.append("--threads=67"); words.append("--time-phases"); words.append("--build-id=fast")
+    let threaded = test.expect_ok(plan_of(words))
+    assert(threaded.threads == 67 && threaded.time_phases && threaded.build_id)
+    words.clear(); words.append("--entry=kumasi"); words.append("-z"); words.append("relro"); words.append("-z"); words.append("norelro")
+    let plan = test.expect_ok(plan_of(words))
+    assert(!plan.relro && plan.entry.argument == 0 && plan.entry.from == 8 && plan.inputs.count() == 0)
+}
+func script_names(_ text: StaticString) -> Result<core.Buffer<ScriptInput>, Problem> { return read_library_script(core.string_bytes(text)) }
+@test func sofia_library_scripts_name_their_files() {
+    let text: StaticString = "/* GNU ld script\n*/\nOUTPUT_FORMAT(elf64-littleaarch64)\nGROUP ( /usr/lib/libm-2.42.a /usr/lib/libmvec.a )\nINPUT(-lgcc, AS_NEEDED ( /lib/ld-linux-aarch64.so.1 ) libc_nonshared.a)\n"
+    let inputs = test.expect_ok(script_names(text))
+    let bytes = core.string_bytes(text)
+    assert(inputs.count() == 5)
+    assert(core.bytes_equal(bytes[Int(inputs[0].at)..<Int(inputs[0].at) + Int(inputs[0].length)], core.string_bytes("/usr/lib/libm-2.42.a")))
+    assert(core.bytes_equal(bytes[Int(inputs[1].at)..<Int(inputs[1].at) + Int(inputs[1].length)], core.string_bytes("/usr/lib/libmvec.a")))
+    assert(inputs[2].library && core.bytes_equal(bytes[Int(inputs[2].at)..<Int(inputs[2].at) + Int(inputs[2].length)], core.string_bytes("gcc")))
+    assert(inputs[3].as_needed && !inputs[3].library && !inputs[2].as_needed && !inputs[4].as_needed)
+    assert(core.bytes_equal(bytes[Int(inputs[4].at)..<Int(inputs[4].at) + Int(inputs[4].length)], core.string_bytes("libc_nonshared.a")))
+}
+@test func ruse_other_script_text_is_refused() {
+    let command = test.expect_err(script_names("SECTIONS { . = 0x67; }"))
+    assert(command.code == .unsupported_input && core.bytes_equal(core.string_bytes(command.message), core.string_bytes("linker script command")))
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(script_names("GROUP ( libkofi.a")).message), core.string_bytes("linker script command is not closed")))
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(script_names("/* GROUP ( a )")).message), core.string_bytes("comment in a linker script is not closed")))
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(script_names("GROUP libkofi.a")).message), core.string_bytes("linker script command without '('")))
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(script_names("GROUP ( a ) )")).message), core.string_bytes("unexpected ')' in a linker script")))
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(read_library_script(core.static_bytes(b"\x01\x02sixty-seven"))).message),
+        core.string_bytes("file is neither an object, an archive nor a linker script")))
+    assert(test.expect_ok(script_names("")).count() == 0)
+}
+
+@test func tema_response_files_split_as_gnu_ld_reads_them() {
+    let text = core.string_bytes("kumasi.o  'accra main.o' \"ho\\\"me.o\"\n  tamale\\ 67.o\t@more ''\n")
+    let found = response_arguments(text)
+    let wanted: [StaticString; 6] = ["kumasi.o", "accra main.o", "ho\"me.o", "tamale 67.o", "@more", ""]
+    assert(found.count() == 6)
+    for k in 0..<6 { assert(core.bytes_equal(found[k].span(), core.string_bytes(wanted[k]))) }
+    assert(response_arguments(core.string_bytes(" \n\t ")).count() == 0)
+}
+@test func elmina_defsym_takes_an_assignment_in_either_spelling() {
+    var words = core.buffer<StaticString>(capacity: 6)
+    for word in ["--defsym", "kofi=0x67", "--defsym=ama=kofi+4", "main.o"] { words.append(word) }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.defsyms.count() == 2 && plan.defsyms[0].argument == 1 && plan.defsyms[0].from == 0)
+    assert(plan.defsyms[1].argument == 2 && plan.defsyms[1].from == 9)
+    for bad in ["--defsym=kofi", "--defsym==67", "--defsym=kofi="] {
+        var refused = core.buffer<StaticString>(capacity: 2)
+        refused.append(bad)
+        refused.append("main.o")
+        assert(refusal_is(refused, "--defsym needs SYMBOL=EXPRESSION", at: 0))
+    }
+}
+
+@test func tamale_rustcs_options_are_understood() {
+    var words = core.buffer<StaticString>(capacity: 16)
+    for word in ["--version-script=/tmp/rustc67/list", "--no-undefined-version", "symbols.o", "--as-needed", "-Bstatic", "libstd.rlib",
+        "-Bdynamic", "-lgcc_s", "--eh-frame-hdr", "-z", "noexecstack", "--gc-sections", "-shared", "-z", "relro", "-z", "now", "-O1"] {
+        words.append(word)
+    }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.no_undefined_version && plan.version_script.argument == 0 && plan.version_script.from == 17 && plan.shared)
+    words.append("--undefined-version")
+    assert(!test.expect_ok(plan_of(words)).no_undefined_version)
+    words.clear(); words.append("-O2"); words.append("-O1")
+    assert(test.expect_ok(plan_of(words)).optimize == 1)
+    words.clear(); words.append("-O0"); words.append("-O67")
+    assert(test.expect_ok(plan_of(words)).optimize == 67)
+    words.clear(); words.append("-z"); words.append("origin")
+    let origin = test.expect_ok(plan_of(words))
+    assert(origin.dynamic_flags == 0x1 && origin.dynamic_flags_1 == 0x80)
+    for (word, bit) in [("nodelete", 0x8), ("nodlopen", 0x40), ("initfirst", 0x20), ("interpose", 0x400)] {
+        words.clear(); words.append("-z"); words.append(word)
+        let flagged = test.expect_ok(plan_of(words))
+        assert(flagged.dynamic_flags == 0 && flagged.dynamic_flags_1 == u64(bit))
+    }
+    words.clear(); words.append("-Ofast")
+    assert(refusal_is(words, "optimization level is not a number", at: 0))
+}
+@test func bawku_the_dependency_file_is_named_either_way() {
+    var words = core.buffer<StaticString>(capacity: 4)
+    words.append("--dependency-file=kofi.d"); words.append("kofi.o")
+    let joined = test.expect_ok(plan_of(words))
+    assert(joined.dependency_file.argument == 0 && joined.dependency_file.from == 18 && joined.inputs.count() == 1)
+    words.clear(); words.append("kofi.o"); words.append("--dependency-file"); words.append("kofi.d")
+    let apart = test.expect_ok(plan_of(words))
+    assert(apart.dependency_file.argument == 2 && apart.dependency_file.from == 0 && apart.inputs.count() == 1)
+    words.clear(); words.append("kofi.o"); words.append("--dependency-file")
+    assert(refusal_is(words, "option needs a value", at: 1))
+}
+@test func bawku_dependency_rules_list_each_file_once_and_escape_names() {
+    var files = core.buffer<core.Buffer<u8>>(capacity: 4)
+    let names: [StaticString; 4] = ["v.map", "main.o", "a ma#1$x.o", "main.o"]
+    for name in names {
+        var copy = core.buffer<u8>(capacity: 16)
+        for byte in core.string_bytes(name) { copy.append(byte) }
+        files.append(consume copy)
+    }
+    let text = dependency_rules(core.string_bytes("out put.so"), files)
+    let wanted = "out\\ put.so: \\\n  v.map \\\n  main.o \\\n  a\\ ma\\#1$$x.o\n\nv.map:\n\nmain.o:\n\na\\ ma\\#1$$x.o:\n"
+    assert(core.bytes_equal(text.span(), core.string_bytes(wanted)))
+    let none = core.buffer<core.Buffer<u8>>(capacity: 0)
+    assert(core.bytes_equal(dependency_rules(core.string_bytes("a.out"), none).span(), core.string_bytes("a.out:\n")))
+}
+@test func bawku_fork_and_no_fork_are_for_the_standalone_program() {
+    var words = core.buffer<StaticString>(capacity: 4)
+    words.append("--no-fork"); words.append("kofi.o"); words.append("--fork")
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.inputs.count() == 1 && plan.inputs[0].text.argument == 1)
+}
+@test func nsawam_long_options_are_taken_with_one_dash_too() {
+    var words = core.buffer<StaticString>(capacity: 16)
+    for word in ["-version-script", "v.map", "-defsym=kofi=0x67", "-emit-relocs", "-as-needed", "ama.o", "-no-as-needed", "esi.o",
+        "-dependency-file=out.d", "-sysroot=/opt/accra", "-entry=begin", "-script=layout.lds", "-build-id", "-threads=3"] {
+        words.append(word)
+    }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.version_script.argument == 1 && plan.version_script.from == 0)
+    assert(plan.defsyms.count() == 1 && plan.defsyms[0].argument == 2 && plan.defsyms[0].from == 8)
+    assert(plan.emit_relocs && plan.inputs.count() == 2 && plan.inputs[0].as_needed && !plan.inputs[1].as_needed)
+    assert(plan.dependency_file.argument == 8 && plan.dependency_file.from == 17)
+    assert(plan.sysroot.argument == 9 && plan.sysroot.from == 9 && plan.entry.argument == 10 && plan.entry.from == 7)
+    assert(plan.script.argument == 11 && plan.script.from == 8 && plan.build_id && plan.threads == 3)
+    words.clear(); words.append("--defsym=kofi=0x67"); words.append("--sysroot=/opt/accra")
+    let two = test.expect_ok(plan_of(words))
+    assert(two.defsyms[0].from == 9 && two.sysroot.from == 10)
+    words.clear(); words.append("-orphan-handling=warn"); words.append("kofi.o")
+    assert(refusal_is(words, "unknown option", at: 0))
+    words.clear(); words.append("--orphan-handling=warn"); words.append("kofi.o")
+    assert(test.expect_ok(plan_of(words)).orphan_handling == 1)
+    words.clear(); words.append("kofi.o"); words.append("-frobnicate")
+    assert(refusal_is(words, "unknown option", at: 1))
+    words.clear(); words.append("-strip-all")
+    assert(test.expect_ok(plan_of(words)).strip)
+}
+@test func dunkwa_stack_page_size_base_and_init_options() {
+    var words = core.buffer<StaticString>(capacity: 16)
+    for word in ["-z", "execstack", "-zmax-page-size=0x200000", "--image-base=0x8000000", "-init", "sunrise", "-fini=sunset", "--trace", "kofi.o"] {
+        words.append(word)
+    }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.exec_stack && plan.max_page_size == 0x20_0000 && plan.image_base_given && plan.image_base == 0x800_0000)
+    assert(plan.init_name.argument == 5 && plan.init_name.from == 0 && plan.fini_name.argument == 6 && plan.fini_name.from == 6 && plan.trace)
+    assert(plan.inputs.count() == 1)
+    words.clear()
+    for word in ["-z", "execstack", "-znoexecstack", "-z", "max-page-size=65536", "-image-base=67", "-t"] { words.append(word) }
+    let later = test.expect_ok(plan_of(words))
+    assert(!later.exec_stack && later.max_page_size == 0x1_0000 && later.image_base == 67 && later.trace)
+    for bad in ["-zmax-page-size=3000", "-zmax-page-size=0x800", "-zmax-page-size=0x80000000", "-zmax-page-size=", "-zmax-page-size=64k",
+        "--image-base=0x", "--image-base=12g", "--image-base=0x1ffffffffffffffff", "-zfrobnicate"] {
+        words.clear(); words.append(bad)
+        if case .ok(_) = plan_of(words) { assert(false) }
+    }
+}
+@test func agona_lists_of_symbols_and_libraries_and_relaxation() {
+    var words = core.buffer<StaticString>(capacity: 16)
+    for word in ["--exclude-libs", "libkofi.a,libama.a", "-exclude-libs=ALL", "--dynamic-list=names.txt", "-dynamic-list", "more.txt",
+        "--export-dynamic-symbol=adowa*", "--export-dynamic-symbol", "kete", "--export-dynamic-symbol-list=offered.txt", "--no-relax", "-relax", "kofi.o"] {
+        words.append(word)
+    }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.exclude_libs.count() == 2 && plan.exclude_libs[0].argument == 1 && plan.exclude_libs[1].argument == 2 && plan.exclude_libs[1].from == 14)
+    assert(plan.dynamic_lists.count() == 2 && plan.dynamic_lists[0].argument == 3 && plan.dynamic_lists[0].from == 15 && plan.dynamic_lists[1].argument == 5)
+    assert(plan.export_symbols.count() == 2 && plan.export_symbols[0].from == 24 && plan.export_symbols[1].argument == 8)
+    assert(plan.export_lists.count() == 1 && plan.export_lists[0].argument == 9 && plan.export_lists[0].from == 29 && plan.inputs.count() == 1)
+    words.clear(); words.append("--dynamic-list")
+    assert(refusal_is(words, "option needs a value", at: 0))
+}
+@test func kintampo_names_used_duplicates_allowed_and_other_spellings() {
+    var words = core.buffer<StaticString>(capacity: 24)
+    for word in ["-u", "waakye", "--undefined=shito", "-undefined", "banku", "-ukenkey", "--require-defined", "fufu", "-require-defined=tuo",
+        "--allow-multiple-definition", "-x", "--fatal-warnings", "-Bsymbolic", "-Bno-symbolic", "--soname", "libkofi.so.1", "--rpath", "/opt/kofi",
+        "-R", "/opt/ama", "-R/opt/yaw", "--library", "kofi", "--library=ama", "--library-path", "/usr/lib/kofi", "--library-path=/usr/lib/ama"] {
+        words.append(word)
+    }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.undefined.count() == 4 && plan.undefined[0].argument == 1 && plan.undefined[1].from == 12 && plan.undefined[2].argument == 4)
+    assert(plan.undefined[3].argument == 5 && plan.undefined[3].from == 2)
+    assert(plan.required.count() == 2 && plan.required[0].argument == 7 && plan.required[1].from == 17)
+    assert(plan.allow_multiple && plan.discard_all && plan.fatal_warnings && plan.symbolic == 0)
+    assert(plan.soname.argument == 15 && plan.rpaths.count() == 1 && plan.rpaths[0].argument == 17)
+    assert(plan.rpath_or_symbols.count() == 2 && plan.rpath_or_symbols[0].argument == 19 && plan.rpath_or_symbols[1].from == 2)
+    assert(plan.inputs.count() == 2 && plan.inputs[0].text.argument == 22 && plan.inputs[1].text.from == 10)
+    assert(plan.search.count() == 2 && plan.search[0].argument == 25 && plan.search[1].from == 15)
+    words.clear(); words.append("-z"); words.append("muldefs"); words.append("--no-fatal-warnings")
+    for word in ["--sysroot", "/opt/accra", "--wrap", "fufu", "-wrap=banku"] { words.append(word) }
+    let other = test.expect_ok(plan_of(words))
+    assert(other.allow_multiple && !other.fatal_warnings && other.sysroot.argument == 4 && other.sysroot.from == 0)
+    assert(other.wraps.count() == 2 && other.wraps[0].argument == 6 && other.wraps[1].from == 6)
+}
+@test func ho_library_scripts_may_quote_their_files() {
+    let text: StaticString = "GROUP(\"/opt/kofi ama/libkente.a\" AS_NEEDED(\"libyaw.so\") =/usr/lib/libesi.a)"
+    let inputs = test.expect_ok(script_names(text))
+    let bytes = core.string_bytes(text)
+    assert(inputs.count() == 3 && !inputs[0].as_needed && inputs[1].as_needed && !inputs[0].library)
+    assert(core.bytes_equal(bytes[Int(inputs[0].at)..<Int(inputs[0].at) + Int(inputs[0].length)], core.string_bytes("/opt/kofi ama/libkente.a")))
+    assert(core.bytes_equal(bytes[Int(inputs[1].at)..<Int(inputs[1].at) + Int(inputs[1].length)], core.string_bytes("libyaw.so")))
+    assert(core.bytes_equal(bytes[Int(inputs[2].at)..<Int(inputs[2].at) + Int(inputs[2].length)], core.string_bytes("=/usr/lib/libesi.a")))
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(script_names("GROUP ( \"libkofi.a )")).message), core.string_bytes("quoted name in a linker script is not closed")))
+    assert(core.bytes_equal(core.string_bytes(test.expect_err(script_names("\"libkofi.a\"")).message), core.string_bytes("linker script command")))
+}
+@test func prestea_what_the_build_id_is() {
+    var words = core.buffer<StaticString>(capacity: 8)
+    words.append("--build-id=md5")
+    let md5_plan = test.expect_ok(plan_of(words))
+    assert(md5_plan.build_id && md5_plan.build_id_md5 && !md5_plan.build_id_sha1 && !md5_plan.build_id_sha256)
+    words.clear(); words.append("--build-id=md5"); words.append("-build-id=sha256")
+    let later = test.expect_ok(plan_of(words))
+    assert(later.build_id && later.build_id_sha256 && !later.build_id_md5)
+    words.clear(); words.append("--build-id=sha1"); words.append("--build-id")
+    let fast = test.expect_ok(plan_of(words))
+    assert(fast.build_id && !fast.build_id_sha1 && !fast.build_id_md5 && fast.build_id_hex.argument == 0)
+    words.clear(); words.append("kofi.o"); words.append("--build-id=0x67AbCdEf"); 
+    let given = test.expect_ok(plan_of(words))
+    assert(given.build_id && given.build_id_hex.argument == 1 && given.build_id_hex.from == 13)
+    words.clear(); words.append("kofi.o"); words.append("-build-id=0x67"); words.append("--build-id=none")
+    assert(!test.expect_ok(plan_of(words)).build_id)
+    words.clear(); words.append("-build-id=uuid")
+    let random = test.expect_ok(plan_of(words))
+    assert(random.build_id && random.build_id_uuid && !random.build_id_md5)
+    words.append("--build-id=md5")
+    assert(!test.expect_ok(plan_of(words)).build_id_uuid)
+    words.clear()
+    for word in ["--warn-common", "-dynamic-list-data", "-default-symver", "--verbose", "-z", "nosectionheader"] { words.append(word) }
+    let more = test.expect_ok(plan_of(words))
+    assert(more.warn_common && more.dynamic_list_data && more.default_symver && more.verbose && more.no_section_header)
+    words.append("--no-warn-common"); words.append("-zsectionheader")
+    let undone = test.expect_ok(plan_of(words))
+    assert(!undone.warn_common && !undone.no_section_header)
+    words.clear(); words.append("kofi.o")
+    assert(test.expect_ok(plan_of(words)).text_relocations)
+    words.append("-z"); words.append("text")
+    assert(!test.expect_ok(plan_of(words)).text_relocations)
+    words.append("-znotext")
+    assert(test.expect_ok(plan_of(words)).text_relocations)
+    words.clear(); words.append("-gdb-index")
+    assert(test.expect_ok(plan_of(words)).gdb_index)
+    words.append("--no-gdb-index")
+    assert(!test.expect_ok(plan_of(words)).gdb_index)
+    words.clear(); words.append("-r"); words.append("--gdb-index")
+    if case .ok(_) = plan_of(words) { assert(false) }
+    words.clear(); words.append("--icf=all")
+    assert(test.expect_ok(plan_of(words)).icf == 1)
+    words.append("-icf=safe")
+    assert(test.expect_ok(plan_of(words)).icf == 2)
+    words.append("--no-icf")
+    assert(test.expect_ok(plan_of(words)).icf == 0)
+    words.clear(); words.append("--icf=none")
+    assert(test.expect_ok(plan_of(words)).icf == 0)
+    words.append("-print-icf-sections")
+    assert(test.expect_ok(plan_of(words)).print_icf_sections)
+    words.append("--no-print-icf-sections")
+    assert(!test.expect_ok(plan_of(words)).print_icf_sections)
+    words.clear(); words.append("--icf=kente")
+    if case .ok(_) = plan_of(words) { assert(false) }
+    words.clear(); words.append("-r"); words.append("--icf=all")
+    if case .ok(_) = plan_of(words) { assert(false) }
+    words.clear(); words.append("-r"); words.append("-znosectionheader")
+    if case .ok(_) = plan_of(words) { assert(false) }
+    for bad in ["--build-id=0x6", "--build-id=0x", "--build-id=0x6g", "--build-id=kente"] {
+        words.clear(); words.append(bad)
+        if case .ok(_) = plan_of(words) { assert(false) }
+    }
+}
+@test func akim_oda_more_z_options() {
+    var words = core.buffer<StaticString>(capacity: 12)
+    for word in ["-z", "nodump", "-znodefaultlib", "-z", "global", "-z", "separate-code", "-zstack-size=0x900000"] { words.append(word) }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.dynamic_flags_1 == 0x1000 | 0x800 | 0x2 && plan.separate_segments == 1 && plan.stack_size == 0x90_0000)
+    words.clear(); words.append("-zseparate-code"); words.append("-zseparate-loadable-segments")
+    assert(test.expect_ok(plan_of(words)).separate_segments == 2)
+    words.append("-znoseparate-code")
+    assert(test.expect_ok(plan_of(words)).separate_segments == 0)
+    words.clear(); words.append("-zstack-size=big")
+    if case .ok(_) = plan_of(words) { assert(false) }
+}
+@test func asankrangwa_lazy_objects_filters_tracing_and_other_spellings() {
+    var words = core.buffer<StaticString>(capacity: 32)
+    for word in ["kofi.o", "--start-lib", "ama.o", "yaw.o", "-end-lib", "esi.o", "--auxiliary", "libadowa.so", "-f", "libkete.so", "--filter=libbosoe.so",
+        "-F", "libagbadza.so", "-y", "main", "--trace-symbol=kofi", "--package-metadata={}", "--execute-only", "-Bsymbolic-non-weak",
+        "--thread-count=3", "--rosegment", "--help"] {
+        words.append(word)
+    }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.inputs.count() == 4 && !plan.inputs[0].lazy && plan.inputs[1].lazy && plan.inputs[2].lazy && !plan.inputs[3].lazy)
+    assert(plan.filters.count() == 4 && plan.auxiliaries[0] && plan.auxiliaries[1] && !plan.auxiliaries[2] && !plan.auxiliaries[3])
+    assert(plan.filters[0].argument == 7 && plan.filters[2].from == 9 && plan.traced.count() == 2 && plan.traced[0].argument == 14 && plan.traced[1].from == 15)
+    assert(plan.package_metadata.argument == 16 && plan.package_metadata.from == 19 && plan.execute_only && plan.symbolic == 3 && plan.threads == 3 && plan.help)
+    words.clear(); words.append("-Bsymbolic-non-weak-functions"); words.append("--no-threads"); words.append("--no-execute-only")
+    let other = test.expect_ok(plan_of(words))
+    assert(other.symbolic == 4 && other.threads == 1 && !other.execute_only)
+}
+@test func bechem_what_an_undefined_symbol_is() {
+    var words = core.buffer<StaticString>(capacity: 8)
+    for word in ["--unresolved-symbols=ignore-all", "--warn-unresolved-symbols", "--allow-shlib-undefined"] { words.append(word) }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.unresolved_ignore && plan.unresolved_warn)
+    words.clear()
+    for word in ["-unresolved-symbols", "ignore-in-object-files", "--unresolved-symbols", "report-all", "-warn-unresolved-symbols", "--error-unresolved-symbols"] { words.append(word) }
+    let later = test.expect_ok(plan_of(words))
+    assert(!later.unresolved_ignore && !later.unresolved_warn)
+    words.clear(); words.append("--unresolved-symbols=sometimes")
+    if case .ok(_) = plan_of(words) { assert(false) }
+}
+@test func kpandai_sections_given_addresses() {
+    var words = core.buffer<StaticString>(capacity: 12)
+    for word in ["--section-start=.kente=0x30000000", "-section-start", ".adinkra=4000", "-Ttext=0x10000", "-Tdata", "20000", "-Tbss=30000", "kofi.o"] { words.append(word) }
+    let plan = test.expect_ok(plan_of(words))
+    assert(plan.section_starts.count() == 2 && plan.section_starts[0].from == 16 && plan.section_starts[1].argument == 2)
+    assert(plan.segment_starts.count() == 3 && plan.segment_kinds[0] == 1 && plan.segment_kinds[1] == 2 && plan.segment_kinds[2] == 3)
+    assert(plan.segment_starts[0].from == 7 && plan.segment_starts[1].argument == 5 && plan.segment_starts[2].from == 6 && plan.script.argument == 0)
+    assert(plan.inputs.count() == 1)
+}

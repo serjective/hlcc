@@ -1,0 +1,179 @@
+import core
+import hlcc_core
+
+public struct SectionId: core.Equatable, core.Format { public let index: u32 = 0 }
+public struct ObjectSymbolId: core.Equatable, core.Format { public let index: u32 = 0 }
+
+public enum SectionKind: u8, core.Equatable, core.Format {
+    case text; case constants; case relocated; case data; case zeroed; case starters
+    case thread_variables; case thread_data; case thread_zeroed
+    case unwind
+    case debug
+    case finishers
+}
+public func takes_no_file_room(_ kind: SectionKind) -> Bool { return kind == .zeroed || kind == .thread_zeroed }
+public struct ObjectSection {
+    public let kind: SectionKind
+    public var bytes: core.Buffer<u8>
+    public var zero_size: u64 = 0
+    public var alignment: u32 = 1
+    public var name_first: u32 = 0
+    public var name_count: u32 = 0
+    public func size() -> u64 {
+        if takes_no_file_room(self.kind) { return self.zero_size }
+        return u64(self.bytes.count())
+    }
+}
+public struct ObjectSymbol {
+    public let name_first: u32
+    public let name_count: u32
+    public var section: SectionId = SectionId()
+    public var offset: u64 = 0
+    public var external: Bool = false
+    public var weak: Bool = false
+    public var hidden: Bool = false
+    public var kept: Bool = false
+    public var protected: Bool = false
+    public var sort: SymbolSort = .unknown
+    public var size: u64 = 0
+}
+public enum SymbolSort: u8, core.Equatable, core.Format { case unknown; case function; case object; case thread }
+
+public enum RelocationKind: u8, core.Equatable, core.Format {
+    case absolute64; case branch26; case page21; case page_offset; case got_page21; case got_page_offset
+    case thread_page21; case thread_page_offset
+    case jump26; case absolute32; case relative32
+    case relative64
+    case descriptor_page21; case descriptor_load; case descriptor_add; case descriptor_call
+    case offset_access1; case offset_access2; case offset_access4; case offset_access8; case offset_access16
+    case near19; case near14; case address21; case load19
+}
+public struct ObjectRelocation {
+    public let section: SectionId
+    public let offset: u32
+    public let symbol: ObjectSymbolId
+    public let kind: RelocationKind
+    public let addend: i64 = 0
+}
+
+public struct DataRange {
+    public let section: SectionId
+    public let first: u32
+    public let end: u32
+}
+public struct Object {
+    public let target: hlcc_core.Target
+    public var data_ranges: core.Buffer<DataRange>
+    public var written_ranges: core.Buffer<DataRange>
+    public var string_ranges: core.Buffer<DataRange>
+    public var sections: core.Buffer<ObjectSection>
+    public var symbols: core.Buffer<ObjectSymbol>
+    public var relocations: core.Buffer<ObjectRelocation>
+    public var names: core.Buffer<u8>
+    public mutating func section(_ kind: SectionKind) -> SectionId {
+        self.sections.append(ObjectSection(kind: kind, bytes: core.buffer<u8>(capacity: 0)))
+        return SectionId(index: u32(self.sections.count()))
+    }
+
+    public mutating func named_section(_ kind: SectionKind, _ name: ReadSpan<u8>) -> SectionId {
+        let all = self.names.span()
+        for index in 0..<self.sections.count() {
+            let begin = Int(self.sections[index].name_first)
+            let count = Int(self.sections[index].name_count)
+            if count != 0 && core.bytes_equal(all[begin..<begin + count], name) { return SectionId(index: u32(index) + 1) }
+        }
+        let first = u32(self.names.count())
+        for byte in name { self.names.append(byte) }
+        self.sections.append(ObjectSection(kind: kind, bytes: core.buffer<u8>(capacity: 0), name_first: first, name_count: u32(name.count)))
+        return SectionId(index: u32(self.sections.count()))
+    }
+
+    public mutating func another_section(_ kind: SectionKind, _ name: ReadSpan<u8>) -> SectionId {
+        let first = u32(self.names.count())
+        for byte in name { self.names.append(byte) }
+        self.sections.append(ObjectSection(kind: kind, bytes: core.buffer<u8>(capacity: 0), name_first: first, name_count: u32(name.count)))
+        return SectionId(index: u32(self.sections.count()))
+    }
+    public func section_name(_ index: Int) -> ReadSpan<u8> from self {
+        let all = self.names.span()
+        return all[Int(self.sections[index].name_first)..<Int(self.sections[index].name_first) + Int(self.sections[index].name_count)]
+    }
+
+    public mutating func symbol(_ name: ReadSpan<u8>, prefix: ReadSpan<u8>, external: Bool, weak: Bool = false, hidden: Bool = false,
+        kept: Bool = false) -> ObjectSymbolId {
+        let first = u32(self.names.count())
+        for byte in prefix { self.names.append(byte) }
+        for byte in name { self.names.append(byte) }
+        self.symbols.append(ObjectSymbol(name_first: first, name_count: u32(prefix.count + name.count), external: external, weak: weak, hidden: hidden, kept: kept))
+        return ObjectSymbolId(index: u32(self.symbols.count()))
+    }
+    public mutating func define(_ symbol: ObjectSymbolId, _ section: SectionId, _ offset: u64) {
+        self.symbols[Int(symbol.index) - 1].section = section
+        self.symbols[Int(symbol.index) - 1].offset = offset
+    }
+
+    public mutating func describe(_ symbol: ObjectSymbolId, _ sort: SymbolSort, _ size: u64) {
+        self.symbols[Int(symbol.index) - 1].sort = sort
+        self.symbols[Int(symbol.index) - 1].size = size
+    }
+
+    public func find_symbol(_ name: ReadSpan<u8>) -> ObjectSymbolId {
+        let all = self.names.span()
+        var number: u32 = 0
+        for symbol in self.symbols.span() {
+            number += 1
+            if Int(symbol.name_count) == name.count && core.bytes_equal(all[Int(symbol.name_first)..<Int(symbol.name_first) + name.count], name) {
+                return ObjectSymbolId(index: number)
+            }
+        }
+        return ObjectSymbolId()
+    }
+    public func name(_ symbol: ObjectSymbol) -> ReadSpan<u8> from self {
+        let all = self.names.span()
+        return all[Int(symbol.name_first)..<Int(symbol.name_first) + Int(symbol.name_count)]
+    }
+    public mutating func relocate(_ section: SectionId, _ offset: u32, _ symbol: ObjectSymbolId, _ kind: RelocationKind, addend: i64 = 0) {
+        self.relocations.append(ObjectRelocation(section: section, offset: offset, symbol: symbol, kind: kind, addend: addend))
+    }
+
+    public mutating func align(_ section: SectionId, _ alignment: u32) -> u64 {
+        let at = Int(section.index) - 1
+        if alignment > self.sections[at].alignment { self.sections[at].alignment = alignment }
+        let mask = u64(alignment) - 1
+        if takes_no_file_room(self.sections[at].kind) {
+            self.sections[at].zero_size = (self.sections[at].zero_size + mask) & ~mask
+            return self.sections[at].zero_size
+        }
+        while (u64(self.sections[at].bytes.count()) & mask) != 0 { self.sections[at].bytes.append(0) }
+        return u64(self.sections[at].bytes.count())
+    }
+}
+public func object(_ target: hlcc_core.Target) -> Object {
+    return Object(target: target, data_ranges: core.buffer<DataRange>(capacity: 0), written_ranges: core.buffer<DataRange>(capacity: 0), string_ranges: core.buffer<DataRange>(capacity: 0), sections: core.buffer<ObjectSection>(capacity: 8), symbols: core.buffer<ObjectSymbol>(capacity: 64),
+        relocations: core.buffer<ObjectRelocation>(capacity: 64), names: core.buffer<u8>(capacity: 1024))
+}
+
+public func put16(_ bytes: inout core.Buffer<u8>, _ value: u16) {
+    bytes.append(u8(truncating: value))
+    bytes.append(u8(truncating: value >> 8))
+}
+public func put32(_ bytes: inout core.Buffer<u8>, _ value: u32) {
+    bytes.append(u8(truncating: value))
+    bytes.append(u8(truncating: value >> 8))
+    bytes.append(u8(truncating: value >> 16))
+    bytes.append(u8(truncating: value >> 24))
+}
+public func put64(_ bytes: inout core.Buffer<u8>, _ value: u64) {
+    put32(&bytes, u32(truncating: value))
+    put32(&bytes, u32(truncating: value >> 32))
+}
+
+public func word_at(_ bytes: borrowing core.Buffer<u8>, _ at: Int) -> u32 {
+    return u32(bytes[at]) | (u32(bytes[at + 1]) << 8) | (u32(bytes[at + 2]) << 16) | (u32(bytes[at + 3]) << 24)
+}
+public func set_word(_ bytes: inout core.Buffer<u8>, _ at: Int, _ value: u32) {
+    bytes[at] = u8(truncating: value)
+    bytes[at + 1] = u8(truncating: value >> 8)
+    bytes[at + 2] = u8(truncating: value >> 16)
+    bytes[at + 3] = u8(truncating: value >> 24)
+}

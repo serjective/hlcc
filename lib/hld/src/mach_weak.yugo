@@ -1,0 +1,96 @@
+import core
+
+// When a weak definition loses to an earlier or stronger definition,
+// references already point at the winner. Under MH_SUBSECTIONS_VIA_SYMBOLS
+// we can omit the redundant body as well. Keep sections whose boundaries
+// or unwind references cannot be moved independently.
+struct MachBody {
+    let start: Int
+    let discard: Bool
+}
+struct MachRuns {
+    let section: Int
+    var parts: core.Buffer<MachAtom>
+    var kept: Int = 0
+    mutating func retain(_ begin: Int, _ end: Int, _ alignment: Int) {
+        if begin >= end { return }
+        self.kept += (begin - self.kept) & (alignment - 1)
+        self.parts.append(MachAtom(begin: begin, end: end, live: true, placed: self.kept))
+        self.kept += end - begin
+    }
+}
+extension MachLink {
+    func weak_runs(_ f: Int) -> MachRuns {
+        var section = -1
+        for s in 0..<self.objects[f].sections.count() {
+            let sec = self.objects[f].sections[s]
+            if option_is(sec.name.span(), "__eh_frame") { section = -1; break }
+            if option_is(sec.name.span(), "__text") && option_is(sec.segment.span(), "__TEXT") {
+                if section >= 0 || sec.flags & 0x100000ff != 0 { section = -1; break }
+                section = s
+            }
+        }
+        var runs = MachRuns(section: section, parts: core.buffer<MachAtom>(capacity: 0))
+        if section < 0 { return consume runs }
+        let sec = self.objects[f].sections[section]
+        var cuts = core.buffer<MachBody>(capacity: 64)
+        var any = false
+        for n in 0..<self.objects[f].symbols.count() {
+            let sym = self.objects[f].symbols[n]
+            if sym.section != section { continue }
+            if sym.desc & 0x200 != 0 { return consume runs }
+            if !sym.external() && starts_with(sym.name.span(), "ltmp") { continue }
+            let t = self.targets[self.target(f, n)]
+            let discard = sym.external() && sym.weak() && (t.file != f || t.number != n)
+            any = any || discard
+            cuts.append(MachBody(start: sym.value - sec.addr, discard: discard))
+        }
+        if !any { return consume runs }
+        var before = { [] (a: borrowing MachBody, b: borrowing MachBody) -> Bool in return a.start < b.start }
+        core.sort(cuts.mutable_span(), &before)
+        var i = 0
+        var start = 0
+        while i < cuts.count() {
+            let at = cuts[i].start
+            var discard = true
+            while i < cuts.count() && cuts[i].start == at {
+                discard = discard && cuts[i].discard
+                i += 1
+            }
+            if !discard || at == sec.size { continue }
+            let end = if i == cuts.count() { sec.size } else { cuts[i].start }
+            runs.retain(start, at, sec.align)
+            runs.parts.append(MachAtom(begin: at, end: end))
+            start = end
+        }
+        if runs.parts.count() != 0 { runs.retain(start, sec.size, sec.align) }
+        return consume runs
+    }
+    mutating func coalesce(_ workers: borrowing Pool) {
+        if self.plan.dead { return }
+        var jobs = core.buffer<Int>(capacity: 16)
+        var results = core.buffer<MachRuns>(capacity: 16)
+        for f in 0..<self.objects.count() {
+            if !self.objects[f].loses_weak || !self.objects[f].subsections { continue }
+            jobs.append(f)
+            results.append(MachRuns(section: -1, parts: core.buffer<MachAtom>(capacity: 0)))
+        }
+        if jobs.count() == 0 { return }
+        let slots = slots_of(&results)
+        let find = { [link = borrow self, work = borrow jobs, out = slots] (a: Int, end: Int, worker: Int) -> () in
+            for i in a..<end { out.put(i, link.pointee.weak_runs(work.pointee[i])) }
+            return ()
+        }
+        each(workers, count: jobs.count(), grain: 1, find)
+        for i in 0..<jobs.count() {
+            let n = results[i].parts.count()
+            if n == 0 { continue }
+            let f = jobs[i]
+            let s = results[i].section
+            self.objects[f].sections[s].first = self.atoms.count()
+            self.objects[f].sections[s].atoms = n
+            self.objects[f].sections[s].kept = results[i].kept
+            for part in results[i].parts.span() { self.atoms.append(part) }
+        }
+    }
+}

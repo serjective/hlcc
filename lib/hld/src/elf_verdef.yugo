@@ -1,0 +1,334 @@
+import core
+
+const definition_outside: Int = -1
+const definitions_short: Int = -2
+const definitions_long: Int = -3
+
+spec func definition_limit(_ section: Seq<u8>, _ at: MathInt, _ left: MathInt) -> MathInt {
+    if at + 20 > section.count { return -1 }
+    let next = little32(section, at + 16)
+    if next == 0 {
+        if left > 1 { return -2 }
+        return section.count
+    }
+    if left == 1 { return -3 }
+    if next < 20 || at + next > section.count { return -1 }
+    return at + next
+}
+
+@verify
+@inline(.always) func definition_end(_ section: ReadSpan<u8>, _ at: Int, _ left: Int) -> Int
+    requires 0 <= at && at <= section.count && 0 < left
+    ensures MathInt(result) == definition_limit(snapshot(section), MathInt(at), MathInt(left))
+    ensures result < 0 ==> result == definition_outside || result == definitions_short ||
+        result == definitions_long
+    ensures result >= 0 ==> MathInt(at) + 20 <= MathInt(result) && result <= section.count
+    ensures result >= 0 && left == 1 ==> result == section.count
+{
+    let remaining = section.count - at
+    if remaining < 20 { return definition_outside }
+    let next = Int(le32(section, at + 16))
+    if next == 0 {
+        if left > 1 { return definitions_short }
+        return section.count
+    }
+    if left == 1 { return definitions_long }
+    if next < 20 || next > remaining { return definition_outside }
+    return at + next
+}
+
+@verify
+@inline(.always) func first_auxiliary(_ section: ReadSpan<u8>, _ at: Int, _ end: Int) -> Int
+    requires 0 <= at && MathInt(at) + 20 <= MathInt(end) && end <= section.count
+    ensures (result == -1) == (little32(snapshot(section), MathInt(at) + 12) < 20 ||
+        MathInt(at) + little32(snapshot(section), MathInt(at) + 12) + 8 > MathInt(end))
+    ensures result != -1 ==> MathInt(result) ==
+        MathInt(at) + little32(snapshot(section), MathInt(at) + 12)
+    ensures result != -1 ==> MathInt(at) + 20 <= MathInt(result) &&
+        MathInt(result) + 8 <= MathInt(end)
+{
+    let aux = Int(le32(section, at + 12))
+    if aux < 20 || aux > end - at - 8 { return -1 }
+    return at + aux
+}
+
+spec func auxiliary_chain(_ section: Seq<u8>, _ at: MathInt, _ end: MathInt, _ left: MathInt) -> Bool
+    decreases left
+{
+    if left <= 0 || at < 0 || at + 8 > end || end > section.count { return false }
+    let next = little32(section, at + 4)
+    if left == 1 { return next == 0 }
+    return next >= 8 && at + next + 8 <= end && auxiliary_chain(section, at + next, end, left - 1)
+}
+
+@verify
+func valid_auxiliaries(_ section: ReadSpan<u8>, _ first: Int, _ end: Int, _ count: Int) -> Bool
+    requires 0 <= first && MathInt(first) + 8 <= MathInt(end) && end <= section.count
+    requires 0 <= count
+    ensures result == auxiliary_chain(snapshot(section), MathInt(first), MathInt(end), MathInt(count))
+{
+    if count == 0 { return false }
+    var at = first
+    var left = count
+    while left > 1
+        invariant 0 < left && left <= count
+        invariant first <= at && MathInt(at) + 8 <= MathInt(end)
+        invariant auxiliary_chain(snapshot(section), MathInt(first), MathInt(end), MathInt(count)) ==
+            auxiliary_chain(snapshot(section), MathInt(at), MathInt(end), MathInt(left))
+        decreases MathInt(left)
+    {
+        let next = Int(le32(section, at + 4))
+        if next < 8 || next > end - at - 8 { return false }
+        at += next
+        left -= 1
+    }
+    return le32(section, at + 4) == 0
+}
+
+spec func directory_word(_ names: Seq<u64>, _ index: MathInt) -> u64 {
+    if index < 0 || index >= names.count { return 0 }
+    return names[index]
+}
+
+@verify
+func store_version(_ names: inout core.Buffer<u64>, _ index: Int, _ name: u64) -> Bool
+    requires 0 <= index && index < 0x8000
+    requires core.contents(names).count <= 0x8000
+    modifies names
+    ensures !result ==> core.contents(names) == core.contents(old(names))
+    ensures result ==> MathInt(index) < core.contents(names).count && core.contents(names)[index] == name
+    ensures result && MathInt(index) < core.contents(old(names)).count ==>
+        core.contents(names).count == core.contents(old(names)).count
+    ensures result && MathInt(index) >= core.contents(old(names)).count ==>
+        core.contents(names).count == MathInt(index) + 1
+    ensures core.contents(old(names)).count <= core.contents(names).count && core.contents(names).count <= 0x8000
+    ensures forall (i: MathInt) { result && 0 <= i && i < 0x8000 && i != MathInt(index) ==>
+        directory_word(core.contents(names), i) == directory_word(core.contents(old(names)), i) }
+    ensures forall (i: MathInt) { result && 0 <= i && i < core.contents(old(names)).count &&
+        i != MathInt(index) ==> core.contents(names)[i] == core.contents(old(names))[i] }
+    ensures forall (i: MathInt) { result && core.contents(old(names)).count <= i &&
+        i < MathInt(index) ==> core.contents(names)[i] == 0 }
+{
+    if index >= names.capacity() {
+        var capacity = (index + 1) * 2
+        if capacity > 0x8000 { capacity = 0x8000 }
+        if !names.try_reserve(capacity: capacity) { return false }
+    }
+    ghost let before = core.contents(names)
+    while names.count() <= index
+        invariant MathInt(index) < core.reserved(names)
+        invariant before.count <= core.contents(names).count
+        invariant core.contents(names).count == before.count ||
+            core.contents(names).count <= MathInt(index) + 1
+        invariant forall (i: MathInt) { 0 <= i && i < before.count ==>
+            core.contents(names)[i] == before[i] }
+        invariant forall (i: MathInt) { before.count <= i && i < core.contents(names).count ==>
+            core.contents(names)[i] == 0 }
+        decreases MathInt(index) + 1 - core.contents(names).count
+    {
+        names.append(0)
+    }
+    proof {
+        assert(forall (i: MathInt) { 0 <= i && i < 0x8000 ==>
+            directory_word(core.contents(names), i) == directory_word(before, i) })
+    }
+    names[index] = name
+    return true
+}
+
+enum DefinitionStatus: core.Equatable {
+    case accepted
+    case outside
+    case short_chain
+    case long_chain
+    case bad_auxiliaries
+    case bad_name
+    case bad_index
+    case no_space
+}
+
+struct VersionDefinition {
+    let status: DefinitionStatus
+    let end: Int = 0
+    let index: Int = 0
+    let name: u64 = 0
+}
+
+spec func definition_shape(_ section: Seq<u8>, _ at: MathInt, _ left: MathInt) -> Bool {
+    let end = definition_limit(section, at, left)
+    let first = at + little32(section, at + 12)
+    return at >= 0 && left > 0 && end >= at + 20 && end <= section.count &&
+        first >= at + 20 && first + 8 <= end &&
+        auxiliary_chain(section, first, end, little16(section, at + 6)) &&
+        little16(section, at + 4) < 0x8000
+}
+
+spec func definition_name(_ section: Seq<u8>, _ at: MathInt) -> MathInt {
+    return little32(section, at + little32(section, at + 12))
+}
+
+spec func version_text(_ bytes: Seq<u8>, _ begin: MathInt, _ length: MathInt) -> Bool
+    decreases length
+{
+    if begin < 0 || length < 0 || begin + length >= bytes.count { return false }
+    if length == 0 { return bytes[begin] == 0 }
+    return bytes[begin] != 0 && version_text(bytes, begin + 1, length - 1)
+}
+
+proof func exact_version_text(_ bytes: Seq<u8>, _ begin: MathInt, _ length: MathInt)
+    requires 0 <= begin && 0 <= length && begin + length < bytes.count
+    requires bytes[begin + length] == 0
+    requires forall (i: MathInt) { begin <= i && i < begin + length ==> bytes[i] != 0 }
+    ensures version_text(bytes, begin, length)
+    decreases length
+{
+    if length > 0 {
+        assert(bytes[begin] != 0)
+        exact_version_text(bytes, begin + 1, length - 1)
+    }
+}
+
+@verify
+func read_definition(_ section: ReadSpan<u8>, _ at: Int, _ left: Int,
+                     _ bytes: ReadSpan<u8>, _ strings: u64, _ size: u64) -> VersionDefinition
+    requires 0 <= at && at <= section.count && 0 < left
+    requires bytes.count <= 0xffff_ffff && MathInt(strings) + MathInt(size) <= MathInt(bytes.count)
+    ensures result.status == .accepted ==>
+        definition_shape(snapshot(section), MathInt(at), MathInt(left))
+    ensures result.status == .accepted ==> MathInt(result.end) ==
+        definition_limit(snapshot(section), MathInt(at), MathInt(left)) &&
+        MathInt(at) + 28 <= MathInt(result.end) && result.end <= section.count
+    ensures result.status == .accepted && left == 1 ==> result.end == section.count
+    ensures result.status == .accepted ==> 0 <= result.index && result.index < 0x8000 &&
+        MathInt(result.index) == little16(snapshot(section), MathInt(at) + 4)
+    ensures result.status == .accepted ==> result.name != no_version &&
+        0 <= definition_name(snapshot(section), MathInt(at)) &&
+        MathInt(result.name) / 0x1_0000_0000 == MathInt(strings) +
+            definition_name(snapshot(section), MathInt(at)) &&
+        definition_name(snapshot(section), MathInt(at)) + MathInt(result.name) % 0x1_0000_0000 < MathInt(size)
+    ensures result.status == .accepted ==> version_text(snapshot(bytes),
+        MathInt(result.name) / 0x1_0000_0000, MathInt(result.name) % 0x1_0000_0000)
+    ensures definition_shape(snapshot(section), MathInt(at), MathInt(left)) &&
+        result.status != .accepted ==> result.status == .bad_name
+    ensures result.status == .bad_name && size != 0 &&
+        bytes[MathInt(strings) + MathInt(size) - 1] == 0 ==>
+        definition_name(snapshot(section), MathInt(at)) >= MathInt(size)
+{
+    let end = definition_end(section, at, left)
+    if end == definitions_short { return VersionDefinition(status: .short_chain) }
+    if end == definitions_long { return VersionDefinition(status: .long_chain) }
+    if end < 0 { return VersionDefinition(status: .outside) }
+    let first = first_auxiliary(section, at, end)
+    if first < 0 { return VersionDefinition(status: .outside) }
+    if !valid_auxiliaries(section, first, end, Int(le16(section, at + 6))) {
+        return VersionDefinition(status: .bad_auxiliaries)
+    }
+    let offset = u64(le32(section, first))
+    proof {
+        assert(MathInt(offset) == definition_name(snapshot(section), MathInt(at)))
+    }
+    let name = version_string(bytes, strings, size, offset)
+    if name == no_version { return VersionDefinition(status: .bad_name) }
+    let index = Int(le16(section, at + 4))
+    if index >= 0x8000 { return VersionDefinition(status: .bad_index) }
+    proof {
+        exact_version_text(snapshot(bytes), MathInt(strings) + MathInt(offset),
+            MathInt(name) % 0x1_0000_0000)
+    }
+    return VersionDefinition(status: .accepted, end: end, index: index, name: name)
+}
+
+spec func definition_cursor(_ section: Seq<u8>, _ count: MathInt, _ done: MathInt) -> MathInt
+    decreases done
+{
+    if done <= 0 { return 0 }
+    let at = definition_cursor(section, count, done - 1)
+    if at < 0 || !definition_shape(section, at, count - done + 1) { return -1 }
+    return definition_limit(section, at, count - done + 1)
+}
+
+spec func last_version_name(_ section: Seq<u8>, _ count: MathInt, _ done: MathInt,
+                            _ index: MathInt) -> MathInt
+    decreases done
+{
+    if done <= 0 { return -1 }
+    let at = definition_cursor(section, count, done - 1)
+    if little16(section, at + 4) == index { return definition_name(section, at) }
+    return last_version_name(section, count, done - 1, index)
+}
+
+spec func version_slot(_ word: u64, _ before: u64, _ strings: MathInt, _ size: MathInt,
+                       _ offset: MathInt, _ bytes: Seq<u8>) -> Bool {
+    if offset < 0 { return word == before }
+    return MathInt(word) / 0x1_0000_0000 == strings + offset &&
+        offset + MathInt(word) % 0x1_0000_0000 < size &&
+        version_text(bytes, strings + offset, MathInt(word) % 0x1_0000_0000)
+}
+
+@verify
+func read_definitions(_ section: ReadSpan<u8>, _ count: Int, _ bytes: ReadSpan<u8>,
+                      _ strings: u64, _ size: u64, _ names: inout core.Buffer<u64>) -> DefinitionStatus
+    requires 0 <= count && core.contents(names).count <= 0x8000
+    requires bytes.count <= 0xffff_ffff && MathInt(strings) + MathInt(size) <= MathInt(bytes.count)
+    modifies names
+    ensures core.contents(names).count <= 0x8000
+    ensures count == 0 && section.count != 0 ==> result == .long_chain
+    ensures count == 0 && section.count == 0 ==> result == .accepted
+    ensures count == 0 ==> core.contents(names) == core.contents(old(names))
+    ensures result == .accepted ==>
+        definition_cursor(snapshot(section), MathInt(count), MathInt(count)) == MathInt(section.count)
+    ensures result == .accepted ==> MathInt(count) * 28 <= MathInt(section.count)
+    ensures forall (i: MathInt) { result == .accepted && 0 <= i && i < 0x8000 &&
+        last_version_name(snapshot(section), MathInt(count), MathInt(count), i) >= 0 ==>
+        i < core.contents(names).count }
+    ensures forall (i: MathInt) { result == .accepted && 0 <= i && i < 0x8000 ==>
+        version_slot(directory_word(core.contents(names), i),
+            directory_word(core.contents(old(names)), i), MathInt(strings), MathInt(size),
+            last_version_name(snapshot(section), MathInt(count), MathInt(count), i), snapshot(bytes)) }
+{
+    ghost let before = core.contents(names)
+    if count == 0 {
+        if section.count != 0 { return .long_chain }
+        return .accepted
+    }
+    var at = 0
+    var left = count
+    while left > 0
+        invariant 0 <= left && left <= count && 0 <= at && at <= section.count
+        invariant left > 0 || at == section.count
+        invariant (MathInt(count) - MathInt(left)) * 28 <= MathInt(at)
+        invariant MathInt(at) ==
+            definition_cursor(snapshot(section), MathInt(count), MathInt(count) - MathInt(left))
+        invariant core.contents(names).count <= 0x8000
+        invariant forall (i: MathInt) { 0 <= i && i < 0x8000 &&
+            last_version_name(snapshot(section), MathInt(count), MathInt(count) - MathInt(left), i) >= 0 ==>
+            i < core.contents(names).count }
+        invariant forall (i: MathInt) { 0 <= i && i < 0x8000 ==>
+            version_slot(directory_word(core.contents(names), i), directory_word(before, i),
+                MathInt(strings), MathInt(size),
+                last_version_name(snapshot(section), MathInt(count), MathInt(count) - MathInt(left), i),
+                snapshot(bytes)) }
+        decreases MathInt(left)
+    {
+        let item = read_definition(section, at, left, bytes, strings, size)
+        if item.status != .accepted { return item.status }
+        if !store_version(&names, item.index, item.name) { return .no_space }
+        proof {
+            let n = MathInt(count)
+            let done = n - MathInt(left)
+            let key = MathInt(item.index)
+            assert(definition_cursor(snapshot(section), n, done + 1) == MathInt(item.end))
+            assert(last_version_name(snapshot(section), n, done + 1, key) ==
+                definition_name(snapshot(section), MathInt(at)))
+            assert(version_slot(directory_word(core.contents(names), key), directory_word(before, key),
+                MathInt(strings), MathInt(size),
+                last_version_name(snapshot(section), n, done + 1, key), snapshot(bytes)))
+            assert(forall (i: MathInt) { 0 <= i && i < 0x8000 && i != key ==>
+                last_version_name(snapshot(section), n, done + 1, i) ==
+                    last_version_name(snapshot(section), n, done, i) })
+        }
+        at = item.end
+        left -= 1
+    }
+    return .accepted
+}

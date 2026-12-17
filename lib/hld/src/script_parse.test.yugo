@@ -1,0 +1,153 @@
+import core
+import test
+
+func kernel_script() -> core.Buffer<u8> {
+    var text = core.buffer<u8>(capacity: 2048)
+    let lines: [StaticString; 24] = [
+        "OUTPUT_ARCH(aarch64)\n", "ENTRY(_text)\n", "jiffies = jiffies_64;\n", "SECTIONS\n{\n",
+        " /DISCARD/ : { *(.exitcall.exit) *(.discard) *(.discard.*) }\n",
+        " . = ((((-(((1)) << (((48)) - 1)))) + (0x80000000)));\n",
+        " .head.text : {\n  _text = .;\n  KEEP(*(.head.text))\n }\n",
+        " .text : ALIGN(0x00010000) {\n  _stext = .;\n",
+        "   . = ALIGN(4); __irqentry_text_start = .; *(.irqentry.text) __irqentry_text_end = .;\n",
+        "   *(.text.hot .text.hot.*) *(.text .text.fixup)\n }\n",
+        " __ksymtab : AT(ADDR(__ksymtab) - 0) { __start___ksymtab = .; KEEP(*(SORT(___ksymtab+*))) __stop___ksymtab = .; }\n",
+        " . += (1 << 12);\n",
+        " .stab 0 : { *(.stab) }\n",
+        " .bss : { . = ALIGN((1 << 12)); *(.bss..page_aligned) *(.bss) *(COMMON) }\n",
+        " .data : { *(EXCLUDE_FILE(*crtend.o) .data) CONSTRUCTORS }\n",
+        " ASSERT(SIZEOF(.plt) == 0, \"Unexpected run-time procedure linkages detected!\")\n",
+        "}\n",
+        "PROVIDE(__pi__end = _end);\n",
+        "/* the head must sit at the base */\n",
+        "ASSERT(_text == ((((-(((1)) << (((48)) - 1)))) + (0x80000000))), \"HEAD is misaligned\")\n",
+        "", "", "", ""]
+    for line in lines { for byte in core.string_bytes(line) { text.append(byte) } }
+    return consume text
+}
+func named_item(_ script: borrowing LinkerScript, _ kind: u8, _ name: StaticString) -> Int {
+    for i in 0..<script.items.count() {
+        let item = script.items[i]
+        if item.kind == kind && core.bytes_equal(script.span(item.name_at, item.name_length), core.string_bytes(name)) { return i }
+    }
+    return -1
+}
+
+@test func sekondi_the_kernel_script_reads_as_written() {
+    let text = kernel_script()
+    let script = test.expect_ok(read_linker_script(text.span()))
+    assert(core.bytes_equal(script.span(script.entry_at, script.entry_length), core.string_bytes("_text")))
+    assert(script.has_sections)
+    let jiffies = named_item(script, item_assign, "jiffies")
+    assert(jiffies == 0 && jiffies < Int(script.sections_first))
+    let provide = named_item(script, item_assign, "__pi__end")
+    assert(provide >= Int(script.sections_first + script.sections_count) && script.items[provide].flags == assign_provide)
+    let base = script.items[Int(script.sections_first) + 4]
+    assert(base.kind == item_assign && base.dot)
+    assert(test.expect_some(script.constant(base.expr)) == 0xffff_8000_0000_0000 + 0x8000_0000)
+    let text_section = named_item(script, item_output, ".text")
+    let body = script.items[text_section]
+    assert(test.expect_some(script.constant(body.align)) == 0x1_0000 && body.expr == no_expr && body.count == 7)
+    let hot = script.items[text_section + 7]
+    assert(hot.kind == item_input && hot.count == 2 && core.bytes_equal(script.span(hot.name_at, hot.name_length), core.string_bytes("*")))
+    assert(core.bytes_equal(script.span(script.patterns[Int(hot.first) + 1].at, script.patterns[Int(hot.first) + 1].length),
+        core.string_bytes(".text.fixup")))
+    let ksymtab = named_item(script, item_output, "__ksymtab")
+    assert(script.items[ksymtab].load != no_expr && script.items[ksymtab].count == 3)
+    let kept = script.items[ksymtab + 2]
+    assert(kept.kind == item_input && kept.flags == input_keep && kept.count == 1)
+    let pattern = script.patterns[Int(kept.first)]
+    assert(pattern.sort == sort_name && core.bytes_equal(script.span(pattern.at, pattern.length), core.string_bytes("___ksymtab+*")))
+    assert(test.expect_some(script.constant(script.items[named_item(script, item_output, ".stab")].expr)) == 0)
+    let bss = named_item(script, item_output, ".bss")
+    let common = script.items[bss + 4]
+    assert(core.bytes_equal(script.span(script.patterns[Int(common.first)].at, 6), core.string_bytes("COMMON")))
+    let data = named_item(script, item_output, ".data")
+    let excluding = script.items[data + 1]
+    assert(excluding.kind == item_input && script.patterns[Int(excluding.first)].excluded_count == 1)
+    assert(script.items[data + 2].kind == item_constructors)
+    var asserts = 0
+    for i in 0..<script.items.count() {
+        let item = script.items[i]
+        if item.kind != item_assert { continue }
+        asserts += 1
+        if asserts == 2 {
+            assert(script.line_of(item.at) == 26)
+            assert(core.bytes_equal(script.span(item.name_at, item.name_length), core.string_bytes("HEAD is misaligned")))
+        }
+    }
+    assert(asserts == 2)
+    var adds = false
+    for i in 0..<script.items.count() { if script.items[i].kind == item_assign && script.items[i].dot && script.items[i].op == 43 { adds = true } }
+    assert(adds)
+}
+@test func berat_expressions_follow_c_precedence() {
+    let cases: [StaticString; 8] = ["x = 1 + 2 * 3;", "x = (1 + 2) * 3;", "x = 1 << 4 + 1;", "x = 6 & 3 | 8;",
+        "x = 2 > 1 && 0 || 5 == 5;", "x = 1 ? 67 : 7;", "x = MAX(4K, 1M) - 0x10;", "x = -1 >> 63 == 1 ? ~0 / 2 : 0;"]
+    let wanted: [u64; 8] = [7, 9, 32, 10, 1, 67, 0xf_fff0, 0x7fff_ffff_ffff_ffff]
+    for i in 0..<8 {
+        let script = test.expect_ok(read_linker_script(core.string_bytes(cases[i])))
+        assert(test.expect_some(script.constant(script.items[0].expr)) == wanted[i])
+    }
+}
+
+func vdso_script() -> core.Buffer<u8> {
+    var text = core.buffer<u8>(capacity: 1024)
+    let lines: [StaticString; 12] = [
+        "SECTIONS {\n", " . = 0x0 + SIZEOF_HEADERS;\n",
+        " .text : { *(.text*) } :text =0xd503201f\n", " .rodata : { *(.rodata*) } :text =0x90\n",
+        " .data : { *(.data) } =(0x90)\n", "}\n",
+        "PHDRS {\n text PT_LOAD FLAGS(5) FILEHDR PHDRS; /* PF_R|PF_X */\n dynamic PT_DYNAMIC FLAGS(4);\n}\n",
+        "VERSION {\n LINUX_2.6.39 {\n global: __kernel_clock_gettime; /* not the end: } */\n local: *;\n };\n}\n",
+        "VDSO_sigtramp = __kernel_rt_sigreturn;\n", "", "", ""]
+    for line in lines { for byte in core.string_bytes(line) { text.append(byte) } }
+    return consume text
+}
+
+@test func tamale_fill_headers_and_versions_read_as_written() {
+    let text = vdso_script()
+    let script = test.expect_ok(read_linker_script(text.span()))
+    let start = script.items[Int(script.sections_first)]
+    assert(script.exprs[Int(script.exprs[Int(start.expr)].b)].kind == expr_call && script.exprs[Int(script.exprs[Int(start.expr)].b)].op == fn_sizeof_headers)
+    let code = script.items[named_item(script, item_output, ".text")]
+    assert(code.fill_size == 4 && code.fill == 0x1f2003d5)
+    let rodata = script.items[named_item(script, item_output, ".rodata")]
+    assert(rodata.fill_size == 1 && rodata.fill == 0x90)
+    let data = script.items[named_item(script, item_output, ".data")]
+    assert(data.fill_size == 4 && data.fill == 0x90000000)
+    assert(script.headers.count() == 2 && script.headers[0].file_header && script.headers[0].program_headers && !script.headers[1].file_header)
+    let inside = script.span(script.version_at, script.version_length)
+    let versions = test.expect_ok(read_version_script(inside))
+    assert(versions.nodes.count() == 1)
+    assert(named_item(script, item_assign, "VDSO_sigtramp") >= 0)
+}
+@test func durres_what_hld_does_not_do_is_refused_by_name() {
+    let refused: [StaticString; 11] = ["MEMORY { ram : ORIGIN = 0, LENGTH = 4K }", "SECTIONS { .text : { *(.text) } > ram }",
+        "INCLUDE more.lds", "SECTIONS { .text : { FILL(0x90) *(.text) } }", "OUTPUT_ARCH(i386:x86-64)",
+        "SECTIONS { OVERLAY : { .a { *(.a) } } }", "x = DATA_SEGMENT_ALIGN(0x10000, 0x1000);",
+        "SECTIONS { .text : { *(.text) } =0x112233445566 }", "SECTIONS { .text : { *(.text) } =kente }",
+        "VERSION { A { local: *; }; }\nVERSION { B { local: *; }; }",
+        "SECTIONS { .a : { *(.a) } }\nkofi = 67;\nSECTIONS { .b : { *(.b) } }"]
+    let words: [StaticString; 11] = ["MEMORY", ">", "INCLUDE", "FILL", "i386:x86-64", "OVERLAY", "DATA_SEGMENT_ALIGN", "0x112233445566", "k",
+        "VERSION", "SECTIONS"]
+    for i in 0..<11 {
+        let text = core.string_bytes(refused[i])
+        let failure = test.expect_err(read_linker_script(text))
+        assert(failure.problem.code == .unsupported_input)
+        let named = text[Int(failure.at)..<Int(failure.at) + core.string_bytes(words[i]).count]
+        assert(core.bytes_equal(named, core.string_bytes(words[i])))
+    }
+    let broken: [StaticString; 3] = ["SECTIONS { .text : { *(.text) }", "SECTIONS { x = 1 y = 2; }", "/* kumasi"]
+    for i in 0..<3 { assert(test.expect_err(read_linker_script(core.string_bytes(broken[i]))).problem.code == .malformed_input) }
+}
+@test func kwahu_a_script_given_with_t_may_name_inputs() {
+    let text: StaticString = "INPUT(kofi.o AS_NEEDED(libama.so))\nENTRY(begin)\nGROUP ( \"lib yaw.a\" -lesi )\n"
+    let script = test.expect_ok(read_linker_script(core.string_bytes(text)))
+    assert(script.input_commands.count() == 2 && script.entry_length == 5 && !script.has_sections)
+    assert(core.bytes_equal(script.span(script.input_commands[0].at, script.input_commands[0].length), core.string_bytes("INPUT(kofi.o AS_NEEDED(libama.so))")))
+    assert(core.bytes_equal(script.span(script.input_commands[1].at, script.input_commands[1].length), core.string_bytes("GROUP ( \"lib yaw.a\" -lesi )")))
+    let names = test.expect_ok(read_library_script(script.span(script.input_commands[0].at, script.input_commands[0].length)))
+    assert(names.count() == 2 && names[1].as_needed)
+    if case .ok(_) = read_linker_script(core.string_bytes("GROUP ( kofi.o")) { assert(false) }
+    if case .ok(_) = read_linker_script(core.string_bytes("INPUT kofi.o")) { assert(false) }
+}

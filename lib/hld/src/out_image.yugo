@@ -1,0 +1,1117 @@
+import core
+import digest
+import raw
+import sync
+
+func put16(_ out: inout core.Buffer<u8>, _ at: Int, _ value: u64) {
+    out[at] = u8(truncating: value); out[at + 1] = u8(truncating: value >> 8)
+}
+func put32(_ out: inout core.Buffer<u8>, _ at: Int, _ value: u64) {
+    for i in 0..<4 { out[at + i] = u8(truncating: value >> u64(i * 8)) }
+}
+func put64(_ out: inout core.Buffer<u8>, _ at: Int, _ value: u64) {
+    for i in 0..<8 { out[at + i] = u8(truncating: value >> u64(i * 8)) }
+}
+
+@verify
+func put_bytes(_ out: inout core.Buffer<u8>, _ at: Int, _ source: ReadSpan<u8>)
+    requires 0 <= at && MathInt(at) + MathInt(source.count) <= core.contents(out).count
+    modifies out
+    ensures core.contents(out).count == core.contents(old(out)).count
+    ensures forall (i: MathInt) { 0 <= i && i < MathInt(source.count) ==>
+        core.contents(out)[MathInt(at) + i] == source[i] }
+    ensures forall (i: MathInt) { 0 <= i && i < core.contents(out).count &&
+        (i < MathInt(at) || i >= MathInt(at) + MathInt(source.count)) ==>
+        core.contents(out)[i] == core.contents(old(out))[i] }
+{
+    if source.count == 0 { return }
+    if at < 0 || at > out.count() - source.count { core.panic("output image is too small for a section") }
+    unsafe {
+        let to: *mut u8 = &out[at]
+        let from: *u8 = &source[0]
+        raw.copy_bytes(to, from: from, count: source.count)
+    }
+}
+
+spec func encodes_le32(_ bytes: Seq<u8>, _ value: u32) -> Bool {
+    return bytes.count == 4 &&
+        bytes[0] == u8(truncating: value) &&
+        bytes[1] == u8(truncating: value >> 8) &&
+        bytes[2] == u8(truncating: value >> 16) &&
+        bytes[3] == u8(truncating: value >> 24)
+}
+spec func encodes_le64(_ bytes: Seq<u8>, _ value: u64) -> Bool {
+    return bytes.count == 8 &&
+        bytes[0] == u8(truncating: value) &&
+        bytes[1] == u8(truncating: value >> 8) &&
+        bytes[2] == u8(truncating: value >> 16) &&
+        bytes[3] == u8(truncating: value >> 24) &&
+        bytes[4] == u8(truncating: value >> 32) &&
+        bytes[5] == u8(truncating: value >> 40) &&
+        bytes[6] == u8(truncating: value >> 48) &&
+        bytes[7] == u8(truncating: value >> 56)
+}
+
+struct ImageBytes {
+    let base: *mut u8
+    let count: Int
+    @verify
+    @inline(.always) func get(_ at: Int) -> u8
+        requires 0 <= at && at < self.count
+        requires raw_readable(self.base, at, 1)
+        ensures result == raw_bytes(self.base, at, 1)[0]
+    {
+        if at < 0 || at >= self.count { core.panic("read outside the output image") }
+        unsafe { return *raw.offset(self.base, by: at) }
+    }
+    @verify
+    @inline(.always) func put(_ at: Int, _ value: u8)
+        requires 0 <= at && at < self.count
+        requires raw_writable(self.base, at, 1)
+        requires raw_initialized(self.base, at, 1)
+        modifies raw_bytes(self.base, at, 1)
+        ensures raw_bytes(self.base, at, 1)[0] == value
+    {
+        if at < 0 || at >= self.count { core.panic("write outside the output image") }
+        unsafe { *raw.offset(self.base, by: at) = value }
+    }
+
+    @verify
+    @inline(.always) func put32(_ at: Int, _ value: u32)
+        requires 0 <= self.count && 0 <= at && at <= self.count - 4
+        requires raw_writable(self.base, at, 4)
+        requires raw_initialized(self.base, at, 4)
+        modifies raw_bytes(self.base, at, 4)
+        ensures encodes_le32(raw_bytes(self.base, at, 4), value)
+    {
+        if at < 0 || at > self.count - 4 { core.panic("write outside the output image") }
+        unsafe { for i in 0..<4 { *raw.offset(self.base, by: at + i) = u8(truncating: value >> u32(i * 8)) } }
+    }
+    @verify
+    @inline(.always) func put64(_ at: Int, _ value: u64)
+        requires 0 <= self.count && 0 <= at && at <= self.count - 8
+        requires raw_writable(self.base, at, 8)
+        requires raw_initialized(self.base, at, 8)
+        modifies raw_bytes(self.base, at, 8)
+        ensures encodes_le64(raw_bytes(self.base, at, 8), value)
+    {
+        if at < 0 || at > self.count - 8 { core.panic("write outside the output image") }
+        unsafe { for i in 0..<8 { *raw.offset(self.base, by: at + i) = u8(truncating: value >> u64(i * 8)) } }
+    }
+
+    @verify
+    func field16(_ at: Int, _ value: u64)
+        requires 0 <= self.count && 0 <= at && at <= self.count - 2
+        requires raw_writable(self.base, at, 2)
+        requires raw_initialized(self.base, at, 2)
+        modifies raw_bytes(self.base, at, 2)
+        ensures raw_bytes(self.base, at, 2)[0] == u8(truncating: value)
+        ensures raw_bytes(self.base, at, 2)[1] == u8(truncating: value >> 8)
+    {
+        self.put(at, u8(truncating: value))
+        self.put(at + 1, u8(truncating: value >> 8))
+    }
+    @verify
+    func field32(_ at: Int, _ value: u64)
+        requires 0 <= self.count && 0 <= at && at <= self.count - 4
+        requires raw_writable(self.base, at, 4)
+        requires raw_initialized(self.base, at, 4)
+        modifies raw_bytes(self.base, at, 4)
+        ensures encodes_le32(raw_bytes(self.base, at, 4), u32(truncating: value))
+    { self.put32(at, u32(truncating: value)) }
+    @verify
+    func field64(_ at: Int, _ value: u64)
+        requires 0 <= self.count && 0 <= at && at <= self.count - 8
+        requires raw_writable(self.base, at, 8)
+        requires raw_initialized(self.base, at, 8)
+        modifies raw_bytes(self.base, at, 8)
+        ensures encodes_le64(raw_bytes(self.base, at, 8), value)
+    { self.put64(at, value) }
+    @verify
+    func put_bytes(_ at: Int, _ source: ReadSpan<u8>)
+        requires 0 <= self.count && 0 <= at && at <= self.count - source.count
+        requires raw_writable(self.base, at, source.count)
+        requires raw_initialized(self.base, at, source.count)
+        modifies raw_bytes(self.base, at, source.count)
+        ensures raw_bytes(self.base, at, source.count) == snapshot(source)
+    {
+        if source.count == 0 { return }
+        if at < 0 || at > self.count - source.count { core.panic("output image is too small for a section") }
+        unsafe {
+            let from: *u8 = &source[0]
+            ghost let input = raw_bytes(from, 0, source.count)
+            proof { assert(input == snapshot(source)) }
+            raw.copy_bytes(raw.offset(self.base, by: at), from: from, count: source.count)
+            proof { assert(raw_bytes(self.base, at, source.count) == input) }
+        }
+    }
+    @verify
+    func span() -> ReadSpan<u8> from self
+        requires 0 <= self.count && raw_readable(self.base, 0, self.count)
+        ensures snapshot(result) == raw_bytes(self.base, 0, self.count)
+    {
+        unsafe { return raw.anchored_read_span<u8, ImageBytes>(raw.as_const(self.base), anchor: self, count: self.count) }
+    }
+}
+unsafe extension ImageBytes: Send {}
+unsafe extension ImageBytes: Sync {}
+
+struct Cells {
+    let base: *mut u64
+    let count: Int
+    @verify
+    @inline(.always) func put(_ at: Int, _ value: u64)
+        requires 0 <= at && at < self.count
+        requires raw_aligned(self.base, 8)
+        requires raw_writable(self.base, MathInt(at) * 8, 8)
+        requires raw_initialized(self.base, MathInt(at) * 8, 8)
+        modifies raw_bytes(self.base, MathInt(at) * 8, 8)
+        ensures encodes_le64(raw_bytes(self.base, MathInt(at) * 8, 8), value)
+    {
+        if at < 0 || at >= self.count { core.panic("write outside a result table") }
+        unsafe { *raw.offset(self.base, by: at) = value }
+    }
+    @verify
+    @inline(.always) func get(_ at: Int) -> u64
+        requires 0 <= at && at < self.count
+        requires raw_aligned(self.base, 8)
+        requires raw_readable(self.base, MathInt(at) * 8, 8)
+        ensures MathInt(result) == MathInt(raw_bytes(self.base, MathInt(at) * 8, 8)[0]) +
+            MathInt(raw_bytes(self.base, MathInt(at) * 8, 8)[1]) * 0x100 +
+            MathInt(raw_bytes(self.base, MathInt(at) * 8, 8)[2]) * 0x1_0000 +
+            MathInt(raw_bytes(self.base, MathInt(at) * 8, 8)[3]) * 0x100_0000 +
+            MathInt(raw_bytes(self.base, MathInt(at) * 8, 8)[4]) * 0x1_0000_0000 +
+            MathInt(raw_bytes(self.base, MathInt(at) * 8, 8)[5]) * 0x100_0000_0000 +
+            MathInt(raw_bytes(self.base, MathInt(at) * 8, 8)[6]) * 0x1_0000_0000_0000 +
+            MathInt(raw_bytes(self.base, MathInt(at) * 8, 8)[7]) * 0x100_0000_0000_0000
+    {
+        if at < 0 || at >= self.count { core.panic("read outside a result table") }
+        unsafe { return *raw.offset(self.base, by: at) }
+    }
+
+    @verify
+    @inline(.always) func put_digest(_ chunk: Int, _ a: u64, _ b: u64)
+        requires 0 <= chunk && MathInt(chunk) * 2 + 2 <= MathInt(self.count)
+        requires raw_aligned(self.base, 8)
+        requires raw_writable(self.base, 0, MathInt(self.count) * 8)
+        requires raw_initialized(self.base, MathInt(chunk) * 16, 16)
+        modifies raw_bytes(self.base, MathInt(chunk) * 16, 16)
+        ensures encodes_le64(raw_bytes(self.base, MathInt(chunk) * 16, 8), a)
+        ensures encodes_le64(raw_bytes(self.base, MathInt(chunk) * 16 + 8, 8), b)
+    {
+        let first = chunk * 2
+        self.put(first, a)
+        self.put(first + 1, b)
+        unsafe {
+            let _pair = raw.offset(self.base, by: first)
+            proof { assert(raw_disjoint(self.base, MathInt(chunk) * 16, _pair, 16)) }
+        }
+    }
+}
+
+struct Flags {
+    let base: *mut u8
+    let count: Int
+    @verify
+    @inline(.always) func set(_ at: Int)
+        requires 0 <= at && at < self.count
+        requires raw_writable(self.base, at, 1)
+        requires raw_initialized(self.base, at, 1)
+        modifies raw_bytes(self.base, at, 1)
+        ensures raw_bytes(self.base, at, 1)[0] == 1
+    {
+        if at < 0 || at >= self.count { core.panic("write outside a flag table") }
+        unsafe { *raw.offset(self.base, by: at) = 1 }
+    }
+}
+unsafe extension Flags: Send {}
+unsafe extension Flags: Sync {}
+unsafe extension Cells: Send {}
+unsafe extension Cells: Sync {}
+
+func chunk_digest(_ bytes: ReadSpan<u8>) -> (u64, u64) {
+    var a: u64 = 0x61c8_864e_7a14_3579 ^ u64(bytes.count)
+    var b: u64 = 0xc2b2_ae3d_27d4_eb4f
+    var c: u64 = 0x85eb_ca77_c2b2_ae63
+    var d: u64 = 0x9e37_79b1_85eb_ca87
+    var at = 0
+    while at + 32 <= bytes.count {
+        a = (a ^ le64(bytes, at)) &* 0x9e37_79b1_85eb_ca87
+        b = (b ^ le64(bytes, at + 8)) &* 0x85eb_ca77_c2b2_ae63
+        c = (c ^ le64(bytes, at + 16)) &* 0xc2b2_ae3d_27d4_eb4f
+        d = (d ^ le64(bytes, at + 24)) &* 0x9e37_79b1_85eb_ca87
+        a = a ^ (a >> 29)
+        b = b ^ (b >> 31)
+        c = c ^ (c >> 29)
+        d = d ^ (d >> 31)
+        at += 32
+    }
+    while at + 8 <= bytes.count {
+        a = (a ^ le64(bytes, at)) &* 0x9e37_79b1_85eb_ca87
+        a = a ^ (a >> 29)
+        at += 8
+    }
+    var tail: u64 = 0
+    var shift: u64 = 0
+    while at < bytes.count {
+        tail = tail | (u64(bytes[at]) << shift)
+        shift += 8
+        at += 1
+    }
+    a = (a ^ tail) &* 0xc2b2_ae3d_27d4_eb4f
+    let first = (a ^ ((b << 1) | (b >> 63))) &* 0x9e37_79b1_85eb_ca87
+    let second = (c ^ ((d << 1) | (d >> 63))) &* 0x85eb_ca77_c2b2_ae63
+    let x = first ^ (second >> 29) ^ (first >> 32)
+    let y = second &+ (first &* 0xc2b2_ae3d_27d4_eb4f)
+    return (x, y ^ (y >> 31))
+}
+
+proof func word_range(_ a: u8, _ b: u8, _ c: u8, _ d: u8)
+    ensures 0 <= MathInt(a) + MathInt(b) * 0x100 + MathInt(c) * 0x1_0000 + MathInt(d) * 0x100_0000
+    ensures MathInt(a) + MathInt(b) * 0x100 + MathInt(c) * 0x1_0000 + MathInt(d) * 0x100_0000 < 0x1_0000_0000
+{}
+
+struct RelaInfo {
+    let kind: u32
+    let symbol: Int
+}
+
+@verify
+@inline(.always) func rela_info(_ bytes: ReadSpan<u8>, _ at: Int) -> RelaInfo
+    requires 0 <= at && at <= bytes.count - 24
+    ensures MathInt(result.kind) == little32(snapshot(bytes), MathInt(at) + 8)
+    ensures MathInt(result.symbol) == little32(snapshot(bytes), MathInt(at) + 12)
+{
+    proof { word_range(bytes[at + 8], bytes[at + 9], bytes[at + 10], bytes[at + 11]) }
+    let info = le64(bytes, at + 8)
+    return RelaInfo(kind: u32(truncating: info), symbol: Int(info >> 32))
+}
+
+@verify
+@inline(.always) func apply_debug_field(_ image: ImageBytes, _ position: Int, _ width: Int,
+                                       _ target: u64, _ dropped: Bool, _ tombstone: u64,
+                                       _ write: Bool) -> Bool
+    requires width == 4 || width == 8
+    requires 0 <= image.count && 0 <= position && position <= image.count - width
+    requires raw_writable(image.base, position, width) && raw_initialized(image.base, position, width)
+    modifies raw_bytes(image.base, position, width)
+    ensures result == (width == 8 || target >> 32 == 0 || fits_s32(target))
+    ensures (!write || !result) ==> raw_bytes(image.base, position, width) ==
+        old(raw_bytes(image.base, position, width))
+    ensures write && width == 8 ==>
+        encodes_le64(raw_bytes(image.base, position, 8), if dropped { tombstone } else { target })
+    ensures write && width == 4 && result ==>
+        encodes_le32(raw_bytes(image.base, position, 4), u32(truncating: target))
+{
+    if width == 8 {
+        if write { image.put64(position, if dropped { tombstone } else { target }) }
+    } else if target > 0xffff_ffff && target < 0xffff_ffff_8000_0000 {
+        return false
+    } else if write {
+        image.put32(position, u32(truncating: target))
+    }
+    return true
+}
+
+struct RelocationSite {
+    let output: u64
+    let placement: u64
+    let offset: u64
+
+    @verify
+    @inline(.always) func position() -> Int
+        requires file_position(self) <= 0x7fff_ffff_ffff_ffff
+        ensures MathInt(result) == file_position(self)
+    {
+        return Int(self.output + (self.placement + self.offset))
+    }
+}
+spec func file_position(_ site: RelocationSite) -> MathInt {
+    return MathInt(site.output) + MathInt(site.placement) + MathInt(site.offset)
+}
+
+@verify
+@inline(.always) func field_fits(_ offset: u64, _ width: Int, _ size: u64) -> Bool
+    requires 0 < width
+    ensures result == (MathInt(offset) + MathInt(width) <= MathInt(size))
+{
+    return offset <= size && u64(width) <= size - offset
+}
+
+@verify
+@inline(.always) func merged_lookup_offset(_ addend: u64, _ size: u64) -> u64
+    ensures result <= size
+    ensures addend >> 63 == 1 ==> result == 0
+    ensures addend >> 63 == 0 && addend <= size ==> result == addend
+    ensures addend >> 63 == 0 && size < addend ==> result == size
+{
+    if i64(truncating: addend) < 0 { return 0 }
+    if addend > size { return size }
+    return addend
+}
+
+struct RelocationBase {
+    let address: u64
+    let inside: u64 = 0
+    let dropped: Bool = false
+
+    @verify
+    @inline(.always) func target(_ addend: u64) -> u64
+        ensures MathInt(result) == (MathInt(self.address) + MathInt(addend) +
+            0x1_0000_0000_0000_0000 - MathInt(self.inside)) %
+            0x1_0000_0000_0000_0000
+        ensures result == (self.address &+ addend &- self.inside)
+    {
+        return self.address &+ addend &- self.inside
+    }
+}
+
+@verify
+func debug_tombstone(_ name: ReadSpan<u8>) -> u64
+    ensures result == 0 || result == 1
+    ensures (result == 1) == (snapshot(name) == ".debug_ranges" || snapshot(name) == ".debug_loc")
+{
+    if core.bytes_equal(name, core.string_bytes(".debug_ranges")) ||
+        core.bytes_equal(name, core.string_bytes(".debug_loc")) { return 1 }
+    return 0
+}
+
+@verify
+@inline(.always) func relocate_debug(_ image: ImageBytes, _ site: RelocationSite, _ width: Int,
+                                    _ base: RelocationBase, _ addend: u64, _ tombstone: u64,
+                                    _ write: Bool) -> Bool
+    requires width == 4 || width == 8
+    requires file_position(site) + MathInt(width) <= MathInt(image.count)
+    requires raw_writable(image.base, file_position(site), width)
+    requires raw_initialized(image.base, file_position(site), width)
+    modifies raw_bytes(image.base, file_position(site), width)
+    ensures result == (width == 8 || (base.address &+ addend &- base.inside) >> 32 == 0 ||
+        fits_s32(base.address &+ addend &- base.inside))
+    ensures (!write || !result) ==> raw_bytes(image.base, file_position(site), width) ==
+        old(raw_bytes(image.base, file_position(site), width))
+    ensures write && width == 8 ==> encodes_le64(raw_bytes(image.base, file_position(site), 8),
+        if base.dropped { tombstone } else { base.address &+ addend &- base.inside })
+    ensures write && width == 4 && result ==> encodes_le32(raw_bytes(image.base, file_position(site), 4),
+        u32(truncating: base.address &+ addend &- base.inside))
+{
+    return apply_debug_field(image, site.position(), width, base.target(addend),
+        base.dropped, tombstone, write)
+}
+
+// One slot holds the entire resolution. A merged section symbol needs a fresh
+// lookup for each addend, so cache the section number instead of the address.
+struct CachedSymbol {
+    let symbol: Int = -1
+    let address: u64 = 0
+    let merged: u32 = 0
+    let dropped: Bool = false
+}
+
+spec func same_symbol(_ a: CachedSymbol, _ b: CachedSymbol) -> Bool {
+    return a.symbol == b.symbol && a.address == b.address &&
+        a.merged == b.merged && a.dropped == b.dropped
+}
+
+struct RelocationCache {
+    var slots: [CachedSymbol; 8] = [CachedSymbol(); 8]
+
+    @verify
+    @inline(.always) func lookup(_ symbol: Int) -> CachedSymbol
+        requires 0 <= symbol
+        ensures (result.symbol == symbol) == (self.slots[symbol % 8].symbol == symbol)
+        ensures result.symbol == symbol ==> same_symbol(result, self.slots[symbol % 8])
+        ensures result.symbol != symbol ==> result.symbol == -1 && result.address == 0 &&
+            result.merged == 0 && !result.dropped
+    {
+        let entry = self.slots[symbol & 7]
+        if entry.symbol == symbol { return entry }
+        return CachedSymbol()
+    }
+
+    @verify
+    @inline(.always) mutating func remember(_ entry: CachedSymbol)
+        requires 0 <= entry.symbol
+        modifies self.slots[entry.symbol % 8]
+        ensures same_symbol(self.slots[entry.symbol % 8], entry)
+        ensures forall (i: MathInt) { 0 <= i && i < 8 && i != MathInt(entry.symbol) % 8 ==>
+            same_symbol(self.slots[i], old(self.slots[i])) }
+    {
+        self.slots[entry.symbol & 7] = entry
+    }
+}
+
+@verify
+func empty_relocation_cache() -> RelocationCache
+    ensures forall (i: MathInt) { 0 <= i && i < 8 ==> result.slots[i].symbol == -1 }
+{
+    return RelocationCache()
+}
+
+@verify
+@inline(.always) func cached_global(_ values: borrowing core.Buffer<u64>, _ id: SymId,
+                                    _ symbol: Int, _ dropped: Bool) -> CachedSymbol
+    requires 0 <= symbol && 1 <= id.index && MathInt(id.index) <= core.contents(values).count
+    ensures result.symbol == symbol && result.merged == 0 && result.dropped == dropped
+    ensures result.address == core.contents(values)[MathInt(id.index) - 1]
+{
+    return CachedSymbol(symbol: symbol, address: global_address(values, id), dropped: dropped)
+}
+
+extension Link {
+    // All entries in a cache belong to one input file and one output section.
+    // The addend varies by relocation, so it never participates in a fill.
+    @inline(.always) func relocation_symbol(_ bytes: ReadSpan<u8>, _ file: Int, _ symbol: Int,
+                                            _ first_global: Int, _ table: Int, _ loaded: Bool) -> CachedSymbol {
+        if symbol < first_global {
+            let named = self.files[file].object.symbol_section(bytes, symbol)
+            if named != section_index_undefined && named < section_index_reserved &&
+                Int(named) < self.files[file].places.count() {
+                let place = self.files[file].places[Int(named)]
+                let info = table + symbol * elf_symbol_size + 4
+                if place.pool != 0 && bytes[info] & 0x0f == 3 {
+                    return CachedSymbol(symbol: symbol, merged: named)
+                }
+                if place.section == 0 { return CachedSymbol(symbol: symbol, dropped: !loaded) }
+                if place.pool == 0 && !place.frames &&
+                    (self.indirect_local.count() == 0 || bytes[info] & 0x0f != 10) {
+                    let address = local_address(bytes, table, symbol,
+                        self.outputs[Int(place.section) - 1].address, place.offset)
+                    return CachedSymbol(symbol: symbol, address: address)
+                }
+            }
+        }
+        let id = self.global_of(file, symbol)
+        let dropped = !loaded && self.defined_in_dropped(file, symbol)
+        if id.index != 0 { return cached_global(self.values, id, symbol, dropped) }
+        return CachedSymbol(symbol: symbol, address: self.local_symbol_address(file, symbol),
+                            dropped: dropped)
+    }
+
+    func thread_size() -> u64 {
+        for i in 0..<self.segments.count() {
+            if self.segments[i].kind == segment_tls { return self.segments[i].memory_size }
+        }
+        return 0
+    }
+
+    func offset_table_address() -> u64 {
+        if offset_table_is_slots(self.machine) && self.dyn.plt_slots.section != 0 { return self.reserved_address(self.dyn.plt_slots) }
+        if self.got_section == 0 { return 0 }
+        return self.outputs[Int(self.got_section) - 1].address
+    }
+
+    func thread_image() -> (u64, u64) {
+        for i in 0..<self.segments.count() {
+            if self.segments[i].kind == segment_tls { return (self.segments[i].address, self.segments[i].alignment) }
+        }
+        return (0, 1)
+    }
+
+    func relocate_section(_ image: ImageBytes, _ file: Int, _ number: Int, _ sink: inout core.Buffer<Problem>, write: Bool,
+                          first: Int = 0, limit: Int = -1) {
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let row = self.files[file].object.sections[number]
+        let place = self.files[file].places[number]
+        let table = self.files[file].object.sections[Int(row.relocations)]
+        let section = self.outputs[Int(place.section) - 1]
+        let slot = self.files[file].sections_at + number
+        var made: u64 = 0
+        let (thread_start, thread_alignment) = self.thread_image()
+        let thread_bias = thread_bias(self.machine, thread_start, thread_alignment, self.thread_size())
+        let offset_table = self.offset_table_address()
+        var taken = false
+        var got_base: u64 = 0
+        if self.got_section != 0 { got_base = self.outputs[Int(self.got_section) - 1].address + self.got_start }
+        // Discarded targets ignore the addend. Use 1 in .debug_ranges and .debug_loc because
+        // a pair of zeros terminates the list.
+        let loaded = section.flags & flag_alloc != 0
+        var tombstone: u64 = 0
+        if !loaded {
+            let name = self.output_section_name(Int(place.section) - 1)
+            tombstone = debug_tombstone(name)
+        }
+        var cache = empty_relocation_cache()
+        var cursor = MergedCursor(section: -1, start: 0, first: 0, count: 0, size: 0)
+        let first_global = self.files[file].object.first_global
+        let symbol_table = Int(self.files[file].object.symbols)
+        var end = limit
+        if end < 0 { end = Int(table.size) / elf_rela_size }
+        for r in first..<end {
+            let at = Int(table.offset) + r * elf_rela_size
+            let info = rela_info(bytes, at)
+            let kind = info.kind
+            let symbol = info.symbol
+            if taken { taken = false; continue }
+            let plain = plain_width(self.machine, kind)
+            var width = plain
+            if width == 0 { width = reloc_width(self.machine, kind) }
+            if width == 0 || symbol >= self.files[file].object.symbol_count {
+                if loaded || reloc_is_none(self.machine, kind) { continue }
+                if width == 0 {
+                    sink.append(Problem(code: .unsupported_input, message: "relocation kind", number: i64(kind), input: u32(file + 1)))
+                } else {
+                    sink.append(Problem(code: .malformed_input, message: "relocation names a symbol outside the symbol table", number: i64(number), input: u32(file + 1)))
+                }
+                continue
+            }
+            let offset = le64(bytes, at)
+            if !field_fits(offset, width, row.size) {
+                if !loaded { sink.append(Problem(code: .malformed_input, message: "relocation lies outside its section", number: i64(number), input: u32(file + 1))) }
+                continue
+            }
+            let addend = le64(bytes, at + 16)
+            var site = RelocationSite(output: section.offset, placement: place.offset, offset: offset)
+            if place.frames {
+                let moved = self.frame_moved(file, offset)
+                if moved == frame_dropped { continue }
+                site = RelocationSite(output: section.offset, placement: 0, offset: moved)
+            }
+            var cached = cache.lookup(symbol)
+            if cached.symbol == -1 {
+                cached = self.relocation_symbol(bytes, file, symbol, first_global, symbol_table, loaded)
+                cache.remember(cached)
+            }
+            var base = RelocationBase(address: cached.address, dropped: cached.dropped)
+            if cached.merged != 0 {
+                let named = Int(cached.merged)
+                if named != cursor.section { cursor = self.merged_cursor(file, named) }
+                let inside = merged_lookup_offset(addend, cursor.size)
+                base = RelocationBase(address: self.merged_at(&cursor, inside), inside: inside)
+            }
+            if !loaded && plain != 0 {
+                if !relocate_debug(image, site, plain, base, addend, tombstone, write) {
+                    sink.append(Problem(code: .relocation_range, message: "relocated value does not fit its field", number: i64(kind), input: u32(file + 1)))
+                }
+                continue
+            }
+            let position = site.position()
+            let address = section.address + (site.placement + site.offset)
+            var target = base.target(addend)
+            let id = self.global_of(file, symbol)
+            if !loaded && (reloc_uses_got(self.machine, kind) || (reloc_is_thread_local(self.machine, kind) && !reloc_is_module_offset(self.machine, kind)) ||
+                (reloc_is_call(self.machine, kind) && self.preemptible(id))) {
+                sink.append(Problem(code: .unsupported_input, message: "relocation that needs a table entry, in a section that is not loaded",
+                    number: i64(kind), input: u32(file + 1), symbol: id.index))
+                continue
+            }
+            if self.preemptible(id) {
+                if reloc_is_call(self.machine, kind) || self.canonical(id) { target = self.plt_address(id) &+ addend } else { target = 0 }
+            }
+            let undefined = self.is_undefined(file, symbol)
+            if undefined && reloc_is_branch(self.machine, kind) { target = branch_past(self.machine, address) }
+            if reloc_is_call(self.machine, kind) && self.thunks.islands.count() != 0 && !branch_fits(self.machine, target, address) {
+                target = self.thunk_for(address, target)
+            }
+            var entry: u64 = 0
+            if reloc_uses_got(self.machine, kind) {
+                var direct = self.direct_form(file, symbol, kind, bytes[Int(row.offset)..<Int(row.offset + row.size)], Int(offset))
+                let distance = target &- address
+                if direct != 0 && !self.all_near && distance >= 0x7fff_ff00 && distance < 0 &- 0x7fff_ff00 { direct = 0 }
+                if direct != 0 {
+                    var fit: Fit = .fits
+                    if write { reloc_got_rewrite(self.machine, image, position, direct, target: target, place: address, fit: &fit) }
+                    if fit != .fits {
+                        sink.append(Problem(code: .relocation_range, message: "relocated value does not fit its field", number: i64(kind), input: u32(file + 1)))
+                    }
+                    continue
+                }
+                let id = self.global_of(file, symbol)
+                if id.index != 0 && self.got_entry[Int(id.index) - 1] != 0 {
+                    entry = got_base + u64(self.got_entry[Int(id.index) - 1] - 1) * 8 &+ addend
+                }
+            }
+            var thread_offset = target &- thread_start &+ thread_bias
+            if undefined { thread_offset = thread_bias &+ addend }
+            let entry_addend = reloc_entry_addend(self.machine, kind, addend)
+            if loaded && !self.shared && reloc_has_form(self.machine, kind) {
+                let library = self.dynamic && self.imported(id)
+                let form = reloc_form(self.machine, kind, bytes[Int(row.offset)..<Int(row.offset + row.size)], Int(offset), library: library)
+                if form == 0xff { continue }
+                if form != 0 {
+                    var tls_entry: u64 = 0
+                    if reloc_form_uses_entry(self.machine, form) { tls_entry = got_base + u64(self.got.count() + Int(self.tls_got_entry[Int(id.index)]) - 1) * 8 }
+                    var fit: Fit = .fits
+                    if write {
+                        reloc_rewrite(self.machine, image, position, form, bytes[Int(row.offset)..<Int(row.offset + row.size)], Int(offset), place: address,
+                            thread_offset: thread_offset &- addend &+ entry_addend, entry: tls_entry, fit: &fit)
+                    }
+                    if fit != .fits {
+                        sink.append(Problem(code: .relocation_range, message: "relocated value does not fit its field", number: i64(kind), input: u32(file + 1)))
+                    }
+                    taken = reloc_form_takes_next(self.machine, form)
+                    continue
+                }
+            }
+            var old: u64 = 0
+            if write { for i in 0..<width { old = old | (u64(image.get(position + i)) << u64(i * 8)) } }
+            var fit: Fit = .fits
+            var value: u64 = 0
+            if self.shared && reloc_is_descriptor(self.machine, kind) {
+                let index = self.descriptor_index(file, symbol, entry_addend, limit: Int(self.dyn.descriptor_first[file + 1]))
+                value = reloc_descriptor_patch(self.machine, kind, old: old, entry: self.descriptor_address(index), place: address, addend: addend &- entry_addend, fit: &fit)
+            } else if self.shared && (reloc_is_general_dynamic(self.machine, kind) || reloc_is_local_dynamic(self.machine, kind)) {
+                var pair: u8 = 2
+                var named = 0
+                if reloc_is_general_dynamic(self.machine, kind) {
+                    pair = 1
+                    named = symbol
+                }
+                let index = self.descriptor_index(file, named, 0, limit: Int(self.dyn.descriptor_first[file + 1]), pair: pair)
+                value = reloc_library_tls_patch(self.machine, kind, old: old, entry: self.descriptor_address(index), place: address, addend: addend, fit: &fit)
+            } else if self.shared && !self.imported(id) && reloc_is_initial_exec(self.machine, kind) {
+                let index = self.descriptor_index(file, symbol, entry_addend, limit: Int(self.dyn.descriptor_first[file + 1]), initial_exec: true)
+                value = reloc_library_tls_patch(self.machine, kind, old: old, entry: self.descriptor_address(index), place: address, addend: addend &- entry_addend, fit: &fit)
+            } else if self.dynamic && reloc_reaches_library_tls(self.machine, kind) && self.imported(id) {
+                let tls_entry = got_base + u64(self.got.count() + Int(self.tls_got_entry[Int(id.index)]) - 1) * 8
+                value = reloc_library_tls_patch(self.machine, kind, old: old, entry: tls_entry, place: address, addend: addend &- entry_addend, fit: &fit)
+            } else {
+                var size: u64 = 0
+                if reloc_is_size(self.machine, kind) { size = self.symbol_size(file, symbol) }
+                value = reloc_patch(self.machine, kind, old: old, RelocationInput(target: target, place: address, got: entry,
+                    thread_offset: thread_offset, addend: addend, table: offset_table, thread_start: thread_start, size: size), fit: &fit)
+            }
+            if fit == .out_of_range {
+                sink.append(Problem(code: .relocation_range, message: "relocated value does not fit its field", number: i64(kind), input: u32(file + 1)))
+            } else if fit == .misaligned {
+                sink.append(Problem(code: .relocation_range, message: "relocated value is not aligned for its field", number: i64(kind), input: u32(file + 1)))
+            }
+            var need = self.dynamic_need(file, symbol, kind, row.flags)
+            if need == 1 && self.packs_relative(file, number, symbol, kind, offset) { need = 0 }
+            let applied = need == 0 || !self.no_apply_dynamic
+            if write && applied { for i in 0..<width { image.put(position + i, u8(truncating: value >> u64(i * 8))) } }
+            if need != 0 {
+                if write {
+                    let index = self.dyn.got_relocations + self.dyn.first_relocation[slot] + made
+                    if need == 2 {
+                        self.write_relocation(image, index, place: address, info: (u64(self.dyn.index[Int(id.index)]) << 32) | u64(dynamic_symbolic(self.machine)), addend: addend)
+                    } else {
+                        self.write_relocation(image, index, place: address, info: u64(dynamic_relative(self.machine)), addend: target)
+                    }
+                }
+                made += 1
+            }
+        }
+    }
+
+    func write_file_sections(_ image: ImageBytes, _ file: Int, _ first: Int, _ end: Int, write: Bool, _ sink: inout core.Buffer<Problem>) {
+        if !self.files[file].live { return }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        for s in first..<end {
+            let place = self.files[file].places[s]
+            if place.pool != 0 {
+                if write { self.write_merged(image, file, s) }
+                continue
+            }
+            if place.section == 0 || place.folded { continue }
+            let row = self.files[file].object.sections[s]
+            if row.kind == section_nobits { continue }
+            if place.frames {
+                if write { self.write_frames(image, file) }
+                if row.relocations != 0 { self.relocate_section(image, file, s, &sink, write: write) }
+                continue
+            }
+            if write {
+                let position = Int(self.outputs[Int(place.section) - 1].offset + place.offset)
+                image.put_bytes(position, bytes[Int(row.offset)..<Int(row.offset) + Int(row.size)])
+            }
+            if row.relocations != 0 { self.relocate_section(image, file, s, &sink, write: write) }
+            if write && self.emit_relocs { self.emit_section_relocations(image, file, s) }
+        }
+    }
+
+    func header_names() -> (core.Buffer<u8>, core.Buffer<u32>, u32) {
+        var names = core.buffer<u8>(capacity: self.names.count() + self.outputs.count() + 16)
+        names.append(0)
+        var name_at = core.buffer<u32>(capacity: self.outputs.count())
+        for i in 0..<self.outputs.count() {
+            name_at.append(u32(names.count()))
+            for byte in self.output_section_name(i) { names.append(byte) }
+            names.append(0)
+        }
+        let names_name = u32(names.count())
+        for byte in core.string_bytes(".shstrtab") { names.append(byte) }
+        names.append(0)
+        return (consume names, consume name_at, names_name)
+    }
+
+    func image_size() -> Int {
+        if self.no_section_headers { return Int(self.section_end) }
+        let (names, _, _) = self.header_names()
+        let table = Int(align_up(u64(Int(self.section_end) + names.count()), 8))
+        return table + (self.order.count() + 2) * elf_section_size
+    }
+
+    mutating func write_image(into image: ImageBytes, entry: u64, _ workers: borrowing Pool) {
+        let (names, name_at, names_name) = self.header_names()
+        let names_offset = Int(self.section_end)
+        let table = Int(align_up(u64(names_offset + names.count()), 8))
+        let section_count = self.order.count() + 2
+        if image.count != self.image_size() { core.panic("output image of the wrong size") }
+        if section_count >= Int(section_number_reserved) && !self.no_section_headers {
+            self.problems.append(Problem(code: .input_limit, message: "output would have more sections than hld numbers in a program (65279 at most)"))
+        }
+
+        image.put(0, 0x7f); image.put(1, 0x45); image.put(2, 0x4c); image.put(3, 0x46); image.put(4, 2); image.put(5, 1); image.put(6, 1)
+        if self.position_independent() { image.field16(16, u64(elf_type_shared)) } else { image.field16(16, u64(elf_type_executable)) }
+        image.field16(18, u64(self.machine)); image.field32(20, 1)
+        image.field64(24, entry); image.field64(32, u64(elf_header_size))
+        image.field16(52, u64(elf_header_size)); image.field16(54, u64(elf_program_size)); image.field16(56, u64(self.segments.count()))
+        if !self.no_section_headers {
+            image.field64(40, u64(table))
+            image.field16(58, u64(elf_section_size)); image.field16(60, u64(section_count)); image.field16(62, u64(section_count - 1))
+        }
+        for i in 0..<self.segments.count() {
+            let at = elf_header_size + i * elf_program_size
+            let segment = self.segments[i]
+            image.field32(at, u64(segment.kind)); image.field32(at + 4, u64(segment.flags)); image.field64(at + 8, segment.offset)
+            image.field64(at + 16, segment.address); image.field64(at + 24, segment.address &+ segment.load_delta)
+            image.field64(at + 32, segment.file_size); image.field64(at + 40, segment.memory_size); image.field64(at + 48, segment.alignment)
+        }
+        let misfits = sync.atomic(0)
+        let parts = self.copy_parts(workers)
+        let copy = { [link = borrow self, to = image, bad = borrow misfits, jobs = borrow parts] (begin: Int, end: Int, worker: Int) -> () in
+            var found = core.buffer<Problem>(capacity: 0)
+            for i in begin..<end {
+                let part = link.pointee.copy_part(jobs.pointee, i)
+                if part.relocation_end == 0 {
+                    link.pointee.write_file_sections(to, part.file, part.first, part.end, write: true, &found)
+                } else {
+                    link.pointee.write_debug_part(to, part, &found)
+                }
+            }
+            if found.count() != 0 { _ = bad.pointee.fetch_add(found.count(), ordering: .relaxed) }
+            return ()
+        }
+        if parts.count() == 0 { each(workers, count: self.files.count(), grain: 4, copy) }
+        else { each(workers, count: parts.count(), grain: 1, copy) }
+        self.mark("copy and relocate")
+        self.apply_erratum_fixes(image)
+        self.write_symbol_table(image, workers)
+        self.mark("write symbol table")
+        self.write_dynamic(image)
+        self.write_relr(image)
+        self.write_script_fill(image)
+        self.write_script_data(image)
+        self.write_property_note(image)
+        self.write_gdb_index(image)
+        self.write_thunks(image)
+        if self.frame_header.section != 0 { self.write_frame_header(image) }
+        if misfits.load(ordering: .relaxed) != 0 {
+            var found = core.buffer<Problem>(capacity: 8)
+            for f in 0..<self.files.count() { self.write_file_sections(image, f, 0, self.files[f].places.count(), write: false, &found) }
+            for i in 0..<found.count() { self.problems.append(found[i]) }
+        }
+        if self.got_section != 0 {
+            let got = self.outputs[Int(self.got_section) - 1]
+            let first = Int(got.offset + self.got_start)
+            var made: u64 = 0
+            for i in 0..<self.got.count() {
+                let id = self.got[i]
+                let place = got.address + self.got_start + u64(i * 8)
+                if self.preemptible(id) {
+                    image.field64(first + i * 8, 0)
+                    self.write_relocation(image, made, place: place, info: (u64(self.dyn.index[Int(id.index)]) << 32) | u64(dynamic_glob_dat(self.machine)), addend: 0)
+                    made += 1
+                    continue
+                }
+                let value = self.values[Int(id.index) - 1]
+                let relocated = self.dynamic && self.got_needs_relocation(id) && !self.packs_relative_entry(id)
+                if !relocated || !self.no_apply_dynamic { image.field64(first + i * 8, value) }
+                if relocated {
+                    self.write_relocation(image, made, place: place, info: u64(dynamic_relative(self.machine)), addend: value)
+                    made += 1
+                }
+            }
+            for i in 0..<self.tls_got.count() {
+                let place = got.address + self.got_start + u64((self.got.count() + i) * 8)
+                image.field64(first + (self.got.count() + i) * 8, 0)
+                self.write_relocation(image, made, place: place,
+                    info: (u64(self.dyn.index[Int(self.tls_got[i].index)]) << 32) | u64(dynamic_thread_offset(self.machine)), addend: 0)
+                made += 1
+            }
+            for c in 0..<self.dyn.copies.count() {
+                let copy = self.dyn.copies[c]
+                let id = self.global_id(Int(copy.file), Int(copy.symbol))
+                self.write_relocation(image, made, place: self.copy_address(id), info: (u64(self.dyn.index[Int(id.index)]) << 32) | u64(dynamic_copy(self.machine)), addend: 0)
+                made += 1
+            }
+            let (thread_start, _) = self.thread_image()
+            for i in 0..<self.dyn.descriptors.count() {
+                let d = self.dyn.descriptors[i]
+                let place = self.descriptor_address(i)
+                if d.pair != 0 {
+                    let at = Int(got.offset + (place - got.address))
+                    if d.pair == 1 && d.target.index != 0 && self.preemptible(d.target) {
+                        let named = u64(self.dyn.index[Int(d.target.index)]) << 32
+                        self.write_relocation(image, made, place: place, info: named | u64(dynamic_module(self.machine)), addend: 0)
+                        self.write_relocation(image, made + 1, place: place + 8, info: named | u64(dynamic_module_offset(self.machine)), addend: 0)
+                        made += 2
+                        continue
+                    }
+                    self.write_relocation(image, made, place: place, info: u64(dynamic_module(self.machine)), addend: 0)
+                    made += 1
+                    if d.pair == 1 { image.field64(at + 8, self.symbol_address(Int(d.file), Int(d.symbol)) &- thread_start) }
+                    continue
+                }
+                if d.initial_exec {
+                    if d.target.index != 0 && self.preemptible(d.target) {
+                        self.write_relocation(image, made, place: place,
+                            info: (u64(self.dyn.index[Int(d.target.index)]) << 32) | u64(dynamic_thread_offset(self.machine)), addend: d.addend)
+                    } else {
+                        let offset = self.symbol_address(Int(d.file), Int(d.symbol)) &+ d.addend &- thread_start
+                        self.write_relocation(image, made, place: place, info: u64(dynamic_thread_offset(self.machine)), addend: offset)
+                    }
+                    made += 1
+                    continue
+                }
+                if d.id.index != 0 && self.preemptible(d.id) {
+                    self.write_relocation(image, made, place: place, info: (u64(self.dyn.index[Int(d.id.index)]) << 32) | u64(dynamic_descriptor(self.machine)), addend: d.addend)
+                } else {
+                    let offset = self.symbol_address(Int(d.file), Int(d.symbol)) &+ d.addend &- thread_start
+                    self.write_relocation(image, made, place: place, info: u64(dynamic_descriptor(self.machine)), addend: offset)
+                }
+                made += 1
+            }
+        }
+        let stub_size = self.stub_size()
+        for i in 0..<self.indirect_total() {
+            let stubs = self.outputs[Int(self.stub_section) - 1]
+            let slots = self.outputs[Int(self.slot_section) - 1]
+            let stub = stubs.address + self.stub_base + u64(i * stub_size)
+            let slot = slots.address + self.slot_base + u64(i * 8)
+            let at = Int(stubs.offset + self.stub_base) + i * stub_size
+            let misfit = write_plt_entry(self.machine, image, at: at, address: stub, slot: slot, index: 0, guarded: self.branch_targets())
+            if misfit != 0 { self.problems.append(Problem(code: .relocation_range, message: "relocated value does not fit its field", number: i64(misfit))) }
+            image.field64(Int(slots.offset + self.slot_base) + i * 8, self.resolvers[i])
+            if self.dynamic {
+                self.write_relocation(image, self.dyn.got_relocations + self.dyn.data_relocations + u64(i), place: slot,
+                    info: u64(dynamic_irelative(self.machine)), addend: self.resolvers[i])
+                continue
+            }
+            let request = Int(self.outputs[Int(self.request_section) - 1].offset + self.request_base) + i * elf_rela_size
+            image.field64(request, slot); image.field64(request + 8, u64(dynamic_irelative(self.machine))); image.field64(request + 16, self.resolvers[i])
+        }
+        if self.no_section_headers {
+            self.mark("write tables")
+            self.write_build_id(image, workers)
+            return
+        }
+        image.put_bytes(names_offset, names.span())
+        for position in 0..<self.order.count() {
+            let i = Int(self.order[position])
+            let at = table + (position + 1) * elf_section_size
+            let section = self.outputs[i]
+            image.field32(at, u64(name_at[i])); image.field32(at + 4, u64(section.kind)); image.field64(at + 8, section.flags)
+            image.field64(at + 16, section.address); image.field64(at + 24, section.offset); image.field64(at + 32, section.size)
+            image.field64(at + 48, section.alignment)
+            if section.kind == section_rela { image.field64(at + 56, u64(elf_rela_size)) }
+            if section.link != 0 { image.field32(at + 40, u64(self.header_number(section.link))) }
+            if section.info != 0 { image.field32(at + 44, u64(section.info)) }
+            if section.entry_size != 0 { image.field64(at + 56, section.entry_size) }
+            if self.symtab_section != 0 && i == self.header_owner(self.symtab_section) {
+                image.field32(at + 40, u64(self.header_number(self.strtab_section))); image.field32(at + 44, self.first_global_entry)
+                image.field64(at + 56, u64(elf_symbol_size))
+            }
+        }
+        let last = table + (section_count - 1) * elf_section_size
+        image.field32(last, u64(names_name)); image.field32(last + 4, u64(section_strtab))
+        image.field64(last + 24, u64(names_offset)); image.field64(last + 32, u64(names.count())); image.field64(last + 48, 1)
+        self.mark("write tables")
+        self.write_build_id(image, workers)
+    }
+
+    mutating func write_build_id(_ image: ImageBytes, _ workers: borrowing Pool) {
+        if self.package_section != 0 {
+            let at = Int(self.outputs[Int(self.package_section) - 1].offset + self.package_base)
+            image.field32(at, 4); image.field32(at + 4, u64(self.package_metadata.count() + 1)); image.field32(at + 8, 0xcafe_1a7e)
+            image.put(at + 12, 70); image.put(at + 13, 68); image.put(at + 14, 79)
+            for i in 0..<self.package_metadata.count() { image.put(at + 16 + i, self.package_metadata[i]) }
+        }
+        if self.note_section == 0 { return }
+        let note_at = Int(self.outputs[Int(self.note_section) - 1].offset + self.note_base)
+        image.field32(note_at, 4); image.field32(note_at + 4, u64(self.build_id_size())); image.field32(note_at + 8, 3)
+        image.put(note_at + 12, 71); image.put(note_at + 13, 78); image.put(note_at + 14, 85)
+        if self.build_id_given.count() != 0 {
+            for i in 0..<self.build_id_given.count() { image.put(note_at + 16 + i, self.build_id_given[i]) }
+            self.mark("build ID")
+        } else if self.build_id_md5 {
+            let hash = md5(image.span())
+            for i in 0..<16 { image.put(note_at + 16 + i, hash[i]) }
+            self.mark("build ID")
+        } else if self.build_id_sha256 {
+            switch digest.sha256(image.span()) {
+            case .ok(let hash): for i in 0..<32 { image.put(note_at + 16 + i, hash[i]) }
+            case .err(_): self.problems.append(Problem(code: .input_limit, message: "output is too large to hash for its build ID"))
+            }
+            self.mark("build ID")
+        } else if self.build_id_sha1 {
+            let hash = sha1(image.span())
+            for i in 0..<20 { image.put(note_at + 16 + i, hash[i]) }
+            self.mark("build ID")
+        } else {
+            let chunk = 1048576
+            let chunks = (image.count + chunk - 1) / chunk
+            var digests = core.buffer_zeroed<u64>(count: chunks * 2)
+            var cells = Cells(base: nil, count: chunks * 2)
+            unsafe { cells = Cells(base: &digests[0], count: chunks * 2) }
+            let digest_chunks = { [from = image, to = cells, size = chunk] (begin: Int, end: Int, worker: Int) -> () in
+                let all = from.span()
+                for c in begin..<end {
+                    var limit = (c + 1) * size
+                    if limit > all.count { limit = all.count }
+                    let (a, b) = chunk_digest(all[c * size..<limit])
+                    to.put_digest(c, a, b)
+                }
+                return ()
+            }
+            each(workers, count: chunks, grain: 1, digest_chunks)
+            var packed = core.buffer<u8>(capacity: chunks * 16)
+            for i in 0..<digests.count() { for k in 0..<8 { packed.append(u8(truncating: digests[i] >> u64(k * 8))) } }
+            switch digest.sha256(packed.span()) {
+            case .ok(let hash): for i in 0..<20 { image.put(note_at + 16 + i, hash[i]) }
+            case .err(_): self.problems.append(Problem(code: .input_limit, message: "output is too large to hash for its build ID"))
+            }
+            self.mark("build ID")
+        }
+    }
+
+    public mutating func link_executable(entry: ReadSpan<u8>, _ workers: borrowing Pool) -> Optional<core.Buffer<u8>> {
+        guard case .some(let size) = self.plan_executable(entry: entry, workers) else { return .none }
+        var out = core.buffer_zeroed<u8>(count: size)
+        var image = ImageBytes(base: nil, count: size)
+        unsafe { image = ImageBytes(base: &out[0], count: size) }
+        if !self.write_executable(into: image, workers) { return .none }
+        return .some(consume out)
+    }
+
+    mutating func write_executable(into image: ImageBytes, _ workers: borrowing Pool) -> Bool {
+        if self.relocatable { return self.write_relocatable(into: image, workers) }
+        self.write_image(into: image, entry: self.entry_address, workers); self.mark("write tables")
+        return self.problems.count() == 0
+    }
+
+    public mutating func plan_executable(entry: ReadSpan<u8>, _ workers: borrowing Pool) -> Optional<Int> {
+        if self.relocatable { return self.plan_relocatable(workers) }
+        if !self.shared { self.add_undefined(entry, required: false) }
+        if self.nmagic && !self.script.has_sections {
+            self.problems.append(Problem(code: .unsupported_input, message: "-n (--nmagic) without a linker script's SECTIONS (not done yet)"))
+            return .none
+        }
+        self.resolve(workers)
+        self.check_required_names()
+        self.check_version_names()
+        if self.problems.count() != 0 { return .none }
+        if self.gc_sections {
+            self.collect_garbage(entry: entry, workers); self.mark("collect garbage")
+            if self.problems.count() != 0 { return .none }
+        }
+        if self.position_independent() && !self.base_given { self.base = 0 }
+        if self.dynamic && !self.shared && !self.no_interpreter {
+            if self.dyn.interpreter.count() == 0 { self.set_interpreter(core.string_bytes(machine_interpreter(self.machine))) }
+            self.dyn.interp = self.reserve_at(".interp", kind: section_progbits, flags: flag_alloc, size: u64(self.dyn.interpreter.count() + 1), alignment: 1)
+        }
+        self.merge_properties(); self.mark("merge properties")
+        if self.problems.count() != 0 { return .none }
+        self.plan_direct_uses(workers); self.mark("plan direct uses")
+        self.choose_dynamic_symbols(workers); self.mark("choose dynamic symbols")
+        if self.problems.count() != 0 { return .none }
+        if self.icf != 0 {
+            if self.script.has_sections {
+                self.problems.append(Problem(code: .unsupported_input, message: "--icf with a linker script's SECTIONS (not done yet)"))
+                return .none
+            }
+            self.fold_identical(entry: entry, safe: self.icf == 2, workers); self.mark("fold identical code")
+        }
+        self.place_sections(workers); self.mark("place sections")
+        if self.problems.count() != 0 { return .none }
+        self.place_folded()
+        self.merge_sections(workers); self.mark("merge sections")
+        if self.problems.count() != 0 { return .none }
+        self.plan_frames(workers); self.mark("plan call frames")
+        if self.problems.count() != 0 { return .none }
+        self.plan_indirect()
+        if self.package_metadata.count() != 0 {
+            (self.package_section, self.package_base) = self.reserve(".note.package", kind: section_note, flags: flag_alloc,
+                size: self.package_note_size(), alignment: 4)
+        }
+        if self.build_id {
+            (self.note_section, self.note_base) = self.reserve(".note.gnu.build-id", kind: section_note, flags: flag_alloc, size: u64(16 + (self.build_id_size() + 3) / 4 * 4), alignment: 4)
+        }
+        self.scan_relocations(workers); self.mark("scan relocations")
+        self.plan_dynamic(); self.mark("plan dynamic sections")
+        self.plan_frame_header()
+        if self.gdb_index {
+            self.plan_gdb_index(workers); self.mark("plan the gdb index")
+            if self.problems.count() != 0 { return .none }
+        }
+        if self.fix_843419 {
+            // Append veneers after all code so reserving space for them cannot move an
+            // instruction across a page boundary.
+            (self.fix_section, self.fix_base) = self.reserve(".text.veneers", kind: section_progbits, flags: flag_alloc | flag_exec, size: 0, alignment: 4)
+        }
+        self.plan_symbol_table(workers); self.mark("plan symbol table")
+        self.plan_emitted_relocations()
+        if self.problems.count() != 0 { return .none }
+        // Changing addresses can resize the relocation table or require new veneers.
+        // Reservations only grow, preventing layout oscillation.
+        var rounds = 0
+        while true {
+            if self.script.has_sections { self.lay_out_script() } else { self.lay_out() }
+            var again = false
+            if self.fix_843419 {
+                self.fixes.clear()
+                self.find_erratum_sequences(workers)
+                let wanted = self.fix_base + u64(self.fixes.count() * 8)
+                if wanted > self.outputs[Int(self.fix_section) - 1].size {
+                    self.outputs[Int(self.fix_section) - 1].size = wanted
+                    again = true
+                }
+            }
+            if self.plan_thunks(workers) { again = true }
+            if self.dyn.relr.section != 0 {
+                self.dyn.relr_table = self.encode_relr(workers)
+                let wanted = self.dyn.relr.base + u64(self.dyn.relr_table.count() * 8)
+                if wanted > self.outputs[Int(self.dyn.relr.section) - 1].size {
+                    self.outputs[Int(self.dyn.relr.section) - 1].size = wanted
+                    again = true
+                }
+            }
+            if !again { break }
+            rounds += 1
+            if rounds == 16 {
+                self.problems.append(Problem(code: .input_limit, message: "the layout did not settle in 16 rounds"))
+                return .none
+            }
+            self.segments = core.buffer<Segment>(capacity: 8)
+        }
+        if self.fix_843419 { self.mark("find erratum sequences") }
+        self.mark("lay out")
+        self.value_symbols(workers)
+        if self.script.items.count() != 0 && !self.script.has_sections {
+            self.evaluate_script_symbols()
+            self.value_symbols(workers)
+        }
+        if self.script.items.count() != 0 && !self.relocatable { self.check_script_classes() }
+        self.finish_emitted_relocations()
+        self.mark("value symbols")
+        var start: u64 = 0
+        if case .some(let found) = self.address_of(entry) { start = found }
+        else if !self.shared {
+            self.entry_missing = true
+            for i in 0..<self.outputs.count() {
+                if self.outputs[i].flags & flag_exec != 0 && self.outputs[i].flags & flag_alloc != 0 && (start == 0 || self.outputs[i].address < start) {
+                    start = self.outputs[i].address
+                }
+            }
+        }
+        const pn_xnum: Int = 0xffff
+        if self.segments.count() >= pn_xnum {
+            self.problems.append(Problem(code: .input_limit, message: "too many ELF program headers (65534 at most)"))
+            return .none
+        }
+        self.entry_address = start
+        return .some(self.image_size())
+    }
+}

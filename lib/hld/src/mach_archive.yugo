@@ -1,0 +1,237 @@
+import core
+import sync
+
+// A ranlib offset points to the 60-byte member header before the extended filename.
+struct MachOffer {
+    let name: InputBytes
+    var file: Int
+}
+func mach_index_word(_ b: ReadSpan<u8>, _ pos: Int, _ width: Int) -> u64 {
+    if width == 8 { return le64(b, pos) }
+    return u64(le32(b, pos))
+}
+
+struct MachRanlib {
+    let first: Int
+    let count: Int
+    let width: Int
+    let table: InputBytes
+    let strings: InputBytes
+}
+func mach_ranlib(_ data: InputBytes, _ ar: borrowing Archive, _ first: Int) -> Result<MachRanlib, Problem> {
+    let b = data.part(Int(ar.darwin_index), Int(ar.index_bytes)).span()
+    let width = if ar.wide { 8 } else { 4 }
+    let bad = malformed("invalid BSD archive index", Int(ar.darwin_index))
+    if b.count < width * 2 { return .err(bad) }
+    let bytes = mach_index_word(b, 0, width)
+    if bytes > u64(b.count - width * 2) || bytes % u64(2 * width) != 0 { return .err(bad) }
+    let start = Int(bytes) + width * 2
+    let size = mach_index_word(b, start - width, width)
+    if size > u64(b.count - start) { return .err(bad) }
+    let count = Int(bytes) / (2 * width)
+    if count + first > LinkLimits().symbols { return .err(Problem(code: .input_limit, message: "archive index exceeds symbol limit")) }
+    return .ok(MachRanlib(first: first, count: count, width: width,
+        table: data.part(Int(ar.darwin_index) + width, Int(bytes)),
+        strings: data.part(Int(ar.darwin_index) + start, Int(size))))
+}
+func mach_index(_ index: MachRanlib, _ ar: borrowing Archive, _ base: Int,
+    _ out: Slots<MachOffer>) -> Result<(), Problem> {
+    let b = index.table.span()
+    let width = index.width
+    let names = index.strings.span()
+    let bad = malformed("invalid BSD archive index", Int(ar.darwin_index))
+    var member = 0
+    for i in 0..<index.count {
+        let pos = i * width * 2
+        let str = mach_index_word(b, pos, width)
+        let header = mach_index_word(b, pos + width, width)
+        if str >= u64(names.count) { return .err(bad) }
+        let at = Int(str)
+        guard case .some(let end) = core.find_byte(names, 0, from: at), end != at else { return .err(bad) }
+        if member == ar.members.count() || ar.members[member].header != header {
+            var lo = 0
+            var hi = ar.members.count()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if ar.members[mid].header < header { lo = mid + 1 } else { hi = mid }
+            }
+            if lo == ar.members.count() || ar.members[lo].header != header { return .err(bad) }
+            member = lo
+        }
+        out.put(index.first + i, MachOffer(name: index.strings.part(at, end - at), file: base + member))
+    }
+    return .ok(())
+}
+struct MachArchive {
+    let bytes: InputBytes
+    let members: Archive
+    let first: Int
+}
+func mach_offers(_ archives: borrowing core.Buffer<MachArchive>, _ workers: borrowing Pool) -> Result<core.Buffer<MachOffer>, Problem> {
+    var indexes = core.buffer<MachRanlib>(capacity: archives.count())
+    var results = core.buffer<Result<(), Problem>>(capacity: archives.count())
+    var total = 0
+    for i in 0..<archives.count() {
+        let index = mach_ranlib(archives[i].bytes, archives[i].members, total)?
+        total += index.count
+        indexes.append(index)
+        results.append(.err(malformed("unread archive index")))
+    }
+    var all = core.buffer_repeating<MachOffer>(MachOffer(name: mach_nil(), file: 0), count: total)
+    let slots = slots_of(&results)
+    let rows = slots_of(&all)
+    let parse = { [jobs = borrow archives, tables = borrow indexes, dest = rows, out = slots] (a: Int, end: Int, w: Int) -> () in
+        for i in a..<end {
+            out.put(i, mach_index(tables.pointee[i], jobs.pointee[i].members, jobs.pointee[i].first, dest))
+        }
+        return ()
+    }
+    each(workers, count: archives.count(), grain: 1, parse)
+    for result in results.span() { _ = result? }
+    return .ok(consume all)
+}
+struct MachIndex {
+    var offers: core.Buffer<MachOffer>
+    var table: core.Buffer<sync.Atomic<u32>>
+    func lookup(_ name: InputBytes) -> Int {
+        let mask = self.table.count() - 1
+        var at = Int(name_hash(name.span()) & u64(mask))
+        while true {
+            let index = Int(self.table[at].load(ordering: .relaxed))
+            if index == 0 || core.bytes_equal(self.offers[index - 1].name.span(), name.span()) { return index }
+            at = (at + 1) & mask
+        }
+    }
+    // No offer changes until the join. A collision between equal names
+    // can only replace the winner with an earlier member in file order.
+    func insert(_ i: Int) {
+        let mask = self.table.count() - 1
+        let row = self.offers[i]
+        var at = Int(name_hash(row.name.span()) & u64(mask))
+        while true {
+            let old = self.table[at].load(ordering: .relaxed)
+            if old != 0 {
+                let previous = self.offers[Int(old) - 1]
+                if !core.bytes_equal(previous.name.span(), row.name.span()) {
+                    at = (at + 1) & mask
+                    continue
+                }
+                if previous.file <= row.file { return }
+            }
+            if case .ok(_) = self.table[at].compare_exchange(expected: old, desired: u32(i + 1),
+                ordering: .relaxed, failure_ordering: .relaxed) { return }
+        }
+    }
+    mutating func build(_ pool: borrowing Pool) {
+        var size = 16
+        while size < self.offers.count() * 2 { size *= 2 }
+        self.table = core.buffer_zeroed<sync.Atomic<u32>>(count: size)
+        let add = { [index = borrow self] (a: Int, end: Int, worker: Int) -> () in
+            for i in a..<end { index.pointee.insert(i) }
+            return ()
+        }
+        each(pool, count: self.offers.count(), grain: 256, add)
+    }
+    func request(_ name: InputBytes, _ files: inout core.Buffer<InputFile>, _ jobs: inout core.Buffer<Int>) {
+        self.select(self.lookup(name), &files, &jobs)
+    }
+    func select(_ slot: Int, _ files: inout core.Buffer<InputFile>, _ jobs: inout core.Buffer<Int>) {
+        if slot == 0 { return }
+        let f = self.offers[slot - 1].file
+        if f >= 0 && !files[f].live { files[f].live = true; jobs.append(f) }
+    }
+}
+
+extension MachLink {
+    mutating func extract(_ pool: borrowing Pool, _ archives: borrowing core.Buffer<MachArchive>,
+        _ indexed: borrowing core.Buffer<Bool>) -> Result<(), Problem> {
+        let n = self.files.count()
+        var index = MachIndex(offers: mach_offers(archives, pool)?, table: core.buffer<sync.Atomic<u32>>(capacity: 0))
+        var jobs = core.buffer<Int>(capacity: n)
+        var results = core.buffer<Result<MachObject, Problem>>(capacity: n)
+        self.objects = core.buffer<MachObject>(capacity: n)
+        for i in 0..<n {
+            if !indexed[i] { jobs.append(i) }
+            results.append(.err(malformed("unread object")))
+            self.objects.append(mach_empty())
+        }
+        var total = 0
+        var first = true
+        while first || jobs.count() != 0 {
+            let slots = slots_of(&results)
+            let parse_file = { [files = borrow self.files, batch = borrow jobs, out = slots, initial = first, lazy = borrow indexed] (a: Int, end: Int, w: Int) -> () in
+                for j in a..<end {
+                    let f = batch.pointee[j]
+                    if initial || lazy.pointee[f] { out.put(f, mach_member(files.pointee[f].bytes)) }
+                }
+                return ()
+            }
+            each(pool, count: jobs.count(), grain: 1, parse_file)
+            for f in jobs.span() {
+                if !first && !indexed[f] { continue }
+                switch core.replace(&results[f], .err(malformed("taken"))) {
+                case .err(let e):
+                    return .err(Problem(code: e.code, message: e.message, number: e.number, input: self.files[f].origin))
+                case .ok(let obj):
+                    total += obj.symbols.count()
+                    if total > LinkLimits().symbols { return .err(Problem(code: .input_limit, message: "too many symbols in link")) }
+                    if !self.files[f].live {
+                        for sym in obj.symbols.span() {
+                            if sym.external() && sym.defined() { index.offers.append(MachOffer(name: sym.name, file: f)) }
+                        }
+                    }
+                    self.objects[f] = consume obj
+                }
+            }
+            if first {
+                if index.offers.count() == 0 { break }
+                index.build(pool)
+            }
+            var ranges = core.buffer<MachSymbolRange>(capacity: jobs.count())
+            for f in jobs.span() {
+                if self.files[f].live { mach_symbol_ranges(&ranges, f, self.objects[f].symbols.count()) }
+            }
+            var hits = core.buffer<core.Buffer<Int>>(capacity: ranges.count())
+            for _ in 0..<ranges.count() { hits.append(core.buffer<Int>(capacity: 0)) }
+            let dest = slots_of(&hits)
+            let lookup = { [batch = borrow ranges, objs = borrow self.objects,
+                map = borrow index, out = dest] (a: Int, end: Int, w: Int) -> () in
+                for j in a..<end {
+                    let range = batch.pointee[j]
+                    var matched = core.buffer<Int>(capacity: range.end - range.begin)
+                    for i in range.begin..<range.end {
+                        let sym = objs.pointee[range.file].symbols[i]
+                        if !sym.external() || (!sym.defined() && sym.desc & 0x40 != 0) { continue }
+                        let slot = map.pointee.lookup(sym.name)
+                        if slot > 0 { matched.append(if sym.defined() { slot } else { -slot }) }
+                    }
+                    out.put(j, consume matched)
+                }
+                return ()
+            }
+            each(pool, count: ranges.count(), grain: 1, lookup)
+            for j in 0..<hits.count() {
+                for hit in hits[j].span() { if hit > 0 { index.offers[hit - 1].file = -1 } }
+            }
+            var next = core.buffer<Int>(capacity: 16)
+            if first {
+                if !self.plan.dylib { index.request(self.plan.entry, &self.files, &next) }
+                let find = { [map = borrow index] (name: InputBytes) -> Int in return map.pointee.lookup(name) }
+                let listed = mach_list_lookups(pool, self.plan.exports, find)
+                for slot in listed.span() { index.select(slot, &self.files, &next) }
+                for name in self.plan.forced.span() { index.request(name, &self.files, &next) }
+            }
+            for j in 0..<hits.count() {
+                for hit in hits[j].span() { if hit < 0 { index.select(-hit, &self.files, &next) } }
+            }
+            first = false
+            jobs = consume next
+        }
+        return .ok(())
+    }
+}
+func mach_member(_ data: InputBytes) -> Result<MachObject, Problem> {
+    let part = mach_slice(data)?
+    if part.count != data.count { return .err(unsupported("nested universal archive member")) }
+    return mach_object(part, limits: LinkLimits())
+}

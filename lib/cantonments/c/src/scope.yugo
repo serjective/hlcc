@@ -1,0 +1,124 @@
+import core
+import hlcc_core
+
+public enum Namespace: u8, core.Equatable, core.Format {
+    case ordinary
+    case tag
+}
+public enum BindingKind: u8, core.Equatable, core.Format { case variable; case function; case typedef; case enumerator; case tag }
+
+public struct BindingId: core.Equatable, core.Format { public let index: u32 = 0 }
+public struct Binding {
+    public let symbol: hlcc_core.SymbolId
+    public let kind: BindingKind
+    public let ty: QualType = QualType()
+    public let payload: u32 = 0
+}
+
+public struct Declaration {
+    public let id: BindingId = BindingId()
+    public let previous: BindingId = BindingId()
+    public func is_redeclaration() -> Bool { return self.previous.index != 0 }
+}
+struct BindingRow {
+    let symbol: u32
+    let kind: BindingKind
+    var ty: QualType
+    var payload: u32
+    let shadowed: u32
+    let depth: u32
+    var deprecated: u32 = 0
+}
+func scope_problem(_ message: StaticString) -> hlcc_core.Diagnostic {
+    return hlcc_core.Diagnostic(code: .invalid_operand, message: message)
+}
+
+func scope_table_set(_ table: inout core.Buffer<u32>, _ at: Int, _ value: u32) {
+    while table.count() <= at { table.append(0) }
+    table[at] = value
+}
+public struct Scopes {
+    var rows: core.Buffer<BindingRow>
+    var ordinary: core.Buffer<u32>
+    var tags: core.Buffer<u32>
+    var log: core.Buffer<u32>
+    var marks: core.Buffer<u32>
+    let symbol_limit: Int
+
+    public func depth() -> Int { return self.marks.count() }
+    public func count() -> Int { return self.rows.count() }
+    public mutating func enter() { self.marks.append(u32(self.log.count())) }
+
+    public mutating func leave() -> Result<(), hlcc_core.Diagnostic> {
+        if self.marks.count() == 0 { return .err(scope_problem("the file scope cannot be left")) }
+        let mark = Int(self.marks[self.marks.count() - 1])
+        self.marks.truncate(count: self.marks.count() - 1)
+        var at = self.log.count()
+        while at > mark {
+            at -= 1
+            let row = self.rows[Int(self.log[at]) - 1]
+            if row.kind == .tag { self.tags[Int(row.symbol)] = row.shadowed }
+            else { self.ordinary[Int(row.symbol)] = row.shadowed }
+        }
+        self.log.truncate(count: mark)
+        return .ok(())
+    }
+
+    public mutating func declare(_ namespace: Namespace, _ binding: Binding) -> Result<Declaration, hlcc_core.Diagnostic> {
+        let in_tags = namespace == .tag
+        let is_tag = binding.kind == .tag
+        if in_tags != is_tag { return .err(scope_problem("binding kind does not belong to the name space")) }
+        let at = Int(binding.symbol.index)
+        if at == 0 { return .err(scope_problem("a binding needs a symbol")) }
+        if at > self.symbol_limit || self.rows.count() >= 0xffff_fffe {
+            return .err(hlcc_core.Diagnostic(code: .symbol_limit, message: "scope table symbol or binding budget exceeded"))
+        }
+        let depth = u32(self.marks.count())
+        let visible = self.lookup(namespace, binding.symbol).index
+        if visible != 0 && self.rows[Int(visible) - 1].depth == depth {
+            return .ok(Declaration(previous: BindingId(index: visible)))
+        }
+        self.rows.append(BindingRow(symbol: binding.symbol.index, kind: binding.kind, ty: binding.ty,
+            payload: binding.payload, shadowed: visible, depth: depth))
+        let id = u32(self.rows.count())
+        if in_tags { scope_table_set(&self.tags, at, id) }
+        else { scope_table_set(&self.ordinary, at, id) }
+        if depth != 0 { self.log.append(id) }
+        return .ok(Declaration(id: BindingId(index: id)))
+    }
+
+    public func lookup(_ namespace: Namespace, _ symbol: hlcc_core.SymbolId) -> BindingId {
+        let at = Int(symbol.index)
+        if namespace == .tag {
+            if at >= self.tags.count() { return BindingId() }
+            return BindingId(index: self.tags[at])
+        }
+        if at >= self.ordinary.count() { return BindingId() }
+        return BindingId(index: self.ordinary[at])
+    }
+    public func valid(_ id: BindingId) -> Bool { return id.index != 0 && Int(id.index) <= self.rows.count() }
+
+    public func binding(_ id: BindingId) -> Binding {
+        if !self.valid(id) { return Binding(symbol: hlcc_core.SymbolId(), kind: .variable) }
+        let row = self.rows[Int(id.index) - 1]
+        return Binding(symbol: hlcc_core.SymbolId(index: row.symbol), kind: row.kind, ty: row.ty, payload: row.payload)
+    }
+
+    public func binding_depth(_ id: BindingId) -> Int {
+        if !self.valid(id) { return 0 }
+        return Int(self.rows[Int(id.index) - 1].depth)
+    }
+
+    public mutating func revise(_ id: BindingId, _ ty: QualType, _ payload: u32) -> Result<(), hlcc_core.Diagnostic> {
+        if !self.valid(id) { return .err(scope_problem("no such binding")) }
+        self.rows[Int(id.index) - 1].ty = ty
+        self.rows[Int(id.index) - 1].payload = payload
+        return .ok(())
+    }
+}
+
+public func scopes(symbol_limit: Int = 268435456) -> Scopes {
+    return Scopes(rows: core.buffer<BindingRow>(capacity: 256), ordinary: core.buffer<u32>(capacity: 256),
+        tags: core.buffer<u32>(capacity: 64), log: core.buffer<u32>(capacity: 256), marks: core.buffer<u32>(capacity: 16),
+        symbol_limit: core.min(core.max(symbol_limit, 0), 0xffff_fffe))
+}

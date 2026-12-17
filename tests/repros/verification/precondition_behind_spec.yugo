@@ -1,0 +1,19 @@
+// HL-YUGO-013: a precondition whose bit operation is inside a spec function is not
+// checked for consistency in bit-vectors unless the body also has a bit operation.
+// yugoc --verify: `half` reports entry-consistency unknown ("canceled");
+// `half_masked`, with the same precondition, is proved.
+spec func mostar_power(_ a: u32) -> Bool { return a != 0 && a & (a - 1) == 0 }
+@verify
+func half(_ a: u32) -> u32
+    requires mostar_power(a)
+    ensures result <= a
+{
+    return a / 2
+}
+@verify
+func half_masked(_ a: u32) -> u32
+    requires mostar_power(a)
+    ensures result <= a
+{
+    return (a / 2) & 0xffff_ffff
+}

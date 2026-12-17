@@ -1,0 +1,202 @@
+import core
+import hlcc_core
+
+const promotion_budget: Int = 4_000_000
+
+struct Promoted {
+    var number: core.Buffer<u32>
+    var types: core.Buffer<u32>
+}
+
+func zeroes_slot(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ index: Int) -> u32 {
+    let made = f.instructions[index]
+    if (made.opcode != .copy && made.opcode != .fill) || made.volatile || made.a == 0 || Int(made.a) > f.instructions.count() { return 0 }
+    let slot = f.instructions[Int(made.a) - 1]
+    if slot.opcode != .slot { return 0 }
+    guard case .some(let shape) = f.triple(Int(slot.a)), case .some(let what) = f.triple(Int(made.b)) else { return 0 }
+    let size = u64(shape.first) | (u64(shape.second) << 32)
+    if what.second == 0 || Int(what.second) > f.instructions.count() || what.first == 0 || Int(what.first) > f.instructions.count() { return 0 }
+    let length = f.instructions[Int(what.second) - 1]
+    if length.opcode != .constant || u64(truncating: length.immediate()) != size { return 0 }
+    let source = f.instructions[Int(what.first) - 1]
+    if made.opcode == .fill {
+        if source.opcode != .constant || (u64(truncating: source.immediate()) & 0xff) != 0 { return 0 }
+        return made.a
+    }
+    if source.opcode != .global_address { return 0 }
+    let global = module.globals[Int(source.a) - 1]
+    if !global.constant || !global.defined || global.weak || global.thread_local || global.size < size { return 0 }
+    for byte in 0..<core.min(Int(global.data_count), Int(size)) { if module.data[Int(global.data_first) + byte] != 0 { return 0 } }
+    for relocation in module.relocations.span() { if relocation.global.index == source.a { return 0 } }
+    return made.a
+}
+
+func promotable(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ shape: borrowing Shape) -> Promoted {
+    let count = f.instructions.count()
+    let refused: u32 = 0xffff_ffff
+    var seen = core.buffer_repeating<u32>(0, count: count + 1)
+    var read = core.buffer<u32>(capacity: 8)
+    for block in 0..<f.blocks.count() {
+        if !shape.reached[block] { continue }
+        let old = f.blocks[block]
+        for index in Int(old.first)..<Int(old.first) + Int(old.count) {
+            let made = f.instructions[index]
+            operands(f, index, &read)
+            for position in 0..<read.count() {
+                let value = Int(read[position])
+                if value == 0 || value > count || f.instructions[value - 1].opcode != .slot { continue }
+                if position == 0 && zeroes_slot(f, module, index) == u32(value) { continue }
+                var ty = refused
+                let plain = !made.volatile && made.atomic == .none
+                if made.opcode == .load && plain { ty = made.ty.index }
+                if made.opcode == .store && plain && position == 0 && Int(read[1]) != value && read[1] != 0 { ty = f.instructions[Int(read[1]) - 1].ty.index }
+                if seen[value] == 0 { seen[value] = ty } else if seen[value] != ty { seen[value] = refused }
+            }
+        }
+    }
+    var found = Promoted(number: core.buffer_repeating<u32>(0, count: count + 1), types: core.buffer<u32>(capacity: 16))
+    for value in 1..<count + 1 {
+        if f.instructions[value - 1].opcode != .slot || seen[value] == 0 || seen[value] == refused { continue }
+        found.types.append(seen[value])
+        found.number[value] = u32(found.types.count())
+    }
+    return consume found
+}
+
+func slot_read(_ f: borrowing hlcc_core.MirFunction, _ promoted: borrowing Promoted, _ index: Int) -> u32 {
+    let made = f.instructions[index]
+    if made.opcode != .load || Int(made.a) >= promoted.number.count() { return 0 }
+    return promoted.number[Int(made.a)]
+}
+func slot_written(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ promoted: borrowing Promoted, _ index: Int) -> u32 {
+    let made = f.instructions[index]
+    if made.opcode == .copy || made.opcode == .fill {
+        let zeroed = Int(zeroes_slot(f, module, index))
+        if zeroed == 0 { return 0 }
+        return promoted.number[zeroed]
+    }
+    if made.opcode != .store || Int(made.a) >= promoted.number.count() { return 0 }
+    return promoted.number[Int(made.a)]
+}
+
+func promote(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: inout Edit) -> Bool {
+    let shape = shape_of(f)
+    let blocks = f.blocks.count()
+    if blocks == 0 || shape.incoming[0] != 0 { return false }
+    let promoted = promotable(f, module, shape)
+    let slots = promoted.types.count()
+    if slots == 0 { return false }
+    if blocks * slots > promotion_budget { return false }
+    let words = (slots + 63) / 64
+    var needs = core.buffer_repeating<u64>(0, count: blocks * words)
+    var stores = core.buffer_repeating<u64>(0, count: blocks * words)
+    for block in 0..<blocks {
+        if !shape.reached[block] { continue }
+        let old = f.blocks[block]
+        for index in Int(old.first)..<Int(old.first) + Int(old.count) {
+            let loaded = Int(slot_read(f, promoted, index))
+            if loaded != 0 && (stores[block * words + (loaded - 1) / 64] & (u64(1) << u64((loaded - 1) % 64))) == 0 {
+                needs[block * words + (loaded - 1) / 64] = needs[block * words + (loaded - 1) / 64] | (u64(1) << u64((loaded - 1) % 64))
+            }
+            let stored = Int(slot_written(f, module, promoted, index))
+            if stored != 0 { stores[block * words + (stored - 1) / 64] = stores[block * words + (stored - 1) / 64] | (u64(1) << u64((stored - 1) % 64)) }
+        }
+    }
+    var out = core.buffer<Way>(capacity: 8)
+    var settled = false
+    var rounds = 0
+    while !settled && rounds < blocks + 2 {
+        settled = true
+        rounds += 1
+        var position = shape.order.count()
+        while position > 0 {
+            position -= 1
+            let block = Int(shape.order[position])
+            ways(f, last_of(f.blocks[block]), &out)
+            for way in out.span() {
+                let target = Int(way.target) - 1
+                for word in 0..<words {
+                    let wanted = needs[target * words + word] & ~stores[block * words + word]
+                    if (wanted & ~needs[block * words + word]) != 0 {
+                        needs[block * words + word] = needs[block * words + word] | wanted
+                        settled = false
+                    }
+                }
+            }
+        }
+    }
+    var given = core.buffer_repeating<u32>(0, count: blocks * slots)
+    for position in 0..<shape.order.count() {
+        let block = Int(shape.order[position])
+        if shape.incoming[block] < 2 { continue }
+        for slot in 0..<slots {
+            if (needs[block * words + slot / 64] & (u64(1) << u64(slot % 64))) == 0 { continue }
+            given[block * slots + slot] = edit.parameter(u32(block) + 1, hlcc_core.TypeId(index: promoted.types[slot]))
+        }
+    }
+    // What each slot holds where each block ends. Zero is "never stored":
+    // a load of that is of an unset variable, and yields zero.
+    var holds = core.buffer_repeating<u32>(0, count: blocks * slots)
+    var before = core.buffer_repeating<u32>(0xffff_ffff, count: blocks)
+    for position in 0..<shape.order.count() {
+        let block = Int(shape.order[position])
+        if shape.incoming[block] >= 2 {
+            for slot in 0..<slots { holds[block * slots + slot] = given[block * slots + slot] }
+        } else if before[block] != 0xffff_ffff {
+            let from = Int(before[block])
+            for slot in 0..<slots { holds[block * slots + slot] = holds[from * slots + slot] }
+        }
+        let old = f.blocks[block]
+        for index in Int(old.first)..<Int(old.first) + Int(old.count) {
+            let made = f.instructions[index]
+            if made.opcode == .slot && promoted.number[index + 1] != 0 { edit.dropped[index] = true; continue }
+            let loaded = Int(slot_read(f, promoted, index))
+            if loaded != 0 {
+                var value = holds[block * slots + loaded - 1]
+                if value == 0 {
+                    value = edit.constant(hlcc_core.TypeId(index: promoted.types[loaded - 1]), 0)
+                    holds[block * slots + loaded - 1] = value
+                }
+                edit.replace[index + 1] = value
+                edit.dropped[index] = true
+                continue
+            }
+            let stored = Int(slot_written(f, module, promoted, index))
+            if stored != 0 {
+                if made.opcode == .store { holds[block * slots + stored - 1] = edit.resolve(f.pool[Int(made.b)]) }
+                else { holds[block * slots + stored - 1] = edit.constant(hlcc_core.TypeId(index: promoted.types[stored - 1]), 0) }
+                edit.dropped[index] = true
+            }
+        }
+        ways(f, last_of(old), &out)
+        for way in out.span() { if shape.incoming[Int(way.target) - 1] < 2 { before[Int(way.target) - 1] = u32(block) } }
+    }
+    for position in 0..<shape.order.count() {
+        let block = Int(shape.order[position])
+        let last = last_of(f.blocks[block])
+        let opcode = f.instructions[last].opcode
+        ways(f, last, &out)
+        for which in 0..<out.count() {
+            let target = Int(out[which].target) - 1
+            if shape.incoming[target] < 2 { continue }
+            let first = edit.hop_values.count()
+            for slot in 0..<slots {
+                if given[target * slots + slot] == 0 { continue }
+                var value = holds[block * slots + slot]
+                if value == 0 { value = edit.constant(hlcc_core.TypeId(index: promoted.types[slot]), 0) }
+                if opcode == .jump || opcode == .branch {
+                    edit.handed_from.append(u32(last) * 2 + u32(which))
+                    edit.handed_value.append(value)
+                } else { edit.hop_values.append(value) }
+            }
+            if edit.hop_values.count() != first {
+                edit.hop_word.append(out[which].word)
+                edit.hop_first.append(u32(first))
+                edit.hop_count.append(u32(edit.hop_values.count() - first))
+            }
+        }
+    }
+    for block in 0..<blocks { if !shape.reached[block] { edit.dead[block] = true } }
+    edit.changed = true
+    return true
+}

@@ -1,0 +1,45 @@
+import core
+import hlcc_core
+import osu_core
+import osu_arm64
+import osu_opt
+
+public func optimize(_ module: inout hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner, level: u32, library: Bool = true,
+    vectors: Bool = true) -> Result<(), hlcc_core.Diagnostic> {
+    var report = osu_opt.Report()
+    var vector_bits: u32 = 0
+    if vectors { vector_bits = 128 }
+    osu_opt.optimize(&module, symbols, level: u8(truncating: core.min(level, 3)), report: &report, library: library, vector_bits: vector_bits)?
+    return legalize(&module)
+}
+
+public func legalize(_ module: inout hlcc_core.Module) -> Result<(), hlcc_core.Diagnostic> {
+    return osu_opt.legalize_vectors(&module, bits: 128)
+}
+
+public func instrument(_ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner, _ code: hlcc_core.CodeOptions) -> Result<(), hlcc_core.Diagnostic> {
+    return osu_opt.instrument(&module, &symbols, sanitize: code.sanitize, parameters: code.sanitizer_parameters)
+}
+public struct OsuBackend: hlcc_core.Backend {
+    public func capabilities() -> hlcc_core.BackendCapabilities {
+        return hlcc_core.BackendCapabilities(objects: true, assembly: true, llvm_ir: false,
+            checked_arithmetic: false, parallel_emission: false)
+    }
+    public func emit(_ input: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner,
+        _ options: hlcc_core.EmitOptions) -> Result<hlcc_core.Artifact, hlcc_core.Diagnostic> {
+        hlcc_core.verify(input, symbols)?
+        if options.kind == .llvm_ir { return .err(hlcc_core.Diagnostic(code: .unsupported, message: "Osu does not produce LLVM IR; that is the LLVM backend's")) }
+        let elf = input.target.object_format() == .elf
+        var warnings = core.buffer<hlcc_core.Diagnostic>(capacity: 0)
+        let object = osu_arm64.compile_debug(input, symbols, options, &warnings)?
+        if options.kind == .assembly {
+            var unknown = 0
+            let text = osu_arm64.print_assembly(object, &unknown)
+            if unknown != 0 { return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu made {#} instructions it cannot print", number: i64(unknown))) }
+            return .ok(hlcc_core.Artifact(kind: .assembly, bytes: consume text, warnings: consume warnings))
+        }
+        var bytes = core.buffer<u8>(capacity: 0)
+        if elf { bytes = osu_core.write_elf(object)? } else { bytes = osu_core.write_macho(object)? }
+        return .ok(hlcc_core.Artifact(kind: .object, bytes: consume bytes, warnings: consume warnings))
+    }
+}

@@ -1,0 +1,311 @@
+import core
+import test
+
+func rejected(_ kit: borrowing Kit) -> ErrorCode { return test.expect_err(check(kit)).code }
+
+func opened(_ kit: inout Kit, _ name: StaticString = "main") -> MirFunction {
+    var body = function(named(&kit, name), signature(&kit, 32, 0), kit.program.types)
+    return consume body
+}
+
+@test func plovdiv_module_and_symbol_defects() {
+    let empty = kit()
+    test.expect_ok(check(empty))
+    var duplicate = kit()
+    for _ in 0..<2 {
+        var body = opened(&duplicate)
+        body.ret(body.constant(duplicate.i32, 67))
+        _ = duplicate.program.add(consume body)
+    }
+    assert(rejected(duplicate) == .invalid_mir)
+    let names: [StaticString; 2] = ["", "prizren\0hidden"]
+    for name in names {
+        var invalid = kit()
+        var body = opened(&invalid, name)
+        body.ret(body.constant(invalid.i32, 67))
+        _ = invalid.program.add(consume body)
+        assert(rejected(invalid) == .invalid_mir)
+    }
+    var unknown = kit()
+    var stray = function(SymbolId(index: 67), signature(&unknown, 32, 0), unknown.program.types)
+    stray.ret(stray.constant(unknown.i32, 67))
+    _ = unknown.program.add(consume stray)
+    assert(rejected(unknown) == .invalid_mir)
+    for defect in 0..<3 {
+        var said = kit()
+        var body = opened(&said)
+        body.ret(body.constant(said.i32, 67))
+        body.complains = 1
+        body.complaint = named(&said, "kofi must not be called")
+        if defect == 0 { body.complains = 3 }
+        if defect == 1 { body.complaint = SymbolId() }
+        if defect == 2 { body.complaint = SymbolId(index: 67) }
+        _ = said.program.add(consume body)
+        assert(rejected(said) == .invalid_mir)
+    }
+    var complaining = kit()
+    var warned = opened(&complaining)
+    warned.ret(warned.constant(complaining.i32, 67))
+    warned.complains = 2
+    warned.complaint = named(&complaining, "")
+    _ = complaining.program.add(consume warned)
+    test.expect_ok(check(complaining))
+    var shape = kit()
+    var wrong = function(named(&shape, "main"), shape.i32, shape.program.types)
+    wrong.ret(wrong.constant(shape.i32, 67))
+    _ = shape.program.add(consume wrong)
+    assert(rejected(shape) == .invalid_type)
+}
+@test func trabzon_block_layout_defects() {
+    var open = kit()
+    var first = opened(&open)
+    _ = first.constant(open.i32, 67)
+    _ = open.program.add(consume first)
+    assert(rejected(open) == .invalid_mir)
+    var hollow = kit()
+    var second = opened(&hollow)
+    _ = second.block()
+    second.ret(second.constant(hollow.i32, 67))
+    _ = hollow.program.add(consume second)
+    assert(rejected(hollow) == .invalid_mir)
+    var stray = kit()
+    var third = opened(&stray)
+    third.ret(third.constant(stray.i32, 67))
+    _ = third.constant(stray.i32, 1)
+    _ = stray.program.add(consume third)
+    assert(rejected(stray) == .invalid_mir)
+    var late = kit()
+    var fourth = declaration(named(&late, "main"), signature(&late, 32, 1))
+    fourth.begin(fourth.block())
+    _ = fourth.constant(late.i32, 1)
+    fourth.ret(fourth.append(Instruction(opcode: .parameter, ty: late.i32)))
+    _ = late.program.add(consume fourth)
+    assert(rejected(late) == .invalid_mir)
+    var count = kit()
+    var fifth = declaration(named(&count, "main"), signature(&count, 32, 2))
+    fifth.begin(fifth.block())
+    fifth.ret(fifth.append(Instruction(opcode: .parameter, ty: count.i32)))
+    _ = count.program.add(consume fifth)
+    assert(rejected(count) == .invalid_type)
+    var kind = kit()
+    var sixth = declaration(named(&kind, "main"), signature(&kind, 32, 1))
+    sixth.begin(sixth.block())
+    _ = sixth.append(Instruction(opcode: .parameter, ty: kind.i64))
+    sixth.ret(sixth.constant(kind.i32, 67))
+    _ = kind.program.add(consume sixth)
+    assert(rejected(kind) == .invalid_type)
+    var body = kit()
+    var seventh = declaration(named(&body, "main"), signature(&body, 32, 0))
+    _ = seventh.constant(body.i32, 67)
+    _ = body.program.add(consume seventh)
+    assert(rejected(body) == .invalid_mir)
+    var span = kit()
+    var eighth = opened(&span)
+    eighth.ret(eighth.constant(span.i32, 67, span: Span(begin: 7, end: 6)))
+    _ = span.program.add(consume eighth)
+    assert(rejected(span) == .invalid_span)
+}
+@test func izmit_operand_and_type_defects() {
+    var forward = kit()
+    var first = opened(&forward)
+    let value = first.constant(forward.i32, 67)
+    first.ret(first.binary(.add, forward.i32, value, ValueId(index: 3)))
+    _ = forward.program.add(consume first)
+    assert(rejected(forward) == .invalid_operand)
+    var missing = kit()
+    var second = opened(&missing)
+    second.ret(second.binary(.add, missing.i32, ValueId(), ValueId()))
+    _ = missing.program.add(consume second)
+    assert(rejected(missing) == .invalid_operand)
+    var mixed = kit()
+    var third = opened(&mixed)
+    let narrow = third.constant(mixed.i8, 1)
+    let wide = third.constant(mixed.i32, 66)
+    third.ret(third.binary(.add, mixed.i32, wide, narrow))
+    _ = mixed.program.add(consume third)
+    assert(rejected(mixed) == .invalid_operand)
+    var range = kit()
+    var fourth = opened(&range)
+    _ = fourth.constant(range.i8, 256)
+    fourth.ret(fourth.constant(range.i32, 67))
+    _ = range.program.add(consume fourth)
+    assert(rejected(range) == .integer_range)
+    var low = kit()
+    var fifth = opened(&low)
+    _ = fifth.constant(low.i8, -129)
+    fifth.ret(fifth.constant(low.i32, 67))
+    _ = low.program.add(consume fifth)
+    assert(rejected(low) == .integer_range)
+    var pointer = kit()
+    var sixth = opened(&pointer)
+    _ = sixth.constant(pointer.program.types.pointer(), 67)
+    sixth.ret(sixth.constant(pointer.i32, 67))
+    _ = pointer.program.add(consume sixth)
+    assert(rejected(pointer) == .invalid_type)
+    var widen = kit()
+    var seventh = opened(&widen)
+    seventh.ret(seventh.truncate(widen.i32, seventh.constant(widen.i8, 67)))
+    _ = widen.program.add(consume seventh)
+    assert(rejected(widen) == .invalid_type)
+    var same = kit()
+    var eighth = opened(&same)
+    eighth.ret(eighth.extend(same.i32, eighth.constant(same.i32, 67), signed: true))
+    _ = same.program.add(consume eighth)
+    assert(rejected(same) == .invalid_type)
+    var truth = kit()
+    var ninth = opened(&truth)
+    let item = ninth.constant(truth.i32, 67)
+    ninth.ret(ninth.append(Instruction(opcode: .compare, ty: truth.i32, a: item.index, b: item.index)))
+    _ = truth.program.add(consume ninth)
+    assert(rejected(truth) == .invalid_type)
+    var result = kit()
+    var tenth = opened(&result)
+    tenth.ret(tenth.constant(result.i64, 67))
+    _ = result.program.add(consume tenth)
+    assert(rejected(result) == .invalid_operand)
+    var nothing = kit()
+    var eleventh = opened(&nothing)
+    eleventh.ret()
+    _ = nothing.program.add(consume eleventh)
+    assert(rejected(nothing) == .invalid_operand)
+}
+@test func bursa_edge_defects() {
+    var absent = kit()
+    var first = opened(&absent)
+    first.jump(BlockId(index: 67))
+    _ = absent.program.add(consume first)
+    assert(rejected(absent) == .invalid_operand)
+    var entry = kit()
+    var second = opened(&entry)
+    second.jump(BlockId(index: 1))
+    _ = entry.program.add(consume second)
+    assert(rejected(entry) == .invalid_mir)
+    var few = kit()
+    var third = opened(&few)
+    let target_types: [TypeId; 1] = [few.i32]
+    let target = third.block_taking(target_types[0..<1])
+    third.jump(target)
+    third.begin(target)
+    third.ret(third.parameter(target, 0))
+    _ = few.program.add(consume third)
+    assert(rejected(few) == .invalid_operand)
+    var mistyped = kit()
+    var fourth = opened(&mistyped)
+    let next_types: [TypeId; 1] = [mistyped.i32]
+    let next = fourth.block_taking(next_types[0..<1])
+    let argument: [ValueId; 1] = [fourth.constant(mistyped.i64, 67)]
+    fourth.jump_with(next, argument[0..<1])
+    fourth.begin(next)
+    fourth.ret(fourth.parameter(next, 0))
+    _ = mistyped.program.add(consume fourth)
+    assert(rejected(mistyped) == .invalid_operand)
+    var condition = kit()
+    var fifth = opened(&condition)
+    let left = fifth.block()
+    let right = fifth.block()
+    fifth.branch(fifth.constant(condition.i32, 1), left, right)
+    fifth.begin(left)
+    fifth.ret(fifth.constant(condition.i32, 67))
+    fifth.begin(right)
+    fifth.ret(fifth.constant(condition.i32, 68))
+    _ = condition.program.add(consume fifth)
+    assert(rejected(condition) == .invalid_operand)
+    var jump = kit()
+    var sixth = opened(&jump)
+    _ = sixth.append(Instruction(opcode: .jump, a: 1, b: 6700))
+    _ = jump.program.add(consume sixth)
+    assert(rejected(jump) == .invalid_mir)
+    var branch = kit()
+    var seventh = opened(&branch)
+    let flag = seventh.constant(branch.i1, 1)
+    _ = seventh.append(Instruction(opcode: .branch, a: flag.index, b: 0xffff_ffff))
+    _ = branch.program.add(consume seventh)
+    assert(rejected(branch) == .invalid_mir)
+    var claim = kit()
+    var eighth = opened(&claim)
+    eighth.pool.append(4000000000)
+    _ = eighth.append(Instruction(opcode: .jump, a: 1, b: 0))
+    _ = claim.program.add(consume eighth)
+    assert(rejected(claim) == .invalid_mir)
+}
+
+func partial(_ through_parameter: Bool) -> Kit {
+    var output = kit()
+    let i32 = output.i32
+    var body = opened(&output)
+    let left = body.block()
+    let right = body.block()
+    let join_types: [TypeId; 1] = [i32]
+    var taken = 0
+    if through_parameter { taken = 1 }
+    let join = body.block_taking(join_types[0..<taken])
+    let flag = body.constant(output.i1, 1)
+    body.branch(flag, left, right)
+    body.begin(left)
+    let only_left = body.constant(i32, 67)
+    let from_left: [ValueId; 1] = [only_left]
+    if through_parameter { body.jump_with(join, from_left[0..<1]) } else { body.jump(join) }
+    body.begin(right)
+    let from_right: [ValueId; 1] = [body.constant(i32, 68)]
+    if through_parameter { body.jump_with(join, from_right[0..<1]) } else { body.jump(join) }
+    body.begin(join)
+    if through_parameter { body.ret(body.parameter(join, 0)) } else { body.ret(only_left) }
+    _ = output.program.add(consume body)
+    return consume output
+}
+@test func nis_values_must_dominate_their_uses() {
+    assert(rejected(partial(false)) == .invalid_operand)
+    let merged = partial(true)
+    test.expect_ok(check(merged))
+    assert(test.expect_ok(run(merged)) == 67)
+    var output = kit()
+    let i32 = output.i32
+    var body = opened(&output)
+    let head = body.block()
+    let step = body.block()
+    let exit = body.block()
+    body.jump(head)
+    body.begin(head)
+    body.branch(body.constant(output.i1, 0), step, exit)
+    body.begin(step)
+    let inside = body.constant(i32, 67)
+    body.jump(head)
+    body.begin(exit)
+    body.ret(inside)
+    _ = output.program.add(consume body)
+    assert(rejected(output) == .invalid_operand)
+}
+@test func kotor_call_defects() {
+    var absent = kit()
+    var first = opened(&absent)
+    let none: [ValueId; 0] = []
+    first.ret(first.call(FunctionId(index: 67), absent.i32, none[0..<0]))
+    _ = absent.program.add(consume first)
+    assert(rejected(absent) == .invalid_operand)
+    for defect in 0..<3 {
+        var output = kit()
+        _ = output.program.add(declaration(named(&output, "abs"), signature(&output, 32, 1)))
+        var body = opened(&output)
+        let narrow: [ValueId; 1] = [body.constant(output.i8, 1)]
+        let exact: [ValueId; 1] = [body.constant(output.i32, 1)]
+        if defect == 0 { body.ret(body.call(FunctionId(index: 1), output.i32, none[0..<0])) }
+        else if defect == 1 { body.ret(body.call(FunctionId(index: 1), output.i32, narrow[0..<1])) }
+        else {
+            _ = body.call(FunctionId(index: 1), output.i64, exact[0..<1])
+            body.ret(exact[0])
+        }
+        _ = output.program.add(consume body)
+        if defect == 2 { assert(rejected(output) == .invalid_type) }
+        else { assert(rejected(output) == .invalid_operand) }
+    }
+    var variadic = kit()
+    let fixed: [TypeId; 1] = [variadic.i32]
+    let shape = test.expect_ok(variadic.program.types.function(variadic.i32, fixed[0..<1], variadic: true))
+    _ = variadic.program.add(declaration(named(&variadic, "printf"), shape))
+    var caller = opened(&variadic)
+    let several: [ValueId; 3] = [caller.constant(variadic.i32, 1), caller.constant(variadic.i64, 2), caller.constant(variadic.i8, 3)]
+    _ = caller.call(FunctionId(index: 1), variadic.i32, several[0..<3])
+    caller.ret(caller.call(FunctionId(index: 1), variadic.i32, none[0..<0]))
+    _ = variadic.program.add(consume caller)
+    assert(rejected(variadic) == .invalid_operand)
+}

@@ -1,0 +1,1043 @@
+import core
+
+func invalid_mir(_ message: StaticString, _ span: Span = Span()) -> Diagnostic {
+    return Diagnostic(code: .invalid_mir, message: message, span: span)
+}
+func bad_operand(_ message: StaticString, _ span: Span = Span()) -> Diagnostic {
+    return Diagnostic(code: .invalid_operand, message: message, span: span)
+}
+func bad_type(_ message: StaticString, _ span: Span = Span()) -> Diagnostic {
+    return Diagnostic(code: .invalid_type, message: message, span: span)
+}
+public func verify(_ module: borrowing Module, _ symbols: borrowing Interner,
+    limits: Limits = Limits()) -> Result<(), Diagnostic> {
+    for alias in module.aliases.span() {
+        if alias.function.index == 0 && alias.global.index != 0 {
+            if Int(alias.global.index) > module.globals.count() || alias.name.index == 0 { return .err(invalid_mir("an alias needs a name and a global of the module")) }
+            continue
+        }
+        if alias.function.index == 0 || Int(alias.function.index) > module.functions.count() ||
+            module.functions.at(Int(alias.function.index) - 1).pointee.is_declaration() || alias.name.index == 0 {
+            return .err(invalid_mir("an alias needs a name and a function defined in the module"))
+        }
+    }
+    for initializer in module.initializers.span() {
+        if initializer.function.index == 0 || Int(initializer.function.index) > module.functions.count() ||
+            module.functions.at(Int(initializer.function.index) - 1).pointee.is_declaration() || initializer.priority > 65535 {
+            return .err(invalid_mir("an initializer needs a function defined in the module and a priority of at most 65535"))
+        }
+    }
+    if limits.instructions < 0 || module.functions.count() > limits.instructions {
+        return .err(Diagnostic(code: .instruction_limit, message: "MIR instruction budget exceeded"))
+    }
+    var names = core.hash_set<u32>(capacity: module.functions.count() + module.globals.count())
+    verify_globals(module, symbols, &names)?
+    var scratch = verify_scratch()
+    var total = 0
+    for function in borrow module.functions {
+        let name = symbols.bytes(function.pointee.name)
+        if name.count == 0 { return .err(invalid_mir("empty or unknown function symbol")) }
+        for byte in name {
+            if byte == 0 { return .err(invalid_mir("NUL in function symbol")) }
+        }
+        if !names.insert(function.pointee.name.index) { return .err(invalid_mir("duplicate function symbol")) }
+        if function.pointee.complains > 2 || (function.pointee.complains != 0 && (function.pointee.complaint.index == 0 || Int(function.pointee.complaint.index) > symbols.count())) {
+            return .err(invalid_mir("a function's error or warning attribute is neither, or its message is not a symbol"))
+        }
+        if function.pointee.instructions.count() > limits.instructions - total {
+            return .err(Diagnostic(code: .instruction_limit, message: "MIR instruction budget exceeded"))
+        }
+        total += function.pointee.instructions.count()
+        verify_function(module, function.pointee, &scratch)?
+    }
+    return .ok(())
+}
+
+struct VerifyScratch {
+    var owner: core.Buffer<u32>
+    var edges: Edges
+    var first_in: core.Buffer<u32>
+    var next_in: core.Buffer<u32>
+    var sources: core.Buffer<u32>
+    var number: core.Buffer<u32>
+    var parent: core.Buffer<u32>
+    var cursor: core.Buffer<u32>
+    var visited: core.Buffer<u32>
+    var stack: core.Buffer<u32>
+    var semi: core.Buffer<u32>
+    var label: core.Buffer<u32>
+    var ancestor: core.Buffer<u32>
+    var dominator: core.Buffer<u32>
+    var free: core.Buffer<u32>
+    var tree: Dominance
+
+    @inline(.always)
+    func available(_ value: u32, _ block: u32) -> Bool {
+        let definition = self.owner[Int(value) - 1]
+        return definition == block || (self.tree.reachable(definition) && self.tree.dominates(definition, block))
+    }
+}
+
+public func verify_one(_ module: borrowing Module, _ function: FunctionId) -> Result<(), Diagnostic> {
+    if function.index == 0 || Int(function.index) > module.functions.count() { return .err(invalid_mir("no such function")) }
+    var scratch = verify_scratch()
+    return verify_function(module, module.functions[Int(function.index) - 1], &scratch)
+}
+func verify_scratch() -> VerifyScratch {
+    return VerifyScratch(owner: core.buffer<u32>(capacity: 256),
+        edges: Edges(first: core.buffer<u32>(capacity: 32), targets: core.buffer<u32>(capacity: 64)),
+        first_in: core.buffer<u32>(capacity: 32), next_in: core.buffer<u32>(capacity: 32), sources: core.buffer<u32>(capacity: 64),
+        number: core.buffer<u32>(capacity: 32), parent: core.buffer<u32>(capacity: 32), cursor: core.buffer<u32>(capacity: 32),
+        visited: core.buffer<u32>(capacity: 32), stack: core.buffer<u32>(capacity: 32), semi: core.buffer<u32>(capacity: 32),
+        label: core.buffer<u32>(capacity: 32), ancestor: core.buffer<u32>(capacity: 32), dominator: core.buffer<u32>(capacity: 32),
+        free: core.buffer<u32>(capacity: 32),
+        tree: Dominance(position: core.buffer<u32>(capacity: 32), size: core.buffer<u32>(capacity: 32)))
+}
+
+func refill(_ table: inout core.Buffer<u32>, _ value: u32, _ count: Int) {
+    table.clear()
+    for _ in 0..<count { table.append(value) }
+}
+func verify_function(_ module: borrowing Module, _ function: borrowing MirFunction, _ scratch: inout VerifyScratch) -> Result<(), Diagnostic> {
+    if module.types.kind(function.signature) != .function { return .err(bad_type("function signature is not a function type")) }
+    if function.is_declaration() {
+        if function.instructions.count() != 0 { return .err(invalid_mir("declaration has instructions")) }
+        return .ok(())
+    }
+    verify_layout(function, &scratch.owner)?
+    verify_entry(module, function)?
+    // Malformed terminators contribute no edges until validation reports them. Dominance
+    // applies only to reachable blocks.
+    dominators(function, &scratch)
+    for index in 0..<function.instructions.count() {
+        let block = scratch.owner[index]
+        verify_instruction(module, function, index, block)?
+        if !scratch.tree.reachable(block) { continue }
+        if !operands_available(function, function.instructions[index], block, scratch) {
+            return .err(bad_operand("operand is not defined on every path to its use", function.instructions[index].span))
+        }
+    }
+    return .ok(())
+}
+
+func verify_layout(_ function: borrowing MirFunction, _ owner: inout core.Buffer<u32>) -> Result<(), Diagnostic> {
+    let total = function.instructions.count()
+    refill(&owner, 0, total)
+    var number: u32 = 0
+    for block in function.blocks.span() {
+        number += 1
+        if !block.begun || block.count == 0 { return .err(Diagnostic(code: .invalid_mir, message: "a block of function '{}' has no instructions", subject: function.name)) }
+        if Int(block.first) > total || Int(block.count) > total - Int(block.first) {
+            return .err(invalid_mir("block range exceeds the instruction table"))
+        }
+        let last = Int(block.first) + Int(block.count) - 1
+        var body = false
+        for index in Int(block.first)...last {
+            if owner[index] != 0 { return .err(invalid_mir("blocks overlap")) }
+            owner[index] = number
+            let instruction = function.instructions[index]
+            if instruction.span.begin > instruction.span.end {
+                return .err(Diagnostic(code: .invalid_span, message: "reversed source range", span: instruction.span))
+            }
+            if instruction.opcode == .parameter {
+                if body { return .err(invalid_mir("block parameter after the first ordinary instruction", instruction.span)) }
+            } else { body = true }
+            if is_terminator(instruction.opcode) != (index == last) {
+                return .err(invalid_mir("a block needs exactly one terminator, at its end", instruction.span))
+            }
+        }
+    }
+    for item in owner.span() {
+        if item == 0 { return .err(invalid_mir("instruction outside every block")) }
+    }
+    return .ok(())
+}
+func verify_entry(_ module: borrowing Module, _ function: borrowing MirFunction) -> Result<(), Diagnostic> {
+    let entry = function.blocks[0]
+    let expected = module.types.parameter_count(function.signature)
+    if function.parameter_count(entry) != expected {
+        return .err(bad_type("entry block parameters do not match the function signature"))
+    }
+    for index in 0..<expected {
+        if function.instructions[Int(entry.first) + index].ty != module.types.parameter(function.signature, index) {
+            return .err(bad_type("entry block parameter type does not match the function signature"))
+        }
+    }
+    return .ok(())
+}
+
+func operand_type(_ module: borrowing Module, _ function: borrowing MirFunction, _ value: u32, _ user: Int) -> TypeId {
+    if value == 0 || Int(value) > user { return TypeId() }
+    let ty = function.instructions[Int(value) - 1].ty
+    if !module.types.is_value(ty) { return TypeId() }
+    return ty
+}
+func verify_instruction(_ module: borrowing Module, _ function: borrowing MirFunction, _ index: Int,
+    _ block: u32) -> Result<(), Diagnostic> {
+    let instruction = function.instructions[index]
+    switch instruction.opcode {
+    case .parameter:
+        if !module.types.is_value(instruction.ty) { return .err(bad_type("parameter must have a value type", instruction.span)) }
+        return .ok(())
+    case .constant: return verify_constant(module, instruction)
+    case .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right:
+        let lanes = module.types.has_integer_lanes(instruction.ty) && instruction.opcode != .divide && instruction.opcode != .remainder
+        if !module.types.is_integer(instruction.ty) && !lanes { return .err(bad_type("arithmetic needs an integer type or, without division, a vector of integers", instruction.span)) }
+        if operand_type(module, function, instruction.a, index) != instruction.ty ||
+            operand_type(module, function, instruction.b, index) != instruction.ty {
+            return .err(bad_operand("arithmetic operands must be earlier values of the result type", instruction.span))
+        }
+        return .ok(())
+    case .compare:
+        let left = operand_type(module, function, instruction.a, index)
+        if module.types.is_vector(left) {
+            if !module.types.has_integer_lanes(left) || instruction.ty != left || left != operand_type(module, function, instruction.b, index) {
+                return .err(bad_operand("a comparison of vectors takes two vectors of integers of one type and yields that type", instruction.span))
+            }
+            return .ok(())
+        }
+        if instruction.ty != mir_i1 { return .err(bad_type("comparison result must be the 1-bit integer", instruction.span)) }
+        if left.index == 0 || left != operand_type(module, function, instruction.b, index) {
+            return .err(bad_operand("comparison operands must be earlier values of one type", instruction.span))
+        }
+        return .ok(())
+    case .extend, .truncate: return verify_conversion(module, function, instruction, index)
+    case .splat:
+        if !module.types.is_vector(instruction.ty) || operand_type(module, function, instruction.a, index) != module.types.element(instruction.ty) {
+            return .err(bad_operand("splat makes a vector from an earlier value of its lanes' type", instruction.span))
+        }
+        return .ok(())
+    case .byte_swap, .leading_zeros, .trailing_zeros:
+        let width = module.types.bits(instruction.ty, module.target)
+        let fits = width == 32 || width == 64 || (width == 16 && instruction.opcode == .byte_swap)
+        if !module.types.is_integer(instruction.ty) || !fits || operand_type(module, function, instruction.a, index) != instruction.ty {
+            return .err(bad_operand("a byte swap or a count of zero bits needs an earlier value of its own integer type, of 32 or 64 bits (a swap: or 16)", instruction.span))
+        }
+        return .ok(())
+    case .reinterpret:
+        let given = operand_type(module, function, instruction.a, index)
+        if !module.types.is_vector(instruction.ty) || !module.types.is_vector(given) ||
+            module.types.bits(given, module.target) != module.types.bits(instruction.ty, module.target) {
+            return .err(bad_operand("reinterpret takes a vector to a vector of the same size", instruction.span))
+        }
+        return .ok(())
+    case .table_lookup, .polynomial_multiply:
+        let first = operand_type(module, function, instruction.a, index)
+        let second = operand_type(module, function, instruction.b, index)
+        let bytes = module.types.is_vector(instruction.ty) && module.types.element(instruction.ty) == mir_i8 &&
+            module.types.is_vector(first) && module.types.element(first) == mir_i8
+        if !bytes || second != instruction.ty || (instruction.opcode == .polynomial_multiply && first != instruction.ty) ||
+            (instruction.opcode == .table_lookup && module.types.lanes(first) != 16) {
+            return .err(bad_operand("table_lookup and polynomial_multiply work on vectors of bytes", instruction.span))
+        }
+        return .ok(())
+    case .call: return verify_call(module, function, instruction, index)
+    case .jump:
+        guard case .some(let arguments) = function.list(Int(instruction.b)) else {
+            return .err(invalid_mir("jump arguments are outside the operand pool", instruction.span))
+        }
+        return verify_edge(module, function, instruction.a, arguments, index, instruction.span)
+    case .branch: return verify_branch(module, function, instruction, index)
+    case .ret:
+        let result = module.types.result(function.signature)
+        if result == module.types.void() {
+            if instruction.a != 0 { return .err(bad_operand("void function returns a value", instruction.span)) }
+        } else if operand_type(module, function, instruction.a, index) != result {
+            return .err(bad_operand("returned value must be an earlier value of the result type", instruction.span))
+        }
+        let pieces = Int(module.types.result_pieces(function.signature))
+        if (pieces > 1) != (instruction.b != 0) {
+            return .err(bad_operand("return does not match the number of result registers", instruction.span))
+        }
+        if pieces > 1 {
+            guard case .some(let rest) = function.list(Int(instruction.b) - 1) else {
+                return .err(invalid_mir("returned values are outside the operand pool", instruction.span))
+            }
+            if rest.count != pieces - 1 { return .err(bad_operand("return does not supply every result register", instruction.span)) }
+            for position in 0..<rest.count {
+                if operand_type(module, function, function.pool[rest.first + position], index) != result {
+                    return .err(bad_operand("returned value must be an earlier value of the result type", instruction.span))
+                }
+            }
+        }
+        return .ok(())
+    case .piece: return verify_piece(module, function, instruction, index)
+    case .float_fused:
+        guard case .some(let others) = function.pair(Int(instruction.b)) else { return .err(invalid_mir("malformed fused multiply-add", instruction.span)) }
+        var lane = instruction.ty
+        if module.types.is_vector(lane) { lane = module.types.element(lane) }
+        let wide = module.types.bits(lane, module.target)
+        if !module.types.is_float(lane) || (wide != 32 && wide != 64) || operand_type(module, function, instruction.a, index) != instruction.ty ||
+            operand_type(module, function, others.first, index) != instruction.ty || operand_type(module, function, others.second, index) != instruction.ty {
+            return .err(bad_operand("a fused multiply-add takes three earlier values of its own type, floats of 32 or 64 bits or a vector of them", instruction.span))
+        }
+        return .ok(())
+    case .select:
+        guard case .some(let values) = function.pair(Int(instruction.b)) else { return .err(invalid_mir("malformed select", instruction.span)) }
+        let condition = operand_type(module, function, instruction.a, index)
+        if operand_type(module, function, values.first, index) != instruction.ty || operand_type(module, function, values.second, index) != instruction.ty {
+            return .err(bad_operand("select takes two earlier values of its own type", instruction.span))
+        }
+        if module.types.is_vector(instruction.ty) {
+            if !module.types.has_integer_lanes(condition) || module.types.lanes(condition) != module.types.lanes(instruction.ty) ||
+                module.types.bits(condition, module.target) != module.types.bits(instruction.ty, module.target) {
+                return .err(bad_operand("select of vectors is by a vector of integers with the same lanes", instruction.span))
+            }
+        } else if condition != mir_i1 || !module.types.is_value(instruction.ty) { return .err(bad_operand("select is by a 1-bit integer", instruction.span)) }
+        return .ok(())
+    case .part:
+        let whole = operand_type(module, function, instruction.a, index)
+        if !module.types.is_vector(whole) || !module.types.is_vector(instruction.ty) || module.types.element(whole) != module.types.element(instruction.ty) ||
+            module.types.lanes(instruction.ty) >= module.types.lanes(whole) || instruction.b >= module.types.lanes(whole) / module.types.lanes(instruction.ty) {
+            return .err(bad_operand("a part of a vector is a vector of the same lanes, fewer of them, that the vector has", instruction.span))
+        }
+        return .ok(())
+    case .join:
+        let low = operand_type(module, function, instruction.a, index)
+        if !module.types.is_vector(low) || low != operand_type(module, function, instruction.b, index) || !module.types.is_vector(instruction.ty) ||
+            module.types.element(low) != module.types.element(instruction.ty) || module.types.lanes(instruction.ty) != module.types.lanes(low) * 2 {
+            return .err(bad_operand("join takes two vectors of one type to a vector of twice their lanes", instruction.span))
+        }
+        return .ok(())
+    case .extract, .reduce_add:
+        let given = operand_type(module, function, instruction.a, index)
+        if !module.types.is_vector(given) || module.types.element(given) != instruction.ty {
+            return .err(bad_operand("a lane of a vector, or the sum of its lanes, has the type of the lanes of an earlier vector", instruction.span))
+        }
+        if instruction.opcode == .extract && instruction.b >= module.types.lanes(given) { return .err(bad_operand("the vector has no such lane", instruction.span)) }
+        if instruction.opcode == .reduce_add && !module.types.is_integer(instruction.ty) { return .err(bad_operand("only the lanes of a vector of integers are summed", instruction.span)) }
+        return .ok(())
+    case .unreachable, .barrier: return .ok(())
+    case .slot, .load, .store, .offset, .copy, .fill, .atomic_update, .atomic_replace: return verify_memory(module, function, instruction, index, block)
+    case .global_address, .function_address, .pointer_to_integer, .integer_to_pointer, .variable_arguments,
+        .stack_allocate, .stack_save, .stack_restore, .frame_address, .return_address, .argument_record, .assembly, .assembly_branch, .is_constant, .register_read:
+        return verify_address(module, function, instruction, index)
+    case .float_add, .float_subtract, .float_multiply, .float_divide, .float_negate, .float_compare,
+        .float_convert, .integer_to_float, .float_to_integer, .float_saturate:
+        return verify_float(module, function, instruction, index)
+    case .call_indirect: return verify_indirect_call(module, function, instruction, index)
+    case .multiway, .dispatch: return verify_multiway(module, function, instruction, index)
+    }
+}
+func verify_constant(_ module: borrowing Module, _ instruction: Instruction) -> Result<(), Diagnostic> {
+    if module.types.is_vector(instruction.ty) { return .ok(()) }
+    if instruction.ty == module.types.pointer() {
+        if instruction.immediate() != 0 { return .err(bad_type("a pointer constant must be zero", instruction.span)) }
+        return .ok(())
+    }
+    if module.types.is_float(instruction.ty) {
+        let width = module.types.bits(instruction.ty, module.target)
+        if width < 64 && u64(truncating: instruction.immediate()) >> u64(width) != 0 {
+            return .err(Diagnostic(code: .integer_range, message: "constant outside the range of its type", span: instruction.span))
+        }
+        return .ok(())
+    }
+    if !module.types.is_integer(instruction.ty) { return .err(bad_type("constant needs an integer, float or pointer type", instruction.span)) }
+    let bits = module.types.bits(instruction.ty, module.target)
+    if bits < 64 {
+        let value = instruction.immediate()
+        let low: i64 = -(1 << i64(bits - 1))
+        let high: i64 = (1 << i64(bits)) - 1
+        if value < low || value > high {
+            return .err(Diagnostic(code: .integer_range, message: "constant outside the range of its type", span: instruction.span))
+        }
+    }
+    return .ok(())
+}
+func verify_conversion(_ module: borrowing Module, _ function: borrowing MirFunction,
+    _ instruction: Instruction, _ index: Int) -> Result<(), Diagnostic> {
+    let source = operand_type(module, function, instruction.a, index)
+    if module.types.is_vector(instruction.ty) || module.types.is_vector(source) {
+        if !module.types.has_integer_lanes(instruction.ty) || !module.types.has_integer_lanes(source) || module.types.lanes(instruction.ty) != module.types.lanes(source) {
+            return .err(bad_type("a conversion of vectors takes a vector of integers to one with as many lanes", instruction.span))
+        }
+        let lane_from = module.types.bits(module.types.element(source), module.target)
+        let lane_to = module.types.bits(module.types.element(instruction.ty), module.target)
+        if (instruction.opcode == .extend && lane_from >= lane_to) || (instruction.opcode == .truncate && lane_from <= lane_to) {
+            return .err(bad_type("extension must widen and truncation must narrow", instruction.span))
+        }
+        return .ok(())
+    }
+    if !module.types.is_integer(instruction.ty) || !module.types.is_integer(source) {
+        return .err(bad_type("integer conversion needs integer types", instruction.span))
+    }
+    let from = module.types.bits(source, module.target)
+    let to = module.types.bits(instruction.ty, module.target)
+    if (instruction.opcode == .extend && from >= to) || (instruction.opcode == .truncate && from <= to) {
+        return .err(bad_type("extension must widen and truncation must narrow", instruction.span))
+    }
+    return .ok(())
+}
+func verify_call(_ module: borrowing Module, _ function: borrowing MirFunction,
+    _ instruction: Instruction, _ index: Int) -> Result<(), Diagnostic> {
+    if instruction.a == 0 || Int(instruction.a) > module.functions.count() {
+        return .err(bad_operand("call names no function of this module", instruction.span))
+    }
+    let signature = module.functions.at(Int(instruction.a) - 1).pointee.signature
+    guard case .some(let arguments) = function.list(Int(instruction.b)) else {
+        return .err(invalid_mir("call arguments are outside the operand pool", instruction.span))
+    }
+    let fixed = module.types.parameter_count(signature)
+    if module.types.kind(signature) != .function || instruction.ty != module.types.result(signature) {
+        return .err(bad_type("call result type does not match the callee", instruction.span))
+    }
+    if arguments.count < fixed || (arguments.count > fixed && !module.types.is_variadic(signature)) {
+        return .err(bad_operand("call argument count does not match the callee", instruction.span))
+    }
+    for position in 0..<arguments.count {
+        let ty = operand_type(module, function, function.pool[arguments.first + position], index)
+        if ty.index == 0 || (position < fixed && ty != module.types.parameter(signature, position)) {
+            return .err(bad_operand("call argument must be an earlier value of the parameter type", instruction.span))
+        }
+    }
+    return .ok(())
+}
+func verify_branch(_ module: borrowing Module, _ function: borrowing MirFunction,
+    _ instruction: Instruction, _ index: Int) -> Result<(), Diagnostic> {
+    if operand_type(module, function, instruction.a, index) != mir_i1 {
+        return .err(bad_operand("branch condition must be an earlier 1-bit integer", instruction.span))
+    }
+    guard case .some(let first) = function.edge(Int(instruction.b)) else {
+        return .err(invalid_mir("branch edges are outside the operand pool", instruction.span))
+    }
+    guard case .some(let second) = function.edge(first.first + first.count) else {
+        return .err(invalid_mir("branch edges are outside the operand pool", instruction.span))
+    }
+    verify_edge(module, function, first.target, first, index, instruction.span)?
+    return verify_edge(module, function, second.target, second, index, instruction.span)
+}
+func verify_edge(_ module: borrowing Module, _ function: borrowing MirFunction, _ target: u32,
+    _ arguments: Edge, _ index: Int, _ span: Span) -> Result<(), Diagnostic> {
+    if target == 0 || Int(target) > function.blocks.count() { return .err(bad_operand("edge names no block of this function", span)) }
+    if target == 1 { return .err(invalid_mir("the entry block cannot be a branch target", span)) }
+    let block = function.blocks[Int(target) - 1]
+    if function.parameter_count(block) != arguments.count {
+        return .err(bad_operand("edge argument count does not match the target block", span))
+    }
+    for position in 0..<arguments.count {
+        let ty = operand_type(module, function, function.pool[arguments.first + position], index)
+        if ty.index == 0 || ty != function.instructions[Int(block.first) + position].ty {
+            return .err(bad_operand("edge argument must be an earlier value of the block parameter type", span))
+        }
+    }
+    return .ok(())
+}
+
+struct Edges {
+    var first: core.Buffer<u32>
+    var targets: core.Buffer<u32>
+}
+func block_edges(_ function: borrowing MirFunction) -> Edges {
+    var result = Edges(first: core.buffer<u32>(capacity: function.blocks.count() + 1),
+        targets: core.buffer<u32>(capacity: function.blocks.count() * 2))
+    fill_edges(function, &result)
+    return consume result
+}
+func fill_edges(_ function: borrowing MirFunction, _ result: inout Edges) {
+    result.first.clear()
+    result.targets.clear()
+    result.first.append(0)
+    for block in function.blocks.span() {
+        let instruction = function.instructions[Int(block.first) + Int(block.count) - 1]
+        if instruction.opcode == .jump { result.targets.append(instruction.a) }
+        else if instruction.opcode == .branch {
+            if case .some(let first) = function.edge(Int(instruction.b)) {
+                result.targets.append(first.target)
+                if case .some(let second) = function.edge(first.first + first.count) { result.targets.append(second.target) }
+            }
+        } else if instruction.opcode == .assembly_branch {
+            let at = Int(instruction.b)
+            if at >= 0 && at + 2 <= function.pool.count() && at + 2 + Int(function.pool[at + 1]) <= function.pool.count() {
+                result.targets.append(function.pool[at])
+                for index in 0..<Int(function.pool[at + 1]) { result.targets.append(function.pool[at + 2 + index]) }
+            }
+        } else if instruction.opcode == .multiway || instruction.opcode == .dispatch {
+            if case .some(let count) = function.arm_count(Int(instruction.b)) {
+                result.targets.append(function.pool[Int(instruction.b)])
+                for index in 0..<count { result.targets.append(function.arm(Int(instruction.b), index).target.index) }
+            }
+        }
+        result.first.append(u32(result.targets.count()))
+    }
+}
+
+func operands_available(_ function: borrowing MirFunction, _ instruction: Instruction, _ block: u32,
+    _ scratch: borrowing VerifyScratch) -> Bool {
+    switch instruction.opcode {
+    case .parameter, .constant, .unreachable: return true
+    case .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .compare,
+        .float_add, .float_subtract, .float_multiply, .float_divide, .float_compare:
+        if !scratch.available(instruction.a, block) { return false }
+        if !scratch.available(instruction.b, block) { return false }
+    case .table_lookup, .polynomial_multiply, .join:
+        if !scratch.available(instruction.a, block) { return false }
+        if !scratch.available(instruction.b, block) { return false }
+    case .extend, .truncate, .load, .pointer_to_integer, .integer_to_pointer, .float_negate, .float_convert,
+        .integer_to_float, .float_to_integer, .float_saturate, .multiway, .dispatch, .splat, .reinterpret, .byte_swap, .leading_zeros, .trailing_zeros:
+        if !scratch.available(instruction.a, block) { return false }
+    case .slot, .global_address, .function_address, .variable_arguments, .barrier, .stack_save, .frame_address, .return_address, .register_read: return true
+    case .stack_allocate, .stack_restore, .argument_record, .is_constant: if !scratch.available(instruction.a, block) { return false }
+    case .assembly, .assembly_branch:
+        let at = Int(instruction.a)
+        if at >= 0 && at <= function.pool.count() - 5 && at + 5 + Int(function.pool[at + 4]) * 6 <= function.pool.count() {
+            for index in 0..<Int(function.pool[at + 4]) {
+                if !scratch.available(function.pool[at + 5 + index * 6 + 2], block) { return false }
+            }
+        }
+    case .offset:
+        if !scratch.available(instruction.a, block) { return false }
+        if !scratch.available(instruction.b, block) { return false }
+    case .store, .atomic_update:
+        if !scratch.available(instruction.a, block) { return false }
+        if case .some(let words) = function.pair(Int(instruction.b)) { if !scratch.available(words.first, block) { return false } }
+    case .atomic_replace:
+        if !scratch.available(instruction.a, block) { return false }
+        if case .some(let words) = function.pair(Int(instruction.b)) {
+            if !scratch.available(words.first, block) { return false }
+            if !scratch.available(words.second, block) { return false }
+        }
+    case .copy, .fill:
+        if !scratch.available(instruction.a, block) { return false }
+        if case .some(let words) = function.triple(Int(instruction.b)) {
+            if !scratch.available(words.first, block) { return false }
+            if !scratch.available(words.second, block) { return false }
+        }
+    case .piece, .extract, .reduce_add, .part: if !scratch.available(instruction.a, block) { return false }
+    case .select, .float_fused:
+        if !scratch.available(instruction.a, block) { return false }
+        guard case .some(let values) = function.pair(Int(instruction.b)) else { return false }
+        if !scratch.available(values.first, block) || !scratch.available(values.second, block) { return false }
+    case .ret:
+        if instruction.a != 0 { if !scratch.available(instruction.a, block) { return false } }
+        if instruction.b != 0 {
+            if case .some(let rest) = function.list(Int(instruction.b) - 1) {
+                for position in 0..<rest.count { if !scratch.available(function.pool[rest.first + position], block) { return false } }
+            }
+        }
+    case .call_indirect:
+        if !scratch.available(instruction.a, block) { return false }
+        guard case .some(let arguments) = function.list(Int(instruction.b) + 1) else { return true }
+        for position in 0..<arguments.count { if !scratch.available(function.pool[arguments.first + position], block) { return false } }
+    case .call, .jump:
+        guard case .some(let arguments) = function.list(Int(instruction.b)) else { return true }
+        for position in 0..<arguments.count { if !scratch.available(function.pool[arguments.first + position], block) { return false } }
+    case .branch:
+        if !scratch.available(instruction.a, block) { return false }
+        guard case .some(let first) = function.edge(Int(instruction.b)) else { return true }
+        for position in 0..<first.count { if !scratch.available(function.pool[first.first + position], block) { return false } }
+        guard case .some(let second) = function.edge(first.first + first.count) else { return true }
+        for position in 0..<second.count { if !scratch.available(function.pool[second.first + position], block) { return false } }
+    }
+    return true
+}
+// Dominance is containment in a preorder interval. A zero subtree size marks an unreachable
+// block.
+struct Dominance {
+    var position: core.Buffer<u32>
+    var size: core.Buffer<u32>
+    func reachable(_ block: u32) -> Bool { return self.size[Int(block)] != 0 }
+    func dominates(_ a: u32, _ b: u32) -> Bool {
+        return self.position[Int(a)] <= self.position[Int(b)] && self.position[Int(b)] - self.position[Int(a)] < self.size[Int(a)]
+    }
+}
+
+func compress_path(_ block: u32, _ ancestor: inout core.Buffer<u32>, _ label: inout core.Buffer<u32>,
+    _ semi: borrowing core.Buffer<u32>, _ path: inout core.Buffer<u32>) {
+    path.clear()
+    var at = block
+    while ancestor[Int(ancestor[Int(at)])] != 0 {
+        path.append(at)
+        at = ancestor[Int(at)]
+    }
+    var left = path.count()
+    while left > 0 {
+        left -= 1
+        let node = Int(path[left])
+        let above = Int(ancestor[node])
+        if semi[Int(label[above])] < semi[Int(label[node])] { label[node] = label[above] }
+        ancestor[node] = ancestor[above]
+    }
+}
+
+func dominators(_ function: borrowing MirFunction, _ scratch: inout VerifyScratch) {
+    let count = function.blocks.count()
+    fill_edges(function, &scratch.edges)
+    refill(&scratch.first_in, 0, count + 2)
+    for target in scratch.edges.targets.span() {
+        if target >= 1 && Int(target) <= count { scratch.first_in[Int(target) + 1] += 1 }
+    }
+    for block in 1..<(count + 1) { scratch.first_in[block + 1] += scratch.first_in[block] }
+    scratch.next_in.clear()
+    for start in scratch.first_in.span() { scratch.next_in.append(start) }
+    refill(&scratch.sources, 0, scratch.edges.targets.count())
+    for block in 1..<(count + 1) {
+        for edge in Int(scratch.edges.first[block - 1])..<Int(scratch.edges.first[block]) {
+            let target = Int(scratch.edges.targets[edge])
+            if target >= 1 && target <= count {
+                scratch.sources[Int(scratch.next_in[target])] = u32(block)
+                scratch.next_in[target] += 1
+            }
+        }
+    }
+    refill(&scratch.number, 0, count + 1)
+    refill(&scratch.parent, 0, count + 1)
+    refill(&scratch.cursor, 0, count + 1)
+    scratch.visited.clear()
+    scratch.stack.clear()
+    scratch.visited.append(0)
+    scratch.number[1] = 1
+    scratch.visited.append(1)
+    scratch.cursor[1] = scratch.edges.first[0]
+    scratch.stack.append(1)
+    while scratch.stack.count() != 0 {
+        let block = Int(scratch.stack[scratch.stack.count() - 1])
+        if scratch.cursor[block] == scratch.edges.first[block] {
+            _ = scratch.stack.pop()
+            continue
+        }
+        let target = Int(scratch.edges.targets[Int(scratch.cursor[block])])
+        scratch.cursor[block] += 1
+        if target >= 1 && target <= count && scratch.number[target] == 0 {
+            scratch.number[target] = u32(scratch.visited.count())
+            scratch.visited.append(u32(target))
+            scratch.parent[target] = u32(block)
+            scratch.cursor[target] = scratch.edges.first[target - 1]
+            scratch.stack.append(u32(target))
+        }
+    }
+    let reached = scratch.visited.count() - 1
+    scratch.semi.clear()
+    scratch.label.clear()
+    for block in 0..<(count + 1) {
+        scratch.semi.append(scratch.number[block])
+        scratch.label.append(u32(block))
+    }
+    refill(&scratch.ancestor, 0, count + 1)
+    var place = reached
+    while place >= 2 {
+        let block = Int(scratch.visited[place])
+        for edge in Int(scratch.first_in[block])..<Int(scratch.first_in[block + 1]) {
+            let source = Int(scratch.sources[edge])
+            if scratch.number[source] == 0 { continue }
+            var least = source
+            if scratch.ancestor[source] != 0 {
+                compress_path(u32(source), &scratch.ancestor, &scratch.label, scratch.semi, &scratch.stack)
+                least = Int(scratch.label[source])
+            }
+            if scratch.semi[least] < scratch.semi[block] { scratch.semi[block] = scratch.semi[least] }
+        }
+        scratch.ancestor[block] = scratch.parent[block]
+        place -= 1
+    }
+    refill(&scratch.dominator, 0, count + 1)
+    scratch.dominator[1] = 1
+    for position in 2..<(reached + 1) {
+        let block = Int(scratch.visited[position])
+        var above = scratch.parent[block]
+        while scratch.number[Int(above)] > scratch.semi[block] { above = scratch.dominator[Int(above)] }
+        scratch.dominator[block] = above
+    }
+    refill(&scratch.tree.size, 0, count + 1)
+    place = reached
+    while place >= 2 {
+        let block = Int(scratch.visited[place])
+        scratch.tree.size[block] += 1
+        scratch.tree.size[Int(scratch.dominator[block])] += scratch.tree.size[block]
+        place -= 1
+    }
+    scratch.tree.size[1] += 1
+    refill(&scratch.tree.position, 0, count + 1)
+    refill(&scratch.free, 1, count + 1)
+    for index in 2..<(reached + 1) {
+        let block = Int(scratch.visited[index])
+        let above = Int(scratch.dominator[block])
+        scratch.tree.position[block] = scratch.free[above]
+        scratch.free[above] += scratch.tree.size[block]
+        scratch.free[block] = scratch.tree.position[block] + 1
+    }
+}
+
+func immediate_dominators(_ function: borrowing MirFunction) -> Dominance {
+    var scratch = verify_scratch()
+    dominators(function, &scratch)
+    var result = Dominance(position: core.buffer<u32>(capacity: scratch.tree.position.count()),
+        size: core.buffer<u32>(capacity: scratch.tree.size.count()))
+    for value in scratch.tree.position.span() { result.position.append(value) }
+    for value in scratch.tree.size.span() { result.size.append(value) }
+    return consume result
+}
+func valid_alignment(_ alignment: u32) -> Bool {
+    return alignment != 0 && alignment <= 65536 && alignment & (alignment - 1) == 0
+}
+
+func atomic_shape(_ module: borrowing Module, _ ty: TypeId, _ alignment: u32) -> Bool {
+    if !valid_alignment(alignment) { return false }
+    if ty == module.types.pointer() { return alignment >= 8 }
+    if !module.types.is_integer(ty) { return false }
+    let bits = module.types.bits(ty, module.target)
+    return (bits == 8 || bits == 16 || bits == 32 || bits == 64) && alignment >= bits / 8
+}
+
+func storable(_ module: borrowing Module, _ ty: TypeId) -> Bool {
+    if ty == module.types.pointer() || module.types.is_float(ty) || module.types.is_vector(ty) { return true }
+    return module.types.is_integer(ty) && module.types.bits(ty, module.target) >= 8
+}
+func verify_memory(_ module: borrowing Module, _ function: borrowing MirFunction, _ instruction: Instruction,
+    _ index: Int, _ block: u32) -> Result<(), Diagnostic> {
+    let pointer = module.types.pointer()
+    if instruction.opcode == .slot {
+        guard case .some(let words) = function.triple(Int(instruction.a)) else {
+            return .err(invalid_mir("slot description is outside the operand pool", instruction.span))
+        }
+        if block != 1 { return .err(invalid_mir("a slot must be created in the entry block", instruction.span)) }
+        if instruction.ty != pointer || (words.first == 0 && words.second == 0) || !valid_alignment(words.third) {
+            return .err(bad_type("a slot needs a nonzero size and a power-of-two alignment", instruction.span))
+        }
+        return .ok(())
+    }
+    if operand_type(module, function, instruction.a, index) != pointer {
+        return .err(bad_operand("memory address must be an earlier pointer value", instruction.span))
+    }
+    let atomic = instruction.opcode == .atomic_update || instruction.opcode == .atomic_replace
+    if atomic == (instruction.atomic == .none) && instruction.opcode != .load && instruction.opcode != .store {
+        return .err(invalid_mir("an ordering belongs to an atomic access, and every atomic update has one", instruction.span))
+    }
+    switch instruction.opcode {
+    case .load:
+        if !storable(module, instruction.ty) || !valid_alignment(instruction.b) {
+            return .err(bad_type("a load needs a byte-sized type and a power-of-two alignment", instruction.span))
+        }
+        if instruction.atomic == .release || instruction.atomic == .acquire_release {
+            return .err(invalid_mir("an atomic load cannot have a releasing ordering", instruction.span))
+        }
+        if instruction.atomic != .none && !atomic_shape(module, instruction.ty, instruction.b) {
+            return .err(bad_type("an atomic access needs an integer or pointer at its natural alignment", instruction.span))
+        }
+    case .store:
+        guard case .some(let words) = function.pair(Int(instruction.b)) else {
+            return .err(invalid_mir("store description is outside the operand pool", instruction.span))
+        }
+        if !storable(module, operand_type(module, function, words.first, index)) || !valid_alignment(words.second) {
+            return .err(bad_operand("a store needs an earlier byte-sized value and a power-of-two alignment", instruction.span))
+        }
+        if instruction.atomic == .acquire || instruction.atomic == .acquire_release {
+            return .err(invalid_mir("an atomic store cannot have an acquiring ordering", instruction.span))
+        }
+        if instruction.atomic != .none && !atomic_shape(module, operand_type(module, function, words.first, index), words.second) {
+            return .err(bad_type("an atomic access needs an integer or pointer at its natural alignment", instruction.span))
+        }
+    case .atomic_update:
+        guard case .some(let words) = function.triple(Int(instruction.b)) else {
+            return .err(invalid_mir("atomic update description is outside the operand pool", instruction.span))
+        }
+        if !atomic_shape(module, instruction.ty, words.second) || operand_type(module, function, words.first, index) != instruction.ty {
+            return .err(bad_operand("an atomic update needs an earlier operand of its integer or pointer type, at its natural alignment", instruction.span))
+        }
+        if words.third > atomic_xor || (words.third != atomic_exchange && !module.types.is_integer(instruction.ty)) {
+            return .err(invalid_mir("unknown atomic update, or arithmetic on a pointer", instruction.span))
+        }
+    case .atomic_replace:
+        if Int(instruction.b) < 0 || Int(instruction.b) > function.pool.count() - 4 {
+            return .err(invalid_mir("atomic replace description is outside the operand pool", instruction.span))
+        }
+        let at = Int(instruction.b)
+        if !atomic_shape(module, instruction.ty, function.pool[at + 2]) || operand_type(module, function, function.pool[at], index) != instruction.ty ||
+            operand_type(module, function, function.pool[at + 1], index) != instruction.ty {
+            return .err(bad_operand("an atomic replace needs two earlier operands of its integer or pointer type, at its natural alignment", instruction.span))
+        }
+        let otherwise = ordering_of(function.pool[at + 3])
+        if otherwise == .none || otherwise == .release || otherwise == .acquire_release {
+            return .err(invalid_mir("when nothing is stored an atomic replace only loads: its ordering then cannot release", instruction.span))
+        }
+    case .offset:
+        if instruction.ty != pointer || operand_type(module, function, instruction.b, index) != mir_i64 {
+            return .err(bad_operand("an address offset must be an earlier 64-bit integer", instruction.span))
+        }
+    case .copy:
+        guard case .some(let words) = function.triple(Int(instruction.b)) else {
+            return .err(invalid_mir("copy description is outside the operand pool", instruction.span))
+        }
+        if operand_type(module, function, words.first, index) != pointer ||
+            operand_type(module, function, words.second, index) != mir_i64 || !valid_alignment(words.third) {
+            return .err(bad_operand("a copy needs a pointer source, a 64-bit size and a power-of-two alignment", instruction.span))
+        }
+    case .fill:
+        guard case .some(let words) = function.triple(Int(instruction.b)) else {
+            return .err(invalid_mir("fill description is outside the operand pool", instruction.span))
+        }
+        if operand_type(module, function, words.first, index) != mir_i8 ||
+            operand_type(module, function, words.second, index) != mir_i64 || !valid_alignment(words.third) {
+            return .err(bad_operand("a fill needs an 8-bit value, a 64-bit size and a power-of-two alignment", instruction.span))
+        }
+    default: return .err(invalid_mir("not a memory instruction", instruction.span))
+    }
+    return .ok(())
+}
+func verify_address(_ module: borrowing Module, _ function: borrowing MirFunction, _ instruction: Instruction,
+    _ index: Int) -> Result<(), Diagnostic> {
+    let pointer = module.types.pointer()
+    switch instruction.opcode {
+    case .global_address:
+        if instruction.ty != pointer || instruction.a == 0 || Int(instruction.a) > module.globals.count() {
+            return .err(bad_operand("address names no global of this module", instruction.span))
+        }
+    case .function_address:
+        if instruction.ty != pointer || instruction.a == 0 || Int(instruction.a) > module.functions.count() {
+            return .err(bad_operand("address names no function of this module", instruction.span))
+        }
+    case .pointer_to_integer:
+        if instruction.ty != mir_i64 || operand_type(module, function, instruction.a, index) != pointer {
+            return .err(bad_operand("pointer_to_integer takes a pointer and yields the 64-bit integer", instruction.span))
+        }
+    case .integer_to_pointer:
+        if instruction.ty != pointer || operand_type(module, function, instruction.a, index) != mir_i64 {
+            return .err(bad_operand("integer_to_pointer takes the 64-bit integer and yields a pointer", instruction.span))
+        }
+    case .stack_allocate:
+        if instruction.ty != pointer || operand_type(module, function, instruction.a, index) != mir_i64 || !valid_alignment(instruction.b) {
+            return .err(bad_operand("stack_allocate takes a 64-bit size and a power-of-two alignment and yields a pointer", instruction.span))
+        }
+    case .register_read:
+        if instruction.ty != mir_i64 || instruction.b == 0 || Int(instruction.a) + Int(instruction.b) > function.text.count() {
+            return .err(bad_operand("register_read names a register in the function's text and yields 64 bits", instruction.span))
+        }
+    case .is_constant:
+        if instruction.ty != mir_i1 || operand_type(module, function, instruction.a, index).index == 0 {
+            return .err(bad_operand("is_constant takes an earlier value and yields one bit", instruction.span))
+        }
+    case .stack_save, .frame_address, .return_address:
+        if instruction.ty != pointer { return .err(bad_type("stack_save, frame_address and return_address yield a pointer", instruction.span)) }
+    case .stack_restore:
+        if instruction.a == 0 || Int(instruction.a) > index || function.instructions[Int(instruction.a) - 1].opcode != .stack_save {
+            return .err(bad_operand("stack_restore takes the value of an earlier stack_save", instruction.span))
+        }
+    case .assembly, .assembly_branch:
+        let at = Int(instruction.a)
+        if at < 0 || at > function.pool.count() - 5 || at + 5 + Int(function.pool[at + 4]) * 6 > function.pool.count() {
+            return .err(invalid_mir("assembly description is outside the operand pool", instruction.span))
+        }
+        if instruction.opcode == .assembly_branch {
+            let targets = Int(instruction.b)
+            if targets < 0 || targets + 2 > function.pool.count() || targets + 2 + Int(function.pool[targets + 1]) > function.pool.count() {
+                return .err(invalid_mir("assembly targets are outside the operand pool", instruction.span))
+            }
+            verify_plain_target(function, function.pool[targets], instruction.span)?
+            for label in 0..<Int(function.pool[targets + 1]) { verify_plain_target(function, function.pool[targets + 2 + label], instruction.span)? }
+        }
+        let text = u64(function.text.count())
+        if u64(function.pool[at]) + u64(function.pool[at + 1]) > text || u64(function.pool[at + 2]) + u64(function.pool[at + 3]) > text {
+            return .err(invalid_mir("assembly text is outside the function's text", instruction.span))
+        }
+        for number in 0..<Int(function.pool[at + 4]) {
+            let operand = at + 5 + number * 6
+            let kind = function.pool[operand]
+            let flags = function.pool[operand + 1]
+            let ty = TypeId(index: function.pool[operand + 3])
+            let given = operand_type(module, function, function.pool[operand + 2], index)
+            let output = flags & assembly_output != 0
+            if kind > assembly_same || flags > 7 || !storable(module, ty) || (!output && flags != 0) {
+                return .err(invalid_mir("unknown assembly operand kind or flags, or an operand type that is not byte-sized", instruction.span))
+            }
+            if output || kind == assembly_memory {
+                if given != pointer { return .err(bad_operand("an assembly output or memory operand needs an earlier address", instruction.span)) }
+            } else if given != ty { return .err(bad_operand("an assembly input must be an earlier value of its type", instruction.span)) }
+            if kind == assembly_named && (function.pool[operand + 5] == 0 || u64(function.pool[operand + 4]) + u64(function.pool[operand + 5]) > text) {
+                return .err(invalid_mir("a named assembly operand needs the name of its register", instruction.span))
+            }
+            if kind == assembly_immediate && output { return .err(invalid_mir("an assembly output cannot be a constant", instruction.span)) }
+            if kind == assembly_same {
+                let other = Int(function.pool[operand + 4])
+                if output || other >= number || function.pool[at + 5 + other * 6 + 1] & assembly_output == 0 {
+                    return .err(invalid_mir("an assembly input can only share the register of an earlier output operand", instruction.span))
+                }
+            }
+        }
+    case .argument_record:
+        if operand_type(module, function, instruction.a, index) != pointer || !module.types.is_variadic(function.signature) ||
+            module.target.platform != .linux_arm64 {
+            return .err(bad_operand("argument_record takes an earlier pointer, in a variadic function of a target that has such a record", instruction.span))
+        }
+    case .variable_arguments:
+        if instruction.ty != pointer || !module.types.is_variadic(function.signature) {
+            return .err(bad_operand("variable_arguments yields a pointer and needs a variadic function", instruction.span))
+        }
+    default: return .err(invalid_mir("not an address instruction", instruction.span))
+    }
+    return .ok(())
+}
+
+func verify_globals(_ module: borrowing Module, _ symbols: borrowing Interner, _ names: inout core.HashSet<u32>)
+    -> Result<(), Diagnostic> {
+    for global in module.globals.span() {
+        let name = symbols.bytes(global.name)
+        if name.count == 0 { return .err(invalid_mir("empty or unknown global symbol")) }
+        for byte in name {
+            if byte == 0 { return .err(invalid_mir("NUL in global symbol")) }
+        }
+        if !names.insert(global.name.index) { return .err(invalid_mir("duplicate symbol")) }
+        if global.size == 0 || !valid_alignment(global.alignment) {
+            return .err(invalid_mir("a global needs a nonzero size and a power-of-two alignment"))
+        }
+        if u64(global.data_count) > global.size || Int(global.data_first) > module.data.count() ||
+            Int(global.data_count) > module.data.count() - Int(global.data_first) {
+            return .err(invalid_mir("global initial bytes exceed the global or the data pool"))
+        }
+        if !global.defined && global.data_count != 0 { return .err(invalid_mir("a declared global has initial bytes")) }
+    }
+    var previous: u32 = 0
+    var end: u64 = 0
+    for relocation in module.relocations.span() {
+        let owner = relocation.global.index
+        if owner == 0 || Int(owner) > module.globals.count() { return .err(bad_operand("relocation names no global")) }
+        let global = module.globals[Int(owner) - 1]
+        if !global.defined || global.size < 8 || relocation.offset > global.size - 8 {
+            return .err(invalid_mir("relocation lies outside a defined global"))
+        }
+        if owner < previous || (owner == previous && relocation.offset < end) {
+            return .err(invalid_mir("relocations must be sorted and must not overlap"))
+        }
+        previous = owner
+        end = relocation.offset + 8
+        var limit = module.globals.count()
+        if relocation.to_function { limit = module.functions.count() }
+        if relocation.target == 0 || Int(relocation.target) > limit { return .err(bad_operand("relocation target does not exist")) }
+        if !relocation.to_function && module.globals[Int(relocation.target) - 1].thread_local {
+            return .err(invalid_mir("a relocation cannot hold the address of a thread-local global"))
+        }
+    }
+    return .ok(())
+}
+func verify_float(_ module: borrowing Module, _ function: borrowing MirFunction, _ instruction: Instruction,
+    _ index: Int) -> Result<(), Diagnostic> {
+    let source = operand_type(module, function, instruction.a, index)
+    switch instruction.opcode {
+    case .float_add, .float_subtract, .float_multiply, .float_divide:
+        if !(module.types.is_float(instruction.ty) || module.types.has_float_lanes(instruction.ty)) || source != instruction.ty ||
+            operand_type(module, function, instruction.b, index) != instruction.ty {
+            return .err(bad_operand("float arithmetic operands must be earlier values of the float result type", instruction.span))
+        }
+    case .float_negate:
+        if !(module.types.is_float(instruction.ty) || module.types.has_float_lanes(instruction.ty)) || source != instruction.ty {
+            return .err(bad_operand("float negation needs an earlier value of the float result type", instruction.span))
+        }
+    case .float_compare:
+        if module.types.has_float_lanes(source) {
+            if source != operand_type(module, function, instruction.b, index) || !module.types.has_integer_lanes(instruction.ty) ||
+                module.types.lanes(instruction.ty) != module.types.lanes(source) || module.types.bits(instruction.ty, module.target) != module.types.bits(source, module.target) {
+                return .err(bad_operand("a comparison of vectors of floats takes two of one type and yields a vector of integers with the same lanes", instruction.span))
+            }
+            return .ok(())
+        }
+        if instruction.ty != mir_i1 { return .err(bad_type("comparison result must be the 1-bit integer", instruction.span)) }
+        if !module.types.is_float(source) || source != operand_type(module, function, instruction.b, index) {
+            return .err(bad_operand("float comparison operands must be earlier values of one float type", instruction.span))
+        }
+    case .float_convert:
+        if !module.types.is_float(instruction.ty) || !module.types.is_float(source) || source == instruction.ty {
+            return .err(bad_type("float conversion needs two different float types", instruction.span))
+        }
+    case .integer_to_float:
+        if module.types.is_vector(instruction.ty) || module.types.is_vector(source) {
+            if !module.types.has_float_lanes(instruction.ty) || !module.types.has_integer_lanes(source) || module.types.lanes(source) != module.types.lanes(instruction.ty) ||
+                module.types.bits(source, module.target) != module.types.bits(instruction.ty, module.target) {
+                return .err(bad_type("integer_to_float of vectors takes integers to floats as wide, lane by lane", instruction.span))
+            }
+            return .ok(())
+        }
+        if !module.types.is_float(instruction.ty) || !module.types.is_integer(source) ||
+            module.types.bits(source, module.target) < 8 {
+            return .err(bad_type("integer_to_float takes a byte-sized integer and yields a float", instruction.span))
+        }
+    case .float_saturate:
+        if module.types.is_vector(instruction.ty) || module.types.is_vector(source) {
+            if !module.types.has_integer_lanes(instruction.ty) || !module.types.has_float_lanes(source) || module.types.lanes(source) != module.types.lanes(instruction.ty) ||
+                module.types.bits(source, module.target) != module.types.bits(instruction.ty, module.target) {
+                return .err(bad_type("float_saturate of vectors takes floats to integers as wide, lane by lane", instruction.span))
+            }
+            return .ok(())
+        }
+        let to = module.types.bits(instruction.ty, module.target)
+        if !module.types.is_integer(instruction.ty) || (to != 32 && to != 64) || (source != mir_f32 && source != mir_f64) {
+            return .err(bad_type("float_saturate takes a binary32 or binary64 float and yields an integer of 32 or 64 bits", instruction.span))
+        }
+    case .float_to_integer:
+        if !module.types.is_integer(instruction.ty) || module.types.bits(instruction.ty, module.target) < 8 ||
+            !module.types.is_float(source) {
+            return .err(bad_type("float_to_integer takes a float and yields a byte-sized integer", instruction.span))
+        }
+    default: return .err(invalid_mir("not a float instruction", instruction.span))
+    }
+    return .ok(())
+}
+func verify_indirect_call(_ module: borrowing Module, _ function: borrowing MirFunction, _ instruction: Instruction,
+    _ index: Int) -> Result<(), Diagnostic> {
+    if operand_type(module, function, instruction.a, index) != module.types.pointer() {
+        return .err(bad_operand("indirect callee must be an earlier pointer value", instruction.span))
+    }
+    guard case .some(let arguments) = function.list(Int(instruction.b) + 1) else {
+        return .err(invalid_mir("call arguments are outside the operand pool", instruction.span))
+    }
+    let signature = TypeId(index: function.pool[Int(instruction.b)])
+    let fixed = module.types.parameter_count(signature)
+    if module.types.kind(signature) != .function || instruction.ty != module.types.result(signature) {
+        return .err(bad_type("call result type does not match the stated signature", instruction.span))
+    }
+    if arguments.count < fixed || (arguments.count > fixed && !module.types.is_variadic(signature)) {
+        return .err(bad_operand("call argument count does not match the stated signature", instruction.span))
+    }
+    for position in 0..<arguments.count {
+        let ty = operand_type(module, function, function.pool[arguments.first + position], index)
+        if ty.index == 0 || (position < fixed && ty != module.types.parameter(signature, position)) {
+            return .err(bad_operand("call argument must be an earlier value of the parameter type", instruction.span))
+        }
+    }
+    return .ok(())
+}
+func verify_multiway(_ module: borrowing Module, _ function: borrowing MirFunction, _ instruction: Instruction,
+    _ index: Int) -> Result<(), Diagnostic> {
+    let ty = operand_type(module, function, instruction.a, index)
+    if !module.types.is_integer(ty) { return .err(bad_operand("a multiway branch selects on an earlier integer value", instruction.span)) }
+    guard case .some(let count) = function.arm_count(Int(instruction.b)) else {
+        return .err(invalid_mir("multiway arms are outside the operand pool", instruction.span))
+    }
+    let bits = module.types.bits(ty, module.target)
+    var seen = core.hash_set<u64>(capacity: count)
+    verify_plain_target(function, function.pool[Int(instruction.b)], instruction.span)?
+    for position in 0..<count {
+        let arm = function.arm(Int(instruction.b), position)
+        verify_plain_target(function, arm.target.index, instruction.span)?
+        if bits < 64 && (arm.value < -(1 << i64(bits - 1)) || arm.value > (1 << i64(bits)) - 1) {
+            return .err(Diagnostic(code: .integer_range, message: "multiway arm value outside the range of the selector", span: instruction.span))
+        }
+        var pattern = u64(truncating: arm.value)
+        if bits < 64 { pattern = pattern & ((1 << u64(bits)) - 1) }
+        if !seen.insert(pattern) { return .err(invalid_mir("multiway arm value appears twice", instruction.span)) }
+    }
+    return .ok(())
+}
+
+func verify_plain_target(_ function: borrowing MirFunction, _ target: u32, _ span: Span) -> Result<(), Diagnostic> {
+    if target == 0 || Int(target) > function.blocks.count() { return .err(bad_operand("edge names no block of this function", span)) }
+    if target == 1 { return .err(invalid_mir("the entry block cannot be a branch target", span)) }
+    if function.parameter_count(function.blocks[Int(target) - 1]) != 0 {
+        return .err(bad_operand("a multiway target cannot take block parameters", span))
+    }
+    return .ok(())
+}
+
+func verify_piece(_ module: borrowing Module, _ function: borrowing MirFunction, _ instruction: Instruction,
+    _ index: Int) -> Result<(), Diagnostic> {
+    if instruction.b == 0 || Int(instruction.b) > index || Int(instruction.a) != index - Int(instruction.b) + 1 {
+        return .err(bad_operand("a result piece must directly follow its call, in register order", instruction.span))
+    }
+    let call = function.instructions[Int(instruction.a) - 1]
+    var signature = TypeId()
+    if call.opcode == .call && call.a != 0 && Int(call.a) <= module.functions.count() {
+        signature = module.functions.at(Int(call.a) - 1).pointee.signature
+    }
+    if call.opcode == .call_indirect && Int(call.b) < function.pool.count() { signature = TypeId(index: function.pool[Int(call.b)]) }
+    if instruction.b >= module.types.result_pieces(signature) || instruction.ty != module.types.result(signature) {
+        return .err(bad_operand("the call does not return that result register", instruction.span))
+    }
+    return .ok(())
+}

@@ -1,0 +1,152 @@
+import core
+import test
+import hlcc_core
+
+func scope_test_name(_ index: u32) -> hlcc_core.SymbolId { return hlcc_core.SymbolId(index: index) }
+
+func scope_test_variable(_ table: inout Scopes, _ symbol: u32, _ payload: u32) -> BindingId {
+    let made = test.expect_ok(table.declare(.ordinary, Binding(symbol: scope_test_name(symbol), kind: .variable, payload: payload)))
+    assert(!made.is_redeclaration() && made.id.index != 0)
+    return made.id
+}
+
+func scope_test_visible(_ table: borrowing Scopes, _ symbol: u32) -> u32 {
+    let found = table.lookup(.ordinary, scope_test_name(symbol))
+    if found.index == 0 { return 0 }
+    return table.binding(found).payload
+}
+
+@test func ohrid_inner_scopes_shadow_and_restore() {
+    var names = hlcc_core.interner()
+    let kwame = test.expect_ok(names.intern(core.string_bytes("kwame")))
+    let elif = test.expect_ok(names.intern(core.string_bytes("elif")))
+    let types = c_types(hlcc_core.Target(platform: .macos_arm64))
+    var table = scopes()
+    assert(table.depth() == 0)
+    let outer = test.expect_ok(table.declare(.ordinary, Binding(symbol: kwame, kind: .variable, ty: types.int(), payload: 1))).id
+    table.enter()
+    assert(table.depth() == 1 && table.lookup(.ordinary, kwame) == outer)
+    let middle = test.expect_ok(table.declare(.ordinary, Binding(symbol: kwame, kind: .typedef, ty: types.double(), payload: 2))).id
+    let local = test.expect_ok(table.declare(.ordinary, Binding(symbol: elif, kind: .enumerator, ty: types.int(), payload: 67))).id
+    assert(middle != outer && table.lookup(.ordinary, kwame) == middle && table.lookup(.ordinary, elif) == local)
+    table.enter()
+    let inner = test.expect_ok(table.declare(.ordinary, Binding(symbol: kwame, kind: .function, ty: types.long(), payload: 3))).id
+    assert(table.depth() == 2 && table.lookup(.ordinary, kwame) == inner && table.lookup(.ordinary, elif) == local)
+    let seen = table.binding(inner)
+    assert(seen.symbol == kwame && seen.kind == .function && seen.ty == types.long() && seen.payload == 3)
+    assert(table.binding_depth(inner) == 2 && table.binding_depth(middle) == 1 && table.binding_depth(outer) == 0)
+    test.expect_ok(table.leave())
+    assert(table.lookup(.ordinary, kwame) == middle && table.binding(middle).kind == .typedef)
+    test.expect_ok(table.leave())
+    assert(table.depth() == 0 && table.lookup(.ordinary, kwame) == outer && table.lookup(.ordinary, elif).index == 0)
+    assert(table.binding(local).payload == 67 && table.binding(local).kind == .enumerator && table.count() == 4)
+    table.enter()
+    assert(table.lookup(.ordinary, elif).index == 0 && table.lookup(.ordinary, kwame) == outer)
+    let sibling = test.expect_ok(table.declare(.ordinary, Binding(symbol: elif, kind: .variable, payload: 4)))
+    assert(!sibling.is_redeclaration() && table.lookup(.ordinary, elif) == sibling.id)
+    test.expect_ok(table.leave())
+    assert(table.lookup(.ordinary, elif).index == 0)
+}
+@test func bolgatanga_tags_and_ordinary_names_are_independent() {
+    var table = scopes()
+    let name = scope_test_name(67)
+    let variable = test.expect_ok(table.declare(.ordinary, Binding(symbol: name, kind: .variable, payload: 1))).id
+    assert(table.lookup(.tag, name).index == 0)
+    let tagged = test.expect_ok(table.declare(.tag, Binding(symbol: name, kind: .tag, payload: 2)))
+    assert(!tagged.is_redeclaration() && tagged.id != variable)
+    assert(table.lookup(.ordinary, name) == variable && table.lookup(.tag, name) == tagged.id)
+    table.enter()
+    let inner = test.expect_ok(table.declare(.tag, Binding(symbol: name, kind: .tag, payload: 3))).id
+    assert(table.lookup(.tag, name) == inner && table.lookup(.ordinary, name) == variable)
+    test.expect_ok(table.leave())
+    assert(table.lookup(.tag, name) == tagged.id && table.lookup(.ordinary, name) == variable)
+    assert(test.expect_err(table.declare(.tag, Binding(symbol: name, kind: .variable))).code == .invalid_operand)
+    assert(test.expect_err(table.declare(.ordinary, Binding(symbol: name, kind: .tag))).code == .invalid_operand)
+    assert(test.expect_err(table.declare(.ordinary, Binding(symbol: scope_test_name(0), kind: .variable))).code == .invalid_operand)
+    assert(table.count() == 3)
+}
+@test func mostar_redeclaration_in_one_scope_is_reported_not_applied() {
+    let types = c_types(hlcc_core.Target(platform: .linux_arm64))
+    var table = scopes()
+    let name = scope_test_name(6)
+    let first = test.expect_ok(table.declare(.ordinary, Binding(symbol: name, kind: .variable, ty: types.int(), payload: 1))).id
+    let again = test.expect_ok(table.declare(.ordinary, Binding(symbol: name, kind: .typedef, ty: types.float(), payload: 2)))
+    assert(again.is_redeclaration() && again.previous == first && again.id.index == 0)
+    assert(table.lookup(.ordinary, name) == first && table.count() == 1)
+    assert(table.binding(first).kind == .variable && table.binding(first).ty == types.int() && table.binding(first).payload == 1)
+    table.enter()
+    let hidden = test.expect_ok(table.declare(.ordinary, Binding(symbol: name, kind: .variable, payload: 3)))
+    assert(!hidden.is_redeclaration())
+    let clash = test.expect_ok(table.declare(.ordinary, Binding(symbol: name, kind: .variable, payload: 4)))
+    assert(clash.previous == hidden.id && table.lookup(.ordinary, name) == hidden.id)
+    assert(!test.expect_ok(table.declare(.tag, Binding(symbol: name, kind: .tag))).is_redeclaration())
+    assert(test.expect_ok(table.declare(.tag, Binding(symbol: name, kind: .tag))).is_redeclaration())
+    test.expect_ok(table.leave())
+    assert(table.lookup(.ordinary, name) == first && table.lookup(.tag, name).index == 0)
+    test.expect_ok(table.revise(first, types.long(), 67))
+    assert(table.binding(first).ty == types.long() && table.binding(first).payload == 67)
+    assert(test.expect_err(table.revise(BindingId(index: 670), types.long(), 0)).code == .invalid_operand)
+}
+@test func trabzon_unknown_and_distant_symbols_have_no_binding() {
+    var table = scopes(symbol_limit: 6700)
+    assert(table.lookup(.ordinary, scope_test_name(1)).index == 0 && table.lookup(.tag, scope_test_name(1)).index == 0)
+    assert(table.lookup(.ordinary, scope_test_name(0)).index == 0)
+    _ = scope_test_variable(&table, 3, 1)
+    assert(table.lookup(.ordinary, scope_test_name(2)).index == 0 && table.lookup(.ordinary, scope_test_name(4)).index == 0)
+    assert(table.lookup(.ordinary, scope_test_name(0xffff_ffff)).index == 0)
+    assert(table.lookup(.tag, scope_test_name(0xffff_ffff)).index == 0)
+    let far = scope_test_variable(&table, 6700, 2)
+    assert(table.lookup(.ordinary, scope_test_name(6700)) == far && table.lookup(.ordinary, scope_test_name(6699)).index == 0)
+    assert(test.expect_err(table.declare(.ordinary, Binding(symbol: scope_test_name(6701), kind: .variable))).code == .symbol_limit)
+    assert(table.lookup(.ordinary, scope_test_name(6701)).index == 0 && table.count() == 2)
+    assert(!table.valid(BindingId()) && !table.valid(BindingId(index: 3)) && table.valid(far))
+    assert(table.binding(BindingId(index: 3)).symbol.index == 0)
+}
+@test func cape_coast_the_file_scope_cannot_be_left() {
+    var table = scopes()
+    assert(test.expect_err(table.leave()).code == .invalid_operand)
+    let kept = scope_test_variable(&table, 5, 67)
+    table.enter()
+    test.expect_ok(table.leave())
+    assert(test.expect_err(table.leave()).code == .invalid_operand)
+    assert(table.depth() == 0 && table.lookup(.ordinary, scope_test_name(5)) == kept)
+}
+
+func scope_test_expected(_ symbol: u32, _ levels: u32) -> u32 {
+    var payload: u32 = 0
+    for level in 0..<levels {
+        if symbol % (level + 1) == 0 { payload = level * 1000 + symbol }
+    }
+    return payload
+}
+@test func gjirokaster_hundreds_of_symbols_restore_through_every_level() {
+    var table = scopes()
+    for level in 0..<4 {
+        let step = u32(level) + 1
+        if level != 0 { table.enter() }
+        var symbol: u32 = step
+        while symbol <= 300 {
+            _ = scope_test_variable(&table, symbol, u32(level) * 1000 + symbol)
+            symbol += step
+        }
+    }
+    assert(table.depth() == 3 && table.count() == 300 + 150 + 100 + 75)
+    for remaining in 0..<4 {
+        let levels = u32(4 - remaining)
+        for symbol in 1..<301 { assert(scope_test_visible(table, u32(symbol)) == scope_test_expected(u32(symbol), levels)) }
+        if levels > 1 { test.expect_ok(table.leave()) }
+    }
+    assert(table.depth() == 0 && scope_test_visible(table, 12) == 12 && scope_test_visible(table, 301) == 0)
+    for round in 0..<20 {
+        table.enter()
+        _ = scope_test_variable(&table, u32(round) + 1, 6700)
+        table.enter()
+        _ = scope_test_variable(&table, u32(round) + 1, 6701)
+        _ = scope_test_variable(&table, 400 + u32(round), 6702)
+        assert(scope_test_visible(table, u32(round) + 1) == 6701)
+        test.expect_ok(table.leave())
+        assert(scope_test_visible(table, u32(round) + 1) == 6700 && scope_test_visible(table, 400 + u32(round)) == 0)
+        test.expect_ok(table.leave())
+    }
+    for symbol in 1..<301 { assert(scope_test_visible(table, u32(symbol)) == u32(symbol)) }
+}

@@ -1,0 +1,49 @@
+import core
+import test
+
+let adrp_x0: u32 = 0x9000_0000
+let load_from_x0: u32 = 0xf940_0400      // ldr x0, [x0, #8]
+let store_to_x0: u32 = 0xf900_0803       // str x3, [x0, #16]
+let add_x2: u32 = 0x9100_0442            // add x2, x2, #1
+@test func dunkwa_the_three_instruction_sequence_is_recognized() {
+    let seconds: [u32; 13] = [
+        0xf940_0021,  // ldr x1, [x1, #0]
+        0x3dc0_0021,  // ldr q1, [x1, #0]
+        0xbc40_8421,  // ldr s1, [x1], #8
+        0xbc1f_8c21,  // str s1, [x1, #-8]!
+        0xf900_0021,  // str x1, [x1, #0]
+        0xf840_8021,  // ldur x1, [x1, #8]
+        0xf800_8021,  // stur x1, [x1, #8]
+        0xc85f_7c21,  // ldxr x1, [x1]
+        0xc802_7c21,  // stxr w2, x1, [x1]
+        0x5800_0001,  // ldr x1, <literal>
+        0xa901_0861,  // stp x1, x2, [x3, #16]
+        0xa801_0861,  // stnp x1, x2, [x3, #16]
+        0x4c00_7020]  // st1 {v0.16b}, [x1]
+    for second in seconds {
+        assert(erratum_843419_at(adrp_x0, second, load_from_x0, 0, has_fourth: false) == 8)
+        assert(erratum_843419_at(adrp_x0, second, store_to_x0, 0, has_fourth: false) == 8)
+    }
+    assert(erratum_843419_at(adrp_x0, 0xf940_0021, 0x3940_0c01, 0, has_fourth: false) == 8)   // ldrb w1, [x0, #3]
+    assert(erratum_843419_at(adrp_x0, 0xf980_0020, load_from_x0, 0, has_fourth: false) == 8) // prfm pldl1keep, [x1]
+    assert(erratum_843419_at(adrp_x0, 0xf862_6821, load_from_x0, 0, has_fourth: false) == 8) // ldr x1, [x1, x2]
+}
+@test func subotica_the_four_instruction_sequence_needs_a_plain_third() {
+    assert(erratum_843419_at(adrp_x0, 0xf940_0021, add_x2, load_from_x0, has_fourth: true) == 12)
+    assert(erratum_843419_at(adrp_x0, 0xf940_0021, add_x2, load_from_x0, has_fourth: false) == 0)
+    for third in [0x1400_0000, 0xd65f_03c0, 0xb400_0001, 0x5400_0000, 0x3618_0001, 0x9400_0000] {
+        assert(erratum_843419_at(adrp_x0, 0xf940_0021, u32(third), load_from_x0, has_fourth: true) == 0)
+    }
+    assert(erratum_843419_at(adrp_x0, 0xf940_0021, load_from_x0, load_from_x0, has_fourth: true) == 8)
+}
+@test func kintampo_near_misses_are_left_alone() {
+    assert(erratum_843419_at(0x1000_0000, 0xf940_0021, load_from_x0, 0, has_fourth: false) == 0)
+    assert(erratum_843419_at(0xd503_201f, 0xf940_0021, load_from_x0, 0, has_fourth: false) == 0)
+    assert(erratum_843419_at(adrp_x0, 0xf940_0020, load_from_x0, 0, has_fourth: false) == 0)
+    assert(erratum_843419_at(adrp_x0, 0xf840_8401, load_from_x0, 0, has_fourth: false) == 0)
+    assert(erratum_843419_at(adrp_x0, add_x2, load_from_x0, 0, has_fourth: false) == 0)
+    assert(erratum_843419_at(adrp_x0, 0xf940_0021, 0xf940_0422, 0, has_fourth: false) == 0)
+    assert(erratum_843419_at(adrp_x0, 0xf940_0021, 0x9100_2000, 0, has_fourth: false) == 0)
+    assert(erratum_843419_at(adrp_x0, 0xf940_0021, 0xf840_8021, 0, has_fourth: false) == 0)
+    assert(erratum_843419_at(0x9000_0011, 0xf940_0021, load_from_x0, 0, has_fourth: false) == 0)
+}

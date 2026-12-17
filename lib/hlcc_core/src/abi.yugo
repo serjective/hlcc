@@ -1,0 +1,116 @@
+import core
+
+// AAPCS64 keeps an aggregate together. Dummy arguments consume spare registers when only
+// part of the aggregate would fit, forcing every piece onto the stack.
+public enum AbiKind: u8, core.Equatable, core.Format { case integer; case float; case aggregate }
+
+public struct AbiType {
+    public let kind: AbiKind
+    public let size: u64
+    public let alignment: u32
+    public let float_members: u32 = 0
+    public let float_bits: u32 = 0
+    // Linux ignores alignment attributes on the aggregate itself for this calculation. Zero
+    // falls back to alignment.
+    public let natural_alignment: u32 = 0
+}
+public enum Passing: u8, core.Equatable, core.Format {
+    case direct
+    case integer_pieces
+    case float_pieces
+    case indirect
+    case ignored
+}
+public struct ArgumentPlan: core.Equatable, core.Format {
+    public let passing: Passing
+    public let pieces: u32 = 1
+    public let piece_bits: u32 = 64
+    public let integer_padding: u32 = 0
+    public let float_padding: u32 = 0
+    public let on_stack: Bool = false
+    // Pair 32-bit floats in one 8-byte stack slot to preserve the aggregate's in-memory
+    // layout. An odd final member travels alone.
+    public let paired: Bool = false
+    public let odd: Bool = false
+    public let supported: Bool = true
+}
+
+public struct CallPlanner {
+    public let target: Target
+    var integers: u32 = 0
+    var floats: u32 = 0
+    public mutating func argument(_ ty: AbiType) -> ArgumentPlan {
+        if ty.kind == .float {
+            if self.floats < 8 { self.floats += 1; return ArgumentPlan(passing: .direct, piece_bits: u32(ty.size) * 8) }
+            return ArgumentPlan(passing: .direct, piece_bits: u32(ty.size) * 8, on_stack: true)
+        }
+        if ty.kind == .integer && ty.size == 16 { return self.pair(.direct) }
+        if ty.kind == .integer { return self.integer(.direct, ty.size <= 8) }
+        if ty.size == 0 { return ArgumentPlan(passing: .ignored, pieces: 0) }
+        if ty.float_members != 0 {
+            if self.floats + ty.float_members <= 8 {
+                self.floats += ty.float_members
+                return ArgumentPlan(passing: .float_pieces, pieces: ty.float_members, piece_bits: ty.float_bits)
+            }
+            let padding = 8 - self.floats
+            self.floats = 8
+            if self.target.platform != .macos_arm64 {
+                // Use pieces whose alignment makes LLVM reproduce the stack layout. A packed
+                // long double may require two 64-bit pieces.
+                var natural = ty.alignment
+                if ty.natural_alignment != 0 { natural = ty.natural_alignment }
+                if natural >= 16 {
+                    return ArgumentPlan(passing: .float_pieces, pieces: u32(ty.size / 16), piece_bits: 128,
+                        float_padding: padding, on_stack: true)
+                }
+                if ty.float_bits == 128 {
+                    return ArgumentPlan(passing: .float_pieces, pieces: u32(ty.size / 8), piece_bits: 64,
+                        float_padding: padding, on_stack: true)
+                }
+                if ty.float_bits == 16 && ty.float_members > 1 {
+                    var width: u32 = 32
+                    if ty.size > 4 { width = 64 }
+                    return ArgumentPlan(passing: .float_pieces, piece_bits: width, float_padding: padding, on_stack: true)
+                }
+                if ty.float_bits == 32 && ty.float_members > 1 {
+                    return ArgumentPlan(passing: .float_pieces, pieces: (ty.float_members + 1) / 2, piece_bits: 32,
+                        float_padding: padding, on_stack: true, paired: true, odd: ty.float_members % 2 == 1)
+                }
+            }
+            return ArgumentPlan(passing: .float_pieces, pieces: ty.float_members, piece_bits: ty.float_bits,
+                float_padding: padding, on_stack: true)
+        }
+        if ty.size > 16 { return self.integer(.indirect, true) }
+        var placed = ty.alignment
+        if self.target.platform != .macos_arm64 && ty.natural_alignment != 0 { placed = ty.natural_alignment }
+        if placed >= 16 { return self.pair(.integer_pieces) }
+        let pieces = u32((ty.size + 7) / 8)
+        if self.integers + pieces <= 8 {
+            self.integers += pieces
+            return ArgumentPlan(passing: .integer_pieces, pieces: pieces)
+        }
+        let padding = 8 - self.integers
+        self.integers = 8
+        return ArgumentPlan(passing: .integer_pieces, pieces: pieces, integer_padding: padding, on_stack: true)
+    }
+    // AAPCS64 starts a 128-bit argument on an even register. Darwin permits odd starts.
+    mutating func pair(_ passing: Passing) -> ArgumentPlan {
+        if self.target.platform != .macos_arm64 && self.integers < 8 && self.integers % 2 == 1 { self.integers += 1 }
+        if self.integers + 2 <= 8 {
+            self.integers += 2
+            return ArgumentPlan(passing: passing, piece_bits: 128)
+        }
+        self.integers = 8
+        return ArgumentPlan(passing: passing, piece_bits: 128, on_stack: true)
+    }
+    mutating func integer(_ passing: Passing, _ supported: Bool) -> ArgumentPlan {
+        if self.integers < 8 { self.integers += 1; return ArgumentPlan(passing: passing, supported: supported) }
+        return ArgumentPlan(passing: passing, on_stack: true, supported: supported)
+    }
+}
+public func call_planner(_ target: Target) -> CallPlanner { return CallPlanner(target: target) }
+
+public func plan_result(_ target: Target, _ ty: AbiType) -> ArgumentPlan {
+    var planner = call_planner(target)
+    return planner.argument(ty)
+}

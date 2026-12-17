@@ -1,0 +1,311 @@
+import core
+import test
+
+func double(_ value: f64) -> i64 { return i64(truncating: core.bit_pattern(value)) }
+func single(_ value: f32) -> i64 { return i64(core.bit_pattern32(value)) }
+
+@test func binary16_rounds_once_to_nearest_even() {
+    assert(binary16_bits(1.00048828125) == 0x3c00)
+    assert(binary16_bits(1.0004882812500002) == 0x3c01)
+    assert(binary16_bits(1.00146484375) == 0x3c02)
+    assert(binary16_bits(65504.0) == 0x7bff && binary16_bits(65520.0) == 0x7c00)
+    let least = 0.000000059604644775390625
+    assert(binary16_value(1) == least && binary16_bits(least / 2.0) == 0)
+    assert(binary16_bits(least * 1023.5) == 0x0400)
+    assert(core.bit_pattern(binary16_value(0x8000)) == 0x8000_0000_0000_0000)
+    assert(core.bit_pattern(binary16_value(0x7c01)) == 0x7ff8_0400_0000_0000)
+    for raw in 0..<0x1_0000 {
+        let bits = u16(raw)
+        var expected = bits
+        if bits & 0x7fff > 0x7c00 { expected = bits | 0x0200 }
+        assert(binary16_bits(binary16_value(bits)) == expected)
+    }
+}
+
+func floating(_ variant: Int) -> Kit {
+    var output = kit()
+    let i32 = output.i32
+    let i64 = output.i64
+    let f32 = mir_f32
+    let f64 = mir_f64
+    var body = function(named(&output, "tuna"), signature(&output, 64, 0), output.program.types)
+    var result = body.constant(i64, 0)
+    if variant == 0 {
+        let sum = body.float_binary(.float_add, f64, body.constant(f64, double(1.5)), body.constant(f64, double(2.25)))
+        let product = body.float_binary(.float_multiply, f64, sum, body.constant(f64, double(4.0)))
+        let quotient = body.float_binary(.float_divide, f64, product, body.constant(f64, double(0.5)))
+        result = body.convert(.float_to_integer, i64, body.float_binary(.float_subtract, f64, quotient, body.constant(f64, double(3.0))))
+    } else if variant == 1 || variant == 2 {
+        var ty = f64
+        var big = body.constant(f64, double(16777216.0))
+        var one = body.constant(f64, double(1.0))
+        if variant == 2 { ty = f32; big = body.constant(f32, single(16777216.0)); one = body.constant(f32, single(1.0)) }
+        result = body.convert(.float_to_integer, i64, body.float_binary(.float_add, ty, big, one))
+    } else if variant == 3 {
+        let zero = body.constant(f64, double(0.0))
+        let nan = body.float_binary(.float_divide, f64, zero, zero)
+        let bits: [ValueId; 5] = [body.float_compare(.equal, nan, nan), body.float_compare(.not_equal, nan, nan),
+            body.float_compare(.less, nan, zero), body.float_compare(.greater_equal, nan, zero),
+            body.float_compare(.less, body.constant(f64, double(1.0)), body.constant(f64, double(2.0)))]
+        for bit in bits {
+            let shifted = body.binary(.shift_left, i64, result, body.constant(i64, 1))
+            result = body.binary(.bit_or, i64, shifted, body.extend(i64, bit, signed: false))
+        }
+    } else if variant == 4 {
+        let minus = body.constant(i32, -1)
+        let signed = body.convert(.float_to_integer, i64, body.convert(.integer_to_float, f64, minus, signed: true))
+        let unsigned = body.convert(.float_to_integer, i64, body.convert(.integer_to_float, f64, minus, signed: false))
+        result = body.binary(.add, i64, signed, unsigned)
+    } else if variant == 5 {
+        let up = body.convert(.float_to_integer, i64, body.constant(f64, double(2.9)))
+        let down = body.convert(.float_to_integer, i64, body.constant(f32, single(-2.9)))
+        result = body.binary(.add, i64, body.binary(.multiply, i64, up, body.constant(i64, 10)), down)
+    } else if variant == 6 {
+        let tenth = body.constant(f64, double(0.1))
+        let round = body.convert(.float_convert, f64, body.convert(.float_convert, f32, tenth))
+        result = body.extend(i64, body.float_compare(.not_equal, round, tenth), signed: false)
+    } else if variant == 7 {
+        let zero = body.constant(f64, double(0.0))
+        let negative = body.float_negate(f64, zero)
+        let same = body.float_compare(.equal, negative, zero)
+        let below = body.float_compare(.less, body.float_binary(.float_divide, f64, body.constant(f64, double(1.0)), negative), zero)
+        result = body.extend(i64, body.binary(.bit_and, output.i1, same, below), signed: false)
+    } else if variant == 8 {
+        let slot = body.slot(4, 4)
+        body.store(body.constant(f32, single(67.5)), slot, alignment: 4)
+        let twice = body.float_binary(.float_add, f32, body.load(f32, slot, alignment: 4), body.load(f32, slot, alignment: 4))
+        result = body.convert(.float_to_integer, i64, body.convert(.float_convert, f64, twice))
+    } else if variant == 9 { result = body.extend(i64, body.convert(.float_to_integer, i32, body.constant(f64, double(3000000000.0))), signed: true) }
+    else if variant == 10 { result = body.extend(i64, body.convert(.float_to_integer, i32, body.constant(f64, double(3000000000.0)), signed: false), signed: false) }
+    else if variant == 11 { result = body.convert(.float_to_integer, i64, body.constant(f64, double(-1.0)), signed: false) }
+    else if variant == 12 { result = body.convert(.float_to_integer, i64, body.constant(f64, double(-0.5)), signed: false) }
+    else if variant == 13 { result = body.convert(.float_to_integer, i64, body.constant(f64, double(-9223372036854775808.0))) }
+    else if variant == 14 { result = body.convert(.float_to_integer, i64, body.constant(f64, double(9223372036854775808.0))) }
+    else {
+        let zero = body.constant(f64, double(0.0))
+        result = body.convert(.float_to_integer, i64, body.float_binary(.float_divide, f64, zero, zero))
+    }
+    body.ret(result)
+    _ = output.program.add(consume body)
+    return consume output
+}
+@test func tuna_float_arithmetic_and_conversions() {
+    for variant in 0..<16 { test.expect_ok(check(floating(variant))) }
+    assert(test.expect_ok(run(floating(0))) == 27)
+    assert(test.expect_ok(run(floating(1))) == 16777217)
+    assert(test.expect_ok(run(floating(2))) == 16777216)
+    assert(test.expect_ok(run(floating(3))) == 9)
+    assert(test.expect_ok(run(floating(4))) == 4294967294)
+    assert(test.expect_ok(run(floating(5))) == 18)
+    assert(test.expect_ok(run(floating(6))) == 1)
+    assert(test.expect_ok(run(floating(7))) == 1)
+    assert(test.expect_ok(run(floating(8))) == 135)
+    assert(test.expect_err(run(floating(9))).code == .undefined_behavior)
+    assert(test.expect_ok(run(floating(10))) == 3000000000)
+    assert(test.expect_err(run(floating(11))).code == .undefined_behavior)
+    assert(test.expect_ok(run(floating(12))) == 0)
+    assert(test.expect_ok(run(floating(13))) == -9223372036854775808)
+    assert(test.expect_err(run(floating(14))).code == .undefined_behavior)
+    assert(test.expect_err(run(floating(15))).code == .undefined_behavior)
+}
+
+func classifier() -> Kit {
+    var output = kit()
+    let i32 = output.i32
+    var body = function(named(&output, "izmir_classify"), signature(&output, 32, 1), output.program.types)
+    let one = body.block()
+    let two = body.block()
+    let minus = body.block()
+    let other = body.block()
+    let arms: [Arm; 3] = [Arm(value: 1, target: one), Arm(value: 2, target: two), Arm(value: -1, target: minus)]
+    body.multiway(body.parameter(body.entry(), 0), other, arms[0..<3])
+    body.begin(one)
+    body.ret(body.constant(i32, 10))
+    body.begin(two)
+    body.ret(body.constant(i32, 20))
+    body.begin(minus)
+    body.ret(body.constant(i32, 30))
+    body.begin(other)
+    body.ret(body.constant(i32, 0))
+    _ = output.program.add(consume body)
+    return consume output
+}
+@test func izmir_multiway_branches() {
+    let program = classifier()
+    test.expect_ok(check(program))
+    assert(test.expect_ok(run_with(program, 1)) == 10)
+    assert(test.expect_ok(run_with(program, 2)) == 20)
+    assert(test.expect_ok(run_with(program, 4294967295)) == 30)
+    assert(test.expect_ok(run_with(program, 67)) == 0)
+    var text = core.buffer<u8>(capacity: 256)
+    print_module(program.program, program.symbols, &text)
+    let expected = "function izmir_classify fn(i32) -> i32 {\nb1(%1: i32):\n  multiway %1, 1 -> b2, 2 -> b3, -1 -> b4, otherwise b5\n"
+    let printed = text.span()
+    assert(core.bytes_equal(printed[0..<core.string_bytes(expected).count], core.string_bytes(expected)))
+    for defect in 0..<6 {
+        var output = kit()
+        var body = function(named(&output, "main"), signature(&output, 32, 0), output.program.types)
+        let plain = body.block()
+        let taking_types: [TypeId; 1] = [output.i32]
+        let taking = body.block_taking(taking_types[0..<1])
+        let narrow = body.constant(output.i8, 1)
+        var expected: ErrorCode = .invalid_mir
+        if defect == 0 {
+            let arms: [Arm; 2] = [Arm(value: 255, target: plain), Arm(value: -1, target: plain)]
+            body.multiway(narrow, plain, arms[0..<2])
+        } else if defect == 1 {
+            let arms: [Arm; 1] = [Arm(value: 256, target: plain)]
+            body.multiway(narrow, plain, arms[0..<1])
+            expected = .integer_range
+        } else if defect == 2 {
+            let arms: [Arm; 1] = [Arm(value: 1, target: taking)]
+            body.multiway(narrow, plain, arms[0..<1])
+            expected = .invalid_operand
+        } else if defect == 3 {
+            let arms: [Arm; 1] = [Arm(value: 1, target: BlockId(index: 67))]
+            body.multiway(narrow, plain, arms[0..<1])
+            expected = .invalid_operand
+        } else if defect == 4 {
+            let arms: [Arm; 1] = [Arm(value: 1, target: plain)]
+            body.multiway(body.constant(output.program.types.pointer(), 0), plain, arms[0..<1])
+            expected = .invalid_operand
+        } else {
+            body.pool.append(2)
+            body.pool.append(4000000000)
+            _ = body.append(Instruction(opcode: .multiway, a: narrow.index, b: u32(body.pool.count() - 2)))
+        }
+        body.begin(plain)
+        body.ret(body.constant(output.i32, 67))
+        body.begin(taking)
+        body.ret(body.parameter(taking, 0))
+        _ = output.program.add(consume body)
+        assert(rejected(output) == expected)
+    }
+}
+
+func dispatcher() -> Kit {
+    var output = kit()
+    let i32 = output.i32
+    let pointer = output.program.types.pointer()
+    let unary = signature(&output, 32, 1)
+    let empty: [u8; 0] = []
+    let table = output.program.add_global(named(&output, "kumasi_table"), size: 40, alignment: 8, bytes: empty[0..<0], constant: true)
+    output.program.relocate(Relocation(global: table, offset: 0, to_function: true, target: 1))
+    output.program.relocate(Relocation(global: table, offset: 8, to_function: true, target: 2))
+    output.program.relocate(Relocation(global: table, offset: 16, to_function: true, target: 3))
+    output.program.relocate(Relocation(global: table, offset: 32, target: 1))
+    var twice = function(named(&output, "ama_twice"), unary, output.program.types)
+    let a = twice.parameter(twice.entry(), 0)
+    twice.ret(twice.binary(.add, i32, a, a))
+    _ = output.program.add(consume twice)
+    var negate = function(named(&output, "kofi_negate"), unary, output.program.types)
+    let b = negate.parameter(negate.entry(), 0)
+    negate.ret(negate.binary(.subtract, i32, negate.constant(i32, 0), b))
+    _ = output.program.add(consume negate)
+    var plain = function(named(&output, "yaa_plain"), signature(&output, 32, 0), output.program.types)
+    plain.ret(plain.constant(i32, 67))
+    _ = output.program.add(consume plain)
+    var body = function(named(&output, "kumasi_dispatch"), signature(&output, 32, 2), output.program.types)
+    let index = body.parameter(body.entry(), 0)
+    let argument: [ValueId; 1] = [body.parameter(body.entry(), 1)]
+    let bytes = body.binary(.multiply, output.i64, body.extend(output.i64, index, signed: false), body.constant(output.i64, 8))
+    let callee = body.load(pointer, body.offset(body.global_address(table), bytes), alignment: 8)
+    body.ret(body.call_indirect(callee, unary, i32, argument[0..<1]))
+    _ = output.program.add(consume body)
+    return consume output
+}
+@test func kumasi_indirect_calls() {
+    let program = dispatcher()
+    test.expect_ok(check(program))
+    let twice: [u64; 2] = [0, 67]
+    let negate: [u64; 2] = [1, 67]
+    assert(test.expect_ok(interpret(program.program, program.symbols, entry: FunctionId(index: 4), arguments: twice[0..<2])) == 134)
+    assert(test.expect_ok(interpret(program.program, program.symbols, entry: FunctionId(index: 4), arguments: negate[0..<2])) == -67)
+    for slot in 2..<5 {
+        let arguments: [u64; 2] = [u64(slot), 67]
+        assert(test.expect_err(interpret(program.program, program.symbols, entry: FunctionId(index: 4),
+            arguments: arguments[0..<2])).code == .undefined_behavior)
+    }
+}
+@test func ohrid_malformed_float_and_indirect_instructions() {
+    for defect in 0..<8 {
+        var output = kit()
+        let f32 = mir_f32
+        let f64 = mir_f64
+        var body = opened(&output)
+        let whole = body.constant(output.i32, 67)
+        let real = body.constant(f64, double(67.0))
+        let none: [ValueId; 0] = []
+        var expected: ErrorCode = .invalid_type
+        if defect == 0 { _ = body.float_binary(.float_add, f64, whole, whole); expected = .invalid_operand }
+        else if defect == 1 { _ = body.float_binary(.float_add, f64, real, body.constant(f32, single(1.0))); expected = .invalid_operand }
+        else if defect == 2 { _ = body.convert(.float_convert, f64, real) }
+        else if defect == 3 { _ = body.constant(f32, 0x1_0000_0000); expected = .integer_range }
+        else if defect == 4 { _ = body.convert(.float_to_integer, output.i1, real) }
+        else if defect == 5 { _ = body.call_indirect(whole, signature(&output, 32, 0), output.i32, none[0..<0]); expected = .invalid_operand }
+        else if defect == 6 { _ = body.constant(mir_f16, 0x1_0000); expected = .integer_range }
+        else { _ = body.call_indirect(body.constant(output.program.types.pointer(), 0), output.i32, output.i32, none[0..<0]) }
+        body.ret(whole)
+        _ = output.program.add(consume body)
+        assert(rejected(output) == expected)
+    }
+}
+
+func stepper() -> Kit {
+    var output = kit()
+    var body = function(named(&output, "sofia_steps"), signature(&output, 32, 1), output.program.types)
+    let taking: [TypeId; 1] = [output.i32]
+    let choose = body.block_taking(taking[0..<1])
+    let first = body.block()
+    let second = body.block()
+    let nowhere = body.block()
+    let given: [ValueId; 1] = [body.parameter(body.entry(), 0)]
+    body.jump_with(choose, given[0..<1])
+    body.begin(choose)
+    let arms: [Arm; 2] = [Arm(value: 1, target: first), Arm(value: 2, target: second)]
+    body.dispatch(body.parameter(choose, 0), nowhere, arms[0..<2])
+    body.begin(first)
+    let next: [ValueId; 1] = [body.constant(output.i32, 2)]
+    body.jump_with(choose, next[0..<1])
+    body.begin(second)
+    body.ret(body.constant(output.i32, 67))
+    body.begin(nowhere)
+    body.unreachable()
+    _ = output.program.add(consume body)
+    return consume output
+}
+@test func sofia_dispatch_is_a_multiway_branch_many_jumps_lead_to() {
+    let program = stepper()
+    test.expect_ok(check(program))
+    assert(test.expect_ok(run_with(program, 1)) == 67 && test.expect_ok(run_with(program, 2)) == 67)
+    assert(test.expect_err(run_with(program, 3)).code == .undefined_behavior)
+    var text = core.buffer<u8>(capacity: 256)
+    print_module(program.program, program.symbols, &text)
+    let expected = "function sofia_steps fn(i32) -> i32 {\nb1(%1: i32):\n  jump b2(%1)\nb2(%3: i32):\n  dispatch %3, 1 -> b3, 2 -> b4, otherwise b5\n"
+    let printed = text.span()
+    assert(printed.count >= core.string_bytes(expected).count)
+    assert(core.bytes_equal(printed[0..<core.string_bytes(expected).count], core.string_bytes(expected)))
+    for defect in 0..<2 {
+        var output = kit()
+        var body = function(named(&output, "main"), signature(&output, 32, 0), output.program.types)
+        let plain = body.block()
+        let taking_types: [TypeId; 1] = [output.i32]
+        let taking = body.block_taking(taking_types[0..<1])
+        let selector = body.constant(output.i8, 1)
+        var wanted: ErrorCode = .invalid_mir
+        if defect == 0 {
+            let arms: [Arm; 2] = [Arm(value: 255, target: plain), Arm(value: -1, target: plain)]
+            body.dispatch(selector, plain, arms[0..<2])
+        } else {
+            let arms: [Arm; 1] = [Arm(value: 1, target: taking)]
+            body.dispatch(selector, plain, arms[0..<1])
+            wanted = .invalid_operand
+        }
+        body.begin(plain)
+        body.ret(body.constant(output.i32, 67))
+        body.begin(taking)
+        body.ret(body.parameter(taking, 0))
+        _ = output.program.add(consume body)
+        assert(test.expect_err(check(output)).code == wanted)
+    }
+}

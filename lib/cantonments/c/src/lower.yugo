@@ -1,0 +1,950 @@
+import core
+import hlcc_core
+import text
+
+struct LoopTargets {
+    let exit: hlcc_core.BlockId
+    let next: hlcc_core.BlockId
+    let saves: Int = 0
+    let next_saves: Int = 0
+    let cleanups: Int = 0
+    let next_cleanups: Int = 0
+}
+public struct Lowering {
+    var functions: core.Buffer<u32>
+    var globals: core.Buffer<u32>
+    var slots: core.Buffer<u32>
+    var strings: core.Buffer<u32>
+    var loops: core.Buffer<LoopTargets>
+    var saves: core.Buffer<u32>
+    var labels: core.Buffer<u32>
+    var case_blocks: core.Buffer<u32>
+    var pending: core.Buffer<PendingAddress>
+    var temps: core.Buffer<u32>
+    var result_plan: hlcc_core.ArgumentPlan = hlcc_core.ArgumentPlan(passing: .direct)
+    var result_aggregate: Bool = false
+    var result_place: u32 = 0
+    var stack_piece: hlcc_core.ValueId = hlcc_core.ValueId()
+    var variable_area: u32 = 0
+    var taken_labels: Int = 0
+    var dispatch: u32 = 0
+    var look_for_temporaries: Bool = true
+    var used: core.Buffer<u8>
+    var named_strings: core.Buffer<u8>
+    var shape_of: core.Buffer<u32>
+    var shapes: core.Buffer<Shape>
+    var shape_plans: core.Buffer<hlcc_core.ArgumentPlan>
+    var link_names: core.Buffer<u32>
+    var zeros: u32 = 0
+    var open: Bool = false
+    public var traced: Bool = false
+    public var wrapping: Bool = false
+    public var contracts: Bool = false
+    public var filling: u8 = 0
+    var pattern: u32 = 0
+    public var visibility: u8 = 0
+    var main_name: u32 = 0
+    var debug_names: [u32; 32] = [0; 32]
+    var debug_of: core.Buffer<u32>
+    var scope_of: core.Buffer<u32>
+    var scope: u32 = 0
+    var outer_body: u32 = 0
+    var shared_block: u32 = 0
+    var cleanups: core.Buffer<u32>
+    var label_depths: core.Buffer<u32>
+    var label_tops: core.Buffer<u32>
+    var goto_fixups: core.Buffer<u32>
+    var goto_pending: core.Buffer<u32>
+    var sections: core.Buffer<u32>
+    var complaints: core.Buffer<u32>
+    var complaint_kinds: core.Buffer<u8>
+    public var checks: u16 = 0
+    var checking: u16 = 0
+    var handlers: core.Buffer<u32>
+    var handler_symbols: core.Buffer<u32>
+    var check_name: u32 = 0
+    var check_scratch: u32 = 0
+    var check_globals: core.Buffer<u32>
+    var check_places: core.Buffer<u32>
+    var descriptor_types: core.Buffer<u32>
+    var descriptor_uses: core.Buffer<u32>
+    var aliases: core.Buffer<u32>
+    var problems: core.Buffer<Problem>
+    let i1: hlcc_core.TypeId = hlcc_core.mir_i1
+    let i8: hlcc_core.TypeId = hlcc_core.mir_i8
+    let i32: hlcc_core.TypeId = hlcc_core.mir_i32
+    let i64: hlcc_core.TypeId = hlcc_core.mir_i64
+    let pointer: hlcc_core.TypeId = hlcc_core.mir_pointer
+
+    mutating func unsupported(_ message: StaticString, _ loc: u32) {
+        self.problems.append(Problem(code: .unsupported, message: message, loc: loc))
+    }
+
+    mutating func mir(_ ty: QualType, _ loc: u32, _ unit: borrowing Collect, _ module: borrowing hlcc_core.Module) -> hlcc_core.TypeId {
+        switch unit.types.mir_type(ty, module.types) {
+        case .ok(let made): return made
+        case .err(_):
+            self.unsupported("a value of this type is not lowered yet", loc)
+            return self.i32
+        }
+    }
+    func layout(_ ty: QualType, _ unit: borrowing Collect) -> hlcc_core.Layout {
+        if case .ok(let found) = unit.types.layout(ty) { return found }
+        return hlcc_core.Layout(size: 1, alignment: 1)
+    }
+
+    func filled(_ declared: DeclRow, _ unit: borrowing Collect) -> Bool {
+        if self.filling == 0 || declared.kind != .variable || declared.flags & decl_file_scope != 0 || declared.flags & decl_defined != 0 { return false }
+        if declared.storage == .external || declared.storage == .local { return false }
+        return unit.types.is_complete(declared.ty) && !unit.types.is_variably_sized(declared.ty)
+    }
+
+    func is_private(_ declared: DeclRow) -> Bool {
+        if declared.storage == .local { return true }
+        return declared.flags & decl_inline_definition != 0 && declared.flags & decl_not_inline == 0
+    }
+
+    func access(_ ty: QualType, _ unit: borrowing Collect) -> u32 {
+        if unit.types.has_packed { return 1 }
+        return self.layout(ty, unit).alignment
+    }
+
+    mutating func ensure_open(_ body: inout hlcc_core.MirFunction) {
+        if self.open { return }
+        body.begin(body.block())
+        self.open = true
+    }
+    mutating func begin(_ block: hlcc_core.BlockId, _ body: inout hlcc_core.MirFunction) {
+        body.begin(block)
+        self.open = true
+    }
+    mutating func jump(_ target: hlcc_core.BlockId, _ body: inout hlcc_core.MirFunction) {
+        self.ensure_open(&body)
+        body.jump(target)
+        self.open = false
+    }
+    mutating func branch(_ test: hlcc_core.ValueId, _ then: hlcc_core.BlockId, _ otherwise: hlcc_core.BlockId,
+        _ body: inout hlcc_core.MirFunction) {
+        self.ensure_open(&body)
+        let made = body.instructions[Int(test.index) - 1]
+        if made.opcode == .constant && made.ty == self.i1 {
+            if made.immediate() != 0 { body.jump(then) } else { body.jump(otherwise) }
+        } else { body.branch(test, then, otherwise) }
+        self.open = false
+    }
+
+    public mutating func unit(_ unit: borrowing Collect, _ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner) {
+        self.case_blocks = core.buffer_repeating<u32>(0, count: unit.ast.stmts.count() + 1)
+        self.temps = core.buffer_repeating<u32>(0, count: unit.ast.exprs.count() + 1)
+        if self.traced { self.scope_of = core.buffer_repeating<u32>(0, count: unit.ast.stmts.count() + 1) }
+        self.functions = core.buffer_repeating<u32>(0, count: unit.ast.decls.count() + 1)
+        self.globals = core.buffer_repeating<u32>(0, count: unit.ast.decls.count() + 1)
+        self.slots = core.buffer_repeating<u32>(0, count: unit.ast.decls.count() + 1)
+        self.main_name = symbols.find(core.string_bytes("main")).index
+        for byte in unit.ast.assembly.span() { module.assembly.append(byte) }
+        if self.traced {
+            let names: [StaticString; 16] = ["_Bool", "char", "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned int", "long",
+                "unsigned long", "long long", "unsigned long long", "float", "double", "long double", "_Float16"]
+            for index in 0..<core.read_span(names).count {
+                if case .ok(let symbol) = symbols.intern(core.string_bytes(names[index])) { self.debug_names[index + 2] = symbol.index }
+            }
+            if case .ok(let symbol) = symbols.intern(core.string_bytes("nullptr_t")) { self.debug_names[20] = symbol.index }
+            if case .ok(let symbol) = symbols.intern(core.string_bytes("__int128")) { self.debug_names[18] = symbol.index }
+            if case .ok(let symbol) = symbols.intern(core.string_bytes("__int128 unsigned")) { self.debug_names[19] = symbol.index }
+        }
+        self.used = core.buffer_repeating<u8>(0, count: unit.ast.decls.count() + 1)
+        self.named_strings = core.buffer_repeating<u8>(0, count: unit.ast.string_starts.count() + 1)
+        for row in unit.ast.exprs.span() {
+            if row.kind == .declaration { self.used[Int(row.a)] = 1 }
+            else if row.kind == .string {
+                var width: u8 = 1
+                let unit_kind = unit.types.kind(unit.types.element(row.ty))
+                if unit_kind == .unsigned_short { width = 2 } else if unit_kind == .int || unit_kind == .unsigned_int { width = 4 }
+                self.named_strings[Int(row.a)] = width
+            }
+        }
+        self.string_globals(unit, &module, &symbols)
+        // An asm label is the entity's exact symbol. Where C names get a
+        // leading underscore (macOS), a label with one is that C name, and
+        // any other label cannot be expressed yet.
+        for index in 0..<unit.ast.decls.count() {
+            self.link_names.append(0)
+            let declared = unit.ast.decls[index]
+            if declared.label == 0 || declared.storage == .register { continue }
+            let all = unit.ast.labels.span()
+            let start = Int(declared.label) - 1
+            var end = start
+            while end < all.count && all[end] != 0 { end += 1 }
+            if module.target.platform != .macos_arm64 {
+                if end > start {
+                    if case .ok(let symbol) = symbols.intern(all[start..<end]) { self.link_names[index] = symbol.index }
+                }
+                continue
+            }
+            if end - start < 2 || all[start] != 95 {
+                self.unsupported("this asm label is not lowered yet", declared.loc)
+                continue
+            }
+            if case .ok(let symbol) = symbols.intern(all[start + 1..<end]) { self.link_names[index] = symbol.index }
+        }
+        self.link_names.append(0)
+        var candidates = core.buffer<u32>(capacity: unit.ast.top.count() + 16)
+        for number in unit.ast.top.span() { candidates.append(number) }
+        for index in 0..<unit.ast.decls.count() {
+            let declared = unit.ast.decls[index]
+            if declared.kind == .function && declared.flags & decl_file_scope == 0 { candidates.append(u32(index + 1)) }
+        }
+        var by_name = core.buffer<u32>(capacity: 256)
+        for number in candidates.span() {
+            let declared = unit.ast.decls[Int(number) - 1]
+            if declared.kind != .function { continue }
+            let symbol = Int(declared.name.index)
+            while by_name.count() <= symbol { by_name.append(0) }
+            if by_name[symbol] == 0 || (declared.flags & decl_defined != 0 && unit.ast.decls[Int(by_name[symbol]) - 1].flags & decl_defined == 0) {
+                by_name[symbol] = number
+            }
+        }
+        for number in candidates.span() {
+            let declared = unit.ast.decls[Int(number) - 1]
+            if declared.kind == .function && self.used[Int(number)] != 0 { self.used[Int(by_name[Int(declared.name.index)])] = 1 }
+        }
+        self.complaints = core.buffer_repeating<u32>(0, count: unit.ast.decls.count() + 1)
+        self.complaint_kinds = core.buffer_repeating<u8>(0, count: unit.ast.decls.count() + 1)
+        for number in candidates.span() {
+            let declared = unit.ast.decls[Int(number) - 1]
+            if declared.kind != .function || declared.complains == 0 { continue }
+            if case .ok(let message) = symbols.intern(self.label_text(declared.complaint, unit)) {
+                self.complaints[Int(by_name[Int(declared.name.index)])] = message.index
+                self.complaint_kinds[Int(by_name[Int(declared.name.index)])] = declared.complains
+            }
+        }
+        var objects = core.buffer<u32>(capacity: 256)
+        for number in unit.ast.top.span() {
+            let declared = unit.ast.decls[Int(number) - 1]
+            if declared.kind != .variable { continue }
+            while objects.count() <= Int(declared.name.index) { objects.append(0) }
+            objects[Int(declared.name.index)] = number
+        }
+        for index in 0..<unit.ast.decls.count() {
+            let declared = unit.ast.decls[index]
+            if declared.kind != .variable || declared.flags & decl_file_scope != 0 || declared.storage != .external { continue }
+            while objects.count() <= Int(declared.name.index) { objects.append(0) }
+            if objects[Int(declared.name.index)] == 0 { objects[Int(declared.name.index)] = u32(index + 1) }
+            if self.used[index + 1] != 0 { self.used[Int(objects[Int(declared.name.index)])] = 1 }
+        }
+        self.sections = core.buffer_repeating<u32>(0, count: unit.ast.decls.count() + 1)
+        for index in 0..<unit.ast.decls.count() {
+            if unit.ast.decls[index].section == 0 { continue }
+            if case .ok(let symbol) = symbols.intern(self.label_text(unit.ast.decls[index].section, unit)) { self.sections[index + 1] = symbol.index }
+        }
+        var alias_targets = core.buffer_repeating<u32>(0, count: unit.ast.decls.count() + 1)
+        for number in candidates.span() {
+            let declared = unit.ast.decls[Int(number) - 1]
+            if declared.alias_of == 0 { continue }
+            var target: u32 = 0
+            var link = number
+            for _ in 0..<8 {
+                target = 0
+                let wanted = symbols.find(self.label_text(unit.ast.decls[Int(link) - 1].alias_of, unit))
+                if declared.kind == .function && wanted.index != 0 && Int(wanted.index) < by_name.count() { target = by_name[Int(wanted.index)] }
+                if declared.kind == .variable && wanted.index != 0 {
+                    for other in unit.ast.top.span() {
+                        let named = unit.ast.decls[Int(other) - 1]
+                        if named.kind == .variable && named.name.index == wanted.index && named.flags & decl_defined != 0 { target = other }
+                        if named.kind == .variable && named.name.index == wanted.index && target == 0 && named.alias_of != 0 { target = other }
+                    }
+                }
+                if target == 0 || target == number { break }
+                let next = unit.ast.decls[Int(target) - 1]
+                if next.flags & decl_defined != 0 || next.alias_of == 0 { break }
+                link = target
+            }
+            if target == 0 || target == number || unit.ast.decls[Int(target) - 1].flags & decl_defined == 0 || declared.flags & decl_defined != 0 ||
+                module.target.platform == .macos_arm64 {
+                self.unsupported("an alias is supported for a declaration, of a function or variable this file defines, and not on macOS", declared.loc)
+                continue
+            }
+            alias_targets[Int(number)] = target
+            self.used[Int(target)] = 1
+        }
+        for number in candidates.span() {
+            if unit.ast.decls[Int(number) - 1].extra & (decl_extra_used | decl_extra_constructor | decl_extra_destructor) != 0 { self.used[Int(number)] = 1 }
+        }
+        var next: u32 = 0
+        for number in candidates.span() {
+            let declared = unit.ast.decls[Int(number) - 1]
+            if declared.kind == .function && by_name[Int(declared.name.index)] != number { continue }
+            if alias_targets[Int(number)] != 0 { continue }
+            if declared.flags & decl_defined == 0 && self.used[Int(number)] == 0 &&
+                (declared.kind == .function || declared.storage == .external) { continue }
+            if declared.kind == .function && self.used[Int(number)] == 0 && self.is_private(declared) { continue }
+            if declared.kind == .function {
+                next += 1
+                self.functions[Int(number)] = next
+            } else {
+                var name = declared.name
+                if self.link_names[Int(number) - 1] != 0 { name = hlcc_core.SymbolId(index: self.link_names[Int(number) - 1]) }
+                self.global(number, name, unit, &module)
+            }
+        }
+        self.reserve_handlers(&next, by_name, unit, &symbols)
+        for number in candidates.span() {
+            let target = alias_targets[Int(number)]
+            if target != 0 && unit.ast.decls[Int(number) - 1].kind == .variable {
+                if self.globals[Int(target)] == 0 { continue }
+                let other = unit.ast.decls[Int(number) - 1]
+                self.globals[Int(number)] = self.globals[Int(target)]
+                module.aliases.append(hlcc_core.Alias(name: other.name, function: hlcc_core.FunctionId(), weak: other.weak,
+                    visibility: self.visibility_of(other, true), global: hlcc_core.GlobalId(index: self.globals[Int(target)])))
+                continue
+            }
+            if target == 0 || self.functions[Int(target)] == 0 { continue }
+            let declared = unit.ast.decls[Int(number) - 1]
+            self.functions[Int(number)] = self.functions[Int(target)]
+            module.aliases.append(hlcc_core.Alias(name: declared.name, function: hlcc_core.FunctionId(index: self.functions[Int(target)]),
+                weak: declared.weak, visibility: self.visibility_of(declared, true)))
+        }
+        for number in candidates.span() {
+            let declared = unit.ast.decls[Int(number) - 1]
+            if declared.kind == .function { self.functions[Int(number)] = self.functions[Int(by_name[Int(declared.name.index)])] }
+        }
+
+        for index in 0..<unit.ast.decls.count() {
+            let declared = unit.ast.decls[index]
+            if declared.kind != .variable || declared.flags & decl_file_scope != 0 || declared.storage != .external { continue }
+            let first = objects[Int(declared.name.index)]
+            if Int(first) != index + 1 { self.globals[index + 1] = self.globals[Int(first)] }
+            else if self.used[index + 1] != 0 { self.global(first, declared.name, unit, &module) }
+        }
+        var name = core.buffer<u8>(capacity: 24)
+        var largest: u64 = 0
+        var filled_largest: u64 = 0
+        for index in 0..<unit.ast.decls.count() {
+            let declared = unit.ast.decls[index]
+            if declared.kind != .variable || declared.flags & decl_file_scope != 0 { continue }
+            if declared.storage == .local {
+                name.clear()
+                for byte in core.string_bytes(".static.") { name.append(byte) }
+                append_decimal(&name, index + 1)
+                if case .ok(let symbol) = symbols.intern(name.span()) { self.global(u32(index + 1), symbol, unit, &module) }
+            } else if declared.flags & decl_aggregate != 0 { largest = core.max(largest, self.layout(declared.ty, unit).size) }
+            else if self.filled(declared, unit) {
+                if self.filling == 1 { largest = core.max(largest, self.layout(declared.ty, unit).size) }
+                else { filled_largest = core.max(filled_largest, self.layout(declared.ty, unit).size) }
+            }
+        }
+        if largest != 0 {
+            let empty: [u8; 0] = []
+            if case .ok(let symbol) = symbols.intern(core.string_bytes(".zeros")) {
+                self.zeros = module.add_global(symbol, size: largest, alignment: 16, bytes: empty[0..<0], constant: true, linkage: .local).index
+            }
+        }
+        if filled_largest != 0 {
+            var bytes = core.buffer<u8>(capacity: Int(filled_largest))
+            for _ in 0..<Int(filled_largest) { bytes.append(254) }
+            if case .ok(let symbol) = symbols.intern(core.string_bytes(".pattern")) {
+                self.pattern = module.add_global(symbol, size: filled_largest, alignment: 16, bytes: bytes.span(), constant: true, linkage: .local).index
+            }
+        }
+        self.resolve_addresses(&module)
+        for number in candidates.span() {
+            let declared = unit.ast.decls[Int(number) - 1]
+            if declared.kind == .function && by_name[Int(declared.name.index)] == number && self.functions[Int(number)] != 0 && alias_targets[Int(number)] == 0 {
+                self.function(number, unit, &module)
+            }
+        }
+        self.finish_checks(unit, &module, &symbols)
+    }
+
+    mutating func string_globals(_ unit: borrowing Collect, _ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner) {
+        var name = core.buffer<u8>(capacity: 16)
+        for number in 0..<unit.ast.string_starts.count() {
+            let start = Int(unit.ast.string_starts[number])
+            var end = unit.ast.string_bytes.count()
+            if number + 1 < unit.ast.string_starts.count() { end = Int(unit.ast.string_starts[number + 1]) }
+            name.clear()
+            if self.named_strings[number] == 0 {
+                self.strings.append(0)
+                continue
+            }
+            for byte in core.string_bytes(".string.") { name.append(byte) }
+            append_decimal(&name, number)
+            guard case .ok(let symbol) = symbols.intern(name.span()) else {
+                self.strings.append(0)
+                continue
+            }
+            let all = unit.ast.string_bytes.span()
+            let made = module.add_global(symbol, size: u64(end - start), alignment: u32(self.named_strings[number]), bytes: all[start..<end],
+                constant: true, linkage: .local)
+            self.strings.append(made.index)
+        }
+    }
+
+    mutating func global(_ number: u32, _ name: hlcc_core.SymbolId, _ unit: borrowing Collect, _ module: inout hlcc_core.Module) {
+        let declared = unit.ast.decls[Int(number) - 1]
+        if declared.storage == .register && declared.label != 0 { return }
+        var size = self.layout(declared.ty, unit)
+        let open = unit.types.kind(declared.ty) == .unsized_array && declared.storage != .external
+        if open { size = self.layout(unit.types.element(declared.ty), unit) }
+        if declared.storage == .external && declared.flags & decl_defined == 0 {
+            self.globals[Int(number)] = module.declare_global(name, size: core.max(size.size, 1), alignment: size.alignment,
+                thread_local: declared.flags & decl_thread_local != 0, visibility: self.visibility_of(declared, false)).index
+            if declared.weak { module.globals[Int(self.globals[Int(number)]) - 1].weak = true }
+            return
+        }
+        if !open && !unit.types.is_complete(declared.ty) {
+            self.unsupported("this variable's type is never completed", declared.loc)
+            return
+        }
+        var linkage = hlcc_core.Linkage.external
+        var visibility = self.visibility_of(declared, true)
+        if declared.storage == .local { linkage = .local; visibility = .usual }
+        var bytes = core.buffer<u8>(capacity: 8)
+        if declared.flags & decl_defined != 0 && declared.flags & decl_aggregate != 0 {
+            for index in 0..<(Int(unit.ast.pool[Int(declared.a)]) / 3) {
+                let at = Int(declared.a) + 1 + index * 3
+                let extent = u64(unit.ast.pool[at + 2])
+                if extent & u64(entry_bit_field) != 0 { continue }
+                if u64(unit.ast.pool[at]) + extent > size.size { size = hlcc_core.Layout(size: u64(unit.ast.pool[at]) + extent, alignment: size.alignment) }
+            }
+        }
+        if declared.flags & decl_defined != 0 {
+            for _ in 0..<Int(size.size) { bytes.append(0) }
+            if declared.flags & decl_aggregate != 0 {
+                for index in 0..<(Int(unit.ast.pool[Int(declared.a)]) / 3) {
+                    let at = Int(declared.a) + 1 + index * 3
+                    self.image(number, u64(unit.ast.pool[at]), ExprId(index: unit.ast.pool[at + 1]), u64(unit.ast.pool[at + 2]), unit, &bytes)
+                }
+            } else { self.image(number, 0, ExprId(index: declared.a), size.size, unit, &bytes) }
+        }
+        if size.size == 0 && bytes.count() == 0 && declared.flags & decl_defined != 0 { bytes.append(0) }
+        let made = module.add_global(name, size: core.max(size.size, 1), alignment: core.max(size.alignment, declared.aligned), bytes: bytes.span(),
+            constant: self.is_constant_object(declared.ty, unit), linkage: linkage, thread_local: declared.flags & decl_thread_local != 0, visibility: visibility)
+        self.globals[Int(number)] = made.index
+        if declared.weak && linkage != .local { module.globals[Int(made.index) - 1].weak = true }
+        if Int(number) < self.sections.count() && self.sections[Int(number)] != 0 { module.globals[Int(made.index) - 1].section = hlcc_core.SymbolId(index: self.sections[Int(number)]) }
+        if declared.extra & decl_extra_used != 0 { module.globals[Int(made.index) - 1].kept = true }
+        if self.traced && declared.name.index != 0 {
+            let described = self.declared_type(number, unit, &module)
+            if described != 0 {
+                module.debug_globals.append(hlcc_core.DebugGlobal(name: declared.name, ty: described, place: hlcc_core.Place(line: described_at(declared)), global: made))
+            }
+        }
+    }
+
+    func is_constant_object(_ ty: QualType, _ unit: borrowing Collect) -> Bool {
+        var inner = ty
+        while !inner.is_const() {
+            let kind = unit.types.kind(inner)
+            if kind != .array && kind != .unsized_array { return false }
+            inner = unit.types.element(inner)
+        }
+        return true
+    }
+
+    mutating func image(_ owner: u32, _ offset: u64, _ expression: ExprId, _ size: u64, _ unit: borrowing Collect,
+        _ bytes: inout core.Buffer<u8>) {
+        let row = unit.ast.exprs[Int(expression.index) - 1]
+        if size & u64(entry_bit_field) != 0 {
+            guard case .some(let value) = unit.wide_value(expression) else {
+                self.unsupported("this initializer is not lowered yet", row.loc)
+                return
+            }
+            let shift = (size >> 8) & 0xff
+            let width = size & 0xff
+            var index: u64 = 0
+            while index * 8 < shift + width {
+                let at = Int(offset + index)
+                if at >= bytes.count() { return }
+                let low = core.max(shift, index * 8) - index * 8
+                let high = core.min(shift + width, index * 8 + 8) - index * 8
+                if low < high {
+                    let mask = u8(truncating: ((u64(1) << (high - low)) - 1) << low)
+                    let wanted = value.right(index * 8 + low - shift, false).low
+                    let part = u8(truncating: wanted << low) & mask
+                    bytes[at] = (bytes[at] & ~mask) | part
+                }
+                index += 1
+            }
+            return
+        }
+        if offset + size > u64(bytes.count()) {
+            if size != 0 { self.unsupported("an initializer outside its object is not lowered", row.loc) }
+            return
+        }
+        self.forget_addresses(owner, offset, size)
+        if row.kind == .string {
+            let start = Int(unit.ast.string_starts[Int(row.a)])
+            for index in 0..<Int(size) { bytes[Int(offset) + index] = unit.ast.string_bytes[start + index] }
+            return
+        }
+        if size == 16 && unit.types.is_wide(row.ty) {
+            guard case .some(let value) = unit.wide_value(expression) else {
+                self.unsupported("this 128-bit initializer is not constant", row.loc)
+                return
+            }
+            for index in 0..<8 {
+                bytes[Int(offset) + index] = u8(truncating: value.low >> u64(index * 8))
+                bytes[Int(offset) + 8 + index] = u8(truncating: value.high >> u64(index * 8))
+            }
+            return
+        }
+        guard case .some(let value) = unit.address_constant(expression) else {
+            self.unsupported("this initializer is not lowered yet", row.loc)
+            return
+        }
+        if value.base == .absolute {
+            let bits = u64(truncating: value.offset)
+            if size == 16 && unit.types.is_floating(row.ty) {
+                let sign = bits >> 63
+                let exponent = (bits >> 52) & 0x7ff
+                var fraction = bits & 0x000f_ffff_ffff_ffff
+                var wide: u64 = 0
+                if exponent == 0x7ff { wide = 0x7fff }
+                else if exponent != 0 { wide = exponent + 15360 }
+                else if fraction != 0 {
+                    var shifts: u64 = 0
+                    while fraction & 0x0010_0000_0000_0000 == 0 { fraction = fraction << 1; shifts += 1 }
+                    fraction = fraction & 0x000f_ffff_ffff_ffff
+                    wide = 15361 - shifts
+                }
+                let high = (sign << 63) | (wide << 48) | (fraction >> 4)
+                let low = (fraction & 0x0f) << 60
+                for index in 0..<8 {
+                    bytes[Int(offset) + index] = u8(truncating: low >> u64(index * 8))
+                    bytes[Int(offset) + 8 + index] = u8(truncating: high >> u64(index * 8))
+                }
+                return
+            }
+            for index in 0..<Int(core.min(size, 8)) { bytes[Int(offset) + index] = u8(truncating: bits >> u64(index * 8)) }
+            return
+        }
+        self.pending.append(PendingAddress(owner: owner, offset: offset, value: value, loc: row.loc))
+        var at = self.pending.count() - 1
+        while at > 0 && self.pending[at - 1].owner == owner && self.pending[at - 1].offset > offset {
+            self.pending[at] = self.pending[at - 1]
+            at -= 1
+        }
+        self.pending[at] = PendingAddress(owner: owner, offset: offset, value: value, loc: row.loc)
+    }
+
+    mutating func forget_addresses(_ owner: u32, _ offset: u64, _ size: u64) {
+        let count = self.pending.count()
+        if count == 0 || self.pending[count - 1].owner != owner || self.pending[count - 1].offset + 8 <= offset { return }
+        var first = count
+        while first > 0 && self.pending[first - 1].owner == owner { first -= 1 }
+        var kept = first
+        for index in first..<count {
+            let recorded = self.pending[index]
+            if recorded.offset + 8 > offset && recorded.offset < offset + size { continue }
+            self.pending[kept] = recorded
+            kept += 1
+        }
+        self.pending.truncate(count: kept)
+    }
+
+    mutating func resolve_addresses(_ module: inout hlcc_core.Module) {
+        for index in 0..<self.pending.count() {
+            let wanted = self.pending[index]
+            var target: u32 = 0
+            switch wanted.value.base {
+            case .string: target = self.strings[Int(wanted.value.index)]
+            case .object: target = self.globals[Int(wanted.value.index)]
+            default: target = self.functions[Int(wanted.value.index)]
+            }
+            if target == 0 || self.globals[Int(wanted.owner)] == 0 {
+                self.unsupported("the address in this initializer is not lowered yet", wanted.loc)
+                continue
+            }
+            module.relocate(hlcc_core.Relocation(global: hlcc_core.GlobalId(index: self.globals[Int(wanted.owner)]), offset: wanted.offset,
+                to_function: wanted.value.base == .function, target: target, addend: wanted.value.offset))
+        }
+    }
+
+    func visibility_of(_ declared: DeclRow, _ defined: Bool) -> hlcc_core.Visibility {
+        let said = declared.marks & (decl_mark_hidden | decl_mark_default)
+        if said == decl_mark_hidden { return .hidden }
+        if said == decl_mark_default { return .usual }
+        if said != 0 { return .protected }
+        if defined && self.visibility == 1 { return .hidden }
+        if defined && self.visibility == 2 { return .protected }
+        return .usual
+    }
+
+    mutating func function(_ number: u32, _ unit: borrowing Collect, _ module: inout hlcc_core.Module) {
+        var declared = unit.ast.decls[Int(number) - 1]
+        if self.link_names[Int(number) - 1] != 0 { declared.name = hlcc_core.SymbolId(index: self.link_names[Int(number) - 1]) }
+        var linkage = hlcc_core.Linkage.external
+        var visibility = self.visibility_of(declared, declared.flags & decl_defined != 0)
+        if self.is_private(declared) { linkage = .local; visibility = .usual }
+        var shape = Shape()
+        if declared.flags & decl_defined != 0 && !unit.types.has_prototype(declared.ty) && unit.ast.pool[Int(declared.b)] != 0 {
+            shape = self.new_shape(declared.ty, declared.loc, unit, &module, at: Int(declared.b), declarations: true)
+        } else { shape = self.shape(declared.ty, declared.loc, unit, &module) }
+        if !shape.valid {
+            let none: [hlcc_core.TypeId; 0] = []
+            if case .ok(let empty) = module.types.function(module.types.void(), none[0..<0]) {
+                _ = module.add(hlcc_core.declaration(declared.name, empty))
+            }
+            return
+        }
+        if declared.flags & decl_defined == 0 {
+            var external = hlcc_core.declaration(declared.name, shape.signature, linkage: linkage, visibility: visibility)
+            external.weak = declared.weak && linkage != .local
+            external.complains = self.complaint_kinds[Int(number)]
+            external.complaint = hlcc_core.SymbolId(index: self.complaints[Int(number)])
+            _ = module.add(consume external)
+            return
+        }
+        var body = hlcc_core.function(declared.name, shape.signature, module.types, linkage: linkage, traced: self.traced,
+            origin: hlcc_core.Place(line: described_at(declared)), visibility: visibility)
+        body.weak = declared.weak && linkage != .local
+        if Int(number) < self.sections.count() && self.sections[Int(number)] != 0 { body.section = hlcc_core.SymbolId(index: self.sections[Int(number)]) }
+        body.kept = declared.extra & decl_extra_used != 0
+        body.bare = declared.extra & decl_extra_naked != 0
+        body.no_shadow_stack = declared.extra & decl_extra_no_shadow_stack != 0
+        if declared.patchable != 0 {
+            body.patchable = true
+            body.patchable_entry = (declared.patchable & 0xffff) - 1
+            body.patchable_prefix = declared.patchable >> 16
+        }
+        body.zero_call_used = declared.zeroing
+        body.unsanitized = declared.unsanitized
+        body.complains = self.complaint_kinds[Int(number)]
+        body.complaint = hlcc_core.SymbolId(index: self.complaints[Int(number)])
+        if declared.extra & decl_extra_always_inline != 0 { body.inlining = .always }
+        if declared.extra & decl_extra_noinline != 0 { body.inlining = .never }
+        if declared.extra & decl_extra_constructor != 0 {
+            module.initializers.append(hlcc_core.Initializer(function: hlcc_core.FunctionId(index: self.functions[Int(number)]), priority: declared.priority))
+        }
+        if declared.extra & decl_extra_destructor != 0 {
+            module.initializers.append(hlcc_core.Initializer(function: hlcc_core.FunctionId(index: self.functions[Int(number)]), priority: declared.priority, after: true))
+        }
+        self.open = true
+        self.checking = self.checks & (hlcc_core.check_all ^ declared.unchecked)
+        self.loops.clear()
+        self.cleanups.clear()
+        self.label_depths.clear()
+        self.label_tops.clear()
+        self.goto_fixups.clear()
+        self.goto_pending.clear()
+        self.saves.clear()
+        self.labels.clear()
+        if !body.bare { self.receive_parameters(declared, shape, unit, &body) }
+        self.taken_labels = Int(declared.b) + 1 + Int(unit.ast.pool[Int(declared.b)])
+        self.dispatch = 0
+        self.variable_area = 0
+        if unit.types.is_variadic(declared.ty) && module.target.platform == .macos_arm64 { self.variable_area = body.variable_arguments().index }
+        self.stack_piece = hlcc_core.ValueId()
+        self.look_for_temporaries = declared.flags & decl_needs_temporaries != 0
+        self.scope = 0
+        self.outer_body = declared.a
+        self.reserve_slots(StmtId(index: declared.a), unit, &body)
+        self.check_scratch = 0
+        if self.checking != 0 { self.check_scratch = body.slot(32, 16).index }
+        self.scope = 0
+        self.statement(StmtId(index: declared.a), unit, &module, &body)
+        if self.open && body.bare {
+            body.unreachable()
+            self.open = false
+        }
+        if self.open {
+            if unit.types.kind(unit.types.result(declared.ty)) != .void && declared.name.index != self.main_name && body.reaches(body.current()) {
+                self.problems.append(Problem(code: .invalid_token, message: "the end of function '{}' can be reached without a value being returned",
+                    loc: declared.loc, subject: declared.name, severity: .warning, warning: hlcc_core.warning_return_type))
+            }
+            self.return_default(unit.types.result(declared.ty), declared.loc, unit, module, &body)
+            self.open = false
+        }
+        for index in 0..<body.variables.count() {
+            let described = self.declared_type(body.variables[index].ty, unit, &module)
+            body.variables[index].ty = described
+        }
+        _ = module.add(consume body)
+    }
+
+    mutating func reserve_slots(_ id: StmtId, _ unit: borrowing Collect, _ body: inout hlcc_core.MirFunction) {
+        if id.index == 0 { return }
+        let row = unit.ast.stmts[Int(id.index) - 1]
+        switch row.kind {
+        case .expression, .return_value, .goto_computed: self.reserve_temporaries(ExprId(index: row.a), unit, &body)
+        case .assembly:
+            for index in 0..<Int(unit.ast.pool[Int(row.a) + 1]) { self.reserve_temporaries(ExprId(index: unit.ast.pool[Int(row.a) + 3 + index * 4 + 2]), unit, &body) }
+        case .declaration:
+            let declared = unit.ast.decls[Int(row.a) - 1]
+            if declared.flags & decl_aggregate != 0 {
+                for index in 0..<(Int(unit.ast.pool[Int(declared.a)]) / 3) {
+                    self.reserve_temporaries(ExprId(index: unit.ast.pool[Int(declared.a) + 2 + index * 3]), unit, &body)
+                }
+            } else if declared.flags & decl_defined != 0 { self.reserve_temporaries(ExprId(index: declared.a), unit, &body) }
+            self.reserve_temporaries(ExprId(index: declared.cleanup), unit, &body)
+            if declared.storage == .local || unit.types.is_variably_sized(declared.ty) { return }
+            if declared.storage == .external || declared.kind == .function { return }
+            let size = self.layout(declared.ty, unit)
+            self.slots[Int(row.a)] = body.slot(core.max(size.size, 1), core.max(size.alignment, declared.aligned)).index
+            if body.traced && declared.name.index != 0 {
+                body.variables.append(hlcc_core.DebugVariable(name: declared.name, ty: row.a, place: hlcc_core.Place(line: declared.loc),
+                    storage: hlcc_core.ValueId(index: self.slots[Int(row.a)]), scope: self.scope))
+            }
+        case .compound:
+            let outer = self.scope
+            var declares = false
+            for index in 0..<Int(unit.ast.pool[Int(row.a)]) {
+                if unit.ast.stmts[Int(unit.ast.pool[Int(row.a) + 1 + index]) - 1].kind == .declaration { declares = true }
+            }
+            if body.traced && declares && id.index != self.outer_body && id.index != self.shared_block {
+                body.scopes.append(hlcc_core.DebugScope(parent: outer, place: hlcc_core.Place(line: row.loc)))
+                self.scope = u32(body.scopes.count())
+                self.scope_of[Int(id.index)] = self.scope
+            }
+            for index in 0..<Int(unit.ast.pool[Int(row.a)]) {
+                self.reserve_slots(StmtId(index: unit.ast.pool[Int(row.a) + 1 + index]), unit, &body)
+            }
+            self.scope = outer
+        case .branch:
+            self.reserve_temporaries(ExprId(index: row.a), unit, &body)
+            self.reserve_slots(StmtId(index: unit.ast.pool[Int(row.b)]), unit, &body)
+            self.reserve_slots(StmtId(index: unit.ast.pool[Int(row.b) + 1]), unit, &body)
+        case .while_loop, .do_loop:
+            self.reserve_temporaries(ExprId(index: row.a), unit, &body)
+            self.reserve_slots(StmtId(index: row.b), unit, &body)
+        case .case_label, .default_label, .label: self.reserve_slots(StmtId(index: row.b), unit, &body)
+        case .switch_on:
+            self.reserve_temporaries(ExprId(index: row.a), unit, &body)
+            self.reserve_slots(StmtId(index: unit.ast.pool[Int(row.b)]), unit, &body)
+        case .for_loop:
+            self.reserve_temporaries(ExprId(index: unit.ast.pool[Int(row.a) + 1]), unit, &body)
+            self.reserve_temporaries(ExprId(index: unit.ast.pool[Int(row.a) + 2]), unit, &body)
+            let outer = self.scope
+            if body.traced && unit.ast.pool[Int(row.a)] != 0 && unit.ast.stmts[Int(unit.ast.pool[Int(row.a)]) - 1].kind != .expression {
+                body.scopes.append(hlcc_core.DebugScope(parent: outer, place: hlcc_core.Place(line: row.loc)))
+                self.scope = u32(body.scopes.count())
+                self.scope_of[Int(id.index)] = self.scope
+            }
+            let shared = self.shared_block
+            self.shared_block = unit.ast.pool[Int(row.a)]
+            self.reserve_slots(StmtId(index: unit.ast.pool[Int(row.a)]), unit, &body)
+            self.shared_block = shared
+            self.reserve_slots(StmtId(index: unit.ast.pool[Int(row.a) + 3]), unit, &body)
+            self.scope = outer
+        default: return
+        }
+    }
+}
+struct PendingAddress {
+    let owner: u32
+    let offset: u64
+    let value: AddressConstant
+    let loc: u32
+}
+public func lowering() -> Lowering {
+    return Lowering(functions: core.buffer<u32>(capacity: 64), globals: core.buffer<u32>(capacity: 64),
+        slots: core.buffer<u32>(capacity: 64), strings: core.buffer<u32>(capacity: 16),
+        loops: core.buffer<LoopTargets>(capacity: 8), saves: core.buffer<u32>(capacity: 4), labels: core.buffer<u32>(capacity: 8),
+        case_blocks: core.buffer<u32>(capacity: 64), pending: core.buffer<PendingAddress>(capacity: 8), temps: core.buffer<u32>(capacity: 256), used: core.buffer<u8>(capacity: 0), named_strings: core.buffer<u8>(capacity: 0), shape_of: core.buffer<u32>(capacity: 256), shapes: core.buffer<Shape>(capacity: 64),
+        shape_plans: core.buffer<hlcc_core.ArgumentPlan>(capacity: 128), link_names: core.buffer<u32>(capacity: 64), debug_of: core.buffer<u32>(capacity: 0), scope_of: core.buffer<u32>(capacity: 0), cleanups: core.buffer<u32>(capacity: 0), label_depths: core.buffer<u32>(capacity: 8), label_tops: core.buffer<u32>(capacity: 8), goto_fixups: core.buffer<u32>(capacity: 8), goto_pending: core.buffer<u32>(capacity: 8), sections: core.buffer<u32>(capacity: 0), complaints: core.buffer<u32>(capacity: 0), complaint_kinds: core.buffer<u8>(capacity: 0), handlers: core.buffer<u32>(capacity: 0), handler_symbols: core.buffer<u32>(capacity: 0), check_globals: core.buffer<u32>(capacity: 0), check_places: core.buffer<u32>(capacity: 0), descriptor_types: core.buffer<u32>(capacity: 0), descriptor_uses: core.buffer<u32>(capacity: 0), aliases: core.buffer<u32>(capacity: 0), problems: core.buffer<Problem>(capacity: 4))
+}
+extension Lowering {
+    mutating func declared_type(_ number: u32, _ unit: borrowing Collect, _ module: inout hlcc_core.Module) -> u32 {
+        let declared = unit.ast.decls[Int(number) - 1]
+        if declared.alias == 0 { return self.debug_type(declared.ty, unit, &module) }
+        return self.aliased(declared.ty, declared.alias, declared.alias_ty, unit, &module)
+    }
+
+    mutating func aliased(_ given: QualType, _ name: u32, _ base: QualType, _ unit: borrowing Collect, _ module: inout hlcc_core.Module) -> u32 {
+        let ty = unit.types.natural(given).unqualified()
+        if ty == unit.types.natural(base).unqualified() {
+            let inner = self.debug_type(base, unit, &module)
+            var index = 0
+            while index + 2 < self.aliases.count() {
+                if self.aliases[index] == name && self.aliases[index + 1] == inner { return self.aliases[index + 2] }
+                index += 3
+            }
+            module.debug_types.append(hlcc_core.DebugType(kind: .alias, name: hlcc_core.SymbolId(index: name), inner: inner))
+            let made = u32(module.debug_types.count())
+            self.aliases.append(name)
+            self.aliases.append(inner)
+            self.aliases.append(made)
+            return made
+        }
+        let kind = unit.types.kind(ty)
+        if kind == .pointer {
+            let inner = self.aliased(unit.types.pointee(ty), name, base, unit, &module)
+            module.debug_types.append(hlcc_core.DebugType(kind: .pointer, bits: 64, inner: inner))
+            return u32(module.debug_types.count())
+        }
+        if kind == .array {
+            let inner = self.aliased(unit.types.element(ty), name, base, unit, &module)
+            if inner == 0 { return 0 }
+            module.debug_types.append(hlcc_core.DebugType(kind: .array, bits: self.layout(ty, unit).size * 8, inner: inner, count: unit.types.array_count(ty)))
+            return u32(module.debug_types.count())
+        }
+        return self.debug_type(given, unit, &module)
+    }
+
+    mutating func debug_type(_ given: QualType, _ unit: borrowing Collect, _ module: inout hlcc_core.Module) -> u32 {
+        let ty = unit.types.natural(given)
+        let number = Int(ty.index())
+        while self.debug_of.count() <= number { self.debug_of.append(0) }
+        if self.debug_of[number] != 0 { return self.debug_of[number] - 1 }
+        var made: u32 = 0
+        let kind = unit.types.kind(ty)
+        switch kind {
+        case .pointer:
+            let inner = self.debug_type(unit.types.pointee(ty), unit, &module)
+            module.debug_types.append(hlcc_core.DebugType(kind: .pointer, bits: 64, inner: inner))
+            made = u32(module.debug_types.count())
+        case .array, .unsized_array, .variable_array:
+            let inner = self.debug_type(unit.types.element(ty), unit, &module)
+            var count: u64 = 0
+            var bits: u64 = 0
+            if kind == .array {
+                count = unit.types.array_count(ty)
+                bits = self.layout(ty, unit).size * 8
+            }
+            if inner != 0 {
+                module.debug_types.append(hlcc_core.DebugType(kind: .array, bits: bits, inner: inner, count: count))
+                made = u32(module.debug_types.count())
+            }
+        case .enumeration:
+            if unit.types.is_complete(ty) {
+                let inner = self.debug_type(unit.types.underlying(ty), unit, &module)
+                var encoding: u8 = 7
+                if unit.types.is_signed(ty) { encoding = 5 }
+                let first = u32(module.debug_members.count())
+                let start = unit.types.constants_first(ty)
+                var count: u64 = 0
+                for position in start..<start + unit.types.constants_count(ty) {
+                    if position >= unit.enumerators.count() { break }
+                    module.debug_members.append(hlcc_core.DebugMember(name: hlcc_core.SymbolId(index: unit.enumerator_names[position]), ty: 0,
+                        offset_bits: unit.enumerators[position]))
+                    count += 1
+                }
+                module.debug_types.append(hlcc_core.DebugType(kind: .enumeration, name: unit.types.tag(ty), bits: self.layout(ty, unit).size * 8,
+                    encoding: encoding, inner: inner, count: count, first: first))
+                made = u32(module.debug_types.count())
+            }
+        case .record:
+            var shape = hlcc_core.DebugKind.record
+            if unit.types.is_union(ty) { shape = .variant }
+            var bits: u64 = 0
+            if unit.types.is_complete(ty) { bits = self.layout(ty, unit).size * 8 }
+            var defined: u32 = 0
+            if Int(ty.index()) < unit.record_places.count() { defined = unit.record_places[Int(ty.index())] }
+            module.debug_types.append(hlcc_core.DebugType(kind: shape, name: unit.types.tag(ty), bits: bits, place: hlcc_core.Place(line: defined)))
+            made = u32(module.debug_types.count())
+            if !unit.types.is_complete(ty) { module.debug_types[Int(made) - 1].declaration_only = true }
+            self.debug_of[number] = made + 1
+            var members = core.buffer<hlcc_core.DebugMember>(capacity: 8)
+            if unit.types.is_complete(ty) {
+                for index in 0..<unit.types.field_count(ty) {
+                    let field = unit.types.field(ty, index)
+                    let described = self.debug_type(field.ty, unit, &module)
+                    if described == 0 { continue }
+                    members.append(hlcc_core.DebugMember(name: field.name, ty: described, offset_bits: field.offset * 8 + u64(field.bit_offset),
+                        bits: u64(field.bit_width), unit_bits: field.offset * 8))
+                }
+            }
+            module.debug_types[Int(made) - 1].first = u32(module.debug_members.count())
+            module.debug_types[Int(made) - 1].count = u64(members.count())
+            for member in members.span() { module.debug_members.append(member) }
+        case .void, .function, .invalid: made = 0
+        default:
+            var name: u32 = 0
+            if number < 32 { name = self.debug_names[number] }
+            if name != 0 {
+                var encoding: u8 = 7
+                if kind == .boolean { encoding = 2 }
+                else if unit.types.is_floating(ty) { encoding = 4 }
+                else if kind == .char || kind == .signed_char { encoding = 6 }
+                else if kind == .unsigned_char { encoding = 8 }
+                else if unit.types.is_signed(ty) { encoding = 5 }
+                if kind == .char && !unit.types.is_signed(ty) { encoding = 8 }
+                module.debug_types.append(hlcc_core.DebugType(kind: .base, name: hlcc_core.SymbolId(index: name), bits: self.layout(ty, unit).size * 8,
+                    encoding: encoding))
+                made = u32(module.debug_types.count())
+            }
+        }
+        self.debug_of[number] = made + 1
+        return made
+    }
+}
+
+public func resolve_places(_ module: inout hlcc_core.Module, _ locations: borrowing Locations,
+    _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner, base_only: ReadSpan<u8>) {
+    var names = core.buffer<u32>(capacity: sources.count() + 1)
+    for _ in 0..<(sources.count() + 1) { names.append(0) }
+    for index in 0..<module.debug_types.count() {
+        let kind = module.debug_types[index].kind
+        if (kind != .record && kind != .variant) || module.debug_types[index].place.line == 0 { continue }
+        let place = resolved_place(module.debug_types[index].place, locations, sources, &symbols, &names)
+        module.debug_types[index].place = place
+        if base_only.count != 0 && place.file.index != 0 && !core.bytes_equal(base_name(symbols.bytes(place.file)), base_name(base_only)) {
+            module.debug_types[index].declaration_only = true
+            module.debug_types[index].count = 0
+        }
+    }
+    for index in 0..<module.debug_globals.count() {
+        let place = resolved_place(module.debug_globals[index].place, locations, sources, &symbols, &names)
+        module.debug_globals[index].place = place
+    }
+    for number in 0..<module.functions.count() {
+        if !module.functions[number].traced { continue }
+        let origin = resolved_place(module.functions[number].origin, locations, sources, &symbols, &names)
+        module.functions[number].origin = origin
+        for index in 0..<module.functions[number].places.count() {
+            let place = resolved_place(module.functions[number].places[index], locations, sources, &symbols, &names)
+            module.functions[number].places[index] = place
+        }
+        for index in 0..<module.functions[number].scopes.count() {
+            let place = resolved_place(module.functions[number].scopes[index].place, locations, sources, &symbols, &names)
+            module.functions[number].scopes[index].place = place
+        }
+        for index in 0..<module.functions[number].variables.count() {
+            let place = resolved_place(module.functions[number].variables[index].place, locations, sources, &symbols, &names)
+            module.functions[number].variables[index].place = place
+        }
+    }
+}
+
+func described_at(_ declared: DeclRow) -> u32 {
+    if declared.defined_at != 0 { return declared.defined_at }
+    return declared.loc
+}
+
+func base_name(_ path: ReadSpan<u8>) -> ReadSpan<u8> from path {
+    var start = 0
+    for index in 0..<path.count { if path[index] == 47 { start = index + 1 } }
+    var end = path.count
+    for index in start..<path.count { if path[index] == 46 { end = index; break } }
+    return path[start..<end]
+}
+func resolved_place(_ place: hlcc_core.Place, _ locations: borrowing Locations, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+    _ symbols: inout hlcc_core.Interner, _ names: inout core.Buffer<u32>) -> hlcc_core.Place {
+    let span = locations.span(SourceLocation(position: place.line), length: 1)
+    let file = Int(span.file.index)
+    if file == 0 || file > sources.count() { return hlcc_core.Place() }
+    guard case .some(let found) = sources.at(file - 1).pointee.locate(Int(span.begin)) else { return hlcc_core.Place() }
+    if names[file] == 0 {
+        if case .ok(let symbol) = symbols.intern(text.bytes(sources.at(file - 1).pointee.name.view())) { names[file] = symbol.index }
+    }
+    return hlcc_core.Place(file: hlcc_core.SymbolId(index: names[file]), line: u32(found.line), column: u32(found.byte_column), scope: place.scope)
+}
+
+public func report_lowering(_ lowering: borrowing Lowering, _ locations: borrowing Locations,
+    _ diagnostics: inout hlcc_core.Diagnostics) {
+    for problem in lowering.problems.span() {
+        diagnostics.report(hlcc_core.Diagnostic(code: problem.code, message: problem.message,
+            span: locations.span(SourceLocation(position: problem.loc), length: 1), severity: problem.severity, subject: problem.subject,
+            warning: problem.warning))
+    }
+}
+
+public func report_user_lowering(_ lowering: borrowing Lowering, _ engine: borrowing Preprocessor, _ diagnostics: inout hlcc_core.Diagnostics) {
+    for problem in lowering.problems.span() {
+        let span = engine.locations.span(SourceLocation(position: problem.loc), length: 1)
+        if problem.severity == .warning && engine.is_system_file(span.file) { continue }
+        diagnostics.report(hlcc_core.Diagnostic(code: problem.code, message: problem.message, span: span, severity: problem.severity,
+            subject: problem.subject, warning: problem.warning))
+    }
+}

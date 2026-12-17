@@ -1,0 +1,134 @@
+import core
+
+extension Collect {
+    mutating func wide_literal(_ value: WideInteger, _ ty: QualType, _ loc: u32) -> ExprId {
+        let at = self.keep_wide(value)
+        return self.node(.wide_integer, ty, loc, at)
+    }
+    mutating func keep_wide(_ value: WideInteger) -> u32 {
+        let at = self.ast.pair(u32(truncating: value.low), u32(value.low >> 32))
+        _ = self.ast.pair(u32(truncating: value.high), u32(value.high >> 32))
+        return at
+    }
+    func wide_bits(_ at: u32) -> WideInteger {
+        let i = Int(at)
+        let low = u64(self.ast.pool[i]) | (u64(self.ast.pool[i + 1]) << 32)
+        let high = u64(self.ast.pool[i + 2]) | (u64(self.ast.pool[i + 3]) << 32)
+        return WideInteger(low: low, high: high)
+    }
+    func case_endpoint(_ row: StmtRow, _ last: Bool, _ signed: Bool) -> WideInteger {
+        if row.wide_case {
+            if last { return self.wide_bits(row.a + 4) }
+            return self.wide_bits(row.a)
+        }
+        var at = Int(row.a)
+        if last { at += 2 }
+        return wide_word(u64(self.ast.pool[at]) | (u64(self.ast.pool[at + 1]) << 32), signed)
+    }
+    // Extend a smaller integer according to its own type before using
+    // it in a wide expression. A conversion between 128-bit types preserves
+    // both words, even when the signedness changes.
+    func wide_value(_ expression: ExprId) -> Optional<WideInteger> {
+        if expression.index == 0 { return .none }
+        let row = self.ast.expr_row(expression)
+        if !self.types.is_wide(row.ty) {
+            guard case .some(let bits) = self.constant_value(expression) else { return .none }
+            return .some(wide_word(bits, self.types.is_signed(row.ty)))
+        }
+        let signed = self.types.is_signed(row.ty)
+        let checked = signed && self.dialect.plain_keywords()
+        var width = u64(self.types.bit_precision(row.ty))
+        if width == 0 { width = 128 }
+        let first = ExprId(index: row.a)
+        switch row.kind {
+        case .wide_integer: return .some(self.wide_bits(row.a))
+        case .integer: return .some(wide_word(u64(row.a) | (u64(row.b) << 32), signed))
+        case .convert:
+            switch row.conversion {
+            case .integer:
+                guard case .some(let value) = self.wide_value(first) else { return .none }
+                return .some(value.in_width(width, signed))
+            case .load:
+                guard case .some(let written) = self.literal_value(first) else { return .none }
+                if written.index == 0 { return .some(WideInteger()) }
+                return self.wide_value(written)
+            case .floating_to_integer:
+                guard case .some(let real) = self.float_constant(first) else { return .none }
+                guard case .some(let value) = truncated_wide(real, signed) else { return .none }
+                if value.in_width(width, signed) != value { return .none }
+                return .some(value)
+            case .pointer_to_integer:
+                guard case .some(let address) = self.address_constant(first) else { return .none }
+                if address.base != .absolute { return .none }
+                return .some(WideInteger(low: u64(truncating: address.offset)))
+            default: return .none
+            }
+        case .held: return self.wide_value(first)
+        case .conditional:
+            guard case .some(let test) = self.controlling_constant(first) else { return .none }
+            var at = Int(row.b)
+            if test == 0 { at += 1 }
+            return self.wide_value(ExprId(index: self.ast.pool[at]))
+        case .negate, .bit_not:
+            guard case .some(let value) = self.wide_value(first) else { return .none }
+            if row.kind == .bit_not { return .some(value.inverted().in_width(width, signed)) }
+            if checked && value == wide_minimum(width) { return .none }
+            return .some(value.negated().in_width(width, signed))
+        case .add, .subtract, .multiply, .divide, .remainder, .shift_left, .shift_right, .bit_and, .bit_xor, .bit_or:
+            guard case .some(let left) = self.wide_value(first) else { return .none }
+            guard case .some(let right) = self.wide_value(ExprId(index: row.b)) else { return .none }
+            guard case .some(let result) = wide_binary(row.kind, left, right, signed, checked, width) else { return .none }
+            let kept = result.in_width(width, signed)
+            if checked && result != kept { return .none }
+            return .some(kept)
+        default: return .none
+        }
+    }
+    func wide_comparison(_ row: ExprRow) -> Optional<u64> {
+        let first = ExprId(index: row.a)
+        guard case .some(let a) = self.wide_value(first) else { return .none }
+        guard case .some(let b) = self.wide_value(ExprId(index: row.b)) else { return .none }
+        let signed = self.types.is_signed(self.type_of(first))
+        var holds = false
+        switch row.kind {
+        case .equal: holds = a == b
+        case .not_equal: holds = a != b
+        case .less: holds = a.less(b, signed)
+        case .greater: holds = b.less(a, signed)
+        case .less_equal: holds = !b.less(a, signed)
+        case .greater_equal: holds = !a.less(b, signed)
+        default: return .none
+        }
+        if holds { return .some(1) }
+        return .some(0)
+    }
+}
+
+func rounded_wide(_ value: WideInteger, _ signed: Bool, _ single: Bool) -> f64 {
+    let negative = signed && value.negative()
+    var magnitude = value
+    if negative { magnitude = value.negated() }
+    var top = magnitude.high
+    var shift: u64 = 0
+    while top != 0 { top = top >> 1; shift += 1 }
+    let kept = magnitude.right(shift, false)
+    let result = rounded_binary(kept.low, Int(shift), kept.left(shift) != magnitude, single)
+    if negative { return -result }
+    return result
+}
+
+func truncated_wide(_ value: f64, _ signed: Bool) -> Optional<WideInteger> {
+    let bits = core.bit_pattern(value)
+    let top = Int((bits >> 52) & 0x7ff) - 1023
+    if top < 0 { return .some(WideInteger()) }
+    if top > 127 { return .none }
+    var magnitude = WideInteger(low: (bits & 0x000fffffffffffff) | 0x0010000000000000)
+    if top < 52 { magnitude = magnitude.right(u64(52 - top), false) }
+    else { magnitude = magnitude.left(u64(top - 52)) }
+    if bits >> 63 != 0 {
+        if !signed || wide_minimum().less(magnitude, false) { return .none }
+        return .some(magnitude.negated())
+    }
+    if signed && top == 127 { return .none }
+    return .some(magnitude)
+}

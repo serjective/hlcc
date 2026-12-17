@@ -1,0 +1,454 @@
+import core
+import hlcc_core
+
+// A result can take a dying operand's register unless the instruction writes before reading
+// every input (early).
+
+public struct Reads {
+    public var first: core.Buffer<u32>
+    public var values: core.Buffer<u32>
+}
+public func reads(capacity: Int) -> Reads {
+    return Reads(first: core.buffer<u32>(capacity: capacity + 1), values: core.buffer<u32>(capacity: capacity * 2))
+}
+public const class_none: u8 = 0
+public const class_general: u8 = 1
+public const class_float: u8 = 2
+// A value kept in a register of the float class that a call does not keep whole: it may have
+// one of the second set only (see assign_registers), never one of the first.
+public const class_vector: u8 = 3
+
+public struct Assignment {
+    public var register: core.Buffer<u8>
+    public var general: u32 = 0
+    public var float: u32 = 0
+    public var sound: Bool = true
+}
+const allocation_budget: Int = 6_000_000
+
+struct Liveness {
+    var index_of: core.Buffer<u32>
+    var value_of: core.Buffer<u32>
+    var words: Int = 0
+    var into: core.Buffer<u64>
+    var makes: core.Buffer<u64>
+    var targets_first: core.Buffer<u32>
+    var targets: core.Buffer<u32>
+    var fits: Bool = true
+}
+
+func targets_of(_ f: borrowing hlcc_core.MirFunction, _ index: Int, _ into: inout core.Buffer<u32>) {
+    let made = f.instructions[index]
+    if made.opcode == .jump { into.append(made.a); return }
+    if made.opcode == .branch {
+        if case .some(let then) = f.edge(Int(made.b)) {
+            into.append(then.target)
+            if case .some(let otherwise) = f.edge(then.first + then.count) { into.append(otherwise.target) }
+        }
+        return
+    }
+    if made.opcode == .multiway || made.opcode == .dispatch {
+        let at = Int(made.b)
+        if case .some(let arms) = f.arm_count(at) {
+            into.append(f.pool[at])
+            for arm in 0..<arms { into.append(f.pool[at + 2 + arm * 3 + 2]) }
+        }
+        return
+    }
+    if made.opcode == .assembly_branch {
+        let at = Int(made.b)
+        if at >= 0 && at + 2 <= f.pool.count() && at + 2 + Int(f.pool[at + 1]) <= f.pool.count() {
+            into.append(f.pool[at])
+            for label in 0..<Int(f.pool[at + 1]) { into.append(f.pool[at + 2 + label]) }
+        }
+    }
+}
+func liveness(_ f: borrowing hlcc_core.MirFunction, _ reads: borrowing Reads, _ classes: borrowing core.Buffer<u8>) -> Liveness {
+    let values = f.instructions.count()
+    let blocks = f.blocks.count()
+    var live = Liveness(index_of: core.buffer_repeating<u32>(0, count: values + 1), value_of: core.buffer<u32>(capacity: 64),
+        into: core.buffer<u64>(capacity: 0), makes: core.buffer<u64>(capacity: 0),
+        targets_first: core.buffer<u32>(capacity: blocks + 1), targets: core.buffer<u32>(capacity: blocks * 2))
+    for value in 1..<values + 1 {
+        if classes[value] != class_none {
+            live.value_of.append(u32(value))
+            live.index_of[value] = u32(live.value_of.count())
+        }
+    }
+    let candidates = live.value_of.count()
+    let words = (candidates + 63) / 64
+    live.words = words
+    if candidates == 0 || blocks * words > allocation_budget { live.fits = false; return consume live }
+    live.into = core.buffer_repeating<u64>(0, count: blocks * words)
+    live.makes = core.buffer_repeating<u64>(0, count: blocks * words)
+    for b in 0..<blocks {
+        live.targets_first.append(u32(live.targets.count()))
+        let first = Int(f.blocks[b].first)
+        let count = Int(f.blocks[b].count)
+        if count == 0 { continue }
+        let row = b * words
+        for index in first..<first + count {
+            for position in Int(reads.first[index])..<Int(reads.first[index + 1]) {
+                let value = Int(reads.values[position])
+                if value == 0 || value > values { continue }
+                let candidate = Int(live.index_of[value])
+                if candidate == 0 { continue }
+                let word = row + (candidate - 1) / 64
+                let bit = u64(1) << u64((candidate - 1) % 64)
+                if (live.makes[word] & bit) == 0 { live.into[word] = live.into[word] | bit }
+            }
+            let candidate = Int(live.index_of[index + 1])
+            if candidate != 0 {
+                let word = row + (candidate - 1) / 64
+                live.makes[word] = live.makes[word] | (u64(1) << u64((candidate - 1) % 64))
+            }
+        }
+        targets_of(f, first + count - 1, &live.targets)
+    }
+    live.targets_first.append(u32(live.targets.count()))
+    var changed = true
+    while changed {
+        changed = false
+        var b = blocks
+        while b > 0 {
+            b -= 1
+            for way in Int(live.targets_first[b])..<Int(live.targets_first[b + 1]) {
+                let next = Int(live.targets[way]) - 1
+                if next < 0 || next >= blocks { continue }
+                for word in 0..<words {
+                    let old = live.into[b * words + word]
+                    let grown = old | (live.into[next * words + word] & ~live.makes[b * words + word])
+                    if grown != old { live.into[b * words + word] = grown; changed = true }
+                }
+            }
+        }
+    }
+    return consume live
+}
+
+func live_after(_ live: borrowing Liveness, _ b: Int, _ blocks: Int, _ row: inout core.Buffer<u64>) {
+    for word in 0..<live.words { row[word] = 0 }
+    for way in Int(live.targets_first[b])..<Int(live.targets_first[b + 1]) {
+        let next = Int(live.targets[way]) - 1
+        if next < 0 || next >= blocks { continue }
+        for word in 0..<live.words { row[word] = row[word] | live.into[next * live.words + word] }
+    }
+}
+public const passing_first: Int = 24
+public const pinned_only: u8 = 0x80
+
+func roaming(_ f: borrowing hlcc_core.MirFunction, _ reads: borrowing Reads, _ classes: borrowing core.Buffer<u8>,
+    _ live: borrowing Liveness, _ changing: borrowing core.Buffer<u8>, _ pinned: borrowing core.Buffer<u8>, _ roams: inout core.Buffer<Bool>) {
+    let values = f.instructions.count()
+    let blocks = f.blocks.count()
+    for value in 1..<values + 1 { roams[value] = classes[value] != class_none }
+    var row = core.buffer_repeating<u64>(0, count: live.words)
+    for b in 0..<blocks {
+        let first = Int(f.blocks[b].first)
+        let count = Int(f.blocks[b].count)
+        if count == 0 { continue }
+        live_after(live, b, blocks, &row)
+        var index = first + count
+        while index > first {
+            index -= 1
+            let changes = changing[index] != 0
+            if changes {
+                let left_there = index + 1 < pinned.count() && pinned[index + 1] != 0
+                if !left_there { roams[index + 1] = false }
+                for word in 0..<live.words {
+                    let bits = row[word]
+                    if bits == 0 { continue }
+                    for bit in 0..<64 {
+                        if (bits & (u64(1) << u64(bit))) == 0 { continue }
+                        let alive = Int(live.value_of[word * 64 + bit])
+                        if alive != index + 1 || !left_there { roams[alive] = false }
+                    }
+                }
+            }
+            if b == 0 && f.instructions[index].opcode == .parameter { roams[index + 1] = false }
+            let made = Int(live.index_of[index + 1])
+            if made != 0 { row[(made - 1) / 64] = row[(made - 1) / 64] & ~(u64(1) << u64((made - 1) % 64)) }
+            for position in Int(reads.first[index])..<Int(reads.first[index + 1]) {
+                let value = Int(reads.values[position])
+                if value == 0 || value > values { continue }
+                if changes && !(value < pinned.count() && pinned[value] != 0) { roams[value] = false }
+                let candidate = Int(live.index_of[value])
+                if candidate != 0 { row[(candidate - 1) / 64] = row[(candidate - 1) / 64] | (u64(1) << u64((candidate - 1) % 64)) }
+            }
+        }
+    }
+}
+
+func entry_of(_ value: Int, _ classes: borrowing core.Buffer<u8>, _ register: borrowing core.Buffer<u8>) -> Int {
+    if classes[value] == class_float || classes[value] == class_vector { return 32 + Int(register[value]) - 1 }
+    return Int(register[value]) - 1
+}
+
+func registers_hold(_ f: borrowing hlcc_core.MirFunction, _ reads: borrowing Reads, _ classes: borrowing core.Buffer<u8>,
+    _ early: borrowing core.Buffer<u8>, _ live: borrowing Liveness, _ register: borrowing core.Buffer<u8>) -> Bool {
+    let blocks = f.blocks.count()
+    let values = f.instructions.count()
+    var row = core.buffer_repeating<u64>(0, count: live.words)
+    for b in 0..<blocks {
+        let first = Int(f.blocks[b].first)
+        let count = Int(f.blocks[b].count)
+        if count == 0 { continue }
+        var holder: [u32; 64] = [0; 64]
+        live_after(live, b, blocks, &row)
+        for word in 0..<live.words {
+            let bits = row[word]
+            if bits == 0 { continue }
+            for bit in 0..<64 {
+                if (bits & (u64(1) << u64(bit))) == 0 { continue }
+                let value = Int(live.value_of[word * 64 + bit])
+                if register[value] == 0 { continue }
+                let entry = entry_of(value, classes, register)
+                if holder[entry] != 0 { return false }
+                holder[entry] = u32(value)
+            }
+        }
+        var index = first + count
+        while index > first {
+            index -= 1
+            let value = index + 1
+            let has = register[value] != 0
+            let before = early[value] != 0
+            if has && !before {
+                let entry = entry_of(value, classes, register)
+                if holder[entry] != 0 && holder[entry] != u32(value) { return false }
+                holder[entry] = 0
+            }
+            for position in Int(reads.first[index])..<Int(reads.first[index + 1]) {
+                let read = Int(reads.values[position])
+                if read == 0 || read > values || register[read] == 0 { continue }
+                let entry = entry_of(read, classes, register)
+                if holder[entry] != 0 && holder[entry] != u32(read) { return false }
+                holder[entry] = u32(read)
+            }
+            if has && before {
+                let entry = entry_of(value, classes, register)
+                if holder[entry] != u32(value) && holder[entry] != 0 { return false }
+                holder[entry] = 0
+            }
+        }
+    }
+    return true
+}
+
+func visiting_order(_ live: borrowing Liveness, _ blocks: Int) -> core.Buffer<u32> {
+    var finished = core.buffer<u32>(capacity: blocks)
+    var seen = core.buffer_repeating<Bool>(false, count: blocks)
+    var stack = core.buffer<u32>(capacity: 64)
+    var followed = core.buffer<u32>(capacity: 64)
+    if blocks != 0 {
+        stack.append(0)
+        followed.append(live.targets_first[0])
+        seen[0] = true
+    }
+    while stack.count() != 0 {
+        let top = stack.count() - 1
+        let b = Int(stack[top])
+        let way = followed[top]
+        if way >= live.targets_first[b + 1] {
+            finished.append(u32(b))
+            _ = stack.pop()
+            _ = followed.pop()
+            continue
+        }
+        followed[top] = way + 1
+        let next = Int(live.targets[Int(way)]) - 1
+        if next < 0 || next >= blocks || seen[next] { continue }
+        seen[next] = true
+        stack.append(u32(next))
+        followed.append(live.targets_first[next])
+    }
+    var order = core.buffer<u32>(capacity: finished.count())
+    var at = finished.count()
+    while at > 0 { at -= 1; order.append(finished[at]) }
+    return consume order
+}
+
+public func assign_registers(_ f: borrowing hlcc_core.MirFunction, _ reads: borrowing Reads, _ classes: borrowing core.Buffer<u8>,
+    _ early: borrowing core.Buffer<u8>, general: Int, float: Int, preferred: borrowing core.Buffer<u8>,
+    changing: borrowing core.Buffer<u8>, passing: Int, float_passing: Int = 0, pinned: borrowing core.Buffer<u8>) -> Assignment {
+    let values = f.instructions.count()
+    let blocks = f.blocks.count()
+    var result = Assignment(register: core.buffer_repeating<u8>(0, count: values + 1))
+    let live = liveness(f, reads, classes)
+    if !live.fits { return consume result }
+    let candidates = live.value_of.count()
+    let words = live.words
+    var weight = core.buffer_repeating<u64>(0, count: candidates)
+    var stretch = core.buffer_repeating<u64>(1, count: candidates)
+    var hint = core.buffer_repeating<u32>(0, count: candidates)
+    var depth = core.buffer_repeating<i32>(0, count: blocks + 1)
+    for b in 0..<blocks {
+        for way in Int(live.targets_first[b])..<Int(live.targets_first[b + 1]) {
+            let next = Int(live.targets[way]) - 1
+            if next >= 0 && next <= b { depth[next] += 1; depth[b + 1] -= 1 }
+        }
+    }
+    var running: i32 = 0
+    for b in 0..<blocks {
+        running += depth[b]
+        let first = Int(f.blocks[b].first)
+        let count = Int(f.blocks[b].count)
+        if count == 0 { continue }
+        for word in 0..<words {
+            let arriving = live.into[b * words + word]
+            if arriving == 0 { continue }
+            for bit in 0..<64 { if (arriving & (u64(1) << u64(bit))) != 0 { stretch[word * 64 + bit] += u64(count) } }
+        }
+        let scale = u64(1) << u64(3 * core.min(core.max(running, 0), 5))
+        for index in first..<first + count {
+            for read in Int(reads.first[index])..<Int(reads.first[index + 1]) {
+                let value = Int(reads.values[read])
+                if value == 0 || value > values { continue }
+                let candidate = Int(live.index_of[value])
+                if candidate != 0 { weight[candidate - 1] += scale }
+            }
+            let candidate = Int(live.index_of[index + 1])
+            if candidate != 0 {
+                weight[candidate - 1] += scale
+                stretch[candidate - 1] += u64(first + count - index)
+            }
+        }
+        let last = f.instructions[first + count - 1]
+        var edges: [hlcc_core.Edge; 2] = [hlcc_core.Edge(target: 0, first: 0, count: 0); 2]
+        var edge_count = 0
+        if last.opcode == .jump {
+            if case .some(let list) = f.list(Int(last.b)) { edges[0] = hlcc_core.Edge(target: last.a, first: list.first, count: list.count); edge_count = 1 }
+        } else if last.opcode == .branch {
+            if case .some(let then) = f.edge(Int(last.b)) {
+                edges[0] = then
+                edge_count = 1
+                if case .some(let otherwise) = f.edge(then.first + then.count) { edges[1] = otherwise; edge_count = 2 }
+            }
+        }
+        var handed = Int(reads.first[first + count - 1])
+        if last.opcode == .branch { handed += 1 }
+        for number in 0..<edge_count {
+            let edge = edges[number]
+            let target = Int(edge.target) - 1
+            let listed = handed
+            handed += edge.count
+            if target < 0 || target >= blocks || handed > Int(reads.first[first + count]) { continue }
+            for place in 0..<edge.count {
+                let given = Int(reads.values[listed + place])
+                let parameter = Int(f.blocks[target].first) + place + 1
+                if given == 0 || given > values || parameter > values { continue }
+                let from = live.index_of[given]
+                let to = live.index_of[parameter]
+                if from == 0 || to == 0 || classes[given] != classes[parameter] { continue }
+                if hint[Int(to) - 1] == 0 || target <= b { hint[Int(to) - 1] = from }
+                if hint[Int(from) - 1] == 0 || target <= b { hint[Int(from) - 1] = to }
+            }
+        }
+    }
+    let order = visiting_order(live, blocks)
+    var row = core.buffer_repeating<u64>(0, count: words)
+    var last_read = core.buffer_repeating<u8>(0, count: reads.values.count())
+    var general_limit = core.min(general, 32)
+    var float_limit = core.min(float, 32)
+    var passing_count = core.min(passing, 32 - passing_first)
+    var float_passing_count = core.min(float_passing, 32 - passing_first)
+    var roams = core.buffer_repeating<Bool>(false, count: values + 1)
+    if (passing_count > 0 || float_passing_count > 0) && changing.count() >= values {
+        if passing_count > 0 { general_limit = core.min(general_limit, passing_first) }
+        if float_passing_count > 0 { float_limit = core.min(float_limit, passing_first) }
+        roaming(f, reads, classes, live, changing, pinned, &roams)
+    } else { passing_count = 0; float_passing_count = 0 }
+    for turn in 0..<order.count() {
+        let b = Int(order[turn])
+        let first = Int(f.blocks[b].first)
+        let count = Int(f.blocks[b].count)
+        if count == 0 { continue }
+        live_after(live, b, blocks, &row)
+        var index = first + count
+        while index > first {
+            index -= 1
+            for position in Int(reads.first[index])..<Int(reads.first[index + 1]) {
+                let value = Int(reads.values[position])
+                if value == 0 || value > values { continue }
+                let candidate = Int(live.index_of[value])
+                if candidate == 0 { continue }
+                let word = (candidate - 1) / 64
+                let bit = u64(1) << u64((candidate - 1) % 64)
+                if (row[word] & bit) == 0 { last_read[position] = 1; row[word] = row[word] | bit }
+            }
+        }
+        var holder: [u32; 64] = [0; 64]
+        for word in 0..<words {
+            let arriving = live.into[b * words + word]
+            if arriving == 0 { continue }
+            for bit in 0..<64 {
+                if (arriving & (u64(1) << u64(bit))) == 0 { continue }
+                let value = Int(live.value_of[word * 64 + bit])
+                if result.register[value] != 0 { holder[entry_of(value, classes, result.register)] = u32(value) }
+            }
+        }
+        for at in first..<first + count {
+            let value = at + 1
+            let candidate = Int(live.index_of[value])
+            for phase in 0..<2 {
+                if candidate != 0 && (early[value] != 0) == (phase == 0) {
+                    var base = 0
+                    var limit = general_limit
+                    var second = passing_count
+                    if classes[value] == class_float { base = 32; limit = float_limit; second = float_passing_count }
+                    if classes[value] == class_vector { base = 32; limit = 0; second = float_passing_count }
+                    var chosen = -1
+                    var pin = 0
+                    var only = false
+                    if value < pinned.count() { pin = Int(pinned[value] & 0x7f); only = (pinned[value] & pinned_only) != 0 }
+                    if !only && value < preferred.count() && preferred[value] != 0 && Int(preferred[value]) <= limit && holder[base + Int(preferred[value]) - 1] == 0 {
+                        chosen = Int(preferred[value]) - 1
+                    }
+                    if chosen < 0 && !only && hint[candidate - 1] != 0 {
+                        let wanted = Int(result.register[Int(live.value_of[Int(hint[candidate - 1]) - 1])])
+                        var among = wanted <= limit || (roams[value] && wanted > passing_first && wanted <= passing_first + second)
+                        if pin != 0 && wanted > limit && wanted != passing_first + pin { among = false }
+                        if wanted != 0 && among && holder[base + wanted - 1] == 0 { chosen = wanted - 1 }
+                    }
+                    if chosen < 0 && roams[value] {
+                        if pin != 0 {
+                            let there = passing_first + pin - 1
+                            if pin <= second && holder[base + there] == 0 { chosen = there }
+                        } else {
+                            for register in passing_first..<passing_first + second { if chosen < 0 && holder[base + register] == 0 { chosen = register } }
+                        }
+                    }
+                    if chosen < 0 && !only { for register in 0..<limit { if chosen < 0 && holder[base + register] == 0 { chosen = register } } }
+                    var placed = (limit != 0 && !only) || chosen >= 0
+                    if chosen < 0 && placed {
+                        var least = candidate - 1
+                        for register in 0..<limit {
+                            let other = Int(live.index_of[Int(holder[base + register])]) - 1
+                            if weight[other] * stretch[least] < weight[least] * stretch[other] { least = other; chosen = register }
+                        }
+                        if chosen < 0 { placed = false } else { result.register[Int(live.value_of[least])] = 0 }
+                    }
+                    if placed {
+                        holder[base + chosen] = u32(value)
+                        result.register[value] = u8(chosen + 1)
+                    }
+                }
+                if phase == 1 { break }
+                for position in Int(reads.first[at])..<Int(reads.first[at + 1]) {
+                    if last_read[position] == 0 { continue }
+                    let read = Int(reads.values[position])
+                    if result.register[read] == 0 { continue }
+                    let entry = entry_of(read, classes, result.register)
+                    if holder[entry] == u32(read) { holder[entry] = 0 }
+                }
+            }
+        }
+    }
+    for value in 1..<values + 1 {
+        if result.register[value] == 0 { continue }
+        let bit = u32(1) << u32(result.register[value] - 1)
+        if classes[value] == class_float { result.float = result.float | bit } else { result.general = result.general | bit }
+    }
+    result.sound = registers_hold(f, reads, classes, early, live, result.register)
+    return consume result
+}

@@ -1,0 +1,409 @@
+import core
+import hlcc_core
+
+func append_decimal(_ output: inout core.Buffer<u8>, _ value: Int) {
+    var digits: [u8; 20] = [0; 20]
+    var count = 0
+    var rest = value
+    while true {
+        digits[count] = u8(48 + rest % 10)
+        count += 1
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    while count > 0 {
+        count -= 1
+        output.append(digits[count])
+    }
+}
+
+public func dump_tokens(_ file: borrowing hlcc_core.SourceFile, base: u32, _ dialect: Dialect,
+    _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics, _ output: inout core.Buffer<u8>) {
+    let bytes = file.bytes.span()
+    var scanner = lexer(file.id, base: base, dialect, bytes)
+    while true {
+        let token = scanner.next(bytes, &symbols, &diagnostics)
+        if case .some(let place) = file.locate(Int(token.loc - base)) {
+            append_decimal(&output, place.line)
+            output.append(b':')
+            append_decimal(&output, place.byte_column)
+            output.append(b' ')
+        }
+        for byte in core.string_bytes(token_kind_name(token.kind)) { output.append(byte) }
+        if token.kind == .end_of_file { output.append(10); return }
+        output.append(b' ')
+        append_spelling(scanner, token, bytes, symbols, &output)
+        output.append(10)
+    }
+}
+func append_literal(_ output: inout core.Buffer<u8>, _ text: StaticString) {
+    for byte in core.string_bytes(text) { output.append(byte) }
+}
+
+public func append_type(_ types: borrowing CTypes, _ ty: QualType, _ symbols: borrowing hlcc_core.Interner,
+    _ output: inout core.Buffer<u8>) {
+    if ty.is_const() { append_literal(&output, "const ") }
+    if ty.is_volatile() { append_literal(&output, "volatile ") }
+    if ty.is_restrict() { append_literal(&output, "restrict ") }
+    switch types.kind(ty) {
+    case .invalid: append_literal(&output, "<invalid>")
+    case .void: append_literal(&output, "void")
+    case .bit_int, .unsigned_bit_int:
+        if !types.is_signed(ty) { append_literal(&output, "unsigned ") }
+        append_literal(&output, "_BitInt(")
+        append_decimal(&output, Int(types.bit_precision(ty)))
+        append_literal(&output, ")")
+    case .nullptr: append_literal(&output, "nullptr_t")
+    case .boolean: append_literal(&output, "_Bool")
+    case .char: append_literal(&output, "char")
+    case .signed_char: append_literal(&output, "signed char")
+    case .unsigned_char: append_literal(&output, "unsigned char")
+    case .short: append_literal(&output, "short")
+    case .unsigned_short: append_literal(&output, "unsigned short")
+    case .int: append_literal(&output, "int")
+    case .unsigned_int: append_literal(&output, "unsigned int")
+    case .long: append_literal(&output, "long")
+    case .unsigned_long: append_literal(&output, "unsigned long")
+    case .long_long: append_literal(&output, "long long")
+    case .unsigned_long_long: append_literal(&output, "unsigned long long")
+    case .float: append_literal(&output, "float")
+    case .double: append_literal(&output, "double")
+    case .long_double: append_literal(&output, "long double")
+    case .float16: append_literal(&output, "_Float16")
+    case .int128: append_literal(&output, "__int128")
+    case .unsigned_int128: append_literal(&output, "unsigned __int128")
+    case .pointer:
+        append_literal(&output, "pointer to ")
+        append_type(types, types.pointee(ty), symbols, &output)
+    case .array:
+        append_literal(&output, "array[")
+        append_decimal(&output, Int(types.array_count(ty)))
+        append_literal(&output, "] of ")
+        append_type(types, types.element(ty), symbols, &output)
+    case .variable_array:
+        append_literal(&output, "array[*] of ")
+        append_type(types, types.element(ty), symbols, &output)
+    case .unsized_array:
+        append_literal(&output, "array[] of ")
+        append_type(types, types.element(ty), symbols, &output)
+    case .function:
+        append_literal(&output, "function(")
+        for index in 0..<types.parameter_count(ty) {
+            if index != 0 { append_literal(&output, ", ") }
+            append_type(types, types.parameter(ty, index), symbols, &output)
+        }
+        if types.is_variadic(ty) { append_literal(&output, ", ...") }
+        if !types.has_prototype(ty) { append_literal(&output, "unspecified") }
+        append_literal(&output, ") returning ")
+        append_type(types, types.result(ty), symbols, &output)
+    case .record, .enumeration:
+        if types.kind(ty) == .enumeration { append_literal(&output, "enum") }
+        else if types.is_union(ty) { append_literal(&output, "union") }
+        else { append_literal(&output, "struct") }
+        if types.tag(ty).index != 0 {
+            output.append(32)
+            for byte in symbols.bytes(types.tag(ty)) { output.append(byte) }
+        }
+    }
+}
+func expr_word(_ kind: ExprKind) -> StaticString {
+    switch kind {
+    case .negate: return "neg"
+    case .va_start: return "va_start"
+    case .bits: return "bits-op"
+    case .unreachable: return "unreachable"
+    case .barrier: return "barrier"
+    case .label_address: return "&&"
+    case .held: return "held"
+    case .atomic: return "atomic"
+    case .frame_address: return "frame_address"
+    case .allocate: return "alloca"
+    case .overflow: return "overflow"
+    case .va_arg: return "va_arg"
+    case .va_copy: return "va_copy"
+    case .bit_not: return "~"
+    case .logical_not: return "!"
+    case .address_of: return "&"
+    case .dereference: return "*"
+    case .pre_increment: return "++pre"
+    case .pre_decrement: return "--pre"
+    case .post_increment: return "post++"
+    case .post_decrement: return "post--"
+    case .add: return "+"
+    case .subtract: return "-"
+    case .multiply: return "*"
+    case .divide: return "/"
+    case .remainder: return "%"
+    case .shift_left: return "<<"
+    case .shift_right: return ">>"
+    case .bit_and: return "&"
+    case .bit_xor: return "^"
+    case .bit_or: return "|"
+    case .less: return "<"
+    case .less_equal: return "<="
+    case .greater: return ">"
+    case .greater_equal: return ">="
+    case .equal: return "=="
+    case .not_equal: return "!="
+    case .logical_and: return "&&"
+    case .logical_or: return "||"
+    case .comma: return ","
+    case .pointer_add: return "p+"
+    case .pointer_subtract: return "p-"
+    case .pointer_difference: return "p-p"
+    case .assign: return "="
+    case .compound_add: return "+="
+    case .compound_subtract: return "-="
+    case .compound_multiply: return "*="
+    case .compound_divide: return "/="
+    case .compound_remainder: return "%="
+    case .compound_shift_left: return "<<="
+    case .compound_shift_right: return ">>="
+    case .compound_and: return "&="
+    case .compound_xor: return "^="
+    case .compound_or: return "|="
+    default: return "?"
+    }
+}
+func append_wide(_ value: WideInteger, _ output: inout core.Buffer<u8>) {
+    append_literal(&output, "0x")
+    for index in 0..<32 {
+        let digit = u8(value.right(u64(124 - index * 4), false).low & 0x0f)
+        if digit < 10 { output.append(48 + digit) } else { output.append(87 + digit) }
+    }
+}
+
+public func append_expr(_ collect: borrowing Collect, _ id: ExprId, _ symbols: borrowing hlcc_core.Interner,
+    _ output: inout core.Buffer<u8>) {
+    if id.index == 0 { append_literal(&output, "<error>"); return }
+    let row = collect.ast.exprs[Int(id.index) - 1]
+    switch row.kind {
+    case .floating:
+        append_literal(&output, "f0x")
+        let bits = u64(row.a) | (u64(row.b) << 32)
+        for index in 0..<16 {
+            let digit = u8(truncating: (bits >> u64(60 - index * 4)) & 0x0f)
+            if digit < 10 { output.append(48 + digit) } else { output.append(87 + digit) }
+        }
+        if collect.types.kind(row.ty) == .float { append_literal(&output, ":float") }
+        if collect.types.kind(row.ty) == .long_double { append_literal(&output, ":long double") }
+    case .wide_integer:
+        append_wide(collect.wide_bits(row.a), &output)
+        output.append(58)
+        append_type(collect.types, row.ty, symbols, &output)
+    case .integer:
+        let value = collect.in_type(u64(row.a) | (u64(row.b) << 32), row.ty)
+        if collect.types.is_signed(row.ty) && value >> 63 != 0 {
+            output.append(45)
+            append_decimal(&output, Int(truncating: 0 &- value))
+        } else if value > 9223372036854775807 {
+            append_decimal(&output, Int(value / 10))
+            append_decimal(&output, Int(value % 10))
+        } else { append_decimal(&output, Int(value)) }
+        if collect.types.kind(row.ty) != .int {
+            output.append(58)
+            append_type(collect.types, row.ty, symbols, &output)
+        }
+    case .string:
+        output.append(34)
+        let start = Int(collect.ast.string_starts[Int(row.a)])
+        var index = start
+        while collect.ast.string_bytes[index] != 0 { output.append(collect.ast.string_bytes[index]); index += 1 }
+        output.append(34)
+    case .declaration:
+        for byte in symbols.bytes(collect.ast.decls[Int(row.a) - 1].name) { output.append(byte) }
+    case .convert:
+        switch row.conversion {
+        case .load: append_literal(&output, "(load ")
+        case .array_to_pointer, .function_to_pointer: append_literal(&output, "(decay ")
+        default:
+            append_literal(&output, "(to ")
+            append_type(collect.types, row.ty, symbols, &output)
+            output.append(32)
+        }
+        append_expr(collect, ExprId(index: row.a), symbols, &output)
+        output.append(41)
+    case .member:
+        append_literal(&output, "(. ")
+        append_expr(collect, ExprId(index: row.a), symbols, &output)
+        output.append(32)
+        append_decimal(&output, Int(row.b))
+        output.append(41)
+    case .bit_field:
+        append_literal(&output, "(bits ")
+        append_expr(collect, ExprId(index: row.a), symbols, &output)
+        for part in 0..<3 {
+            if part == 0 { output.append(32) } else { output.append(58) }
+            append_decimal(&output, Int(collect.ast.pool[Int(row.b) + part]))
+        }
+        output.append(41)
+    case .statement:
+        append_literal(&output, "(stmt ")
+        append_stmt(collect, StmtId(index: row.a), symbols, &output)
+        output.append(41)
+    case .compound_literal:
+        let object = collect.ast.decls[Int(row.a) - 1]
+        append_literal(&output, "(literal")
+        if object.flags & decl_aggregate != 0 {
+            for index in 0..<(Int(collect.ast.pool[Int(object.a)]) / 3) {
+                let at = Int(object.a) + 1 + index * 3
+                output.append(32)
+                append_decimal(&output, Int(collect.ast.pool[at]))
+                output.append(58)
+                append_expr(collect, ExprId(index: collect.ast.pool[at + 1]), symbols, &output)
+            }
+        } else if object.flags & decl_defined != 0 {
+            output.append(32)
+            append_expr(collect, ExprId(index: object.a), symbols, &output)
+        }
+        output.append(41)
+    case .conditional:
+        append_literal(&output, "(? ")
+        append_expr(collect, ExprId(index: row.a), symbols, &output)
+        output.append(32)
+        append_expr(collect, ExprId(index: collect.ast.pool[Int(row.b)]), symbols, &output)
+        output.append(32)
+        append_expr(collect, ExprId(index: collect.ast.pool[Int(row.b) + 1]), symbols, &output)
+        output.append(41)
+    case .call:
+        append_literal(&output, "(call ")
+        append_expr(collect, ExprId(index: row.a), symbols, &output)
+        for index in 0..<Int(collect.ast.pool[Int(row.b)]) {
+            output.append(32)
+            append_expr(collect, ExprId(index: collect.ast.pool[Int(row.b) + 1 + index]), symbols, &output)
+        }
+        output.append(41)
+    default:
+        output.append(40)
+        append_literal(&output, expr_word(row.kind))
+        output.append(32)
+        append_expr(collect, ExprId(index: row.a), symbols, &output)
+        let unary = row.kind == .negate || row.kind == .bit_not || row.kind == .logical_not || row.kind == .address_of ||
+            row.kind == .dereference || row.kind == .allocate || row.kind == .va_start || row.kind == .va_arg || row.kind == .pre_increment || row.kind == .pre_decrement ||
+            row.kind == .post_increment || row.kind == .post_decrement
+        if !unary {
+            output.append(32)
+            append_expr(collect, ExprId(index: row.b), symbols, &output)
+        }
+        output.append(41)
+    }
+}
+
+public func append_stmt(_ collect: borrowing Collect, _ id: StmtId, _ symbols: borrowing hlcc_core.Interner,
+    _ output: inout core.Buffer<u8>) {
+    if id.index == 0 { append_literal(&output, "<none>"); return }
+    let row = collect.ast.stmts[Int(id.index) - 1]
+    switch row.kind {
+    case .empty: append_literal(&output, ";")
+    case .expression: append_expr(collect, ExprId(index: row.a), symbols, &output)
+    case .compound:
+        output.append(123)
+        for index in 0..<Int(collect.ast.pool[Int(row.a)]) {
+            output.append(32)
+            append_stmt(collect, StmtId(index: collect.ast.pool[Int(row.a) + 1 + index]), symbols, &output)
+        }
+        append_literal(&output, " }")
+    case .declaration:
+        let declared = collect.ast.decls[Int(row.a) - 1]
+        append_literal(&output, "(var ")
+        for byte in symbols.bytes(declared.name) { output.append(byte) }
+        if declared.flags & decl_aggregate != 0 {
+            append_literal(&output, " [")
+            for index in 0..<(Int(collect.ast.pool[Int(declared.a)]) / 3) {
+                let at = Int(declared.a) + 1 + index * 3
+                if index != 0 { output.append(32) }
+                append_decimal(&output, Int(collect.ast.pool[at]))
+                if collect.ast.pool[at + 2] & entry_bit_field != 0 {
+                    output.append(46)
+                    append_decimal(&output, Int((collect.ast.pool[at + 2] >> 8) & 0xff))
+                    output.append(47)
+                    append_decimal(&output, Int(collect.ast.pool[at + 2] & 0xff))
+                }
+                output.append(58)
+                append_expr(collect, ExprId(index: collect.ast.pool[at + 1]), symbols, &output)
+            }
+            output.append(93)
+        } else if declared.a != 0 {
+            output.append(32)
+            append_expr(collect, ExprId(index: declared.a), symbols, &output)
+        }
+        output.append(41)
+    case .branch:
+        append_literal(&output, "(if ")
+        append_expr(collect, ExprId(index: row.a), symbols, &output)
+        output.append(32)
+        append_stmt(collect, StmtId(index: collect.ast.pool[Int(row.b)]), symbols, &output)
+        if collect.ast.pool[Int(row.b) + 1] != 0 {
+            output.append(32)
+            append_stmt(collect, StmtId(index: collect.ast.pool[Int(row.b) + 1]), symbols, &output)
+        }
+        output.append(41)
+    case .while_loop, .do_loop:
+        if row.kind == .while_loop { append_literal(&output, "(while ") } else { append_literal(&output, "(do ") }
+        append_expr(collect, ExprId(index: row.a), symbols, &output)
+        output.append(32)
+        append_stmt(collect, StmtId(index: row.b), symbols, &output)
+        output.append(41)
+    case .for_loop:
+        append_literal(&output, "(for ")
+        append_stmt(collect, StmtId(index: collect.ast.pool[Int(row.a)]), symbols, &output)
+        output.append(32)
+        if collect.ast.pool[Int(row.a) + 1] != 0 { append_expr(collect, ExprId(index: collect.ast.pool[Int(row.a) + 1]), symbols, &output) }
+        else { append_literal(&output, "<none>") }
+        output.append(32)
+        if collect.ast.pool[Int(row.a) + 2] != 0 { append_expr(collect, ExprId(index: collect.ast.pool[Int(row.a) + 2]), symbols, &output) }
+        else { append_literal(&output, "<none>") }
+        output.append(32)
+        append_stmt(collect, StmtId(index: collect.ast.pool[Int(row.a) + 3]), symbols, &output)
+        output.append(41)
+    case .return_value:
+        append_literal(&output, "(return")
+        if row.a != 0 {
+            output.append(32)
+            append_expr(collect, ExprId(index: row.a), symbols, &output)
+        }
+        output.append(41)
+    case .break_loop: append_literal(&output, "break")
+    case .continue_loop: append_literal(&output, "continue")
+    case .switch_on:
+        append_literal(&output, "(switch ")
+        append_expr(collect, ExprId(index: row.a), symbols, &output)
+        output.append(32)
+        append_stmt(collect, StmtId(index: collect.ast.pool[Int(row.b)]), symbols, &output)
+        output.append(41)
+    case .case_label, .default_label:
+        if row.kind == .default_label { append_literal(&output, "(default ") }
+        else if row.wide_case {
+            append_literal(&output, "(case ")
+            append_wide(collect.wide_bits(row.a), &output)
+            output.append(32)
+        }
+        else {
+            append_literal(&output, "(case ")
+            let bits = u64(collect.ast.pool[Int(row.a)]) | (u64(collect.ast.pool[Int(row.a) + 1]) << 32)
+            let value = i64(truncating: bits)
+            if value < 0 {
+                output.append(45)
+                append_decimal(&output, Int(0 - value))
+            } else { append_decimal(&output, Int(value)) }
+            output.append(32)
+        }
+        append_stmt(collect, StmtId(index: row.b), symbols, &output)
+        output.append(41)
+    case .label:
+        append_literal(&output, "(label ")
+        append_decimal(&output, Int(row.a))
+        output.append(32)
+        append_stmt(collect, StmtId(index: row.b), symbols, &output)
+        output.append(41)
+    case .assembly: append_literal(&output, "(asm)")
+    case .goto_computed:
+        append_literal(&output, "(goto* ")
+        append_expr(collect, ExprId(index: row.a), symbols, &output)
+        output.append(41)
+    case .goto_label:
+        append_literal(&output, "(goto ")
+        append_decimal(&output, Int(row.a))
+        output.append(41)
+    }
+}

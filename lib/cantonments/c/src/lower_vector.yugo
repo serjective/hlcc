@@ -1,0 +1,135 @@
+import core
+import hlcc_core
+
+extension Lowering {
+    func computes_vector(_ row: ExprRow, _ unit: borrowing Collect) -> Bool {
+        if !unit.types.is_vector(row.ty) { return false }
+        switch row.kind {
+        case .add, .subtract, .multiply, .divide, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right,
+            .less, .less_equal, .greater, .greater_equal, .equal, .not_equal,
+            .negate, .bit_not, .table_lookup, .polynomial_multiply, .lanes_to_float, .lanes_to_integer, .lanes_fused: return true
+        case .convert: return row.conversion == .splat
+        default: return false
+        }
+    }
+
+    mutating func vector_type(_ ty: QualType, _ loc: u32, _ unit: borrowing Collect, _ module: inout hlcc_core.Module) -> hlcc_core.TypeId {
+        let lane = self.mir(unit.types.lane(ty), loc, unit, module)
+        switch module.types.vector(lane, unit.types.lanes(ty)) {
+        case .ok(let made): return made
+        case .err(_):
+            self.unsupported("a vector of this type is not lowered yet", loc)
+            return self.i32
+        }
+    }
+
+    mutating func vector_value(_ expression: ExprId, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let ty = unit.type_of(expression)
+        let made = self.vector_type(ty, unit.ast.exprs[Int(expression.index) - 1].loc, unit, &module)
+        let place = self.address(expression, unit, &module, &body)
+        self.ensure_open(&body)
+        return body.load(made, place, alignment: self.access(ty, unit))
+    }
+
+    mutating func vector_operation(_ expression: ExprId, _ unit: borrowing Collect, _ module: inout hlcc_core.Module,
+        _ body: inout hlcc_core.MirFunction) -> hlcc_core.ValueId {
+        let row = unit.ast.exprs[Int(expression.index) - 1]
+        let made = self.vector_type(row.ty, row.loc, unit, &module)
+        let slot = hlcc_core.ValueId(index: self.temps[Int(expression.index)])
+        if slot.index == 0 || made == self.i32 {
+            self.unsupported("this vector expression is not lowered yet", row.loc)
+            return body.constant(self.pointer, 0)
+        }
+        var result = hlcc_core.ValueId()
+        if row.kind == .convert {
+            let lane = self.value(ExprId(index: row.a), unit, &module, &body)
+            self.ensure_open(&body)
+            result = body.splat(made, lane)
+        } else if row.kind == .lanes_fused || (self.contracts && (row.kind == .add || row.kind == .subtract) && module.types.has_float_lanes(made) &&
+            self.vector_product(row, unit) != 0) {
+            var which = 1
+            if row.kind != .lanes_fused { which = self.vector_product(row, unit) }
+            var product = unit.ast.exprs[Int(row.a) - 1]
+            var other = row.b
+            if which == 2 { product = unit.ast.exprs[Int(row.b) - 1]; other = row.a }
+            var x = self.vector_value(ExprId(index: product.a), unit, &module, &body)
+            let y = self.vector_value(ExprId(index: product.b), unit, &module, &body)
+            var z = self.vector_value(ExprId(index: other), unit, &module, &body)
+            if row.kind == .subtract { if which == 1 { z = body.float_negate(made, z) } else { x = body.float_negate(made, x) } }
+            result = body.fused(made, x, y, z)
+        } else if row.kind == .lanes_to_integer {
+            let operand = self.vector_value(ExprId(index: row.a), unit, &module, &body)
+            result = body.saturate(made, operand, signed: row.b == 0)
+        } else if row.kind == .lanes_to_float {
+            let operand = self.vector_value(ExprId(index: row.a), unit, &module, &body)
+            result = body.convert(.integer_to_float, made, operand, signed: unit.types.is_signed(unit.types.lane(unit.type_of(ExprId(index: row.a)))))
+        } else if row.kind == .negate || row.kind == .bit_not {
+            let operand = self.vector_value(ExprId(index: row.a), unit, &module, &body)
+            if row.kind == .negate && module.types.has_float_lanes(made) { result = body.float_negate(made, operand) }
+            else if row.kind == .negate { result = body.binary(.subtract, made, body.constant(made, 0), operand, overflow: .wrapping) }
+            else { result = body.binary(.bit_xor, made, operand, body.constant(made, -1)) }
+        } else {
+            let left = self.vector_value(ExprId(index: row.a), unit, &module, &body)
+            let right = self.vector_value(ExprId(index: row.b), unit, &module, &body)
+            let signed = unit.types.is_signed(unit.types.lane(unit.type_of(ExprId(index: row.a))))
+            if unit.types.is_floating(unit.types.lane(unit.type_of(ExprId(index: row.a)))) {
+                switch row.kind {
+                case .add: result = body.float_binary(.float_add, made, left, right)
+                case .subtract: result = body.float_binary(.float_subtract, made, left, right)
+                case .multiply: result = body.float_binary(.float_multiply, made, left, right)
+                case .divide: result = body.float_binary(.float_divide, made, left, right)
+                case .less: result = body.float_compare_lanes(.less, made, left, right)
+                case .less_equal: result = body.float_compare_lanes(.less_equal, made, left, right)
+                case .greater: result = body.float_compare_lanes(.greater, made, left, right)
+                case .greater_equal: result = body.float_compare_lanes(.greater_equal, made, left, right)
+                case .equal: result = body.float_compare_lanes(.equal, made, left, right)
+                case .not_equal: result = body.float_compare_lanes(.not_equal, made, left, right)
+                default:
+                    self.unsupported("this vector expression is not lowered yet", row.loc)
+                    return body.constant(self.pointer, 0)
+                }
+                body.store(result, slot, alignment: self.layout(row.ty, unit).alignment)
+                return slot
+            }
+            switch row.kind {
+            case .add: result = body.binary(.add, made, left, right, overflow: .wrapping)
+            case .subtract: result = body.binary(.subtract, made, left, right, overflow: .wrapping)
+            case .multiply: result = body.binary(.multiply, made, left, right, overflow: .wrapping)
+            case .bit_and: result = body.binary(.bit_and, made, left, right)
+            case .bit_or: result = body.binary(.bit_or, made, left, right)
+            case .bit_xor: result = body.binary(.bit_xor, made, left, right)
+            case .shift_left: result = body.binary(.shift_left, made, left, right, overflow: .wrapping)
+            case .shift_right: result = body.binary(.shift_right, made, left, right, signed: signed)
+            case .less: result = body.compare_lanes(.less, made, left, right, signed: signed)
+            case .less_equal: result = body.compare_lanes(.less_equal, made, left, right, signed: signed)
+            case .greater: result = body.compare_lanes(.greater, made, left, right, signed: signed)
+            case .greater_equal: result = body.compare_lanes(.greater_equal, made, left, right, signed: signed)
+            case .equal: result = body.compare_lanes(.equal, made, left, right, signed: signed)
+            case .not_equal: result = body.compare_lanes(.not_equal, made, left, right, signed: signed)
+            case .table_lookup: result = body.table_lookup(made, left, right)
+            case .polynomial_multiply: result = body.polynomial_multiply(made, left, right)
+            default:
+                self.unsupported("this vector expression is not lowered yet", row.loc)
+                return body.constant(self.pointer, 0)
+            }
+        }
+        body.store(result, slot, alignment: self.layout(row.ty, unit).alignment)
+        return slot
+    }
+
+    func vector_product(_ row: ExprRow, _ unit: borrowing Collect) -> Int {
+        let first = unit.ast.exprs[Int(row.a) - 1]
+        if first.kind == .multiply && first.ty.unqualified() == row.ty.unqualified() { return 1 }
+        let second = unit.ast.exprs[Int(row.b) - 1]
+        if second.kind == .multiply && second.ty.unqualified() == row.ty.unqualified() { return 2 }
+        return 0
+    }
+
+    mutating func reserve_vector(_ id: ExprId, _ unit: borrowing Collect, _ body: inout hlcc_core.MirFunction) {
+        let row = unit.ast.exprs[Int(id.index) - 1]
+        if !self.computes_vector(row, unit) || self.temps[Int(id.index)] != 0 { return }
+        let size = self.layout(row.ty, unit)
+        self.temps[Int(id.index)] = body.slot(core.max(size.size, 1), size.alignment).index
+    }
+}

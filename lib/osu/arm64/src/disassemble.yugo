@@ -1,0 +1,705 @@
+import core
+
+func put_text(_ out: inout core.Buffer<u8>, _ text: StaticString) {
+    for byte in core.string_bytes(text) { out.append(byte) }
+}
+func put_number(_ out: inout core.Buffer<u8>, _ value: u64) {
+    var digits: [u8; 20] = [0; 20]
+    var count = 0
+    var rest = value
+    while rest != 0 || count == 0 {
+        digits[count] = u8(48 + rest % 10)
+        rest /= 10
+        count += 1
+    }
+    while count > 0 { count -= 1; out.append(digits[count]) }
+}
+func put_hex(_ out: inout core.Buffer<u8>, _ value: u64) {
+    put_text(&out, "0x")
+    var started = false
+    for position in 0..<16 {
+        let digit = u8(truncating: (value >> u64(60 - position * 4)) & 0xf)
+        if digit == 0 && !started && position != 15 { continue }
+        started = true
+        if digit < 10 { out.append(48 + digit) } else { out.append(87 + digit) }
+    }
+}
+
+func put_register(_ out: inout core.Buffer<u8>, _ number: u32, wide: Bool, stack: Bool = false) {
+    if number == 31 {
+        if stack { if wide { put_text(&out, "sp") } else { put_text(&out, "wsp") } }
+        else if wide { put_text(&out, "xzr") } else { put_text(&out, "wzr") }
+        return
+    }
+    if wide { out.append(b'x') } else { out.append(b'w') }
+    put_number(&out, u64(number))
+}
+func put_comma(_ out: inout core.Buffer<u8>) { put_text(&out, ", ") }
+func put_distance(_ out: inout core.Buffer<u8>, _ words: i64) {
+    if words < 0 { put_text(&out, ".-"); put_number(&out, u64(0 - words) * 4) }
+    else { put_text(&out, ".+"); put_number(&out, u64(words) * 4) }
+}
+func condition_name(_ condition: u32) -> StaticString {
+    let names: [StaticString; 16] = ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"]
+    return names[Int(condition & 0xf)]
+}
+
+func signed_field(_ word: u32, _ at: u32, _ bits: u32) -> i64 {
+    let raw = u64(word >> at) & ((u64(1) << u64(bits)) - 1)
+    if (raw >> u64(bits - 1)) != 0 { return i64(raw) - i64(u64(1) << u64(bits)) }
+    return i64(raw)
+}
+
+func put_spelled(_ out: inout core.Buffer<u8>, _ operand: ReadSpan<u8>) {
+    for byte in operand { out.append(byte) }
+}
+func three(_ out: inout core.Buffer<u8>, _ name: StaticString, _ word: u32, wide: Bool) {
+    put_text(&out, name)
+    out.append(b' ')
+    put_register(&out, word & 0x1f, wide: wide)
+    put_comma(&out)
+    put_register(&out, (word >> 5) & 0x1f, wide: wide)
+    put_comma(&out)
+    put_register(&out, (word >> 16) & 0x1f, wide: wide)
+}
+
+func disassemble_integer(_ word: u32, _ out: inout core.Buffer<u8>, _ operand: ReadSpan<u8>) -> Bool {
+    let wide = (word >> 31) != 0
+    let rd = word & 0x1f
+    let rn = (word >> 5) & 0x1f
+    if (word & 0x9f00_0000) == 0x9000_0000 {
+        put_text(&out, "adrp ")
+        put_register(&out, rd, wide: true)
+        put_comma(&out)
+        if operand.count != 0 { put_spelled(&out, operand) } else { put_text(&out, ".") }
+        return true
+    }
+    if (word & 0x9f00_0000) == 0x1000_0000 {
+        put_text(&out, "adr ")
+        put_register(&out, rd, wide: true)
+        put_comma(&out)
+        let bytes = (signed_field(word, 5, 19) * 4) | i64((word >> 29) & 0x3)
+        if bytes < 0 { put_text(&out, ".-"); put_number(&out, u64(0 - bytes)) } else { put_text(&out, ".+"); put_number(&out, u64(bytes)) }
+        return true
+    }
+    if (word & 0x1f00_0000) == 0x1100_0000 && (word & 0x2000_0000) == 0 {
+        if (word & 0x4000_0000) != 0 { put_text(&out, "sub ") } else { put_text(&out, "add ") }
+        put_register(&out, rd, wide: wide, stack: true)
+        put_comma(&out)
+        put_register(&out, rn, wide: wide, stack: true)
+        put_comma(&out)
+        if operand.count != 0 { put_spelled(&out, operand); return true }
+        out.append(b'#')
+        put_hex(&out, u64((word >> 10) & 0xfff))
+        if (word & 0x0040_0000) != 0 { put_text(&out, ", lsl #12") }
+        return true
+    }
+    if (word & 0x1f00_0000) == 0x1100_0000 {
+        if (word & 0x4000_0000) != 0 { put_text(&out, "subs ") } else { put_text(&out, "adds ") }
+        put_register(&out, rd, wide: wide)
+        put_comma(&out)
+        put_register(&out, rn, wide: wide, stack: true)
+        put_text(&out, ", #")
+        put_hex(&out, u64((word >> 10) & 0xfff))
+        if (word & 0x0040_0000) != 0 { put_text(&out, ", lsl #12") }
+        return true
+    }
+    if (word & 0x1f80_0000) == 0x1200_0000 {
+        let narrow = ((word >> 22) & 0x1) == 0
+        if !wide && !narrow { return false }
+        let turn = u64((word >> 16) & 0x3f)
+        let run = u64((word >> 10) & 0x3f)
+        var size: u64 = 64
+        if narrow {
+            size = 32
+            while size > 2 && (run & size) != 0 { size = size / 2 }
+            if size == 2 && (run & 0x3e) == 0x3e { return false }
+        }
+        let ones = (run & (size - 1)) + 1
+        if ones >= size { return false }
+        var element = (u64(1) << ones) - 1
+        let by = turn & (size - 1)
+        var mask: u64 = 0xffff_ffff_ffff_ffff
+        if size < 64 { mask = (u64(1) << size) - 1 }
+        if by != 0 { element = ((element >> by) | (element << (size - by))) & mask }
+        var pattern: u64 = 0
+        var filled: u64 = 0
+        while filled < 64 { pattern = pattern | (element << filled); filled += size }
+        if !wide { pattern = pattern & 0xffff_ffff }
+        let names: [StaticString; 4] = ["and ", "orr ", "eor ", "ands "]
+        let kind = Int((word >> 29) & 0x3)
+        if kind != 3 && rd == 31 { return false }
+        put_text(&out, names[kind])
+        put_register(&out, rd, wide: wide)
+        put_comma(&out)
+        put_register(&out, rn, wide: wide)
+        put_text(&out, ", #")
+        put_hex(&out, pattern)
+        return true
+    }
+    if (word & 0x1f80_0000) == 0x1280_0000 && ((word >> 29) & 0x3) != 1 {
+        let kind = (word >> 29) & 0x3
+        if kind == 0 { put_text(&out, "movn ") } else if kind == 2 { put_text(&out, "movz ") } else { put_text(&out, "movk ") }
+        put_register(&out, rd, wide: wide)
+        put_text(&out, ", #")
+        put_hex(&out, u64((word >> 5) & 0xffff))
+        put_text(&out, ", lsl #")
+        put_number(&out, u64((word >> 21) & 0x3) * 16)
+        return true
+    }
+    if (word & 0x1f80_0000) == 0x1300_0000 && ((word >> 29) & 0x1) == 0 {
+        if (word & 0x4000_0000) != 0 { put_text(&out, "ubfm ") } else { put_text(&out, "sbfm ") }
+        put_register(&out, rd, wide: wide)
+        put_comma(&out)
+        put_register(&out, rn, wide: wide)
+        put_text(&out, ", #")
+        put_number(&out, u64((word >> 16) & 0x3f))
+        put_text(&out, ", #")
+        put_number(&out, u64((word >> 10) & 0x3f))
+        return true
+    }
+    if (word & 0x1f00_0000) == 0x0a00_0000 && (word & 0x00c0_0000) == 0 {
+        let kind = (word >> 29) & 0x3
+        let inverted = (word & 0x0020_0000) != 0
+        var name: StaticString = ""
+        if kind == 0 && !inverted { name = "and" } else if kind == 1 && !inverted { name = "orr" }
+        else if kind == 1 && inverted { name = "orn" } else if kind == 2 && !inverted { name = "eor" }
+        else { return false }
+        three(&out, name, word, wide: wide)
+        let shift = (word >> 10) & 0x3f
+        if shift != 0 { put_text(&out, ", lsl #"); put_number(&out, u64(shift)) }
+        return true
+    }
+    if (word & 0x1fe0_0000) == 0x0b00_0000 {
+        let names: [StaticString; 4] = ["add", "adds", "sub", "subs"]
+        three(&out, names[Int((word >> 29) & 0x3)], word, wide: wide)
+        let shift = (word >> 10) & 0x3f
+        if shift != 0 { put_text(&out, ", lsl #"); put_number(&out, u64(shift)) }
+        return true
+    }
+    if (word & 0x7fe0_fc00) == 0x0b20_6000 && wide {
+        if (word & 0x4000_0000) != 0 { put_text(&out, "sub ") } else { put_text(&out, "add ") }
+        put_register(&out, rd, wide: true, stack: true)
+        put_comma(&out)
+        put_register(&out, rn, wide: true, stack: true)
+        put_comma(&out)
+        put_register(&out, (word >> 16) & 0x1f, wide: true)
+        put_text(&out, ", uxtx")
+        return true
+    }
+    if (word & 0x7fe0_0000) == 0x1b00_0000 {
+        if (word & 0x8000) != 0 { three(&out, "msub", word, wide: wide) } else { three(&out, "madd", word, wide: wide) }
+        put_comma(&out)
+        put_register(&out, (word >> 10) & 0x1f, wide: wide)
+        return true
+    }
+    if (word & 0x7fff_e000) == 0x5ac0_0000 {
+        let kind = (word >> 10) & 0x3f
+        if kind > 4 || (kind == 3 && !wide) { return false }
+        if kind == 0 { put_text(&out, "rbit ") } else if kind == 1 { put_text(&out, "rev16 ") } else if kind == 4 { put_text(&out, "clz ") }
+        else if kind == 2 && wide { put_text(&out, "rev32 ") } else { put_text(&out, "rev ") }
+        put_register(&out, word & 0x1f, wide: wide)
+        put_comma(&out)
+        put_register(&out, (word >> 5) & 0x1f, wide: wide)
+        return true
+    }
+    if (word & 0x7fe0_0000) == 0x1ac0_0000 {
+        let kind = (word >> 10) & 0x3f
+        if kind == 2 { three(&out, "udiv", word, wide: wide); return true }
+        if kind == 3 { three(&out, "sdiv", word, wide: wide); return true }
+        if kind == 8 { three(&out, "lslv", word, wide: wide); return true }
+        if kind == 9 { three(&out, "lsrv", word, wide: wide); return true }
+        if kind == 10 { three(&out, "asrv", word, wide: wide); return true }
+        return false
+    }
+    if (word & 0x7fe0_0800) == 0x1a80_0000 {
+        if (word & 0x0400) != 0 { three(&out, "csinc", word, wide: wide) } else { three(&out, "csel", word, wide: wide) }
+        put_comma(&out)
+        put_text(&out, condition_name((word >> 12) & 0xf))
+        return true
+    }
+    return false
+}
+
+func disassemble_control(_ word: u32, _ out: inout core.Buffer<u8>, _ operand: ReadSpan<u8>) -> Bool {
+    if (word & 0x7c00_0000) == 0x1400_0000 {
+        if (word >> 31) != 0 { put_text(&out, "bl ") } else { put_text(&out, "b ") }
+        if operand.count != 0 { put_spelled(&out, operand) } else { put_distance(&out, signed_field(word, 0, 26)) }
+        return true
+    }
+    if (word & 0xff00_0010) == 0x5400_0000 {
+        put_text(&out, "b.")
+        put_text(&out, condition_name(word & 0xf))
+        out.append(b' ')
+        put_distance(&out, signed_field(word, 5, 19))
+        return true
+    }
+    if (word & 0x7e00_0000) == 0x3400_0000 {
+        if (word & 0x0100_0000) != 0 { put_text(&out, "cbnz ") } else { put_text(&out, "cbz ") }
+        put_register(&out, word & 0x1f, wide: (word >> 31) != 0)
+        put_comma(&out)
+        put_distance(&out, signed_field(word, 5, 19))
+        return true
+    }
+    if (word & 0x7e00_0000) == 0x3600_0000 {
+        if (word & 0x0100_0000) != 0 { put_text(&out, "tbnz ") } else { put_text(&out, "tbz ") }
+        let bit = ((word >> 26) & 0x20) | ((word >> 19) & 0x1f)
+        put_register(&out, word & 0x1f, wide: bit >= 32)
+        put_text(&out, ", #")
+        put_number(&out, u64(bit))
+        put_comma(&out)
+        put_distance(&out, signed_field(word, 5, 14))
+        return true
+    }
+    if (word & 0xffff_fc1f) == 0xd61f_0000 { put_text(&out, "br "); put_register(&out, (word >> 5) & 0x1f, wide: true); return true }
+    if (word & 0xffff_fc1f) == 0xd63f_0000 { put_text(&out, "blr "); put_register(&out, (word >> 5) & 0x1f, wide: true); return true }
+    if word == 0xd65f_03c0 { put_text(&out, "ret"); return true }
+    if (word & 0xffff_ffe0) == 0xd53b_d040 { put_text(&out, "mrs "); put_register(&out, word & 0x1f, wide: true); put_text(&out, ", TPIDR_EL0"); return true }
+    if word == 0xd503_201f { put_text(&out, "nop"); return true }
+    if word == 0xd503_233f { put_text(&out, "paciasp"); return true }
+    if word == 0xd503_237f { put_text(&out, "pacibsp"); return true }
+    if word == 0xd503_23bf { put_text(&out, "autiasp"); return true }
+    if word == 0xd503_23ff { put_text(&out, "autibsp"); return true }
+    if word == 0xd503_245f { put_text(&out, "bti c"); return true }
+    if word == 0xd503_249f { put_text(&out, "bti j"); return true }
+    if word == 0xd503_20ff { put_text(&out, "xpaclri"); return true }
+    if (word & 0xfff0_0000) == 0xd530_0000 {
+        put_text(&out, "mrs ")
+        put_register(&out, word & 0x1f, wide: true)
+        put_text(&out, ", s")
+        put_number(&out, u64(2 + ((word >> 19) & 1)))
+        out.append(b'_')
+        put_number(&out, u64((word >> 16) & 7))
+        put_text(&out, "_c")
+        put_number(&out, u64((word >> 12) & 0x0f))
+        put_text(&out, "_c")
+        put_number(&out, u64((word >> 8) & 0x0f))
+        out.append(b'_')
+        put_number(&out, u64((word >> 5) & 7))
+        return true
+    }
+    if (word & 0xffff_ffe0) == 0x6f00_e400 { put_text(&out, "movi v"); put_number(&out, u64(word & 0x1f)); put_text(&out, ".2d, #0"); return true }
+    if word == 0xd503_3f5f { put_text(&out, "clrex"); return true }
+    if word == 0xd503_3bbf { put_text(&out, "dmb ish"); return true }
+    if (word & 0xffe0_001f) == 0xd420_0000 {
+        put_text(&out, "brk #")
+        put_hex(&out, u64((word >> 5) & 0xffff))
+        return true
+    }
+    return false
+}
+
+func put_moved(_ out: inout core.Buffer<u8>, _ number: u32, _ size: u32, float: Bool, extended: Bool) {
+    if float {
+        let letters: [u8; 5] = [b'b', b'h', b's', b'd', b'q']
+        out.append(letters[Int(size)])
+        put_number(&out, u64(number))
+        return
+    }
+    put_register(&out, number, wide: size == 3 || extended)
+}
+func put_memory_name(_ out: inout core.Buffer<u8>, _ size: u32, store: Bool, float: Bool, extended: Bool) {
+    if store { put_text(&out, "str") } else { put_text(&out, "ldr") }
+    if float { out.append(b' '); return }
+    if extended { out.append(b's') }
+    if size == 0 { out.append(b'b') } else if size == 1 { out.append(b'h') } else if size == 2 && extended { out.append(b'w') }
+    out.append(b' ')
+}
+func disassemble_memory(_ word: u32, _ out: inout core.Buffer<u8>, _ operand: ReadSpan<u8>) -> Bool {
+    let rt = word & 0x1f
+    let rn = (word >> 5) & 0x1f
+    if (word & 0xffe0_fc00) == 0xb8a0_7800 {
+        put_text(&out, "ldrsw ")
+        put_register(&out, rt, wide: true)
+        put_text(&out, ", [")
+        put_register(&out, rn, wide: true, stack: true)
+        put_comma(&out)
+        put_register(&out, (word >> 16) & 0x1f, wide: true)
+        put_text(&out, ", lsl #2]")
+        return true
+    }
+    if (word & 0x3b20_0c00) == 0x3800_0000 && (word & 0x0080_0000) == 0 {
+        let size = word >> 30
+        let float = (word & 0x0400_0000) != 0
+        if (word & 0x0040_0000) != 0 { put_text(&out, "ldur") } else { put_text(&out, "stur") }
+        if !float { if size == 0 { out.append(b'b') } else if size == 1 { out.append(b'h') } }
+        out.append(b' ')
+        put_moved(&out, rt, size, float: float, extended: false)
+        put_text(&out, ", [")
+        put_register(&out, rn, wide: true, stack: true)
+        put_text(&out, ", #")
+        let distance = signed_field(word, 12, 9)
+        if distance < 0 { out.append(b'-'); put_number(&out, u64(0 - distance)) } else { put_number(&out, u64(distance)) }
+        out.append(b']')
+        return true
+    }
+    if (word & 0xffc0_0000) == 0x6d80_0000 || (word & 0xffc0_0000) == 0x6d40_0000 {
+        let push = (word & 0xffc0_0000) == 0x6d80_0000
+        if push { put_text(&out, "stp ") } else { put_text(&out, "ldp ") }
+        put_moved(&out, rt, 3, float: true, extended: false)
+        put_comma(&out)
+        put_moved(&out, (word >> 10) & 0x1f, 3, float: true, extended: false)
+        put_text(&out, ", [")
+        put_register(&out, rn, wide: true, stack: true)
+        let units = signed_field(word, 15, 7)
+        put_text(&out, ", #")
+        if units < 0 { out.append(b'-'); put_number(&out, u64(0 - units) * 8) } else { put_number(&out, u64(units) * 8) }
+        if push { put_text(&out, "]!") } else { out.append(b']') }
+        return true
+    }
+    let unsigned_offset = (word & 0x3b00_0000) == 0x3900_0000
+    let scaled = (word & 0x3b20_fc00) == 0x3820_7800
+    let indexed = (word & 0x3b20_fc00) == 0x3820_6800 || scaled
+    if unsigned_offset || indexed {
+        var size = word >> 30
+        let float = (word & 0x0400_0000) != 0
+        let kind = (word >> 22) & 0x3
+        var store = kind == 0
+        var extended = false
+        if float {
+            if kind >= 2 { if size != 0 { return false }; size = 4; store = kind == 2 }
+        } else if kind == 2 { if size == 3 { return false }; extended = true }
+        else if kind == 3 { return false }
+        put_memory_name(&out, size, store: store, float: float, extended: extended)
+        put_moved(&out, rt, size, float: float, extended: extended)
+        put_text(&out, ", [")
+        put_register(&out, rn, wide: true, stack: true)
+        put_comma(&out)
+        if indexed {
+            put_register(&out, (word >> 16) & 0x1f, wide: true)
+            if scaled { put_text(&out, ", lsl #"); put_number(&out, u64(size)) }
+        }
+        else if operand.count != 0 { put_spelled(&out, operand) }
+        else { out.append(b'#'); put_hex(&out, u64((word >> 10) & 0xfff) << u64(size)) }
+        out.append(b']')
+        return true
+    }
+    if word == 0xf800_865e { put_text(&out, "str x30, [x18], #8"); return true }
+    if word == 0xf85f_8e5e { put_text(&out, "ldr x30, [x18, #-8]!"); return true }
+    if (word & 0xffc0_0000) == 0xa980_0000 || (word & 0xffc0_0000) == 0xa8c0_0000 {
+        let push = (word & 0xffc0_0000) == 0xa980_0000
+        if push { put_text(&out, "stp ") } else { put_text(&out, "ldp ") }
+        put_register(&out, rt, wide: true)
+        put_comma(&out)
+        put_register(&out, (word >> 10) & 0x1f, wide: true)
+        put_text(&out, ", [")
+        put_register(&out, rn, wide: true, stack: true)
+        let units = signed_field(word, 15, 7)
+        if !push { out.append(b']') }
+        put_text(&out, ", #")
+        if units < 0 { out.append(b'-'); put_number(&out, u64(0 - units) * 8) } else { put_number(&out, u64(units) * 8) }
+        if push { put_text(&out, "]!") }
+        return true
+    }
+    if (word & 0xff80_0000) == 0xa900_0000 {
+        if (word & 0x0040_0000) != 0 { put_text(&out, "ldp ") } else { put_text(&out, "stp ") }
+        put_register(&out, rt, wide: true)
+        put_comma(&out)
+        put_register(&out, (word >> 10) & 0x1f, wide: true)
+        put_text(&out, ", [")
+        put_register(&out, rn, wide: true, stack: true)
+        let units = signed_field(word, 15, 7)
+        put_text(&out, ", #")
+        if units < 0 { out.append(b'-'); put_number(&out, u64(0 - units) * 8) } else { put_number(&out, u64(units) * 8) }
+        out.append(b']')
+        return true
+    }
+    let size = word >> 30
+    let form = word & 0x3fe0_fc00
+    var name: StaticString = ""
+    var status = false
+    if (word & 0x3fff_fc00) == 0x085f_fc00 { name = "ldaxr" }
+    else if (word & 0x3fff_fc00) == 0x08df_fc00 { name = "ldar" }
+    else if (word & 0x3fff_fc00) == 0x089f_fc00 { name = "stlr" }
+    else if form == 0x0800_fc00 { name = "stlxr"; status = true }
+    else { return false }
+    put_text(&out, name)
+    if size == 0 { out.append(b'b') } else if size == 1 { out.append(b'h') }
+    out.append(b' ')
+    if status { put_register(&out, (word >> 16) & 0x1f, wide: false); put_comma(&out) }
+    put_register(&out, rt, wide: size == 3)
+    put_text(&out, ", [")
+    put_register(&out, rn, wide: true, stack: true)
+    out.append(b']')
+    return true
+}
+func put_float(_ out: inout core.Buffer<u8>, _ number: u32, double: Bool) {
+    if double { out.append(b'd') } else { out.append(b's') }
+    put_number(&out, u64(number))
+}
+func disassemble_float(_ word: u32, _ out: inout core.Buffer<u8>) -> Bool {
+    let rd = word & 0x1f
+    let rn = (word >> 5) & 0x1f
+    let rm = (word >> 16) & 0x1f
+    let double = (word & 0x0040_0000) != 0
+    let wide = (word >> 31) != 0
+    let form = word & 0xffff_fc00
+    if (word & 0xffa0_8000) == 0x1f00_0000 {
+        put_text(&out, "fmadd ")
+        put_float(&out, rd, double: double); put_comma(&out)
+        put_float(&out, rn, double: double); put_comma(&out)
+        put_float(&out, rm, double: double); put_comma(&out)
+        put_float(&out, (word >> 10) & 0x1f, double: double)
+        return true
+    }
+    if (word & 0xffa0_0c00) == 0x1e20_0c00 {
+        put_text(&out, "fcsel ")
+        put_float(&out, rd, double: double); put_comma(&out)
+        put_float(&out, rn, double: double); put_comma(&out)
+        put_float(&out, rm, double: double); put_comma(&out)
+        put_text(&out, condition_name((word >> 12) & 0xf))
+        return true
+    }
+    if form == 0x9e67_0000 || form == 0x1e27_0000 {
+        put_text(&out, "fmov "); put_float(&out, rd, double: wide); put_comma(&out); put_register(&out, rn, wide: wide); return true
+    }
+    if form == 0x9e66_0000 || form == 0x1e26_0000 {
+        put_text(&out, "fmov "); put_register(&out, rd, wide: wide); put_comma(&out); put_float(&out, rn, double: wide); return true
+    }
+    if form == 0x1e22_c000 || form == 0x1e62_4000 || form == 0x1e23_c000 || form == 0x1e63_c000 || form == 0x1ee2_4000 || form == 0x1ee2_c000 {
+        let sizes: [u32; 4] = [2, 3, 4, 1]
+        put_text(&out, "fcvt ")
+        put_moved(&out, rd, sizes[Int((word >> 15) & 3)], float: true, extended: false)
+        put_comma(&out)
+        put_moved(&out, rn, sizes[Int((word >> 22) & 3)], float: true, extended: false)
+        return true
+    }
+    let unary = word & 0xffbf_fc00
+    if unary == 0x1e20_4000 || unary == 0x1e21_4000 {
+        if unary == 0x1e20_4000 { put_text(&out, "fmov ") } else { put_text(&out, "fneg ") }
+        put_float(&out, rd, double: double); put_comma(&out); put_float(&out, rn, double: double)
+        return true
+    }
+    if (word & 0xffa0_fc1f) == 0x1e20_2000 {
+        put_text(&out, "fcmp "); put_float(&out, rn, double: double); put_comma(&out); put_float(&out, rm, double: double)
+        return true
+    }
+    let binary = word & 0xffa0_fc00
+    if binary == 0x1e20_0800 || binary == 0x1e20_1800 || binary == 0x1e20_2800 || binary == 0x1e20_3800 {
+        if binary == 0x1e20_0800 { put_text(&out, "fmul ") } else if binary == 0x1e20_1800 { put_text(&out, "fdiv ") }
+        else if binary == 0x1e20_2800 { put_text(&out, "fadd ") } else { put_text(&out, "fsub ") }
+        put_float(&out, rd, double: double); put_comma(&out); put_float(&out, rn, double: double); put_comma(&out); put_float(&out, rm, double: double)
+        return true
+    }
+    let converted = word & 0x7fbf_fc00
+    if converted == 0x1e22_0000 || converted == 0x1e23_0000 {
+        if converted == 0x1e22_0000 { put_text(&out, "scvtf ") } else { put_text(&out, "ucvtf ") }
+        put_float(&out, rd, double: double); put_comma(&out); put_register(&out, rn, wide: wide)
+        return true
+    }
+    if converted == 0x1e38_0000 || converted == 0x1e39_0000 {
+        if converted == 0x1e38_0000 { put_text(&out, "fcvtzs ") } else { put_text(&out, "fcvtzu ") }
+        put_register(&out, rd, wide: wide); put_comma(&out); put_float(&out, rn, double: double)
+        return true
+    }
+    return false
+}
+
+func put_lanes(_ out: inout core.Buffer<u8>, _ number: u32, full: Bool, lane: u32) {
+    out.append(b'v')
+    put_number(&out, u64(number))
+    out.append(b'.')
+    var count: u64 = 8 >> u64(lane)
+    if full { count = 16 >> u64(lane) }
+    put_number(&out, count)
+    let letters: [u8; 4] = [b'b', b'h', b's', b'd']
+    out.append(letters[Int(lane & 0x3)])
+}
+func vector_name(_ unsigned: Bool, _ opcode: u32) -> StaticString {
+    if opcode == 0x10 { if unsigned { return "sub" } else { return "add" } }
+    if opcode == 0x13 { if unsigned { return "pmul" } else { return "mul" } }
+    if opcode == 0x11 && unsigned { return "cmeq" }
+    if opcode == 0x06 { if unsigned { return "cmhi" } else { return "cmgt" } }
+    if opcode == 0x07 { if unsigned { return "cmhs" } else { return "cmge" } }
+    if opcode == 0x08 { if unsigned { return "ushl" } else { return "sshl" } }
+    if opcode == 0x17 && !unsigned { return "addp" }
+    return ""
+}
+
+func disassemble_wide(_ word: u32, _ out: inout core.Buffer<u8>) -> Bool {
+    let rd = word & 0x1f
+    let rn = (word >> 5) & 0x1f
+    let rm = (word >> 16) & 0x1f
+    let full = (word & 0x4000_0000) != 0
+    let lane = (word >> 22) & 0x3
+    if (word & 0x9fe0_fc00) == 0x9a00_0000 {
+        let names: [StaticString; 4] = ["adc", "adcs", "sbc", "sbcs"]
+        three(&out, names[Int((word >> 29) & 0x3)], word, wide: true)
+        return true
+    }
+    if (word & 0xffe0_fc00) == 0x9bc0_7c00 { three(&out, "umulh", word, wide: true); return true }
+    if (word & 0xbfe0_fc00) == 0x2e60_1c00 {
+        put_text(&out, "bsl ")
+        put_lanes(&out, rd, full: full, lane: 0); put_comma(&out)
+        put_lanes(&out, rn, full: full, lane: 0); put_comma(&out)
+        put_lanes(&out, rm, full: full, lane: 0)
+        return true
+    }
+    if (word & 0x9f20_fc00) == 0x0e20_1c00 {
+        var name: StaticString = ""
+        if (word & 0x20c0_0000) == 0 { name = "and" } else if (word & 0x20c0_0000) == 0x0080_0000 { name = "orr" }
+        else if (word & 0x20c0_0000) == 0x2000_0000 { name = "eor" } else { return false }
+        put_text(&out, name); out.append(b' ')
+        put_lanes(&out, rd, full: full, lane: 0); put_comma(&out)
+        put_lanes(&out, rn, full: full, lane: 0); put_comma(&out)
+        put_lanes(&out, rm, full: full, lane: 0)
+        return true
+    }
+    let float_operation = (word >> 11) & 0x1f
+    let float_lane: u32 = 2 + ((word >> 22) & 0x1)
+    if (word & 0x9f20_0400) == 0x0e20_0400 && (float_operation == 0x1a || float_operation == 0x1b || float_operation == 0x1f || float_operation == 0x1c || float_operation == 0x19) {
+        var name: StaticString = "fadd"
+        if float_operation == 0x19 { name = "fmla" }
+        if float_operation == 0x1c {
+            name = "fcmeq"
+            if (word & 0x2000_0000) != 0 { if (word & 0x0080_0000) != 0 { name = "fcmgt" } else { name = "fcmge" } }
+        }
+        if float_operation == 0x1a && (word & 0x0080_0000) != 0 { name = "fsub" }
+        if float_operation == 0x1b { name = "fmul" }
+        if float_operation == 0x1f { name = "fdiv" }
+        put_text(&out, name); out.append(b' ')
+        put_lanes(&out, rd, full: full, lane: float_lane); put_comma(&out)
+        put_lanes(&out, rn, full: full, lane: float_lane); put_comma(&out)
+        put_lanes(&out, rm, full: full, lane: float_lane)
+        return true
+    }
+    if (word & 0x9fbf_fc00) == 0x0ea1_b800 {
+        if (word & 0x2000_0000) != 0 { put_text(&out, "fcvtzu ") } else { put_text(&out, "fcvtzs ") }
+        put_lanes(&out, rd, full: full, lane: float_lane); put_comma(&out)
+        put_lanes(&out, rn, full: full, lane: float_lane)
+        return true
+    }
+    if (word & 0x9fbf_fc00) == 0x0e21_d800 {
+        if (word & 0x2000_0000) != 0 { put_text(&out, "ucvtf ") } else { put_text(&out, "scvtf ") }
+        put_lanes(&out, rd, full: full, lane: float_lane); put_comma(&out)
+        put_lanes(&out, rn, full: full, lane: float_lane)
+        return true
+    }
+    if (word & 0xbfbf_fc00) == 0x2ea0_f800 {
+        put_text(&out, "fneg ")
+        put_lanes(&out, rd, full: full, lane: float_lane); put_comma(&out)
+        put_lanes(&out, rn, full: full, lane: float_lane)
+        return true
+    }
+    if (word & 0xbfe0_fc00) == 0x0e00_0400 && (rm == 4 || rm == 8) {
+        var size: u32 = 2
+        if rm == 8 { size = 3 }
+        put_text(&out, "dup ")
+        put_lanes(&out, rd, full: full, lane: size)
+        put_text(&out, ", v"); put_number(&out, u64(rn))
+        if size == 3 { put_text(&out, ".d[0]") } else { put_text(&out, ".s[0]") }
+        return true
+    }
+    if (word & 0x9f20_0400) == 0x0e20_0400 {
+        let name = vector_name((word & 0x2000_0000) != 0, (word >> 11) & 0x1f)
+        if core.string_bytes(name).count == 0 { return false }
+        put_text(&out, name); out.append(b' ')
+        put_lanes(&out, rd, full: full, lane: lane); put_comma(&out)
+        put_lanes(&out, rn, full: full, lane: lane); put_comma(&out)
+        put_lanes(&out, rm, full: full, lane: lane)
+        return true
+    }
+    if (word & 0xbfff_fc00) == 0x2e20_5800 || (word & 0xbf3f_fc00) == 0x2e20_b800 {
+        var size = lane
+        if (word & 0xbfff_fc00) == 0x2e20_5800 { put_text(&out, "mvn "); size = 0 } else { put_text(&out, "neg ") }
+        put_lanes(&out, rd, full: full, lane: size); put_comma(&out)
+        put_lanes(&out, rn, full: full, lane: size)
+        return true
+    }
+    if (word & 0xbfe0_fc00) == 0x0e00_0000 {
+        put_text(&out, "tbl ")
+        put_lanes(&out, rd, full: full, lane: 0)
+        put_text(&out, ", {")
+        put_lanes(&out, rn, full: true, lane: 0)
+        put_text(&out, "}, ")
+        put_lanes(&out, rm, full: full, lane: 0)
+        return true
+    }
+    if (word & 0xbfe0_fc00) == 0x0e00_0c00 {
+        var size: u32 = 4
+        let pick = rm
+        if pick == 1 { size = 0 } else if pick == 2 { size = 1 } else if pick == 4 { size = 2 } else if pick == 8 { size = 3 }
+        if size == 4 { return false }
+        put_text(&out, "dup ")
+        put_lanes(&out, rd, full: full, lane: size); put_comma(&out)
+        put_register(&out, rn, wide: size == 3)
+        return true
+    }
+    if (word & 0xffe0_fc00) == 0x0e00_3c00 && (rm & 0x7) != 0 {
+        var size: u32 = 0
+        if (rm & 1) == 0 { size = 1 }
+        if (rm & 3) == 0 { size = 2 }
+        if size == 2 { put_text(&out, "mov ") } else { put_text(&out, "umov ") }
+        put_register(&out, rd, wide: false); put_text(&out, ", v"); put_number(&out, u64(rn))
+        let letters: [StaticString; 3] = [".b[", ".h[", ".s["]
+        put_text(&out, letters[Int(size)]); put_number(&out, u64(rm >> (size + 1))); put_text(&out, "]")
+        return true
+    }
+    if (word & 0xffe0_fc00) == 0x5e00_0400 && (rm & 0xf) != 0 && (rm & 3) == 0 {
+        let double = (rm & 4) == 0
+        put_text(&out, "mov "); put_float(&out, rd, double: double); put_text(&out, ", v"); put_number(&out, u64(rn))
+        if double { put_text(&out, ".d["); put_number(&out, u64(rm >> 4)) } else { put_text(&out, ".s["); put_number(&out, u64(rm >> 3)) }
+        put_text(&out, "]")
+        return true
+    }
+    if (word & 0xdf80_fc00) == 0x0f00_a400 && (rm == 8 || rm == 16 || (rm == 0 && (word & 0x0020_0000) != 0)) {
+        var narrow: u32 = 0
+        if ((word >> 16) & 0x7f) == 16 { narrow = 1 }
+        if ((word >> 16) & 0x7f) == 32 { narrow = 2 }
+        if (word & 0x2000_0000) != 0 { put_text(&out, "ushll ") } else { put_text(&out, "sshll ") }
+        put_lanes(&out, rd, full: true, lane: narrow + 1); put_comma(&out)
+        put_lanes(&out, rn, full: false, lane: narrow)
+        put_text(&out, ", #0")
+        return true
+    }
+    if (word & 0xff3f_fc00) == 0x0e21_2800 && lane < 3 {
+        put_text(&out, "xtn ")
+        put_lanes(&out, rd, full: false, lane: lane); put_comma(&out)
+        put_lanes(&out, rn, full: true, lane: lane + 1)
+        return true
+    }
+    if (word & 0xffff_fc00) == 0x6e18_0400 {
+        put_text(&out, "mov v"); put_number(&out, u64(rd)); put_text(&out, ".d[1], v"); put_number(&out, u64(rn)); put_text(&out, ".d[0]")
+        return true
+    }
+    if (word & 0xbf3f_fc00) == 0x0e31_b800 && lane < 3 {
+        let scalars: [StaticString; 3] = ["addv b", "addv h", "addv s"]
+        put_text(&out, scalars[Int(lane)]); put_number(&out, u64(rd)); put_comma(&out)
+        put_lanes(&out, rn, full: full, lane: lane)
+        return true
+    }
+    if (word & 0xffff_fc00) == 0x5ef1_b800 {
+        put_text(&out, "addp d"); put_number(&out, u64(rd)); put_comma(&out)
+        put_lanes(&out, rn, full: true, lane: 3)
+        return true
+    }
+    if (word & 0xffef_fc00) == 0x4e08_3c00 {
+        put_text(&out, "mov "); put_register(&out, rd, wide: true); put_text(&out, ", v"); put_number(&out, u64(rn))
+        if (word & 0x0010_0000) != 0 { put_text(&out, ".d[1]") } else { put_text(&out, ".d[0]") }
+        return true
+    }
+    if (word & 0xffef_fc00) == 0x4e08_1c00 {
+        put_text(&out, "mov v"); put_number(&out, u64(rd))
+        if (word & 0x0010_0000) != 0 { put_text(&out, ".d[1], ") } else { put_text(&out, ".d[0], ") }
+        put_register(&out, rn, wide: true)
+        return true
+    }
+    return false
+}
+
+public func disassemble(_ word: u32, _ out: inout core.Buffer<u8>, operand: ReadSpan<u8>) -> Bool {
+    let start = out.count()
+    if disassemble_wide(word, &out) { return true }
+    out.truncate(count: start)
+    if disassemble_integer(word, &out, operand) { return true }
+    out.truncate(count: start)
+    if disassemble_control(word, &out, operand) { return true }
+    out.truncate(count: start)
+    if disassemble_memory(word, &out, operand) { return true }
+    out.truncate(count: start)
+    if disassemble_float(word, &out) { return true }
+    out.truncate(count: start)
+    put_text(&out, ".long ")
+    put_hex(&out, u64(word))
+    return false
+}

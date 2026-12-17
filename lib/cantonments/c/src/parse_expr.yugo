@@ -1,0 +1,537 @@
+import core
+import hlcc_core
+
+struct BinaryOperator {
+    let strength: Int = 0
+    let kind: ExprKind = .comma
+}
+func binary_operator(_ kind: TokenKind) -> BinaryOperator {
+    switch kind {
+    case .pipe_pipe: return BinaryOperator(strength: 1, kind: .logical_or)
+    case .amp_amp: return BinaryOperator(strength: 2, kind: .logical_and)
+    case .pipe: return BinaryOperator(strength: 3, kind: .bit_or)
+    case .caret: return BinaryOperator(strength: 4, kind: .bit_xor)
+    case .amp: return BinaryOperator(strength: 5, kind: .bit_and)
+    case .equal_equal: return BinaryOperator(strength: 6, kind: .equal)
+    case .exclaim_equal: return BinaryOperator(strength: 6, kind: .not_equal)
+    case .less: return BinaryOperator(strength: 7, kind: .less)
+    case .less_equal: return BinaryOperator(strength: 7, kind: .less_equal)
+    case .greater: return BinaryOperator(strength: 7, kind: .greater)
+    case .greater_equal: return BinaryOperator(strength: 7, kind: .greater_equal)
+    case .less_less: return BinaryOperator(strength: 8, kind: .shift_left)
+    case .greater_greater: return BinaryOperator(strength: 8, kind: .shift_right)
+    case .plus: return BinaryOperator(strength: 9, kind: .add)
+    case .minus: return BinaryOperator(strength: 9, kind: .subtract)
+    case .star: return BinaryOperator(strength: 10, kind: .multiply)
+    case .slash: return BinaryOperator(strength: 10, kind: .divide)
+    case .percent: return BinaryOperator(strength: 10, kind: .remainder)
+    default: return BinaryOperator()
+    }
+}
+
+struct CompoundOperator {
+    let found: Bool = false
+    let kind: ExprKind = .assign
+    let plain: ExprKind = .add
+}
+func compound_operator(_ kind: TokenKind) -> CompoundOperator {
+    switch kind {
+    case .plus_equal: return CompoundOperator(found: true, kind: .compound_add, plain: .add)
+    case .minus_equal: return CompoundOperator(found: true, kind: .compound_subtract, plain: .subtract)
+    case .star_equal: return CompoundOperator(found: true, kind: .compound_multiply, plain: .multiply)
+    case .slash_equal: return CompoundOperator(found: true, kind: .compound_divide, plain: .divide)
+    case .percent_equal: return CompoundOperator(found: true, kind: .compound_remainder, plain: .remainder)
+    case .less_less_equal: return CompoundOperator(found: true, kind: .compound_shift_left, plain: .shift_left)
+    case .greater_greater_equal: return CompoundOperator(found: true, kind: .compound_shift_right, plain: .shift_right)
+    case .amp_equal: return CompoundOperator(found: true, kind: .compound_and, plain: .bit_and)
+    case .caret_equal: return CompoundOperator(found: true, kind: .compound_xor, plain: .bit_xor)
+    case .pipe_equal: return CompoundOperator(found: true, kind: .compound_or, plain: .bit_or)
+    default: return CompoundOperator()
+    }
+}
+extension Parser {
+    mutating func expression() -> ExprId {
+        var left = self.assignment_expression()
+        while self.kind() == .comma {
+            let loc = self.token().loc
+            self.advance()
+            self.discarded_call(left, loc)
+            let right = self.assignment_expression()
+            left = self.collect.binary(.comma, left, right, loc)
+        }
+        return left
+    }
+    mutating func assignment_expression() -> ExprId {
+        let left = self.conditional_expression()
+        let loc = self.token().loc
+        if self.kind() == .equal {
+            self.advance()
+            let right = self.assignment_expression()
+            return self.collect.assign(left, right, loc)
+        }
+        let operator = compound_operator(self.kind())
+        if !operator.found { return left }
+        self.advance()
+        let right = self.assignment_expression()
+        return self.collect.compound(operator.kind, operator.plain, left, right, loc)
+    }
+    mutating func conditional_expression() -> ExprId {
+        let test = self.binary_expression(1)
+        if self.kind() != .question { return test }
+        let loc = self.token().loc
+        self.advance()
+        if self.kind() == .colon {
+            self.pedantic("a conditional expression without its middle operand is a GNU extension", loc)
+            self.advance()
+            return self.collect.conditional_held(test, self.conditional_expression(), loc)
+        }
+        let first = self.expression()
+        _ = self.expect(.colon, "expected ':' in a conditional expression")
+        let second = self.conditional_expression()
+        return self.collect.conditional(test, first, second, loc)
+    }
+    mutating func binary_expression(_ minimum: Int) -> ExprId {
+        var left = self.cast_expression()
+        while true {
+            let operator = binary_operator(self.kind())
+            if operator.strength == 0 || operator.strength < minimum { return left }
+            let loc = self.token().loc
+            self.advance()
+            let right = self.binary_expression(operator.strength + 1)
+            left = self.collect.binary(operator.kind, left, right, loc)
+        }
+    }
+
+    func parenthesized_type_follows() -> Bool {
+        if self.kind() != .l_paren { return false }
+        let next = self.input.tokens[core.min(self.at + 1, self.input.tokens.count() - 1)]
+        switch next.kind {
+        case .kw_static, .kw_thread_local, .kw_Thread_local, .kw_register, .kw_constexpr: return self.dialect.plain_keywords()
+        case .kw_void, .kw_char, .kw_short, .kw_int, .kw_long, .kw_float, .kw_double, .kw_signed, .kw_unsigned,
+            .kw_Bool, .kw_bool, .kw_struct, .kw_union, .kw_enum, .kw_const, .kw_volatile, .kw_restrict, .kw_builtin_va_list,
+            .kw_BitInt, .kw_Float16, .kw_int128, .kw_uint128, .kw_wide, .kw_auto_type, .kw_attribute, .kw_typeof, .kw_typeof_unqual, .kw_Atomic:
+            return true
+        case .identifier: return self.names_type(next.payload)
+        default: return false
+        }
+    }
+
+    func literal_storage_follows() -> Bool {
+        if !self.dialect.plain_keywords() || self.kind() != .l_paren { return false }
+        switch self.kind_ahead(1) {
+        case .kw_static, .kw_thread_local, .kw_Thread_local, .kw_register, .kw_constexpr: return true
+        default: return false
+        }
+    }
+    mutating func stored_literal() -> ExprId {
+        let loc = self.token().loc
+        self.advance()
+        var lasting = false
+        var thread = false
+        var register = false
+        var constant = false
+        while true {
+            if !lasting && self.accept(.kw_static) { lasting = true }
+            else if !thread && (self.accept(.kw_Thread_local) || self.accept(.kw_thread_local)) { thread = true }
+            else if !constant && self.accept(.kw_constexpr) { constant = true }
+            else if !register && self.accept(.kw_register) { register = true }
+            else { break }
+        }
+        if (register && (lasting || thread || self.function_name == 0)) ||
+            (thread && (constant || (!lasting && self.function_name != 0))) {
+            self.fail_at("invalid combination of storage classes on a compound literal", loc)
+        }
+        guard case .some(let named) = self.type_name() else { self.fail("expected a compound literal type"); return ExprId() }
+        if !self.expect(.r_paren, "expected ')' after the compound literal type") || self.kind() != .l_brace {
+            self.fail_at("a storage class requires a compound literal initializer", loc)
+            return ExprId()
+        }
+        var ty = named
+        if constant {
+            var budget = 65536
+            if !self.collect.constant_object_type(ty, &budget) { self.fail_at("invalid constexpr compound literal type", loc) }
+            ty = ty.with(qualifier_const)
+        }
+        if self.collect.types.is_variably_sized(ty) { self.unsupported("a variably sized compound literal is not supported"); self.recover_initializer(); return ExprId() }
+        let object = self.collect.literal_object(ty, loc, lasting: lasting || self.function_name == 0)
+        let at = Int(object.index) - 1
+        self.collect.ast.decls[at].constant = constant
+        if thread { self.collect.ast.decls[at].flags = decl_thread_local }
+        if register { self.collect.ast.decls[at].storage = .register }
+        self.initializer(object, ty, loc)
+        return self.postfix_from(self.collect.literal(object, loc))
+    }
+    mutating func cast_expression() -> ExprId {
+        if self.literal_storage_follows() { return self.stored_literal() }
+        if !self.parenthesized_type_follows() { return self.unary_expression() }
+        let loc = self.token().loc
+        self.advance()
+        guard case .some(let ty) = self.type_name() else {
+            self.fail("expected a type")
+            return ExprId()
+        }
+        _ = self.expect(.r_paren, "expected ')' after a type")
+        if self.kind() == .l_brace {
+            let object = self.collect.literal_object(ty, loc, lasting: self.function_name == 0)
+            self.initializer(object, ty, loc)
+            return self.postfix_from(self.collect.literal(object, loc))
+        }
+        let operand = self.cast_expression()
+        return self.settle_lengths(self.collect.cast(ty, operand, loc))
+    }
+    mutating func unary_expression() -> ExprId {
+        if self.literal_storage_follows() { return self.stored_literal() }
+        let loc = self.token().loc
+        let kind = self.kind()
+        switch kind {
+        case .plus_plus, .minus_minus:
+            self.advance()
+            let operand = self.unary_expression()
+            if kind == .plus_plus { return self.collect.step(.pre_increment, operand, loc) }
+            return self.collect.step(.pre_decrement, operand, loc)
+        case .amp:
+            self.advance()
+            return self.collect.address_of(self.cast_expression(), loc)
+        case .amp_amp:
+            self.pedantic("taking the address of a label is a GNU extension", self.token().loc)
+            self.advance()
+            let name = self.token()
+            if name.kind != .identifier || self.function_name == 0 {
+                self.fail_at("expected the name of a label after '&&'", loc)
+                return ExprId()
+            }
+            self.advance()
+            let number = self.label(name.payload, name.loc, defines: false)
+            var known = false
+            for taken in self.taken_labels.span() { if taken == number { known = true } }
+            if !known { self.taken_labels.append(number) }
+            return self.collect.label_address(number, loc)
+        case .star:
+            self.advance()
+            return self.collect.dereference(self.cast_expression(), loc)
+        case .plus, .minus, .tilde, .exclaim:
+            self.advance()
+            let operand = self.cast_expression()
+            if kind == .minus { return self.collect.unary(.negate, operand, loc) }
+            if kind == .tilde { return self.collect.unary(.bit_not, operand, loc) }
+            if kind == .exclaim { return self.collect.unary(.logical_not, operand, loc) }
+            let value = self.collect.value(operand)
+            if value.index != 0 && !self.collect.types.is_arithmetic(self.collect.type_of(value)) {
+                self.fail_at("unary '+' needs a number", loc)
+                return ExprId()
+            }
+            return self.collect.promoted(value)
+        case .kw_sizeof: return self.sizeof_expression(alignment: false)
+        case .kw_extension:
+            self.advance()
+            self.extension_depth += 1
+            let inside = self.cast_expression()
+            self.extension_depth -= 1
+            return inside
+        case .kw_builtin_va_start, .kw_builtin_va_arg, .kw_builtin_va_end, .kw_builtin_va_copy:
+            return self.postfix_from(self.variable_argument_builtin())
+        case .kw_Alignof, .kw_alignof: return self.sizeof_expression(alignment: true)
+        default: return self.postfix_expression()
+        }
+    }
+
+    mutating func variable_argument_builtin() -> ExprId {
+        let loc = self.token().loc
+        let which = self.kind()
+        self.advance()
+        _ = self.expect(.l_paren, "expected '(' after a builtin")
+        let list = self.assignment_expression()
+        var made = ExprId()
+        if which == .kw_builtin_va_end { made = self.collect.va_end(list, loc) }
+        else if which == .kw_builtin_va_start {
+            if self.accept(.comma) { _ = self.assignment_expression() }
+            if !self.variadic { self.fail_at("va_start needs a function with variable arguments", loc) }
+            else { made = self.collect.va_start(list, loc) }
+        } else {
+            _ = self.expect(.comma, "expected ',' in a builtin")
+            if which == .kw_builtin_va_copy { made = self.collect.va_copy(list, self.assignment_expression(), loc) }
+            else if case .some(let ty) = self.type_name() { made = self.collect.va_arg(list, ty, loc) }
+            else { self.fail("expected a type") }
+        }
+        if !self.expect(.r_paren, "expected ')' after a builtin") { self.recover() }
+        return made
+    }
+
+    mutating func sizeof_expression(alignment: Bool) -> ExprId {
+        let loc = self.token().loc
+        self.advance()
+        var ty = QualType()
+        var minimum: u32 = 0
+        if self.literal_storage_follows() {
+            let stored = self.stored_literal()
+            ty = self.collect.type_of(stored)
+            if !ty.is_valid() { return ExprId() }
+        } else if self.parenthesized_type_follows() {
+            self.advance()
+            guard case .some(let named) = self.type_name() else {
+                self.fail("expected a type")
+                return ExprId()
+            }
+            _ = self.expect(.r_paren, "expected ')' after a type")
+            if self.kind() == .l_brace {
+                let object = self.collect.literal_object(named, loc, lasting: self.function_name == 0)
+                self.initializer(object, named, loc)
+                let literal = self.postfix_from(self.collect.literal(object, loc))
+                if literal.index == 0 { return literal }
+                ty = self.collect.type_of(literal)
+            } else { ty = named }
+        } else {
+            self.collect.unevaluated += 1
+            let operand = self.unary_expression()
+            self.collect.unevaluated -= 1
+            if operand.index == 0 { return operand }
+            ty = self.collect.type_of(operand)
+            if alignment { minimum = self.collect.object_alignment(operand) }
+        }
+        if alignment { return self.settle_lengths(self.collect.align_of(ty, loc, minimum: minimum)) }
+        return self.settle_lengths(self.collect.size_of(ty, loc))
+    }
+    mutating func postfix_expression() -> ExprId {
+        return self.postfix_from(self.primary_expression())
+    }
+
+    mutating func postfix_from(_ first: ExprId) -> ExprId {
+        var base = first
+        while true {
+            let loc = self.token().loc
+            switch self.kind() {
+            case .l_bracket:
+                self.advance()
+                let index = self.expression()
+                _ = self.expect(.r_bracket, "expected ']' after a subscript")
+                if base.index != 0 && self.collect.types.is_vector(self.collect.type_of(base)) { base = self.collect.lane_of(base, index, loc) }
+                else { base = self.collect.dereference(self.collect.binary(.add, base, index, loc), loc) }
+            case .l_paren:
+                self.advance()
+                var arguments = core.buffer<u32>(capacity: 4)
+                var failed = false
+                if self.kind() != .r_paren {
+                    while true {
+                        let argument = self.assignment_expression()
+                        if argument.index == 0 { failed = true }
+                        arguments.append(argument.index)
+                        if !self.accept(.comma) { break }
+                    }
+                }
+                _ = self.expect(.r_paren, "expected ')' after arguments")
+                if failed { base = ExprId() } else { base = self.collect.call(base, arguments.span(), loc) }
+            case .period, .arrow:
+                let arrow = self.kind() == .arrow
+                self.advance()
+                if self.kind() != .identifier {
+                    self.fail("expected a member name")
+                    return ExprId()
+                }
+                let name = hlcc_core.SymbolId(index: self.token().payload)
+                self.advance()
+                base = self.collect.member(base, name, loc, arrow: arrow)
+            case .plus_plus:
+                self.advance()
+                base = self.collect.step(.post_increment, base, loc)
+            case .minus_minus:
+                self.advance()
+                base = self.collect.step(.post_decrement, base, loc)
+            default: return base
+            }
+        }
+    }
+    mutating func primary_expression() -> ExprId {
+        let token = self.token()
+        switch token.kind {
+        case .kw_true, .kw_false:
+            self.advance()
+            var bit: u64 = 0
+            if token.kind == .kw_true { bit = 1 }
+            return self.collect.integer(bit, self.collect.types.boolean(), token.loc)
+        case .kw_nullptr:
+            self.advance()
+            return self.collect.integer(0, self.collect.types.nullptr(), token.loc)
+        case .kw_func:
+            self.advance()
+            if self.function_name == 0 {
+                self.fail_at("__func__ needs an enclosing function", token.loc)
+                return ExprId()
+            }
+            return self.collect.kept_string(self.function_name - 1, self.function_name_length, token.loc)
+        case .identifier:
+            let builtin = self.builtin_at(token)
+            if builtin != 0 { return self.builtin_call(builtin) }
+            self.advance()
+            if self.dialect.implicit_int() && self.kind() == .l_paren {
+                var fixed = 0
+                for index in 0..<self.formatted_names.count() {
+                    if self.formatted_names[index] == token.payload && token.payload != 0 { fixed = 1 + (index + 2) / 4 }
+                }
+                self.collect.implicit_function(hlcc_core.SymbolId(index: token.payload), token.loc, fixed)
+            }
+            return self.collect.name(hlcc_core.SymbolId(index: token.payload), token.loc)
+        case .number:
+            self.advance()
+            let parsed = parse_integer(self.input.literal(token), self.dialect)
+            if parsed.floating {
+                let real = floating_number(self.input.literal(token), self.dialect)
+                if !real.valid {
+                    self.fail_at("invalid floating constant", token.loc)
+                    return ExprId()
+                }
+                return self.collect.floating_literal(real, token.loc)
+            }
+            if !parsed.valid || parsed.overflow {
+                self.fail_at("invalid integer constant", token.loc)
+                return ExprId()
+            }
+            return self.collect.integer_literal(parsed, token.loc)
+        case .character:
+            self.advance()
+            if token_prefix(token.flags) != .none { return self.prefixed_character(token) }
+            let parsed = parse_character(self.input.literal(token))
+            if !parsed.valid {
+                self.fail_at("this character constant is not supported", token.loc)
+                return ExprId()
+            }
+            return self.collect.integer(u64(truncating: parsed.value), self.collect.types.int(), token.loc)
+        case .string: return self.string_literal()
+        case .l_paren:
+            self.advance()
+            if self.kind() == .l_brace {
+                self.pedantic("a statement inside an expression is a GNU extension", token.loc)
+                if self.function_name == 0 {
+                    self.fail_at("a statement expression needs an enclosing function", token.loc)
+                    self.recover()
+                    return ExprId()
+                }
+                self.collect.scopes.enter()
+                let block = self.block()
+                _ = self.collect.scopes.leave()
+                _ = self.expect(.r_paren, "expected ')' after a statement expression")
+                return self.collect.statement_expression(block, token.loc)
+            }
+            let inner = self.expression()
+            _ = self.expect(.r_paren, "expected ')'")
+            return inner
+        case .kw_Generic: return self.generic_selection()
+        default:
+            self.fail("expected an expression")
+            return ExprId()
+        }
+    }
+
+    mutating func prefixed_character(_ token: Token) -> ExprId {
+        var width = 4
+        let wide_signed = self.collect.types.target.platform == .macos_arm64
+        var ty = self.collect.types.int()
+        if !wide_signed { ty = self.collect.types.unsigned_int() }
+        var prefix = token_prefix(token.flags)
+        if prefix == .wide && self.collect.types.short_wchar { prefix = .utf16 }
+        switch prefix {
+        case .utf16: width = 2; ty = self.collect.types.unsigned_short()
+        case .utf32: ty = self.collect.types.unsigned_int()
+        case .utf8: width = 1; ty = self.collect.types.unsigned_char()
+        default: width = 4
+        }
+        let text = self.input.literal(token)
+        var start = 0
+        while start < text.count && text[start] != 39 { start += 1 }
+        var units = core.buffer<u32>(capacity: 4)
+        if !decode_units(text[start..<text.count], width, &units) || units.count() != 1 || (width == 1 && units[0] > 127) {
+            self.fail_at("this character constant is not supported", token.loc)
+            return ExprId()
+        }
+        var value = u64(units[0])
+        if width == 4 && token_prefix(token.flags) == .wide && wide_signed { value = u64(truncating: i64(i32(truncating: units[0]))) }
+        return self.collect.integer(value, ty, token.loc)
+    }
+
+    mutating func string_literal() -> ExprId {
+        let loc = self.token().loc
+        let first = self.at
+        var prefix = Prefix.none
+        var valid = true
+        while self.kind() == .string {
+            let own = token_prefix(self.token().flags)
+            if own != .none && (own != .utf8 || self.dialect.plain_keywords()) {
+                if prefix != .none && prefix != own {
+                    self.fail("string literals with different prefixes cannot be joined")
+                    valid = false
+                }
+                prefix = own
+            }
+            self.advance()
+        }
+        var width = 1
+        if prefix == .wide && self.collect.types.short_wchar { prefix = .utf16 }
+        if prefix == .utf16 { width = 2 } else if prefix != .none && prefix != .utf8 { width = 4 }
+        var bytes = core.buffer<u8>(capacity: 32)
+        var units = core.buffer<u32>(capacity: 32)
+        for index in first..<self.at {
+            let token = self.input.tokens[index]
+            let text = self.input.literal(token)
+            var start = 0
+            while start < text.count && text[start] != 34 { start += 1 }
+            let body = text[start..<text.count]
+            if width == 1 {
+                let mark = bytes.count()
+                if decode_string(body, &bytes) { continue }
+                bytes.truncate(count: mark)
+                units.clear()
+                if decode_units(body, 1, &units) {
+                    for unit in units.span() { bytes.append(u8(truncating: unit)) }
+                    continue
+                }
+            } else if decode_units(body, width, &units) { continue }
+            self.fail_at("this string literal has an escape that is not supported", token.loc)
+            valid = false
+        }
+        if !valid { return ExprId() }
+        if prefix == .utf8 { return self.collect.wide_string(bytes.span(), self.collect.types.unsigned_char(), bytes.count(), loc) }
+        if width == 1 { return self.collect.string(bytes.span(), loc) }
+        var element = self.collect.types.int()
+        if self.collect.types.target.platform != .macos_arm64 { element = self.collect.types.unsigned_int() }
+        if prefix == .utf16 { element = self.collect.types.unsigned_short() }
+        else if prefix == .utf32 { element = self.collect.types.unsigned_int() }
+        for unit in units.span() {
+            for byte in 0..<width { bytes.append(u8(truncating: unit >> u32(byte * 8))) }
+        }
+        for _ in 1..<width { bytes.append(0) }
+        return self.collect.wide_string(bytes.span(), element, units.count(), loc)
+    }
+
+    mutating func generic_selection() -> ExprId {
+        let loc = self.token().loc
+        self.advance()
+        _ = self.expect(.l_paren, "expected '(' after _Generic")
+        let control = self.collect.value(self.assignment_expression())
+        var wanted = QualType()
+        if control.index != 0 { wanted = self.collect.type_of(control).unqualified() }
+        var chosen = ExprId()
+        var fallback = ExprId()
+        var matched = false
+        while self.accept(.comma) {
+            var is_default = false
+            var ty = QualType()
+            if self.accept(.kw_default) { is_default = true }
+            else if case .some(let named) = self.type_name() { ty = named }
+            else {
+                self.fail("expected a type or 'default' in _Generic")
+                self.recover()
+                return ExprId()
+            }
+            _ = self.expect(.colon, "expected ':' in _Generic")
+            let value = self.assignment_expression()
+            if is_default { fallback = value }
+            else if !matched && wanted.is_valid() && self.collect.types.compatible(wanted, ty.unqualified()) {
+                chosen = value
+                matched = true
+            }
+        }
+        _ = self.expect(.r_paren, "expected ')' after _Generic")
+        if matched { return chosen }
+        if fallback.index == 0 && control.index != 0 { self.fail_at("no association of this _Generic matches its expression", loc) }
+        return fallback
+    }
+}

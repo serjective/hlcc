@@ -1,0 +1,259 @@
+import core
+import sync
+
+extension Link {
+    func keeps_local(_ file: Int, _ number: Int, _ bytes: ReadSpan<u8>) -> Bool {
+        let entry = Int(self.files[file].object.symbols) + number * elf_symbol_size
+        let kind = bytes[entry + 4] & 0x0f
+        if kind == 3 { return false }
+        if kind == 4 { return true }
+        if self.discard_all { return false }
+        let section = self.files[file].object.symbol_section(bytes, number)
+        if section == section_index_absolute { return true }
+        if section == section_index_undefined || section >= section_index_reserved { return false }
+        if Int(section) >= self.files[file].places.count() || self.files[file].places[Int(section)].section == 0 { return false }
+        if self.discard_locals {
+            let name = Int(self.files[file].object.strings) + Int(le32(bytes, entry))
+            if bytes[name] == 46 && bytes[name + 1] == 76 { return false }
+        }
+        return true
+    }
+    func owns_global(_ file: Int, _ number: Int) -> Bool {
+        let id = self.global_id(file, number)
+        return id.index != 0 && Int(claim_file(self.symbols.claim_of(id))) == file && self.defines(file, number) != 0
+    }
+
+    func listed_as_local(_ file: Int, _ number: Int) -> Bool {
+        let id = self.global_id(file, number)
+        return self.symbol_flags.count() != 0 && self.symbol_flags[Int(id.index)] & symbol_hidden != 0
+    }
+
+    func linker_symbol_local(_ i: Int) -> Bool {
+        let id = self.linker_symbols[i].symbol
+        return self.symbol_flags.count() > Int(id.index) && self.symbol_flags[Int(id.index)] & symbol_hidden != 0
+    }
+
+    func count_symbols(_ file: Int, _ counts: Cells) {
+        if !self.files[file].live || self.files[file].shared { return }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let first = self.files[file].object.first_global
+        var entries: u64 = 0
+        var names: u64 = 0
+        for s in 1..<first {
+            if !self.keeps_local(file, s, bytes) { continue }
+            guard case .ok(let name) = self.files[file].object.symbol_name(bytes, s) else { continue }
+            entries += 1
+            names += u64(name.count) + 1
+        }
+        var global_entries: u64 = 0
+        var global_names: u64 = 0
+        let versioned = file < self.symver_files.count() && self.symver_files[file] != 0
+        var start = first
+        if start < 1 { start = 1 }
+        for s in start..<self.files[file].object.symbol_count {
+            if !self.owns_global(file, s) { continue }
+            var length = u64(self.symbols.length_of(self.global_id(file, s)))
+            if versioned { if case .ok(let raw) = self.files[file].object.symbol_name(bytes, s) { length = u64(raw.count) } }
+            if self.listed_as_local(file, s) {
+                entries += 1
+                names += length + 1
+            } else {
+                global_entries += 1
+                global_names += length + 1
+            }
+        }
+        counts.put(file * 4, entries)
+        counts.put(file * 4 + 1, names)
+        counts.put(file * 4 + 2, global_entries)
+        counts.put(file * 4 + 3, global_names)
+    }
+
+    mutating func plan_symbol_table(_ workers: borrowing Pool) {
+        if self.strip { return }
+        let files = self.files.count()
+        self.symbol_plan = core.buffer_zeroed<u64>(count: files * 4 + 4)
+        var counts = Cells(base: nil, count: files * 4 + 4)
+        unsafe { counts = Cells(base: &self.symbol_plan[0], count: files * 4 + 4) }
+        let count = { [link = borrow self, to = counts] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.count_symbols(f, to) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, count)
+        var entry: u64 = 1
+        var name: u64 = 1
+        for f in 0..<files {
+            let entries = self.symbol_plan[f * 4]
+            let names = self.symbol_plan[f * 4 + 1]
+            self.symbol_plan[f * 4] = entry
+            self.symbol_plan[f * 4 + 1] = name
+            entry += entries
+            name += names
+        }
+        self.symbol_plan[files * 4 + 2] = entry
+        self.symbol_plan[files * 4 + 3] = name
+        for i in 0..<self.linker_symbols.count() {
+            if !self.linker_symbol_local(i) { continue }
+            entry += 1
+            name += u64(self.symbols.name_of(self.linker_symbols[i].symbol, self.files).count) + 1
+        }
+        self.first_global_entry = entry
+        for f in 0..<files {
+            let entries = self.symbol_plan[f * 4 + 2]
+            let names = self.symbol_plan[f * 4 + 3]
+            self.symbol_plan[f * 4 + 2] = entry
+            self.symbol_plan[f * 4 + 3] = name
+            entry += entries
+            name += names
+        }
+        self.symbol_plan[files * 4] = entry
+        self.symbol_plan[files * 4 + 1] = name
+        for i in 0..<self.linker_symbols.count() {
+            if self.linker_symbol_local(i) { continue }
+            entry += 1
+            name += u64(self.symbols.name_of(self.linker_symbols[i].symbol, self.files).count) + 1
+        }
+        for i in 0..<self.dyn.symbols.count() {
+            if !self.imported(self.dyn.symbols[i]) { continue }
+            entry += 1
+            name += u64(self.symbols.name_of(self.dyn.symbols[i], self.files).count) + 1
+        }
+        (self.symtab_section, self.symtab_base) = self.reserve(".symtab", kind: section_symtab, flags: 0, size: entry * u64(elf_symbol_size), alignment: 8)
+        (self.strtab_section, self.strtab_base) = self.reserve(".strtab", kind: section_strtab, flags: 0, size: name, alignment: 1)
+    }
+
+    func header_number(_ section: u32) -> u32 {
+        let owner = u32(self.header_owner(section) + 1)
+        for position in 0..<self.order.count() { if self.order[position] + 1 == owner { return u32(position + 1) } }
+        return 0
+    }
+    func write_symbol(_ image: ImageBytes, entry: u64, name_at: u64, _ name: ReadSpan<u8>, info: u8, other: u8, section: u32, value: u64, size: u64) {
+        let symbols = self.outputs[Int(self.symtab_section) - 1]
+        let strings = self.outputs[Int(self.strtab_section) - 1]
+        let at = Int(symbols.offset + self.symtab_base + entry * u64(elf_symbol_size))
+        image.put32(at, u32(truncating: name_at))
+        image.put(at + 4, info)
+        image.put(at + 5, other)
+        image.put(at + 6, u8(truncating: section)); image.put(at + 7, u8(truncating: section >> 8))
+        image.put64(at + 8, value)
+        image.put64(at + 16, size)
+        image.put_bytes(Int(strings.offset + self.strtab_base + name_at), name)
+    }
+
+    func write_file_symbols(_ image: ImageBytes, _ file: Int, _ numbers: borrowing core.Buffer<u32>) {
+        if !self.files[file].live || self.files[file].shared { return }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let first = self.files[file].object.first_global
+        let (thread_start, _) = self.thread_image()
+        let versioned = file < self.symver_files.count() && self.symver_files[file] != 0
+        var local_entry = self.symbol_plan[file * 4]
+        var local_name = self.symbol_plan[file * 4 + 1]
+        var global_entry = self.symbol_plan[file * 4 + 2]
+        var global_name = self.symbol_plan[file * 4 + 3]
+        for s in 1..<self.files[file].object.symbol_count {
+            var local = s < first
+            if local { if !self.keeps_local(file, s, bytes) { continue } } else {
+                if !self.owns_global(file, s) { continue }
+                local = self.listed_as_local(file, s)
+            }
+            let from = Int(self.files[file].object.symbols) + s * elf_symbol_size
+            var name = bytes[0..<0]
+            if s < first {
+                guard case .ok(let found) = self.files[file].object.symbol_name(bytes, s) else { continue }
+                name = found
+            } else {
+                let begin = Int(self.files[file].object.strings) + Int(le32(bytes, from))
+                name = bytes[begin..<begin + self.symbols.length_of(self.global_id(file, s))]
+                if versioned { if case .ok(let raw) = self.files[file].object.symbol_name(bytes, s) { name = raw } }
+            }
+            var info = bytes[from + 4]
+            var other = bytes[from + 5]
+            if s >= first && local {
+                info = info & 0x0f
+                other = other & 0xfc
+            }
+            let input_section = self.files[file].object.symbol_section(bytes, s)
+            var section: u32 = section_index_absolute
+            var value = self.symbol_address(file, s)
+            if input_section < section_index_reserved && Int(input_section) < self.files[file].places.count() {
+                let place = self.files[file].places[Int(input_section)]
+                if place.section != 0 { section = numbers[Int(place.section) - 1] }
+            }
+            if input_section == section_index_common && self.common_section != 0 { section = numbers[Int(self.common_section) - 1] }
+            if info & 0x0f == 6 { value = value &- thread_start }
+            if info & 0x0f == 10 && self.stub_section != 0 && (s < first || self.indirect_index(self.global_id(file, s)) >= 0) {
+                info = (info & 0xf0) | 2
+                section = numbers[Int(self.stub_section) - 1]
+            }
+            if info & 0x0f == 4 { value = 0 }
+            if local {
+                self.write_symbol(image, entry: local_entry, name_at: local_name, name, info: info, other: other, section: section,
+                    value: value, size: le64(bytes, from + 16))
+                local_entry += 1
+                local_name += u64(name.count) + 1
+            } else {
+                self.write_symbol(image, entry: global_entry, name_at: global_name, name, info: info, other: other, section: section,
+                    value: value, size: le64(bytes, from + 16))
+                global_entry += 1
+                global_name += u64(name.count) + 1
+            }
+        }
+    }
+
+    func write_symbol_table(_ image: ImageBytes, _ workers: borrowing Pool) {
+        if self.symtab_section == 0 { return }
+        var numbers = core.buffer<u32>(capacity: self.outputs.count())
+        for i in 0..<self.outputs.count() { numbers.append(self.header_number(u32(i + 1))) }
+        let write = { [link = borrow self, to = image, n = borrow numbers] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.write_file_symbols(to, f, n.pointee) }
+            return ()
+        }
+        each(workers, count: self.files.count(), grain: 8, write)
+        self.write_section_symbols(image)
+        let files = self.files.count()
+        var entry = self.symbol_plan[files * 4]
+        var name_at = self.symbol_plan[files * 4 + 1]
+        var local_entry = self.symbol_plan[files * 4 + 2]
+        var local_name = self.symbol_plan[files * 4 + 3]
+        for i in 0..<self.linker_symbols.count() {
+            let id = self.linker_symbols[i].symbol
+            let name = self.symbols.name_of(id, self.files)
+            var section = section_index_absolute
+            var info: u8 = 16
+            var other: u8 = 0
+            if case .script(let k) = self.linker_symbols[i].value {
+                let symbol = self.script_layout.symbols[k]
+                if symbol.section != 0 { section = self.header_number(symbol.section) }
+                info = 16 | symbol.kind
+                if symbol.hidden { other = 2 }
+            }
+            if self.linker_symbol_local(i) {
+                self.write_symbol(image, entry: local_entry, name_at: local_name, name, info: info & 0x0f, other: 0, section: section,
+                    value: self.values[Int(id.index) - 1], size: 0)
+                local_entry += 1
+                local_name += u64(name.count) + 1
+                continue
+            }
+            self.write_symbol(image, entry: entry, name_at: name_at, name, info: info, other: other, section: section,
+                value: self.values[Int(id.index) - 1], size: 0)
+            entry += 1
+            name_at += u64(name.count) + 1
+        }
+        for i in 0..<self.dyn.symbols.count() {
+            let id = self.dyn.symbols[i]
+            if !self.imported(id) { continue }
+            let name = self.symbols.name_of(id, self.files)
+            var kind = self.dyn.library_type[Int(id.index)] & 0x0f
+            if kind == 10 { kind = 2 }
+            var binding: u8 = 1
+            if self.symbol_flags[Int(id.index)] & symbol_strong_use == 0 { binding = 2 }
+            var value: u64 = 0
+            if self.canonical(id) { value = self.plt_address(id) }
+            self.write_symbol(image, entry: entry, name_at: name_at, name, info: (binding << 4) | kind, other: 0, section: section_index_undefined,
+                value: value, size: 0)
+            entry += 1
+            name_at += u64(name.count) + 1
+        }
+    }
+}

@@ -1,0 +1,76 @@
+import cantonments_c
+import core
+import hlcc_core
+import io
+import system
+import text
+
+func number(_ bytes: ReadSpan<u8>) -> Int {
+    guard case .ok(let view) = text.validate(bytes) else { return -1 }
+    guard case .ok(let value) = text.parse_integer<Int>(view) else { return -1 }
+    return value
+}
+func main() -> Int {
+    let allocator = core.system_allocator()
+    guard case .ok(let arguments) = system.Environment.arguments(allocator: allocator) else { return 2 }
+    if arguments.count() != 4 { return 2 }
+    guard case .ok(let path) = text.validate(arguments[1].span()) else { return 2 }
+    let rounds = number(arguments[2].span())
+    let stage = number(arguments[3].span())
+    if rounds < 1 || rounds > 100000 || stage < 0 || stage > 4 { return 2 }
+    guard case .ok(let source) = io.read_file(path, max_bytes: 1073741824, allocator: allocator) else { return 1 }
+    let target = hlcc_core.Target(platform: .macos_arm64)
+    let dialect = cantonments_c.Dialect(standard: .c17)
+    var tokens = 0
+    var expressions = 0
+    var declarations = 0
+    var functions = 0
+    for _ in 0..<rounds {
+        var context = hlcc_core.compilation(target, limits: hlcc_core.Limits(source_bytes: 1073741824))
+        var copy = core.buffer<u8>(capacity: source.count())
+        if !core.try_append_bytes(&copy, source.span()) { return 1 }
+        guard case .ok(let name) = text.string("input.c") else { return 1 }
+        guard case .ok(let id) = context.add_source(consume name, consume copy) else { return 1 }
+        var engine = cantonments_c.preprocessor(dialect)
+        engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+        engine.define_target(target, &context.symbols, context.sources, &context.diagnostics)
+        guard case .ok(let base) = engine.locations.enter(id, length: source.count()) else { return 1 }
+        engine.enter(id, base: base, context.sources)
+        while engine.run(context.sources, &context.symbols, &context.diagnostics) != .finished {
+            if engine.probing() { engine.answer_probe(false) }
+        }
+        tokens = engine.output.count()
+        if stage >= 1 {
+            guard case .ok(let table) = cantonments_c.keywords(&context.symbols) else { return 1 }
+            let input = cantonments_c.parse_tokens(engine, context.sources, context.symbols, table)
+            if stage >= 2 {
+                var unit = cantonments_c.parser(consume input, dialect, target)
+                unit.translation_unit(context.symbols)
+                cantonments_c.report_problems(unit, engine.locations, &context.diagnostics)
+                expressions = unit.collect.ast.exprs.count()
+                declarations = unit.collect.ast.decls.count()
+                if stage >= 3 && !context.diagnostics.has_errors() {
+                    var lowered = cantonments_c.lowering()
+                    lowered.unit(unit.collect, &context.mir, &context.symbols)
+                    cantonments_c.report_lowering(lowered, engine.locations, &context.diagnostics)
+                    functions = context.mir.functions.count()
+                    if stage >= 4 {
+                        if case .err(let problem) = hlcc_core.verify(context.mir, context.symbols) { context.diagnostics.report(problem) }
+                    }
+                }
+            }
+        }
+        if context.diagnostics.has_errors() {
+            var messages = core.buffer<u8>(capacity: 256)
+            hlcc_core.render(context.diagnostics, context.sources, context.symbols, &messages)
+            var err = io.stderr()
+            _ = io.write_all(&err, messages.span())
+            return 1
+        }
+    }
+    print(tokens)
+    print(expressions)
+    print(declarations)
+    print(functions)
+    return 0
+}

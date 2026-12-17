@@ -1,0 +1,529 @@
+import core
+import osu_core
+
+struct AsmLabel {
+    let name_first: u32
+    let name_count: u32
+    let offset: u32
+    let section: u32 = 0
+}
+
+struct AsmPending {
+    let at: u32
+    let patch: u8
+    let name_first: u32
+    let name_count: u32
+    let addend: i64
+    let section: u32 = 0
+    let scale: u8 = 0
+    let less_first: u32 = 0
+    let less_count: u32 = 0
+    let order: u32 = 0
+}
+
+struct AsmLiteral {
+    let at: u32
+    let section: u32
+    let name_first: u32
+    let name_count: u32
+    let value: i64
+    let wide: Bool
+    let order: u32
+    var placed: Bool = false
+}
+const patch_difference: u8 = 0x40
+struct Assembler {
+    var cursor: AsmCursor
+    var labels: core.Buffer<AsmLabel>
+    var pending: core.Buffer<AsmPending>
+    var unresolved: core.Buffer<AsmPending>
+    var problem: StaticString = ""
+    var problem_first: u32 = 0
+    var problem_count: u32 = 0
+    var section: u32 = 0
+    var semicolon_comments: Bool = false
+    var whole_file: Bool = false
+    var left_over: Bool = false
+    var left_word: AsmOperand = AsmOperand()
+    var literals: core.Buffer<AsmLiteral>
+    var strings: core.Buffer<u32>
+    var late_data: core.Buffer<u32>
+    var macro_names: core.Buffer<AsmConstant>
+    var in_code: Bool = true
+    var aligned: u64 = 1
+    mutating func fail(_ message: StaticString, _ first: Int, _ count: Int) -> Bool {
+        if core.string_bytes(self.problem).count == 0 {
+            self.problem = message
+            self.problem_first = u32(first)
+            self.problem_count = u32(count)
+        }
+        return false
+    }
+
+    func line_of(_ at: Int) -> i64 {
+        var line: i64 = 1
+        for index in 0..<core.min(at, self.cursor.text.count()) { if self.cursor.text[index] == 10 { line += 1 } }
+        return line
+    }
+    func name(_ first: u32, _ count: u32) -> ReadSpan<u8> from self {
+        let all = self.cursor.text.span()
+        return all[Int(first)..<Int(first) + Int(count)]
+    }
+}
+
+func apply_patch(_ code: inout core.Buffer<u8>, _ at: u32, _ patch: u8, _ target: i64) -> Bool {
+    let distance = target - i64(at)
+    let word = osu_core.word_at(code, Int(at))
+    if patch == patch_jump26 || patch == patch_call26 {
+        if (distance & 3) != 0 || !fits_branch26(distance / 4) { return false }
+        osu_core.set_word(&code, Int(at), word | (u32(truncating: u64(truncating: distance / 4)) & 0x03ff_ffff))
+        return true
+    }
+    if patch == patch_branch19 || patch == patch_load19 {
+        if (distance & 3) != 0 || !fits_branch19(distance / 4) { return false }
+        osu_core.set_word(&code, Int(at), word | ((u32(truncating: u64(truncating: distance / 4)) & 0x0007_ffff) << 5))
+        return true
+    }
+    if patch == patch_branch14 {
+        if (distance & 3) != 0 || distance < -0x8000 || distance >= 0x8000 { return false }
+        osu_core.set_word(&code, Int(at), word | ((u32(truncating: u64(truncating: distance / 4)) & 0x3fff) << 5))
+        return true
+    }
+    if patch == patch_address21 {
+        if distance < -0x0010_0000 || distance >= 0x0010_0000 { return false }
+        let bits = u32(truncating: u64(truncating: distance))
+        osu_core.set_word(&code, Int(at), word | ((bits & 0x3) << 29) | (((bits >> 2) & 0x0007_ffff) << 5))
+        return true
+    }
+    if patch == patch_distance32 {
+        if distance < -0x8000_0000 || distance > 0x7fff_ffff { return false }
+        osu_core.set_word(&code, Int(at), u32(truncating: u64(truncating: distance)))
+        return true
+    }
+    if patch == patch_distance64 {
+        osu_core.set_word(&code, Int(at), u32(truncating: u64(truncating: distance)))
+        osu_core.set_word(&code, Int(at) + 4, u32(truncating: u64(truncating: distance) >> 32))
+        return true
+    }
+    return false
+}
+extension Assembler {
+    mutating func put(_ code: inout core.Buffer<u8>, _ word: u32) { osu_core.put32(&code, word) }
+
+    mutating func data(_ code: inout core.Buffer<u8>, _ bytes: Int) -> Bool {
+        while true {
+            self.cursor.spaces()
+            let before = self.cursor.at
+            if case .some(let value) = self.cursor.expression(0) {
+                self.cursor.spaces()
+                if !self.cursor.more() || self.cursor.peek() == b',' {
+                    var rest = u64(truncating: value)
+                    for _ in 0..<bytes { code.append(u8(truncating: rest)); rest = rest >> 8 }
+                    if !self.cursor.take(b',') { return true }
+                    continue
+                }
+            }
+            self.cursor.at = before
+            let named = self.cursor.symbol()
+            self.cursor.spaces()
+            if named.kind != operand_name || named.name_count == 0 || (self.cursor.more() && self.cursor.peek() != b',') {
+                if !self.whole_file { return self.fail("Osu's assembler does not understand this data (line {#} of the assembly text)", before, self.cursor.end - before) }
+                var end = before
+                var depth = 0
+                while end < self.cursor.end {
+                    let byte = self.cursor.text[end]
+                    if byte == b'(' { depth += 1 } else if byte == b')' { depth -= 1 } else if byte == b',' && depth == 0 { break }
+                    end += 1
+                }
+                self.late_data.append(self.section)
+                self.late_data.append(u32(code.count()))
+                self.late_data.append(u32(bytes))
+                self.late_data.append(u32(before))
+                self.late_data.append(u32(end))
+                for _ in 0..<bytes { code.append(0) }
+                self.cursor.at = end
+                if !self.cursor.take(b',') { return true }
+                continue
+            }
+            var patch = patch_absolute32
+            if named.ask == ask_distance { if bytes == 8 { patch = patch_distance64 } else { patch = patch_distance32 } } else if bytes == 8 { patch = patch_absolute64 }
+            if named.less_count != 0 {
+                if named.ask == ask_distance { return self.fail("Osu's assembler does not understand this data (line {#} of the assembly text)", before, self.cursor.end - before) }
+                patch = patch_difference
+            } else if bytes != 4 && bytes != 8 {
+                if named.ask != ask_address || !self.whole_file {
+                    return self.fail("Osu's assembler makes a name's address or distance only as four or eight bytes (line {#} of the assembly text)", before, self.cursor.at - before)
+                }
+                patch = patch_number
+            }
+            self.pending.append(AsmPending(at: u32(code.count()), patch: patch, name_first: named.name_first, name_count: named.name_count, addend: named.value, section: self.section,
+                scale: u8(bytes), less_first: named.less_first, less_count: named.less_count, order: u32(self.labels.count())))
+            for _ in 0..<bytes { code.append(0) }
+            if !self.cursor.take(b',') { return true }
+        }
+    }
+
+    mutating func string(_ code: inout core.Buffer<u8>) -> Bool {
+        if !self.cursor.take(34) { return false }
+        while self.cursor.more() && self.cursor.peek() != 34 {
+            var byte = self.cursor.peek()
+            self.cursor.at += 1
+            if byte == 92 {
+                let escape = self.cursor.peek()
+                self.cursor.at += 1
+                if escape == b'n' { byte = 10 } else if escape == b't' { byte = 9 } else if escape == b'r' { byte = 13 }
+                else if escape == b'b' { byte = 8 } else if escape == b'f' { byte = 12 }
+                else if escape >= 48 && escape <= 55 {
+                    var value = u32(escape - 48)
+                    var more = 0
+                    while more < 2 && self.cursor.peek() >= 48 && self.cursor.peek() <= 55 {
+                        value = value * 8 + u32(self.cursor.peek() - 48)
+                        self.cursor.at += 1
+                        more += 1
+                    }
+                    byte = u8(truncating: value)
+                } else if escape == b'x' {
+                    var value: u32 = 0
+                    while true {
+                        let digit = lower(self.cursor.peek())
+                        if digit >= 48 && digit <= 57 { value = value * 16 + u32(digit - 48) }
+                        else if digit >= 97 && digit <= 102 { value = value * 16 + u32(digit - 87) }
+                        else { break }
+                        self.cursor.at += 1
+                    }
+                    byte = u8(truncating: value)
+                } else { byte = escape }
+            }
+            code.append(byte)
+        }
+        return self.cursor.take(34)
+    }
+    mutating func directive(_ code: inout core.Buffer<u8>, _ word: AsmOperand) -> Bool {
+        let fours: [StaticString; 4] = [".long", ".word", ".int", ".inst"]
+        for name in fours { if self.cursor.equals(word, name) { return self.data(&code, 4) } }
+        let eights: [StaticString; 3] = [".quad", ".xword", ".8byte"]
+        for name in eights { if self.cursor.equals(word, name) { return self.data(&code, 8) } }
+        let twos: [StaticString; 3] = [".short", ".hword", ".2byte"]
+        for name in twos { if self.cursor.equals(word, name) { return self.data(&code, 2) } }
+        if self.cursor.equals(word, ".byte") { return self.data(&code, 1) }
+        if self.cursor.equals(word, ".octa") {
+            while true {
+                self.cursor.spaces()
+                var low: u64 = 0
+                var high: u64 = 0
+                if self.cursor.peek() == b'0' && lower(self.cursor.peek_at(1)) == b'x' {
+                    self.cursor.at += 2
+                    var digits = 0
+                    while self.cursor.more() {
+                        let byte = lower(self.cursor.peek())
+                        var digit: u64 = 16
+                        if byte >= 48 && byte <= 57 { digit = u64(byte) - 48 } else if byte >= 97 && byte <= 102 { digit = u64(byte) - 87 }
+                        if digit == 16 { break }
+                        high = (high << 4) | (low >> 60)
+                        low = (low << 4) | digit
+                        digits += 1
+                        self.cursor.at += 1
+                    }
+                    if digits == 0 || digits > 32 { return self.fail("Osu's assembler does not understand this data (line {#} of the assembly text)", Int(word.name_first), Int(word.name_count)) }
+                } else {
+                    guard case .some(let value) = self.cursor.expression(0) else { return self.fail("Osu's assembler does not understand this data (line {#} of the assembly text)", Int(word.name_first), Int(word.name_count)) }
+                    low = u64(truncating: value)
+                    if value < 0 { high = 0xffff_ffff_ffff_ffff }
+                }
+                for _ in 0..<8 { code.append(u8(truncating: low)); low = low >> 8 }
+                for _ in 0..<8 { code.append(u8(truncating: high)); high = high >> 8 }
+                self.cursor.spaces()
+                if !self.cursor.take(b',') { return true }
+            }
+        }
+        if self.cursor.equals(word, ".align") || self.cursor.equals(word, ".p2align") || self.cursor.equals(word, ".balign") {
+            guard case .some(let given) = self.cursor.expression(0) else { return self.fail("Osu's assembler needs a number after an alignment (line {#} of the assembly text)", Int(word.name_first), Int(word.name_count)) }
+            var alignment = u64(truncating: given)
+            if !self.cursor.equals(word, ".balign") { if given < 0 || given > 16 { return self.fail("Osu's assembler does not align that far (line {#} of the assembly text)", Int(word.name_first), Int(word.name_count)) }; alignment = u64(1) << u64(given) }
+            if alignment == 0 || (alignment & (alignment - 1)) != 0 { return self.fail("Osu's assembler aligns to powers of two (line {#} of the assembly text)", Int(word.name_first), Int(word.name_count)) }
+            if alignment > self.aligned { self.aligned = alignment }
+            while ((u64(code.count()) & 3) != 0 || !self.in_code) && (u64(code.count()) & (alignment - 1)) != 0 { code.append(0) }
+            while (u64(code.count()) & (alignment - 1)) != 0 { osu_core.put32(&code, 0xd503_201f) }
+            self.cursor.at = self.cursor.end
+            return true
+        }
+        if self.cursor.equals(word, ".ascii") || self.cursor.equals(word, ".asciz") || self.cursor.equals(word, ".string") {
+            while true {
+                let first = u32(code.count())
+                if !self.string(&code) { return self.fail("Osu's assembler needs a string in quotes (line {#} of the assembly text)", Int(word.name_first), Int(word.name_count)) }
+                self.strings.append(self.section)
+                self.strings.append(first)
+                self.strings.append(u32(code.count()))
+                if !self.cursor.equals(word, ".ascii") { code.append(0) }
+                if !self.cursor.take(b',') { break }
+            }
+            return true
+        }
+        if self.whole_file { self.left_over = true; self.left_word = word; return true }
+        return self.fail("Osu's assembler does not know this directive (line {#} of the assembly text)", Int(word.name_first), Int(word.name_count))
+    }
+
+    mutating func instruction(_ code: inout core.Buffer<u8>, _ word: AsmOperand) -> Bool {
+        var mnemonic = core.buffer<u8>(capacity: Int(word.name_count))
+        for index in 0..<Int(word.name_count) { mnemonic.append(lower(self.cursor.text[Int(word.name_first) + index])) }
+        var operands: [AsmOperand; 5] = [AsmOperand(), AsmOperand(), AsmOperand(), AsmOperand(), AsmOperand()]
+        var count = 0
+        self.cursor.spaces()
+        self.cursor.places.clear()
+        if self.whole_file {
+            var measured = false
+            for index in self.cursor.at..<self.cursor.end { if self.cursor.text[index] == b'-' { measured = true } }
+            var at = self.cursor.at
+            while measured && at < self.cursor.end {
+                if !is_name_byte(self.cursor.text[at]) { at += 1; continue }
+                var length = 0
+                while at + length < self.cursor.end && is_name_byte(self.cursor.text[at + length]) { length += 1 }
+                let found = self.find_label(u32(at), u32(length), u32(self.labels.count()))
+                if found >= 0 && self.labels[found].section == self.section {
+                    self.cursor.places.append(AsmConstant(name_first: u32(at), name_count: u32(length), value: i64(self.labels[found].offset)))
+                }
+                at += length
+            }
+        }
+        while self.cursor.more() {
+            if count == 5 { return self.fail("Osu's assembler found more operands than an instruction has (line {#} of the assembly text)", Int(word.name_first), Int(word.name_count)) }
+            let before = self.cursor.at
+            operands[count] = self.cursor.operand()
+            if operands[count].kind == operand_none { return self.fail("Osu's assembler does not understand this operand (line {#} of the assembly text)", before, self.cursor.end - before) }
+            count += 1
+            if !self.cursor.take(b',') { break }
+        }
+        self.cursor.spaces()
+        if self.cursor.more() { return self.fail("Osu's assembler does not understand the end of this statement (line {#} of the assembly text)", self.cursor.at, self.cursor.end - self.cursor.at) }
+        let m = mnemonic.span()
+        if count == 2 && operands[1].kind == operand_literal {
+            if !is_word(m, "ldr") || !plain(operands[0]) { return self.fail("Osu's assembler loads a pooled value only with ldr into a general register (line {#} of the assembly text)", Int(word.name_first), Int(word.name_count)) }
+            if operands[1].name_count == 0 {
+                var number = u64(truncating: operands[1].value)
+                var pieces = 4
+                if !operands[0].wide { number = number & 0xffff_ffff; pieces = 2 }
+                var inverted = ~number
+                if !operands[0].wide { inverted = inverted & 0xffff_ffff }
+                for piece in 0..<pieces {
+                    let mask = ~(u64(0xffff) << u64(piece * 16))
+                    if (number & mask) == 0 || (inverted & mask) == 0 {
+                        let moved = asm_logical(core.string_bytes("mov"), [operands[0], AsmOperand(kind: operand_immediate, value: operands[1].value), AsmOperand(), AsmOperand(), AsmOperand()], 2)
+                        if moved.ok { self.put(&code, moved.word); return true }
+                    }
+                }
+            }
+            self.literals.append(AsmLiteral(at: u32(code.count()), section: self.section, name_first: operands[1].name_first, name_count: operands[1].name_count,
+                value: operands[1].value, wide: operands[0].wide, order: u32(self.labels.count())))
+            var load: u32 = 0x1800_0000
+            if operands[0].wide { load = 0x5800_0000 }
+            self.put(&code, load | operands[0].register)
+            return true
+        }
+        var made = asm_arithmetic(m, operands, count)
+        if !made.ok { made = asm_logical(m, operands, count) }
+        if !made.ok { made = asm_fields(m, operands, count) }
+        if !made.ok { made = asm_compute(m, operands, count) }
+        if !made.ok { made = asm_memory(m, operands, count) }
+        if !made.ok { made = asm_memory_other(m, operands, count) }
+        if !made.ok { made = asm_branch(m, operands, count) }
+        if !made.ok { made = asm_system(m, operands, count, self.cursor.text) }
+        if !made.ok { made = asm_float(m, operands, count) }
+        if !made.ok { made = asm_carry(m, operands, count) }
+        if !made.ok { made = asm_vector(m, operands, count) }
+        if !made.ok { made = asm_lanes(m, operands, count) }
+        if !made.ok { made = asm_vector_more(m, operands, count) }
+        if !made.ok { made = asm_system_more(m, operands, count, self.cursor.text) }
+        if !made.ok { made = asm_tags(m, operands, count) }
+        if !made.ok { return self.fail("Osu's assembler does not know this instruction, or not with these operands (line {#} of the assembly text)", Int(word.name_first), self.cursor.end - Int(word.name_first)) }
+        let named = operands[Int(made.operand)]
+        if made.patch == patch_condition || made.patch == patch_condition_opposite {
+            var lowered = core.buffer<u8>(capacity: 4)
+            for index in 0..<Int(named.name_count) { lowered.append(lower(self.cursor.text[Int(named.name_first) + index])) }
+            guard case .some(var condition) = condition_named(lowered.span()) else { return self.fail("Osu's assembler does not know this condition (line {#} of the assembly text)", Int(named.name_first), Int(named.name_count)) }
+            if made.patch == patch_condition_opposite { condition = condition ^ 1 }
+            self.put(&code, made.word | (condition << 12))
+            return true
+        }
+        for index in 0..<count {
+            if operands[index].late == 0 { continue }
+            if made.patch != patch_none || !(is_word(m, "movz") || is_word(m, "movk") || is_word(m, "movn")) {
+                return self.fail("Osu's assembler does not know this name's number here (line {#} of the assembly text)", Int(operands[index].name_first), Int(operands[index].name_count))
+            }
+            self.pending.append(AsmPending(at: u32(code.count()), patch: patch_piece, name_first: operands[index].name_first, name_count: operands[index].name_count, addend: 0,
+                section: self.section, scale: operands[index].late - 1, order: u32(self.labels.count())))
+        }
+        if made.patch != patch_none {
+            self.pending.append(AsmPending(at: u32(code.count()), patch: made.patch, name_first: named.name_first, name_count: named.name_count, addend: named.value,
+                section: self.section, scale: made.scale, order: u32(self.labels.count())))
+        }
+        self.put(&code, made.word)
+        return true
+    }
+
+    func statement_end(_ at: Int, _ end: Int) -> Int {
+        var stop = at
+        var quoted = false
+        while stop < end {
+            let byte = self.cursor.text[stop]
+            if byte == 34 && (stop == at || self.cursor.text[stop - 1] != 92) { quoted = !quoted }
+            if !quoted && (byte == 10 || (byte == b';' && !self.semicolon_comments)) { break }
+            stop += 1
+        }
+        return stop
+    }
+
+    func equal_names(_ a: u32, _ b: u32, _ count: u32) -> Bool {
+        for index in 0..<Int(count) { if self.cursor.text[Int(a) + index] != self.cursor.text[Int(b) + index] { return false } }
+        return true
+    }
+
+    func comment_start(_ at: Int, _ stop: Int) -> Int {
+        var limit = stop
+        var quoted = false
+        for index in at..<stop {
+            let byte = self.cursor.text[index]
+            if byte == 34 && (index == at || self.cursor.text[index - 1] != 92) { quoted = !quoted }
+            if quoted || limit != stop { continue }
+            if index + 1 < stop && byte == b'/' && self.cursor.text[index + 1] == b'/' { limit = index }
+            if byte == b';' && self.semicolon_comments { limit = index }
+        }
+        return limit
+    }
+    mutating func statement(_ code: inout core.Buffer<u8>, _ at: Int, _ stop: Int) -> Bool {
+        let limit = self.comment_start(at, stop)
+        self.cursor.at = at
+        self.cursor.end = limit
+        self.left_over = false
+        while true {
+            self.cursor.spaces()
+            if !self.cursor.more() { return true }
+            if self.cursor.peek() == b'#' && self.whole_file { return true }
+            let begin = self.cursor.at
+            let word = self.cursor.word()
+            if word.name_count == 0 { return self.fail("Osu's assembler does not understand this statement (line {#} of the assembly text)", begin, limit - begin) }
+            if self.cursor.peek() == b':' {
+                self.cursor.at += 1
+                self.labels.append(AsmLabel(name_first: word.name_first, name_count: word.name_count, offset: u32(code.count()), section: self.section))
+                continue
+            }
+            if self.whole_file {
+                let after = self.cursor.at
+                if self.cursor.take(b'=') {
+                    guard case .some(let value) = self.cursor.expression(0) else { return self.fail("Osu's assembler gives a name only a number it can work out (line {#} of the assembly text)", begin, limit - begin) }
+                    self.cursor.constants.append(AsmConstant(name_first: word.name_first, name_count: word.name_count, value: value))
+                    return true
+                }
+                self.cursor.at = after
+            }
+            let after = self.cursor.at
+            self.cursor.spaces()
+            let next = self.cursor.word()
+            if self.cursor.equals(next, ".req") {
+                let named_word = self.cursor.word()
+                let register = self.cursor.register_named(named_word)
+                if register.kind == operand_none { return self.fail("Osu's assembler does not know the register a .req names (line {#} of the assembly text)", begin, limit - begin) }
+                self.cursor.aliases.append(AsmAlias(name_first: word.name_first, name_count: word.name_count, register: register))
+                return true
+            }
+            self.cursor.at = after
+            if self.cursor.equals(word, ".unreq") {
+                let name = self.cursor.word()
+                for index in 0..<self.cursor.aliases.count() {
+                    let alias = self.cursor.aliases[index]
+                    if alias.name_count == name.name_count && self.equal_names(alias.name_first, name.name_first, name.name_count) { self.cursor.aliases[index].gone = true }
+                }
+                return true
+            }
+            if self.cursor.text[begin] == b'.' { return self.directive(&code, word) }
+            for macro in self.macro_names.span() {
+                if macro.name_count == word.name_count && self.equal_names(macro.name_first, word.name_first, word.name_count) { self.left_over = true; self.left_word = word; return true }
+            }
+            return self.instruction(&code, word)
+        }
+    }
+
+    mutating func statements(_ code: inout core.Buffer<u8>, _ first: Int, _ end: Int) -> Bool {
+        var at = first
+        while at < end {
+            let stop = self.statement_end(at, end)
+            if !self.statement(&code, at, stop) { return false }
+            at = stop + 1
+        }
+        return true
+    }
+
+    func find_label(_ first: u32, _ count: u32, _ order: u32) -> Int {
+        if count == 0 { return -1 }
+        let name = self.name(first, count)
+        let last = name[name.count - 1]
+        var numeric = name.count >= 2 && (last == b'b' || last == b'f')
+        if numeric { for index in 0..<name.count - 1 { if name[index] < 48 || name[index] > 57 { numeric = false } } }
+        var found = -1
+        for index in 0..<self.labels.count() {
+            let label = self.labels[index]
+            let defined = self.name(label.name_first, label.name_count)
+            if numeric {
+                if !core.bytes_equal(defined, name[0..<name.count - 1]) { continue }
+                if last == b'b' && index < Int(order) { found = index }
+                if last == b'f' && index >= Int(order) && found < 0 { found = index }
+            } else if core.bytes_equal(defined, name) { found = index }
+        }
+        return found
+    }
+
+    func label_for(_ wanted: AsmPending) -> Optional<u32> {
+        let index = self.find_label(wanted.name_first, wanted.name_count, wanted.order)
+        if index < 0 || self.labels[index].section != wanted.section { return .none }
+        return .some(self.labels[index].offset)
+    }
+
+    mutating func resolve(_ code: inout core.Buffer<u8>) -> Bool {
+        for index in 0..<self.pending.count() {
+            let wanted = self.pending[index]
+            if wanted.patch == patch_difference {
+                let other = AsmPending(at: wanted.at, patch: wanted.patch, name_first: wanted.less_first, name_count: wanted.less_count, addend: 0, section: wanted.section,
+                    order: wanted.order)
+                guard case .some(let from) = self.label_for(wanted), case .some(let to) = self.label_for(other) else {
+                    return self.fail("Osu's assembler measures only between labels of the same text (line {#} of the assembly text)", Int(wanted.name_first), Int(wanted.name_count))
+                }
+                var rest = u64(truncating: i64(from) - i64(to) + wanted.addend)
+                for index in 0..<Int(wanted.scale) { code[Int(wanted.at) + index] = u8(truncating: rest); rest = rest >> 8 }
+                continue
+            }
+            guard case .some(let offset) = self.label_for(wanted) else { self.unresolved.append(wanted); continue }
+            if !apply_patch(&code, wanted.at, wanted.patch, i64(offset) + wanted.addend) {
+                return self.fail("Osu's assembler cannot reach this label from where it is used (line {#} of the assembly text)", Int(wanted.name_first), Int(wanted.name_count))
+            }
+        }
+        self.pending.clear()
+        return true
+    }
+}
+
+func blank_comments(_ text: inout core.Buffer<u8>, _ first: Int) {
+    var at = first
+    var quoted = false
+    while at < text.count() {
+        let byte = text[at]
+        if quoted {
+            if byte == 92 { at += 2; continue }
+            if byte == 34 || byte == 10 { quoted = false }
+        } else if byte == 34 { quoted = true }
+        else if byte == b'/' && at + 1 < text.count() && text[at + 1] == b'*' {
+            while at < text.count() {
+                if text[at] == b'*' && at + 1 < text.count() && text[at + 1] == b'/' { text[at] = 32; text[at + 1] = 32; at += 2; break }
+                if text[at] != 10 { text[at] = 32 }
+                at += 1
+            }
+            continue
+        }
+        at += 1
+    }
+}
+func assembler(_ text: ReadSpan<u8>) -> Assembler {
+    var copy = core.buffer<u8>(capacity: text.count)
+    for byte in text { copy.append(byte) }
+    blank_comments(&copy, 0)
+    return Assembler(cursor: AsmCursor(text: consume copy, constants: core.buffer<AsmConstant>(capacity: 0), aliases: core.buffer<AsmAlias>(capacity: 0), places: core.buffer<AsmConstant>(capacity: 0)), labels: core.buffer<AsmLabel>(capacity: 8), pending: core.buffer<AsmPending>(capacity: 8),
+        unresolved: core.buffer<AsmPending>(capacity: 8), literals: core.buffer<AsmLiteral>(capacity: 0), strings: core.buffer<u32>(capacity: 0), late_data: core.buffer<u32>(capacity: 0), macro_names: core.buffer<AsmConstant>(capacity: 0))
+}

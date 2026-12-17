@@ -1,0 +1,139 @@
+import core
+
+public spec func two_to(_ bits: MathInt) -> MathInt {
+    if bits <= 0 { return 1 }
+    if bits == 1 { return 0x2 }
+    if bits == 2 { return 0x4 }
+    if bits == 3 { return 0x8 }
+    if bits == 4 { return 0x10 }
+    if bits == 5 { return 0x20 }
+    if bits == 6 { return 0x40 }
+    if bits == 7 { return 0x80 }
+    if bits == 8 { return 0x100 }
+    if bits == 9 { return 0x200 }
+    if bits == 10 { return 0x400 }
+    if bits == 11 { return 0x800 }
+    if bits == 12 { return 0x1000 }
+    if bits == 13 { return 0x2000 }
+    if bits == 14 { return 0x4000 }
+    if bits == 15 { return 0x8000 }
+    if bits == 16 { return 0x1_0000 }
+    if bits == 17 { return 0x2_0000 }
+    if bits == 18 { return 0x4_0000 }
+    if bits == 19 { return 0x8_0000 }
+    if bits == 20 { return 0x10_0000 }
+    if bits == 21 { return 0x20_0000 }
+    if bits == 22 { return 0x40_0000 }
+    if bits == 23 { return 0x80_0000 }
+    if bits == 24 { return 0x100_0000 }
+    if bits == 25 { return 0x200_0000 }
+    if bits == 26 { return 0x400_0000 }
+    if bits == 27 { return 0x800_0000 }
+    if bits == 28 { return 0x1000_0000 }
+    if bits == 29 { return 0x2000_0000 }
+    if bits == 30 { return 0x4000_0000 }
+    if bits == 31 { return 0x8000_0000 }
+    if bits == 32 { return 0x1_0000_0000 }
+    if bits == 33 { return 0x2_0000_0000 }
+    if bits == 34 { return 0x4_0000_0000 }
+    if bits == 35 { return 0x8_0000_0000 }
+    if bits == 36 { return 0x10_0000_0000 }
+    if bits == 37 { return 0x20_0000_0000 }
+    if bits == 38 { return 0x40_0000_0000 }
+    if bits == 39 { return 0x80_0000_0000 }
+    if bits == 40 { return 0x100_0000_0000 }
+    if bits == 41 { return 0x200_0000_0000 }
+    if bits == 42 { return 0x400_0000_0000 }
+    if bits == 43 { return 0x800_0000_0000 }
+    if bits == 44 { return 0x1000_0000_0000 }
+    if bits == 45 { return 0x2000_0000_0000 }
+    if bits == 46 { return 0x4000_0000_0000 }
+    if bits == 47 { return 0x8000_0000_0000 }
+    if bits == 48 { return 0x1_0000_0000_0000 }
+    if bits == 49 { return 0x2_0000_0000_0000 }
+    if bits == 50 { return 0x4_0000_0000_0000 }
+    if bits == 51 { return 0x8_0000_0000_0000 }
+    if bits == 52 { return 0x10_0000_0000_0000 }
+    if bits == 53 { return 0x20_0000_0000_0000 }
+    if bits == 54 { return 0x40_0000_0000_0000 }
+    if bits == 55 { return 0x80_0000_0000_0000 }
+    if bits == 56 { return 0x100_0000_0000_0000 }
+    if bits == 57 { return 0x200_0000_0000_0000 }
+    if bits == 58 { return 0x400_0000_0000_0000 }
+    if bits == 59 { return 0x800_0000_0000_0000 }
+    if bits == 60 { return 0x1000_0000_0000_0000 }
+    if bits == 61 { return 0x2000_0000_0000_0000 }
+    if bits == 62 { return 0x4000_0000_0000_0000 }
+    if bits == 63 { return 0x8000_0000_0000_0000 }
+    return 0x1_0000_0000_0000_0000
+}
+
+public spec func wrap_unsigned(_ value: MathInt, _ bits: MathInt) -> MathInt {
+    let rest = value % two_to(bits)
+    if rest < 0 { return rest + two_to(bits) }
+    return rest
+}
+
+public spec func wrap_signed(_ value: MathInt, _ bits: MathInt) -> MathInt {
+    let low = wrap_unsigned(value, bits)
+    if bits >= 1 && 2 * low >= two_to(bits) { return low - two_to(bits) }
+    return low
+}
+public spec func wrap(_ value: MathInt, _ bits: MathInt, _ signed: Bool) -> MathInt {
+    if signed { return wrap_signed(value, bits) }
+    return wrap_unsigned(value, bits)
+}
+
+public spec func word_value(_ word: u64, _ signed: Bool) -> MathInt {
+    return wrap(MathInt(word), 64, signed)
+}
+
+public spec func floor_shift(_ value: MathInt, _ bits: MathInt) -> MathInt {
+    if value >= 0 { return value / two_to(bits) }
+    return -((-value + two_to(bits) - 1) / two_to(bits))
+}
+
+public proof func two_to_doubles(_ bits: MathInt)
+    requires 1 <= bits && bits <= 64
+    ensures two_to(bits) == 2 * two_to(bits - 1) && two_to(bits - 1) >= 1
+{}
+public proof func wrap_keeps_a_value_in_range(_ value: MathInt, _ bits: MathInt, _ signed: Bool)
+    requires 1 <= bits && bits <= 64
+    requires signed ==> -two_to(bits - 1) <= value && value < two_to(bits - 1)
+    requires !signed ==> 0 <= value && value < two_to(bits)
+    ensures wrap(value, bits, signed) == value
+{
+    two_to_doubles(bits)
+}
+public proof func wrap_is_in_range(_ value: MathInt, _ bits: MathInt, _ signed: Bool)
+    requires 1 <= bits && bits <= 64
+    ensures signed ==> -two_to(bits - 1) <= wrap(value, bits, signed) && wrap(value, bits, signed) < two_to(bits - 1)
+    ensures !signed ==> 0 <= wrap(value, bits, signed) && wrap(value, bits, signed) < two_to(bits)
+{
+    two_to_doubles(bits)
+}
+public proof func words_that_agree_convert_alike(_ first: MathInt, _ second: MathInt, _ bits: MathInt, _ signed: Bool)
+    requires wrap_unsigned(first, 64) == wrap_unsigned(second, 64)
+    requires bits == 8 || bits == 16 || bits == 32 || bits == 64
+    ensures wrap(first, bits, signed) == wrap(second, bits, signed)
+{
+    if bits == 8 { assert(wrap_unsigned(first, 8) == wrap_unsigned(wrap_unsigned(first, 64), 8)); assert(wrap_unsigned(second, 8) == wrap_unsigned(wrap_unsigned(second, 64), 8)) }
+    if bits == 16 { assert(wrap_unsigned(first, 16) == wrap_unsigned(wrap_unsigned(first, 64), 16)); assert(wrap_unsigned(second, 16) == wrap_unsigned(wrap_unsigned(second, 64), 16)) }
+    if bits == 32 { assert(wrap_unsigned(first, 32) == wrap_unsigned(wrap_unsigned(first, 64), 32)); assert(wrap_unsigned(second, 32) == wrap_unsigned(wrap_unsigned(second, 64), 32)) }
+}
+
+// What the shift instructions do to the number a word stands for. The solver
+// does not relate a shift by a variable amount to multiplication, so these
+// three are proved in HOL4 (lib/hlcc_core/proofs/IntegerScript.sml).
+@proof(hol4: "../proofs/IntegerScript.sml")
+public proof func shift_left_multiplies(_ word: u64, _ by: u64)
+    requires by < 64
+    ensures MathInt(word << by) == (MathInt(word) * two_to(MathInt(by))) % 0x1_0000_0000_0000_0000
+@proof(hol4: "../proofs/IntegerScript.sml")
+public proof func shift_right_divides(_ word: u64, _ by: u64)
+    requires by < 64
+    ensures MathInt(word >> by) == MathInt(word) / two_to(MathInt(by))
+@proof(hol4: "../proofs/IntegerScript.sml")
+public proof func signed_shift_right_floors(_ value: i64, _ by: i64)
+    requires 0 <= by && by < 64
+    ensures MathInt(value >> by) == floor_shift(MathInt(value), MathInt(by))

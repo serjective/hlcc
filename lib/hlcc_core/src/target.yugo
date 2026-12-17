@@ -1,0 +1,51 @@
+import core
+import text
+
+public enum Platform: core.Equatable, core.Format { case macos_arm64; case linux_arm64 }
+
+public enum Architecture: u8, core.Equatable, core.Format { case arm64 }
+public enum System: u8, core.Equatable, core.Format { case macos; case linux }
+public enum ObjectFormat: u8, core.Equatable, core.Format { case macho; case elf }
+public struct Target {
+    public let platform: Platform
+    public func architecture() -> Architecture { return .arm64 }
+    public func system() -> System {
+        if self.platform == .macos_arm64 { return .macos }
+        return .linux
+    }
+    public func object_format() -> ObjectFormat {
+        if self.platform == .macos_arm64 { return .macho }
+        return .elf
+    }
+    public func triple() -> StaticString {
+        if self.platform == .macos_arm64 { return "aarch64-apple-darwin" }
+        return "aarch64-unknown-linux-gnu"
+    }
+    public func pointer_bits() -> u32 { return 64 }
+
+    public func fuses() -> Bool { return true }
+    public func little_endian() -> Bool { return true }
+}
+public func parse_target(_ name: text.View) -> Result<Target, Diagnostic> {
+    if text.equal(name, text.literal("aarch64-apple-darwin")) {
+        return .ok(Target(platform: .macos_arm64))
+    }
+    if text.equal(name, text.literal("aarch64-unknown-linux-gnu")) {
+        return .ok(Target(platform: .linux_arm64))
+    }
+    return .err(Diagnostic(code: .invalid_target, message: "unsupported target"))
+}
+public struct Layout: core.Equatable, core.Format {
+    public let size: u64
+    public let alignment: u32
+}
+
+public func integer_layout(_ bits: u32) -> Result<Layout, Diagnostic> {
+    switch bits {
+    case 8: return .ok(Layout(size: 1, alignment: 1))
+    case 16: return .ok(Layout(size: 2, alignment: 2))
+    case 32: return .ok(Layout(size: 4, alignment: 4))
+    case 64: return .ok(Layout(size: 8, alignment: 8))
+    default: return .err(Diagnostic(code: .unsupported, message: "integer layout width is not implemented"))
+    }
+}

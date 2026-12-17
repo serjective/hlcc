@@ -1,0 +1,907 @@
+import core
+
+let demangle_input_limit: Int = 8192
+let demangle_depth_limit: Int = 96
+let demangle_output_limit: Int = 0x1_0000
+
+let sub_of_lambda: u32 = 0xffff_ffff
+let type_plain: Int = 0
+let type_function: Int = 1
+let type_array: Int = 2
+
+func add_text(_ out: inout core.Buffer<u8>, _ text: StaticString) { for byte in core.string_bytes(text) { out.append(byte) } }
+func add_bytes(_ out: inout core.Buffer<u8>, _ text: ReadSpan<u8>) { for byte in text { out.append(byte) } }
+func add_number(_ out: inout core.Buffer<u8>, _ value: Int) {
+    if value >= 10 { add_number(&out, value / 10) }
+    out.append(u8(48 + value % 10))
+}
+
+func last_component(_ scope: ReadSpan<u8>) -> ReadSpan<u8> from scope {
+    var end = scope.count
+    while end > 0 && scope[end - 1] == 93 {
+        var open = end - 1
+        while open > 0 && scope[open] != 91 { open -= 1 }
+        if open == 0 { break }
+        end = open
+    }
+    if end > 0 && scope[end - 1] == 62 {
+        var depth = 0
+        while end > 0 {
+            end -= 1
+            if scope[end] == 62 { depth += 1 }
+            if scope[end] == 60 {
+                depth -= 1
+                if depth == 0 { break }
+            }
+        }
+    }
+    var begin = end
+    var depth = 0
+    while begin > 0 {
+        let byte = scope[begin - 1]
+        if byte == 62 || byte == 41 { depth += 1 }
+        if byte == 60 || byte == 40 { depth -= 1 }
+        if depth == 0 && byte == 58 { break }
+        begin -= 1
+    }
+    return scope[begin..<end]
+}
+
+struct Demangler {
+    var input: core.Buffer<u8>
+    var at: Int = 0
+    var failed: Bool = false
+    var depth: Int = 0
+    var type_depth: Int = 0
+    var subs: core.Buffer<u8>
+    var sub_at: core.Buffer<u32>
+    var sub_parameter: core.Buffer<u32>
+    var targs: core.Buffer<u8>
+    var targ_at: core.Buffer<u32>
+    var packs: core.Buffer<u8>
+    var pack_at: core.Buffer<u32>
+    var targ_pack: core.Buffer<u32>
+    var targ_count: core.Buffer<u32>
+    var targ_split: core.Buffer<u32>
+    var targ_shape: core.Buffer<u8>
+    var pack_split: core.Buffer<u32>
+    var pack_shape: core.Buffer<u8>
+    var pack_index: Int = -1
+    var pack_seen: Int = -1
+    var in_lambda: Bool = false
+    var substituted_shape: Int = 0
+    var last_parameter: Int = -1
+    var member: core.Buffer<u8>
+    var no_return: Bool = false
+
+    func peek() -> u8 {
+        if self.at < self.input.count() { return self.input[self.at] }
+        return 0
+    }
+    func peek_at(_ ahead: Int) -> u8 {
+        if self.at + ahead < self.input.count() { return self.input[self.at + ahead] }
+        return 0
+    }
+    mutating func take(_ byte: u8) -> Bool {
+        if self.peek() != byte { return false }
+        self.at += 1
+        return true
+    }
+    mutating func fail() { self.failed = true }
+
+    mutating func number() -> Int {
+        if self.peek() < 48 || self.peek() > 57 { return -1 }
+        var value = 0
+        while self.peek() >= 48 && self.peek() <= 57 {
+            if value > 0x100_0000 { self.fail(); return -1 }
+            value = value * 10 + Int(self.peek() - 48)
+            self.at += 1
+        }
+        return value
+    }
+    mutating func add_sub(_ text: ReadSpan<u8>) {
+        if self.subs.count() + text.count > demangle_output_limit { self.fail(); return }
+        add_bytes(&self.subs, text)
+        self.sub_at.append(u32(self.subs.count()))
+        // A type built on a lambda's `auto` parameter means something else where
+        // it is used outside the lambda's parameters; this reader keeps text, not
+        // structure, and cannot say what: such a use gives no text at all.
+        var bound: u32 = 0
+        if self.in_lambda {
+            let marker = core.string_bytes("auto:")
+            var k = 0
+            while k + marker.count <= text.count {
+                if core.bytes_equal(text[k..<k + marker.count], marker) { bound = sub_of_lambda; break }
+                k += 1
+            }
+        }
+        self.sub_parameter.append(bound)
+    }
+
+    mutating func last_sub_is_parameter(_ index: Int) {
+        if self.sub_parameter.count() != 0 && index >= 0 && index < 0x1_0000 { self.sub_parameter[self.sub_parameter.count() - 1] = u32(index + 1) }
+    }
+
+    mutating func sequence() -> Int {
+        if self.take(95) { return 0 }
+        var value = 0
+        var digits = 0
+        while self.peek() != 95 {
+            let byte = self.peek()
+            var digit = 36
+            if byte >= 48 && byte <= 57 { digit = Int(byte - 48) }
+            else if byte >= 65 && byte <= 90 { digit = Int(byte - 55) }
+            if digit == 36 || digits > 6 { return -1 }
+            value = value * 36 + digit
+            digits += 1
+            self.at += 1
+        }
+        self.at += 1
+        return value + 1
+    }
+
+    mutating func substitution(_ out: inout core.Buffer<u8>) -> Bool {
+        var right = core.buffer<u8>(capacity: 0)
+        let short = self.substitution_parts(&out, &right)
+        add_bytes(&out, right.span())
+        return short
+    }
+    mutating func substitution_parts(_ out: inout core.Buffer<u8>, _ right: inout core.Buffer<u8>) -> Bool {
+        let byte = self.peek()
+        let shorts: [(u8, StaticString); 7] = [(116, "std"), (97, "std::allocator"), (98, "std::basic_string"), (115, "std::basic_string<char, std::char_traits<char>, std::allocator<char> >"),
+            (105, "std::basic_istream<char, std::char_traits<char> >"), (111, "std::basic_ostream<char, std::char_traits<char> >"),
+            (100, "std::basic_iostream<char, std::char_traits<char> >")]
+        for (letter, text) in shorts {
+            if byte == letter {
+                self.at += 1
+                add_text(&out, text)
+                return true
+            }
+        }
+        let index = self.sequence()
+        if index < 0 || index + 1 >= self.sub_at.count() { self.fail(); return false }
+        if self.sub_parameter[index] == sub_of_lambda {
+            if !self.in_lambda { self.fail(); return false }
+        } else if self.sub_parameter[index] != 0 {
+            self.substituted_shape = self.parameter_value(Int(self.sub_parameter[index]) - 1, &out, &right)
+            return false
+        }
+        self.substituted_shape = type_plain
+        let all = self.subs.span()
+        add_bytes(&out, all[Int(self.sub_at[index])..<Int(self.sub_at[index + 1])])
+        return false
+    }
+
+    mutating func template_parameter(_ left: inout core.Buffer<u8>, _ right: inout core.Buffer<u8>) -> Int {
+        let index = self.sequence()
+        self.last_parameter = index
+        return self.parameter_value(index, &left, &right)
+    }
+    mutating func parameter_value(_ index: Int, _ left: inout core.Buffer<u8>, _ right: inout core.Buffer<u8>) -> Int {
+        if index >= 0 && self.in_lambda {
+            add_text(&left, "auto:")
+            add_number(&left, index + 1)
+            return type_plain
+        }
+        if index < 0 || index + 1 >= self.targ_at.count() { self.fail(); return type_plain }
+        if self.pack_index >= 0 && self.targ_pack[index] != 0 {
+            let count = Int(self.targ_count[index])
+            self.pack_seen = count
+            if self.pack_index >= count { return type_plain }
+            let element = Int(self.targ_pack[index]) - 1 + self.pack_index
+            let elements = self.packs.span()
+            let begin = Int(self.pack_at[element])
+            let split = begin + Int(self.pack_split[element])
+            add_bytes(&left, elements[begin..<split])
+            add_bytes(&right, elements[split..<Int(self.pack_at[element + 1])])
+            return Int(self.pack_shape[element])
+        }
+        let all = self.targs.span()
+        let begin = Int(self.targ_at[index])
+        let split = begin + Int(self.targ_split[index])
+        add_bytes(&left, all[begin..<split])
+        add_bytes(&right, all[split..<Int(self.targ_at[index + 1])])
+        return Int(self.targ_shape[index])
+    }
+    mutating func source_name(_ out: inout core.Buffer<u8>) {
+        let length = self.number()
+        if length <= 0 || self.at + length > self.input.count() { self.fail(); return }
+        let all = self.input.span()
+        let name = all[self.at..<self.at + length]
+        if length >= 10 && core.bytes_equal(name[0..<10], core.string_bytes("_GLOBAL__N")) { add_text(&out, "(anonymous namespace)") }
+        else { add_bytes(&out, name) }
+        self.at += length
+    }
+
+    mutating func unqualified(_ out: inout core.Buffer<u8>, scope: ReadSpan<u8>) {
+        self.no_return = false
+        if self.peek() == 76 && self.peek_at(1) >= 48 && self.peek_at(1) <= 57 { self.at += 1 }
+        let byte = self.peek()
+        let next = self.peek_at(1)
+        if byte >= 48 && byte <= 57 { self.source_name(&out) }
+        else if byte == 67 && (next >= 49 && next <= 53) {
+            self.at += 2
+            add_bytes(&out, last_component(scope))
+            self.no_return = true
+        } else if byte == 68 && (next >= 48 && next <= 53) {
+            self.at += 2
+            out.append(126)
+            add_bytes(&out, last_component(scope))
+            self.no_return = true
+        } else if byte == 85 && next == 108 {
+            self.at += 2
+            add_text(&out, "{lambda(")
+            let outer = self.in_lambda
+            self.in_lambda = true
+            self.parameters(&out, until: 69)
+            self.in_lambda = outer
+            if !self.take(69) { self.fail(); return }
+            var which = self.number()
+            if which < 0 { which = -1 }
+            if !self.take(95) { self.fail(); return }
+            add_text(&out, ")#")
+            add_number(&out, which + 2)
+            out.append(125)
+        } else if byte == 85 && next == 116 {
+            self.at += 2
+            var which = self.number()
+            if which < 0 { which = -1 }
+            if !self.take(95) { self.fail(); return }
+            add_text(&out, "{unnamed type#")
+            add_number(&out, which + 2)
+            out.append(125)
+        } else { self.operator_name(&out) }
+        while !self.failed && self.peek() == 66 {
+            self.at += 1
+            add_text(&out, "[abi:")
+            self.source_name(&out)
+            out.append(93)
+        }
+    }
+    mutating func operator_name(_ out: inout core.Buffer<u8>) {
+        let a = self.peek()
+        let b = self.peek_at(1)
+        if a == 0 || b == 0 { self.fail(); return }
+        self.at += 2
+        if a == 99 && b == 118 {
+            add_text(&out, "operator ")
+            self.type_text(&out)
+            self.no_return = true
+            return
+        }
+        if a == 108 && b == 105 {
+            add_text(&out, "operator\"\" ")
+            self.source_name(&out)
+            return
+        }
+        let table: [(StaticString, StaticString); 48] = [("nw", " new"), ("na", " new[]"), ("dl", " delete"), ("da", " delete[]"), ("ps", "+"),
+            ("ng", "-"), ("ad", "&"), ("de", "*"), ("co", "~"), ("pl", "+"), ("mi", "-"), ("ml", "*"), ("dv", "/"), ("rm", "%"), ("an", "&"),
+            ("or", "|"), ("eo", "^"), ("aS", "="), ("pL", "+="), ("mI", "-="), ("mL", "*="), ("dV", "/="), ("rM", "%="), ("aN", "&="),
+            ("oR", "|="), ("eO", "^="), ("ls", "<<"), ("rs", ">>"), ("lS", "<<="), ("rS", ">>="), ("eq", "=="), ("ne", "!="), ("lt", "<"),
+            ("gt", ">"), ("le", "<="), ("ge", ">="), ("ss", "<=>"), ("nt", "!"), ("aa", "&&"), ("oo", "||"), ("pp", "++"), ("mm", "--"),
+            ("cm", ","), ("pm", "->*"), ("pt", "->"), ("cl", "()"), ("ix", "[]"), ("qu", "?")]
+        for (code, text) in table {
+            let letters = core.string_bytes(code)
+            if letters[0] == a && letters[1] == b {
+                add_text(&out, "operator")
+                add_text(&out, text)
+                return
+            }
+        }
+        self.fail()
+    }
+
+    mutating func template_args(_ out: inout core.Buffer<u8>) {
+        if !self.take(73) { self.fail(); return }
+        let record = self.type_depth == 0
+        var found = core.buffer<u8>(capacity: 64)
+        var found_at = core.buffer<u32>(capacity: 8)
+        var found_pack = core.buffer<u32>(capacity: 8)
+        var found_count = core.buffer<u32>(capacity: 8)
+        var found_split = core.buffer<u32>(capacity: 8)
+        var found_shape = core.buffer<u8>(capacity: 8)
+        var element_split = core.buffer<u32>(capacity: 0)
+        var element_shape = core.buffer<u8>(capacity: 0)
+        var elements = core.buffer<u8>(capacity: 0)
+        var element_at = core.buffer<u32>(capacity: 1)
+        element_at.append(0)
+        found_at.append(0)
+        if out.count() != 0 && out[out.count() - 1] == 60 { out.append(32) }
+        out.append(60)
+        var first = true
+        // libiberty writes `> >` where a `>` would follow another, except after
+        // an empty pack that was not the first argument (it takes back the comma
+        // it wrote for the pack, and no longer sees the `>` before it).
+        var after_empty_pack = false
+        while !self.failed && self.peek() != 69 {
+            if self.peek() == 0 { self.fail(); return }
+            var argument = core.buffer<u8>(capacity: 32)
+            if self.peek() == 74 {
+                self.at += 1
+                found_pack.append(u32(element_at.count()))
+                var count: u32 = 0
+                while !self.failed && self.peek() != 69 {
+                    if self.peek() == 0 { self.fail(); return }
+                    var one = core.buffer<u8>(capacity: 32)
+                    var split = 0
+                    let shape = self.template_arg(&one, &split)
+                    add_bytes(&elements, one.span())
+                    element_at.append(u32(elements.count()))
+                    element_split.append(u32(split))
+                    element_shape.append(u8(shape))
+                    if count != 0 { add_text(&argument, ", ") }
+                    add_bytes(&argument, one.span())
+                    count += 1
+                }
+                self.at += 1
+                found_count.append(count)
+                found_split.append(u32(argument.count()))
+                found_shape.append(u8(type_plain))
+            } else {
+                var split = 0
+                let shape = self.template_arg(&argument, &split)
+                found_pack.append(0)
+                found_count.append(0)
+                found_split.append(u32(split))
+                found_shape.append(u8(shape))
+            }
+            add_bytes(&found, argument.span())
+            found_at.append(u32(found.count()))
+            after_empty_pack = argument.count() == 0 && !first
+            if argument.count() == 0 { continue }
+            if !first { add_text(&out, ", ") }
+            first = false
+            add_bytes(&out, argument.span())
+        }
+        self.at += 1
+        if out.count() != 0 && out[out.count() - 1] == 62 && !after_empty_pack { out.append(32) }
+        out.append(62)
+        if out.count() > demangle_output_limit { self.fail() }
+        if record && !self.failed {
+            self.targs = consume found
+            self.targ_at = consume found_at
+            self.packs = consume elements
+            self.pack_at = consume element_at
+            self.targ_pack = consume found_pack
+            self.targ_count = consume found_count
+            self.targ_split = consume found_split
+            self.targ_shape = consume found_shape
+            self.pack_split = consume element_split
+            self.pack_shape = consume element_shape
+        }
+    }
+
+    mutating func template_arg(_ out: inout core.Buffer<u8>, _ split: inout Int) -> Int {
+        let byte = self.peek()
+        if byte == 76 {
+            self.literal(&out)
+            split = out.count()
+            return type_plain
+        }
+        if byte == 74 {
+            self.at += 1
+            var first = true
+            while !self.failed && self.peek() != 69 {
+                if self.peek() == 0 { self.fail(); return type_plain }
+                if !first { add_text(&out, ", ") }
+                first = false
+                var inner = 0
+                _ = self.template_arg(&out, &inner)
+            }
+            self.at += 1
+            split = out.count()
+            return type_plain
+        }
+        if byte == 88 { self.fail(); return type_plain }
+        var left = core.buffer<u8>(capacity: 32)
+        var right = core.buffer<u8>(capacity: 0)
+        self.type_depth += 1
+        let shape = self.type_parts(&left, &right)
+        self.type_depth -= 1
+        add_bytes(&out, left.span())
+        split = out.count()
+        add_bytes(&out, right.span())
+        if out.count() > demangle_output_limit { self.fail() }
+        return shape
+    }
+
+    mutating func literal(_ out: inout core.Buffer<u8>) {
+        self.at += 1
+        if self.peek() == 95 && self.peek_at(1) == 90 {
+            self.at += 2
+            self.encoding(&out)
+            if !self.take(69) { self.fail() }
+            return
+        }
+        let kind = self.peek()
+        var named = core.buffer<u8>(capacity: 16)
+        self.type_depth += 1
+        self.type_text(&named)
+        self.type_depth -= 1
+        if self.failed { return }
+        let all = self.input.span()
+        let begin = self.at
+        while self.peek() != 69 && self.peek() != 0 { self.at += 1 }
+        if self.peek() == 0 { self.fail(); return }
+        let value = all[begin..<self.at]
+        self.at += 1
+        if kind == 98 && value.count == 1 {
+            if value[0] == 49 { add_text(&out, "true") } else { add_text(&out, "false") }
+            return
+        }
+        let plain = kind == 105 || kind == 106 || kind == 108 || kind == 109 || kind == 120 || kind == 121
+        if !plain {
+            out.append(40)
+            add_bytes(&out, named.span())
+            out.append(41)
+        }
+        for digit in value { if digit == 110 { out.append(45) } else { out.append(digit) } }
+        if kind == 106 { add_text(&out, "u") }
+        if kind == 108 { add_text(&out, "l") }
+        if kind == 109 { add_text(&out, "ul") }
+        if kind == 120 { add_text(&out, "ll") }
+        if kind == 121 { add_text(&out, "ull") }
+    }
+
+    mutating func type_text(_ out: inout core.Buffer<u8>) {
+        var left = core.buffer<u8>(capacity: 32)
+        var right = core.buffer<u8>(capacity: 0)
+        _ = self.type_parts(&left, &right)
+        add_bytes(&out, left.span())
+        add_bytes(&out, right.span())
+        if out.count() > demangle_output_limit { self.fail() }
+    }
+    mutating func add_sub_parts(_ left: borrowing core.Buffer<u8>, _ right: borrowing core.Buffer<u8>) {
+        var whole = core.buffer<u8>(capacity: left.count() + right.count())
+        add_bytes(&whole, left.span())
+        add_bytes(&whole, right.span())
+        self.add_sub(whole.span())
+    }
+
+    mutating func type_parts(_ left: inout core.Buffer<u8>, _ right: inout core.Buffer<u8>) -> Int {
+        self.depth += 1
+        if self.depth > demangle_depth_limit { self.fail() }
+        if self.failed { self.depth -= 1; return type_plain }
+        let shape = self.type_inner(&left, &right)
+        self.depth -= 1
+        return shape
+    }
+    mutating func type_inner(_ left: inout core.Buffer<u8>, _ right: inout core.Buffer<u8>) -> Int {
+        let byte = self.peek()
+        let next = self.peek_at(1)
+        let builtins: [(u8, StaticString); 21] = [(118, "void"), (119, "wchar_t"), (98, "bool"), (99, "char"), (97, "signed char"),
+            (104, "unsigned char"), (115, "short"), (116, "unsigned short"), (105, "int"), (106, "unsigned int"), (108, "long"),
+            (109, "unsigned long"), (120, "long long"), (121, "unsigned long long"), (110, "__int128"), (111, "unsigned __int128"),
+            (102, "float"), (100, "double"), (101, "long double"), (103, "__float128"), (122, "...")]
+        for (letter, text) in builtins {
+            if byte == letter {
+                self.at += 1
+                add_text(&left, text)
+                return type_plain
+            }
+        }
+        if byte == 68 {
+            let longer: [(u8, StaticString); 6] = [(110, "decltype(nullptr)"), (105, "char32_t"), (115, "char16_t"), (117, "char8_t"),
+                (97, "auto"), (99, "decltype(auto)")]
+            for (letter, text) in longer {
+                if next == letter {
+                    self.at += 2
+                    add_text(&left, text)
+                    return type_plain
+                }
+            }
+            if next == 112 {
+                self.at += 2
+                let pattern = self.at
+                let outer_index = self.pack_index
+                let outer_seen = self.pack_seen
+                let candidates = self.sub_at.count()
+                let candidate_bytes = self.subs.count()
+                self.pack_index = 0
+                self.pack_seen = -1
+                var one = core.buffer<u8>(capacity: 32)
+                self.type_text(&one)
+                let count = self.pack_seen
+                if count < 0 {
+                    add_bytes(&left, one.span())
+                    add_text(&left, "...")
+                } else {
+                    if count > 0 { add_bytes(&left, one.span()) }
+                    var element = 1
+                    while element < count && !self.failed {
+                        while self.sub_at.count() > candidates { _ = self.sub_at.pop(); _ = self.sub_parameter.pop() }
+                        while self.subs.count() > candidate_bytes { _ = self.subs.pop() }
+                        self.at = pattern
+                        self.pack_index = element
+                        var next = core.buffer<u8>(capacity: 32)
+                        self.type_text(&next)
+                        add_text(&left, ", ")
+                        add_bytes(&left, next.span())
+                        element += 1
+                    }
+                }
+                self.pack_index = outer_index
+                self.pack_seen = outer_seen
+                self.add_sub(left.span())
+                return type_plain
+            }
+            self.fail()
+            return type_plain
+        }
+        if byte == 114 || byte == 86 || byte == 75 {
+            self.at += 1
+            let shape = self.type_parts(&left, &right)
+            if shape == type_function { self.fail(); return type_plain }
+            if byte == 114 { add_text(&left, " restrict") }
+            if byte == 86 { add_text(&left, " volatile") }
+            if byte == 75 { add_text(&left, " const") }
+            self.add_sub_parts(left, right)
+            return shape
+        }
+        if byte == 80 || byte == 82 || byte == 79 {
+            self.at += 1
+            var inner_right = core.buffer<u8>(capacity: 0)
+            let shape = self.type_parts(&left, &inner_right)
+            if shape != type_plain { add_text(&left, " (") }
+            if byte == 80 { add_text(&left, "*") }
+            let count = left.count()
+            let to_reference = shape == type_plain && count != 0 && left[count - 1] == 38
+            if to_reference {
+                let both = count >= 2 && left[count - 2] == 38
+                if byte == 82 && both { _ = left.pop() }
+            } else {
+                if byte == 82 { add_text(&left, "&") }
+                if byte == 79 { add_text(&left, "&&") }
+            }
+            if shape != type_plain { right.append(41) }
+            var from = 0
+            if shape == type_function && inner_right.count() != 0 && inner_right[0] == 32 { from = 1 }
+            let rest = inner_right.span()
+            add_bytes(&right, rest[from..<rest.count])
+            self.add_sub_parts(left, right)
+            return type_plain
+        }
+        if byte == 70 {
+            self.at += 1
+            _ = self.take(89)
+            self.type_text(&left)
+            add_text(&right, " (")
+            self.parameters(&right, until: 69)
+            if !self.take(69) { self.fail(); return type_plain }
+            right.append(41)
+            self.add_sub_parts(left, right)
+            return type_function
+        }
+        if byte == 65 {
+            self.at += 1
+            let bound = self.number()
+            if !self.take(95) { self.fail(); return type_plain }
+            var inner_right = core.buffer<u8>(capacity: 0)
+            _ = self.type_parts(&left, &inner_right)
+            add_text(&right, " [")
+            if bound >= 0 { add_number(&right, bound) }
+            right.append(93)
+            var from = 0
+            if inner_right.count() != 0 && inner_right[0] == 32 { from = 1 }
+            let rest = inner_right.span()
+            add_bytes(&right, rest[from..<rest.count])
+            self.add_sub_parts(left, right)
+            return type_array
+        }
+        if byte == 83 && next != 116 {
+            self.at += 1
+            _ = self.substitution_parts(&left, &right)
+            if self.peek() == 73 {
+                add_bytes(&left, right.span())
+                right.clear()
+                self.template_args(&left)
+                self.add_sub(left.span())
+                return type_plain
+            }
+            return self.substituted_shape
+        }
+        if byte == 84 && (next == 95 || (next >= 48 && next <= 57) || (next >= 65 && next <= 90)) {
+            self.at += 1
+            let shape = self.template_parameter(&left, &right)
+            self.add_sub_parts(left, right)
+            self.last_sub_is_parameter(self.last_parameter)
+            if self.peek() == 73 {
+                add_bytes(&left, right.span())
+                right.clear()
+                self.template_args(&left)
+                self.add_sub(left.span())
+                return type_plain
+            }
+            return shape
+        }
+        if byte == 84 && (next == 115 || next == 117 || next == 101) { self.at += 2 }
+        if byte == 117 {
+            self.at += 1
+            self.source_name(&left)
+            self.add_sub(left.span())
+            return type_plain
+        }
+        if byte == 78 || byte == 90 || byte == 83 || (byte >= 48 && byte <= 57) || byte == 84 {
+            _ = self.name(&left)
+            self.add_sub(left.span())
+            return type_plain
+        }
+        self.fail()
+        return type_plain
+    }
+
+    mutating func parameters(_ out: inout core.Buffer<u8>, until: u8) {
+        var first = true
+        while !self.failed && self.peek() != until && self.peek() != 0 && self.peek() != 46 {
+            var one = core.buffer<u8>(capacity: 32)
+            self.type_depth += 1
+            self.type_text(&one)
+            self.type_depth -= 1
+            if first && core.bytes_equal(one.span(), core.string_bytes("void")) && (self.peek() == until || self.peek() == 0 || self.peek() == 46) { return }
+            if one.count() == 0 { continue }
+            if !first { add_text(&out, ", ") }
+            first = false
+            add_bytes(&out, one.span())
+            if out.count() > demangle_output_limit { self.fail() }
+        }
+    }
+
+    mutating func nested_name(_ out: inout core.Buffer<u8>) -> Bool {
+        self.at += 1
+        var quals = core.buffer<u8>(capacity: 8)
+        while self.peek() == 114 || self.peek() == 86 || self.peek() == 75 {
+            if self.peek() == 114 { add_text(&quals, " restrict") }
+            if self.peek() == 86 { add_text(&quals, " volatile") }
+            if self.peek() == 75 { add_text(&quals, " const") }
+            self.at += 1
+        }
+        if self.peek() == 82 { add_text(&quals, " &"); self.at += 1 }
+        else if self.peek() == 79 { add_text(&quals, " &&"); self.at += 1 }
+        var has_args = false
+        var count = 0
+        var special = false
+        while !self.failed && self.peek() != 69 {
+            let byte = self.peek()
+            if byte == 0 { self.fail(); return false }
+            count += 1
+            if count > 256 { self.fail(); return false }
+            if byte == 83 && out.count() == 0 {
+                self.at += 1
+                _ = self.substitution(&out)
+                has_args = false
+                continue
+            }
+            if byte == 84 && out.count() == 0 {
+                self.at += 1
+                var rest = core.buffer<u8>(capacity: 0)
+                _ = self.template_parameter(&out, &rest)
+                add_bytes(&out, rest.span())
+                self.add_sub(out.span())
+                self.last_sub_is_parameter(self.last_parameter)
+                has_args = false
+                continue
+            }
+            if byte == 73 {
+                if out.count() == 0 || has_args { self.fail(); return false }
+                self.template_args(&out)
+                has_args = true
+                if self.peek() != 69 { self.add_sub(out.span()) }
+                continue
+            }
+            var one = core.buffer<u8>(capacity: 32)
+            self.unqualified(&one, scope: out.span())
+            special = self.no_return
+            if out.count() != 0 { add_text(&out, "::") }
+            add_bytes(&out, one.span())
+            has_args = false
+            if self.peek() != 69 { self.add_sub(out.span()) }
+        }
+        self.at += 1
+        if out.count() == 0 { self.fail() }
+        self.member = consume quals
+        self.no_return = special
+        return has_args
+    }
+
+    mutating func name(_ out: inout core.Buffer<u8>) -> Bool {
+        self.depth += 1
+        if self.depth > demangle_depth_limit { self.fail() }
+        if self.failed { self.depth -= 1; return false }
+        let has_args = self.name_inner(&out)
+        self.depth -= 1
+        return has_args
+    }
+    mutating func name_inner(_ out: inout core.Buffer<u8>) -> Bool {
+        let byte = self.peek()
+        if byte == 78 { return self.nested_name(&out) }
+        if byte == 90 {
+            self.at += 1
+            self.encoding(&out, return_type: false)
+            if !self.take(69) { self.fail(); return false }
+            self.member.clear()
+            self.no_return = false
+            add_text(&out, "::")
+            var has_args = false
+            if self.take(115) { add_text(&out, "string literal") }
+            else {
+                var inner = core.buffer<u8>(capacity: 32)
+                has_args = self.name(&inner)
+                add_bytes(&out, inner.span())
+            }
+            if self.peek() == 95 {
+                self.at += 1
+                if self.take(95) { _ = self.number(); _ = self.take(95) } else { _ = self.number() }
+            }
+            return has_args
+        }
+        if byte == 83 && self.peek_at(1) == 116 {
+            self.at += 2
+            add_text(&out, "std::")
+            var one = core.buffer<u8>(capacity: 32)
+            self.unqualified(&one, scope: core.string_bytes("std"))
+            add_bytes(&out, one.span())
+        } else if byte == 83 {
+            self.at += 1
+            _ = self.substitution(&out)
+            if self.peek() != 73 { self.fail(); return false }
+            self.template_args(&out)
+            return true
+        } else {
+            self.unqualified(&out, scope: core.string_bytes(""))
+        }
+        if self.peek() == 73 {
+            let special = self.no_return
+            self.add_sub(out.span())
+            self.template_args(&out)
+            self.no_return = special
+            return true
+        }
+        return false
+    }
+
+    mutating func encoding(_ out: inout core.Buffer<u8>, return_type: Bool = true) {
+        self.depth += 1
+        if self.depth > demangle_depth_limit { self.fail() }
+        if !self.failed { self.encoding_inner(&out, return_type: return_type) }
+        self.depth -= 1
+    }
+    mutating func encoding_inner(_ out: inout core.Buffer<u8>, return_type: Bool) {
+        let byte = self.peek()
+        let next = self.peek_at(1)
+        if byte == 84 {
+            let tables: [(u8, StaticString); 4] = [(86, "vtable for "), (84, "VTT for "), (73, "typeinfo for "), (83, "typeinfo name for ")]
+            for (letter, text) in tables {
+                if next == letter {
+                    self.at += 2
+                    add_text(&out, text)
+                    self.type_text(&out)
+                    return
+                }
+            }
+            if next == 104 || next == 118 {
+                self.at += 2
+                _ = self.take(110)
+                if self.number() < 0 || !self.take(95) { self.fail(); return }
+                if next == 118 {
+                    _ = self.take(110)
+                    if self.number() < 0 || !self.take(95) { self.fail(); return }
+                    add_text(&out, "virtual thunk to ")
+                } else { add_text(&out, "non-virtual thunk to ") }
+                self.encoding(&out)
+                return
+            }
+            self.fail()
+            return
+        }
+        if byte == 71 && next == 86 {
+            self.at += 2
+            add_text(&out, "guard variable for ")
+            var guarded = core.buffer<u8>(capacity: 64)
+            _ = self.name(&guarded)
+            add_bytes(&out, guarded.span())
+            return
+        }
+        self.member.clear()
+        var named = core.buffer<u8>(capacity: 64)
+        let has_args = self.name(&named)
+        if self.failed { return }
+        let quals = copied(self.member.span())
+        let after = self.peek()
+        if after == 0 || after == 69 || after == 46 {
+            add_bytes(&out, named.span())
+            return
+        }
+        if has_args && !self.no_return {
+            var returned = core.buffer<u8>(capacity: 32)
+            self.type_depth += 1
+            self.type_text(&returned)
+            self.type_depth -= 1
+            if return_type {
+                add_bytes(&out, returned.span())
+                out.append(32)
+            }
+        }
+        add_bytes(&out, named.span())
+        out.append(40)
+        self.parameters(&out, until: 69)
+        out.append(41)
+        add_bytes(&out, quals.span())
+    }
+}
+
+public func demangle_cxx(_ name: ReadSpan<u8>) -> Optional<core.Buffer<u8>> {
+    if name.count < 3 || name.count > demangle_input_limit || name[0] != 95 || name[1] != 90 { return .none }
+    var reader = Demangler(input: copied(name), subs: core.buffer<u8>(capacity: 128), sub_at: core.buffer<u32>(capacity: 16),
+        sub_parameter: core.buffer<u32>(capacity: 16),
+        targs: core.buffer<u8>(capacity: 0), targ_at: core.buffer<u32>(capacity: 1), packs: core.buffer<u8>(capacity: 0),
+        pack_at: core.buffer<u32>(capacity: 1), targ_pack: core.buffer<u32>(capacity: 0), targ_count: core.buffer<u32>(capacity: 0),
+        targ_split: core.buffer<u32>(capacity: 0), targ_shape: core.buffer<u8>(capacity: 0), pack_split: core.buffer<u32>(capacity: 0),
+        pack_shape: core.buffer<u8>(capacity: 0),
+        member: core.buffer<u8>(capacity: 0))
+    reader.at = 2
+    reader.sub_at.append(0)
+    reader.targ_at.append(0)
+    var out = core.buffer<u8>(capacity: name.count * 2)
+    reader.encoding(&out)
+    if reader.failed || out.count() == 0 { return .none }
+    if reader.at < name.count {
+        if name[reader.at] != 46 { return .none }
+        add_text(&out, " [clone ")
+        add_bytes(&out, name[reader.at..<name.count])
+        out.append(93)
+    }
+    return .some(consume out)
+}
+
+public func rust_legacy_name(_ demangled: ReadSpan<u8>) -> Optional<core.Buffer<u8>> {
+    if demangled.count < 20 { return .none }
+    let hash = demangled.count - 19
+    if demangled[hash] != 58 || demangled[hash + 1] != 58 || demangled[hash + 2] != 104 { return .none }
+    for k in hash + 3..<demangled.count {
+        let byte = demangled[k]
+        if !((byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)) { return .none }
+    }
+    let path = demangled[0..<hash]
+    var out = core.buffer<u8>(capacity: path.count)
+    let escapes: [(StaticString, u8); 8] = [("LT", 60), ("GT", 62), ("LP", 40), ("RP", 41), ("C", 44), ("RF", 38), ("BP", 42), ("SP", 64)]
+    var at = 0
+    while at < path.count {
+        let byte = path[at]
+        if byte == 46 && at + 1 < path.count && path[at + 1] == 46 { add_text(&out, "::"); at += 2; continue }
+        if byte == 36 {
+            var end = at + 1
+            while end < path.count && path[end] != 36 { end += 1 }
+            if end < path.count {
+                let code = path[at + 1..<end]
+                var value: Int = -1
+                for (text, character) in escapes { if core.bytes_equal(code, core.string_bytes(text)) { value = Int(character) } }
+                if value < 0 && code.count >= 2 && code.count <= 3 && code[0] == 117 {
+                    value = 0
+                    for k in 1..<code.count {
+                        let digit = code[k]
+                        if digit >= 48 && digit <= 57 { value = value * 16 + Int(digit - 48) }
+                        else if digit >= 97 && digit <= 102 { value = value * 16 + Int(digit - 87) }
+                        else { value = -256 }
+                    }
+                }
+                if value > 0 && value < 128 {
+                    out.append(u8(value))
+                    at = end + 1
+                    continue
+                }
+            }
+        }
+        // An underscore before an escape at the start of a name only keeps the
+        // name from starting with a dollar sign.
+        if byte == 95 && at + 1 < path.count && path[at + 1] == 36 && (at == 0 || path[at - 1] == 58) { at += 1; continue }
+        out.append(byte)
+        at += 1
+    }
+    return .some(consume out)
+}
+
+public func demangled_name(_ name: ReadSpan<u8>) -> Optional<core.Buffer<u8>> {
+    guard case .some(let text) = demangle_cxx(name) else { return .none }
+    if case .some(let rust) = rust_legacy_name(text.span()) { return .some(consume rust) }
+    return .some(consume text)
+}

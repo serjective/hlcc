@@ -1,0 +1,234 @@
+import core
+import hlcc_core
+
+const ahead_steps: Int = 4096
+const ahead_unseen: u8 = 0
+const ahead_number: u8 = 1
+const ahead_address: u8 = 2
+const ahead_named: u8 = 3
+struct Seen {
+    var kind: u8 = ahead_unseen
+    var number: u64 = 0
+    var base: u32 = 0
+}
+struct Ahead {
+    var kind: core.Buffer<u8>
+    var number: core.Buffer<u64>
+    var base: core.Buffer<u32>
+    var touched: core.Buffer<u32>
+    var inside: core.Buffer<Bool>
+    var blocks: core.Buffer<u32>
+    var handed: core.Buffer<Seen>
+    var next: core.Buffer<Seen>
+    var next_names: core.Buffer<u32>
+    var target: u32 = 0
+}
+
+func type_named(_ f: borrowing hlcc_core.MirFunction, _ edit: borrowing Edit, _ name: u32) -> hlcc_core.TypeId {
+    if name >= made_constant { return edit.constants[Int(name - made_constant)].ty }
+    if name == 0 || name > edit.count { return hlcc_core.TypeId() }
+    return f.instructions[Int(name) - 1].ty
+}
+
+func seen(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: borrowing Edit, _ home: borrowing core.Buffer<u32>,
+    _ run: borrowing Ahead, _ value: u32) -> Seen {
+    let name = edit.resolve(value)
+    if name == 0 { return Seen() }
+    let ty = type_named(f, edit, name)
+    if name >= made_constant {
+        if !module.types.is_integer(ty) { return Seen() }
+        return Seen(kind: ahead_number, number: masked(u64(truncating: edit.constants[Int(name - made_constant)].immediate()), module.types.bits(ty, module.target)))
+    }
+    if name > edit.count { return Seen() }
+    if run.kind[Int(name)] != ahead_unseen { return Seen(kind: run.kind[Int(name)], number: run.number[Int(name)], base: run.base[Int(name)]) }
+    if run.inside[Int(home[Int(name)])] { return Seen() }
+    let made = f.instructions[Int(name) - 1]
+    if made.opcode == .constant && module.types.is_integer(ty) { return Seen(kind: ahead_number, number: masked(u64(truncating: made.immediate()), module.types.bits(ty, module.target))) }
+    if made.opcode == .global_address { return Seen(kind: ahead_address, number: 0, base: name) }
+    return Seen(kind: ahead_named, number: 0, base: name)
+}
+
+func run_block(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: borrowing Edit, _ home: borrowing core.Buffer<u32>,
+    _ run: inout Ahead, _ block: Int, _ out: inout core.Buffer<Way>) -> Bool {
+    let first = Int(f.blocks[block].first)
+    let count = Int(f.blocks[block].count)
+    if count == 0 { return false }
+    var parameters = 0
+    for offset in 0..<count - 1 {
+        let made = f.instructions[first + offset]
+        let value = first + offset + 1
+        var found = Seen()
+        let bits = module.types.bits(made.ty, module.target)
+        switch made.opcode {
+        case .parameter:
+            if parameters >= run.handed.count() { return false }
+            found = run.handed[parameters]
+            parameters += 1
+        case .constant:
+            if module.types.is_integer(made.ty) { found = Seen(kind: ahead_number, number: masked(u64(truncating: made.immediate()), bits)) }
+        case .global_address:
+            found = Seen(kind: ahead_address, number: 0, base: u32(value))
+        case .offset:
+            let from = seen(f, module, edit, home, run, made.a)
+            let by = seen(f, module, edit, home, run, made.b)
+            if from.kind == ahead_address && by.kind == ahead_number { found = Seen(kind: ahead_address, number: from.number &+ by.number, base: from.base) }
+        case .load:
+            let from = seen(f, module, edit, home, run, made.a)
+            if from.kind == ahead_address && !made.volatile && made.atomic == .none && module.types.is_integer(made.ty) && bits != 0 && bits <= 64 {
+                if case .some(let bytes) = constant_bytes(f, module, from.base, from.number, u64((bits + 7) / 8)) { found = Seen(kind: ahead_number, number: masked(bytes, bits)) }
+            }
+        case .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .compare, .extend, .truncate:
+            let left = seen(f, module, edit, home, run, made.a)
+            var right = Seen(kind: ahead_number)
+            if made.opcode != .extend && made.opcode != .truncate { right = seen(f, module, edit, home, run, made.b) }
+            let source_type = type_named(f, edit, edit.resolve(made.a))
+            if left.kind == ahead_number && right.kind == ahead_number && module.types.is_integer(made.ty) && module.types.is_integer(source_type) {
+                let source = module.types.bits(source_type, module.target)
+                if case .some(let answer) = hlcc_core.fold(made, masked(left.number, source), masked(right.number, source), bits, source) {
+                    found = Seen(kind: ahead_number, number: masked(answer, bits))
+                }
+            }
+        default:
+            return false
+        }
+        if found.kind == ahead_unseen { return false }
+        run.kind[value] = found.kind
+        run.number[value] = found.number
+        run.base[value] = found.base
+        run.touched.append(u32(value))
+    }
+    let last = first + count - 1
+    let end = f.instructions[last]
+    var taken = 0
+    if end.opcode == .branch {
+        let asked = seen(f, module, edit, home, run, end.a)
+        if asked.kind != ahead_number { return false }
+        if asked.number == 0 { taken = 1 }
+    } else if end.opcode != .jump { return false }
+    ways(f, last, &out)
+    if taken >= out.count() { return false }
+    run.target = out[taken].target - 1
+    run.next.clear()
+    run.next_names.clear()
+    for place in 0..<out[taken].count {
+        let value = f.pool[out[taken].first + place]
+        let what = seen(f, module, edit, home, run, value)
+        if what.kind == ahead_unseen { return false }
+        run.next.append(what)
+        run.next_names.append(value)
+    }
+    return true
+}
+
+func run_ahead(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: inout Edit) {
+    let blocks = f.blocks.count()
+    let count = f.instructions.count()
+    if blocks < 3 { return }
+    var home = core.buffer_repeating<u32>(0, count: count + 1)
+    var incoming = core.buffer_repeating<u32>(0, count: blocks)
+    var out = core.buffer<Way>(capacity: 8)
+    for block in 0..<blocks {
+        if f.blocks[block].count == 0 { continue }
+        for index in Int(f.blocks[block].first)..<Int(f.blocks[block].first) + Int(f.blocks[block].count) { home[index + 1] = u32(block) }
+        ways(f, last_of(f.blocks[block]), &out)
+        for which in 0..<out.count() { incoming[Int(out[which].target) - 1] += 1 }
+    }
+    var run = Ahead(kind: core.buffer_repeating<u8>(ahead_unseen, count: count + 1), number: core.buffer_repeating<u64>(0, count: count + 1),
+        base: core.buffer_repeating<u32>(0, count: count + 1), touched: core.buffer<u32>(capacity: 64), inside: core.buffer_repeating<Bool>(false, count: blocks),
+        blocks: core.buffer<u32>(capacity: 8), handed: core.buffer<Seen>(capacity: 8), next: core.buffer<Seen>(capacity: 8), next_names: core.buffer<u32>(capacity: 8))
+    var inner = core.buffer<Way>(capacity: 8)
+    var read = core.buffer<u32>(capacity: 8)
+    var first_names = core.buffer<u32>(capacity: 8)
+    for from in 0..<blocks {
+        if f.blocks[from].count == 0 { continue }
+        let last = last_of(f.blocks[from])
+        let ending = f.instructions[last].opcode
+        if ending != .jump && ending != .branch { continue }
+        ways(f, last, &out)
+        for which in 0..<out.count() {
+            let header = Int(out[which].target) - 1
+            if header == from || incoming[header] < 2 { continue }
+            for index in 0..<run.touched.count() { run.kind[Int(run.touched[index])] = ahead_unseen }
+            run.touched.clear()
+            for index in 0..<run.blocks.count() { run.inside[Int(run.blocks[index])] = false }
+            run.blocks.clear()
+            run.handed.clear()
+            first_names.clear()
+            var known = true
+            for place in 0..<out[which].count {
+                let what = seen(f, module, edit, home, run, f.pool[out[which].first + place])
+                if what.kind == ahead_unseen { known = false }
+                run.handed.append(what)
+                first_names.append(f.pool[out[which].first + place])
+            }
+            if !known { continue }
+            var current = header
+            var steps = 0
+            var turned = false
+            var stopped = false
+            var given = core.buffer<Seen>(capacity: 8)
+            var given_names = core.buffer<u32>(capacity: 8)
+            for index in 0..<run.handed.count() { given.append(run.handed[index]); given_names.append(first_names[index]) }
+            while steps < ahead_steps {
+                steps += Int(f.blocks[current].count)
+                let mark = run.touched.count()
+                if !run_block(f, module, edit, home, &run, current, &inner) {
+                    if !run.inside[current] {
+                        for index in mark..<run.touched.count() { run.kind[Int(run.touched[index])] = ahead_unseen }
+                        run.touched.truncate(count: mark)
+                        stopped = true
+                    }
+                    break
+                }
+                if run.inside[current] { turned = true } else { run.inside[current] = true; run.blocks.append(u32(current)) }
+                current = Int(run.target)
+                run.handed.clear()
+                given.clear()
+                given_names.clear()
+                for index in 0..<run.next.count() { run.handed.append(run.next[index]); given.append(run.next[index]); given_names.append(run.next_names[index]) }
+            }
+            if !stopped || !turned || run.inside[from] || current == from { continue }
+            var ways_in = 0
+            var sound = true
+            for other in 0..<blocks {
+                if run.inside[other] || f.blocks[other].count == 0 { continue }
+                ways(f, last_of(f.blocks[other]), &inner)
+                for way in 0..<inner.count() {
+                    let to = Int(inner[way].target) - 1
+                    if !run.inside[to] { continue }
+                    ways_in += 1
+                    if to != header || other != from { sound = false }
+                }
+            }
+            if !sound || ways_in != 1 { continue }
+            var values = core.buffer<u32>(capacity: given.count())
+            for index in 0..<given.count() {
+                let what = given[index]
+                if what.kind == ahead_number { values.append(edit.constant(type_named(f, edit, edit.resolve(given_names[index])), what.number)) }
+                else if what.kind == ahead_named { values.append(what.base) }
+                else if what.kind == ahead_address && what.number == 0 && !run.inside[Int(home[Int(what.base)])] { values.append(what.base) }
+                else { sound = false }
+            }
+            var read_outside = core.buffer<u32>(capacity: 8)
+            for index in 0..<count {
+                if !sound { break }
+                if run.inside[Int(home[index + 1])] { continue }
+                operands(f, index, &read)
+                for position in 0..<read.count() {
+                    let name = edit.resolve(read[position])
+                    if name == 0 || name > edit.count || !run.inside[Int(home[Int(name)])] { continue }
+                    if run.kind[Int(name)] != ahead_number { sound = false; break }
+                    read_outside.append(name)
+                }
+            }
+            if !sound { continue }
+            for index in 0..<read_outside.count() {
+                let name = read_outside[index]
+                if edit.replace[Int(name)] != 0 { continue }
+                edit.replace[Int(name)] = edit.constant(f.instructions[Int(name) - 1].ty, run.number[Int(name)])
+            }
+            send(&edit, last * 2 + which, u32(current) + 1, values)
+            return
+        }
+    }
+}

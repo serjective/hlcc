@@ -1,0 +1,543 @@
+import core
+import hlcc_core
+
+extension Preprocessor {
+    func top_bytes(_ sources: borrowing core.Buffer<hlcc_core.SourceFile>) -> ReadSpan<u8> from sources {
+        return sources.at(Int(self.files[self.files.count() - 1].file.index) - 1).pointee.bytes.span()
+    }
+    func word_is(_ token: Token, _ word: StaticString, _ symbols: borrowing hlcc_core.Interner) -> Bool {
+        return token.kind == .identifier && core.bytes_equal(symbols.bytes(hlcc_core.SymbolId(index: token.payload)), core.string_bytes(word))
+    }
+
+    mutating func directive(_ hash: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        let top = self.files.count() - 1
+        let first = self.peek_file(sources, &symbols, &diagnostics)
+        if first.kind == .end_of_file || first.flags & flag_start_of_line != 0 { return false }
+        if self.words.define == 0 { self.intern_words(&symbols) }
+        let name = self.file_token(sources, &symbols, &diagnostics)
+        var word: u32 = 0
+        if name.kind == .identifier { word = name.payload }
+        let opens_guard = self.files[top].guard_state == 0 && word == self.words.ifndef
+        if self.files[top].guard_state != 1 && !opens_guard { self.files[top].guard_state = 3 }
+        if name.kind != .identifier {
+            self.read_line(sources, &symbols, &diagnostics)
+            diagnostics.report(self.problem("a directive name must follow '#'", name))
+            return false
+        }
+        if word == self.words.include || word == self.words.include_next {
+            self.include_after = word == self.words.include_next
+            return self.include(name, sources, &symbols, &diagnostics)
+        }
+        if word == self.words.error || word == self.words.warning {
+            self.message(name, word == self.words.error, sources, &symbols, &diagnostics)
+            return false
+        }
+        self.read_line(sources, &symbols, &diagnostics)
+        if word == self.words.define { self.define(0, name, &symbols, sources, &diagnostics) }
+        else if word == self.words.undef { self.undefine(name, &diagnostics) }
+        else if word == self.words.ifdef || word == self.words.ifndef {
+            let wanted = word == self.words.ifdef
+            let defined = self.defined_operand(name, &diagnostics)
+            if opens_guard && self.line.count() == 1 && self.line[0].kind == .identifier {
+                self.files[top].guard_state = 1
+                self.files[top].guard_symbol = self.line[0].payload
+                self.files[top].guard_level = u32(self.conditionals.count())
+            } else if opens_guard { self.files[top].guard_state = 3 }
+            self.open_conditional(name, defined == wanted, sources, &symbols, &diagnostics)
+        } else if word == self.words.condition {
+            if self.start_probes(sources, &symbols, &diagnostics) {
+                self.pending_probe = 1
+                self.pending_name = name
+                return true
+            }
+            self.open_conditional(name, self.condition(name, 0, sources, &symbols, &diagnostics), sources, &symbols, &diagnostics)
+        } else if word == self.words.elif || word == self.words.elifdef || word == self.words.elifndef || word == self.words.otherwise {
+            self.leave_group(name, sources, &symbols, &diagnostics)
+        } else if word == self.words.endif { self.close_conditional(name, &diagnostics) }
+        else if word == self.words.pragma { self.pragma(name, sources, &symbols, &diagnostics) }
+        else if self.dialect.plain_keywords() && self.word_is(name, "embed", symbols) {
+            self.protect_header(0)
+            self.expand_line(0, sources, &symbols, &diagnostics)
+            return self.request_resource(name, EmbedRequest(), sources, symbols, &diagnostics)
+        }
+        else if word == self.words.line { self.line_directive(name, sources, &symbols, &diagnostics) }
+        else if self.dialect.assembler {
+        } else {
+            diagnostics.report(self.problem("unknown or unsupported directive '{}'", name, subject: hlcc_core.SymbolId(index: name.payload)))
+        }
+        return self.pending_probe != 0
+    }
+
+    mutating func resume_probe(_ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        if self.probe_needed(0, sources, &symbols, &diagnostics) { return false }
+        let kind = self.pending_probe
+        let name = self.pending_name
+        self.pending_probe = 0
+        let chosen = self.condition(name, 0, sources, &symbols, &diagnostics)
+        if kind == 1 { self.open_conditional(name, chosen, sources, &symbols, &diagnostics) }
+        else if chosen { self.conditionals[self.conditionals.count() - 1].taken = true }
+        else { self.skip_group(sources, &symbols, &diagnostics) }
+        return self.pending_probe == 0
+    }
+    func word_symbol(_ word: StaticString, _ symbols: inout hlcc_core.Interner) -> u32 {
+        if case .ok(let symbol) = symbols.intern(core.string_bytes(word)) { return symbol.index }
+        return 0xffff_ffff
+    }
+    mutating func intern_words(_ symbols: inout hlcc_core.Interner) {
+        self.words.define = self.word_symbol("define", &symbols)
+        self.words.has_feature = self.word_symbol("__has_feature", &symbols)
+        self.words.has_extension = self.word_symbol("__has_extension", &symbols)
+        self.words.has_attribute = self.word_symbol("__has_attribute", &symbols)
+        self.words.has_c_attribute = self.word_symbol("__has_c_attribute", &symbols)
+        self.words.has_builtin = self.word_symbol("__has_builtin", &symbols)
+        self.words.undef = self.word_symbol("undef", &symbols)
+        self.words.include = self.word_symbol("include", &symbols)
+        self.words.include_next = self.word_symbol("include_next", &symbols)
+        self.words.condition = self.word_symbol("if", &symbols)
+        self.words.ifdef = self.word_symbol("ifdef", &symbols)
+        self.words.ifndef = self.word_symbol("ifndef", &symbols)
+        self.words.elif = self.word_symbol("elif", &symbols)
+        self.words.elifdef = self.word_symbol("elifdef", &symbols)
+        self.words.elifndef = self.word_symbol("elifndef", &symbols)
+        self.words.otherwise = self.word_symbol("else", &symbols)
+        self.words.endif = self.word_symbol("endif", &symbols)
+        self.words.error = self.word_symbol("error", &symbols)
+        self.words.warning = self.word_symbol("warning", &symbols)
+        self.words.pragma = self.word_symbol("pragma", &symbols)
+        self.words.line = self.word_symbol("line", &symbols)
+    }
+    mutating func undefine(_ name: Token, _ diagnostics: inout hlcc_core.Diagnostics) {
+        if self.line.count() < 1 || self.line[0].kind != .identifier {
+            diagnostics.report(self.problem("#undef needs a macro name", name))
+            return
+        }
+        if self.line.count() > 1 { diagnostics.report(self.problem("extra tokens after the macro name", self.line[1])) }
+        if Int(self.line[0].payload) < self.by_symbol.count() { self.by_symbol[Int(self.line[0].payload)] = 0 }
+    }
+
+    public mutating func undefine_symbol(_ symbol: hlcc_core.SymbolId) {
+        if Int(symbol.index) < self.by_symbol.count() { self.by_symbol[Int(symbol.index)] = 0 }
+    }
+
+    mutating func defined_operand(_ name: Token, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        if self.line.count() < 1 || self.line[0].kind != .identifier {
+            diagnostics.report(self.problem("this directive needs a macro name", name))
+            return false
+        }
+        if self.line.count() > 1 { diagnostics.report(self.problem("extra tokens after the macro name", self.line[1])) }
+        return self.macro_of(self.line[0].payload) != 0 || self.feature_test(self.line[0]) != 0
+    }
+    mutating func open_conditional(_ name: Token, _ taken: Bool, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) {
+        self.conditionals.append(Conditional(taken: taken, loc: name.loc))
+        if !taken { self.skip_group(sources, &symbols, &diagnostics) }
+    }
+
+    mutating func leave_group(_ name: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) {
+        let top = self.files.count() - 1
+        if self.conditionals.count() <= Int(self.files[top].conditional_base) {
+            diagnostics.report(self.problem("#{} without #if", name, subject: hlcc_core.SymbolId(index: name.payload)))
+            return
+        }
+        let open = self.conditionals.count() - 1
+        if self.conditionals[open].seen_else {
+            diagnostics.report(self.problem("#{} after #else", name, subject: hlcc_core.SymbolId(index: name.payload)))
+        }
+        if name.payload == self.words.otherwise { self.conditionals[open].seen_else = true }
+        if self.files[top].guard_state == 1 && u32(open) == self.files[top].guard_level { self.files[top].guard_state = 3 }
+        self.skip_group(sources, &symbols, &diagnostics)
+    }
+    mutating func close_conditional(_ name: Token, _ diagnostics: inout hlcc_core.Diagnostics) {
+        let top = self.files.count() - 1
+        if self.conditionals.count() <= Int(self.files[top].conditional_base) {
+            diagnostics.report(self.problem("#endif without #if", name))
+            return
+        }
+        _ = self.conditionals.pop()
+        if self.files[top].guard_state == 1 && u32(self.conditionals.count()) == self.files[top].guard_level {
+            self.files[top].guard_state = 2
+        }
+    }
+
+    mutating func skip_group(_ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) {
+        let top = self.files.count() - 1
+        var ignored = hlcc_core.diagnostics(limit: 0)
+        var nesting = 0
+        var token = self.peek_file(sources, &symbols, &diagnostics)
+        self.files[top].has_peek = false
+        while token.kind != .end_of_file {
+            if token.kind != .hash || token.flags & flag_start_of_line == 0 {
+                token = self.files[top].lexer.next_directive(self.top_bytes(sources), &ignored)
+                continue
+            }
+            let name = self.files[top].lexer.next_raw(self.top_bytes(sources), &symbols, &ignored)
+            if name.kind != .identifier || name.flags & flag_start_of_line != 0 { token = name; continue }
+            let bytes = self.top_bytes(sources)
+            let start = Int(name.loc - self.files[top].base)
+            let word = bytes[start..<start + Int(name.payload)]
+            if word.count < 2 || (word[0] != 105 && word[0] != 101) {
+                token = self.files[top].lexer.next_raw(self.top_bytes(sources), &symbols, &ignored)
+                continue
+            }
+            if core.bytes_equal(word, core.string_bytes("if")) || core.bytes_equal(word, core.string_bytes("ifdef")) ||
+                core.bytes_equal(word, core.string_bytes("ifndef")) {
+                nesting += 1
+            } else if core.bytes_equal(word, core.string_bytes("endif")) {
+                if nesting == 0 {
+                    self.read_line(sources, &symbols, &diagnostics)
+                    self.close_conditional(name, &diagnostics)
+                    return
+                }
+                nesting -= 1
+            } else if nesting == 0 && self.resume_group(name, word, sources, &symbols, &diagnostics) { return }
+            if self.pending_probe != 0 { return }
+            if self.files[top].has_peek {
+                token = self.files[top].peek
+                self.files[top].has_peek = false
+                continue
+            }
+            token = self.files[top].lexer.next_raw(self.top_bytes(sources), &symbols, &ignored)
+        }
+        self.files[top].peek = token
+        self.files[top].has_peek = true
+    }
+
+    mutating func resume_group(_ name: Token, _ word: ReadSpan<u8>, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        let is_else = core.bytes_equal(word, core.string_bytes("else"))
+        let is_elif = core.bytes_equal(word, core.string_bytes("elif"))
+        let is_elifdef = core.bytes_equal(word, core.string_bytes("elifdef"))
+        let is_elifndef = core.bytes_equal(word, core.string_bytes("elifndef"))
+        if !is_else && !is_elif && !is_elifdef && !is_elifndef { return false }
+        let top = self.files.count() - 1
+        let open = self.conditionals.count() - 1
+        if self.files[top].guard_state == 1 && u32(open) == self.files[top].guard_level { self.files[top].guard_state = 3 }
+        if self.conditionals[open].seen_else {
+            diagnostics.report(self.problem("a conditional group after #else", name))
+            return false
+        }
+        if is_else { self.conditionals[open].seen_else = true }
+        if self.conditionals[open].taken { return false }
+        self.read_line(sources, &symbols, &diagnostics)
+        var chosen = true
+        if is_elif {
+            if self.start_probes(sources, &symbols, &diagnostics) {
+                self.pending_probe = 2
+                self.pending_name = name
+                return false
+            }
+            chosen = self.condition(name, 0, sources, &symbols, &diagnostics)
+        }
+        if is_elifdef || is_elifndef {
+            if !self.dialect.plain_keywords() {
+                diagnostics.report(self.problem("#elifdef and #elifndef need C23", name))
+            }
+            chosen = self.defined_operand(name, &diagnostics) == is_elifdef
+        }
+        if chosen { self.conditionals[open].taken = true }
+        return chosen
+    }
+
+    mutating func message(_ name: Token, _ is_error: Bool, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) {
+        let top = self.files.count() - 1
+        let rest = self.files[top].lexer.rest_of_line(self.top_bytes(sources))
+        var text = core.buffer<u8>(capacity: 64)
+        self.append_text(rest, sources, symbols, &text)
+        var subject = hlcc_core.SymbolId()
+        if case .ok(let symbol) = symbols.intern(text.span()) { subject = symbol }
+        var severity = hlcc_core.Severity.warning
+        var message: StaticString = "#warning: {}"
+        if is_error { severity = .error; message = "#error: {}" }
+        else if self.in_system_file() { return }
+        var warning: u8 = 0
+        if !is_error { warning = hlcc_core.warning_cpp }
+        diagnostics.report(hlcc_core.Diagnostic(code: .invalid_token, message: message, span: self.span_of(name),
+            severity: severity, subject: subject, warning: warning))
+    }
+
+    mutating func pragma(_ name: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) {
+        if self.line.count() == 4 && self.line[1].kind == .l_paren && self.line[2].kind == .string && self.line[3].kind == .r_paren &&
+            token_prefix(self.line[2].flags) == .none {
+            let pushes = self.word_is(self.line[0], "push_macro", symbols)
+            if pushes || self.word_is(self.line[0], "pop_macro", symbols) {
+                self.macro_pragma(pushes, sources, &symbols)
+                return
+            }
+        }
+        if self.line.count() == 1 && self.word_is(self.line[0], "once", symbols) {
+            let file = self.files[self.files.count() - 1].file
+            while self.once.count() <= Int(file.index) { self.once.append(0) }
+            self.once[Int(file.index)] = 1
+            return
+        }
+        if self.line.count() != 0 && self.word_is(self.line[0], "pack", symbols) && self.pack_pragma(name, sources, symbols) { return }
+        if self.line.count() != 0 && self.word_is(self.line[0], "mark", symbols) { return }
+        if self.line.count() >= 2 && (self.word_is(self.line[0], "GCC", symbols) || self.word_is(self.line[0], "clang", symbols)) {
+            if self.word_is(self.line[1], "diagnostic", symbols) || self.word_is(self.line[1], "optimize", symbols) ||
+                self.word_is(self.line[1], "push_options", symbols) || self.word_is(self.line[1], "pop_options", symbols) { return }
+            if self.word_is(self.line[1], "system_header", symbols) {
+                self.mark_system(self.files[self.files.count() - 1].file)
+                return
+            }
+            if self.word_is(self.line[1], "visibility", symbols) && self.line.count() >= 3 {
+                if self.word_is(self.line[2], "pop", symbols) && self.line.count() == 3 {
+                    if self.visibility_stack.count() != 0 {
+                        self.visibility = self.visibility_stack[self.visibility_stack.count() - 1]
+                        _ = self.visibility_stack.pop()
+                    }
+                    self.output.append(Token(kind: .pragma_visibility, flags: flag_start_of_line, loc: name.loc, payload: self.visibility | 0x100))
+                    return
+                }
+                if self.line.count() == 6 && self.word_is(self.line[2], "push", symbols) && self.line[3].kind == .l_paren && self.line[5].kind == .r_paren {
+                    var wanted: u32 = 3
+                    if self.word_is(self.line[4], "default", symbols) { wanted = 0 }
+                    if self.word_is(self.line[4], "hidden", symbols) || self.word_is(self.line[4], "internal", symbols) { wanted = 1 }
+                    if self.word_is(self.line[4], "protected", symbols) { wanted = 2 }
+                    if wanted != 3 {
+                        self.visibility_stack.append(self.visibility)
+                        self.visibility = wanted
+                        self.output.append(Token(kind: .pragma_visibility, flags: flag_start_of_line, loc: name.loc, payload: wanted))
+                        return
+                    }
+                }
+            }
+        }
+        var subject = hlcc_core.SymbolId()
+        if self.line.count() != 0 && self.line[0].kind == .identifier { subject = hlcc_core.SymbolId(index: self.line[0].payload) }
+        if self.in_system_file() && (self.line.count() == 0 || !self.word_is(self.line[0], "pack", symbols)) { return }
+        diagnostics.report(hlcc_core.Diagnostic(code: .unsupported, message: "pragma '{}' is not supported and is ignored",
+            span: self.span_of(name), severity: .warning, subject: subject, warning: hlcc_core.warning_unknown_pragmas))
+    }
+
+    mutating func pragma_operator(_ name: Token, _ floor: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) {
+        let open = self.pull(floor, sources, &symbols, &diagnostics)
+        var text = Pulled()
+        var close = Pulled()
+        if open.valid && open.token.kind == .l_paren { text = self.pull(floor, sources, &symbols, &diagnostics) }
+        if text.valid && text.token.kind == .string { close = self.pull(floor, sources, &symbols, &diagnostics) }
+        else if text.valid {
+            let mark = self.arguments.count()
+            var depth = 0
+            var current = text
+            var ended = false
+            while current.valid && !(current.from_file && current.token.kind == .end_of_file) {
+                if current.token.kind == .l_paren { depth += 1 }
+                if current.token.kind == .r_paren {
+                    if depth == 0 { ended = true; break }
+                    depth -= 1
+                }
+                self.arguments.append(current.token)
+                current = self.pull(floor, sources, &symbols, &diagnostics)
+            }
+            let made = self.pieces.count()
+            if ended { self.expand_argument(mark, self.arguments.count(), sources, &symbols, &diagnostics) }
+            self.arguments.truncate(count: mark)
+            text = Pulled()
+            if ended && self.pieces.count() == made + 1 && self.pieces[made].kind == .string {
+                text = Pulled(token: self.pieces[made], valid: true)
+                close = Pulled(token: current.token, valid: true)
+            }
+            self.pieces.truncate(count: made)
+        }
+        if !close.valid || close.token.kind != .r_paren {
+            diagnostics.report(self.problem("_Pragma needs one string literal in parentheses", name))
+            return
+        }
+        var spelled = core.buffer<u8>(capacity: 64)
+        self.append_text(text.token, sources, symbols, &spelled)
+        var plain = core.buffer<u8>(capacity: spelled.count())
+        var index = 0
+        while index < spelled.count() && spelled[index] != 34 { index += 1 }
+        index += 1
+        while index + 1 < spelled.count() {
+            if spelled[index] == 92 && index + 2 < spelled.count() && (spelled[index + 1] == 34 || spelled[index + 1] == 92) { index += 1 }
+            plain.append(spelled[index])
+            index += 1
+        }
+        let offset = self.scratch.count()
+        for byte in plain.span() { self.scratch.append(byte) }
+        self.scratch.append(10)
+        guard case .ok(let base) = self.locations.enter_scratch(offset: offset, length: plain.count()) else { return }
+        var scanner = lexer(hlcc_core.FileId(), base: base, self.dialect, plain.span())
+        self.line.clear()
+        while true {
+            let token = scanner.next(plain.span(), &symbols, &diagnostics)
+            if token.kind == .end_of_file { break }
+            self.line.append(token)
+        }
+        self.pragma(name, sources, &symbols, &diagnostics)
+    }
+
+    mutating func macro_pragma(_ pushes: Bool, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner) {
+        var text = core.buffer<u8>(capacity: 32)
+        self.append_text(self.line[2], sources, symbols, &text)
+        if text.count() < 3 { return }
+        let spelled = text.span()
+        guard case .ok(let symbol) = symbols.intern(spelled[1..<spelled.count - 1]) else { return }
+        if pushes {
+            self.macro_stack.append(symbol.index)
+            self.macro_stack.append(self.macro_of(symbol.index))
+            return
+        }
+        var at = self.macro_stack.count() - 2
+        while at >= 0 && self.macro_stack[at] != symbol.index { at -= 2 }
+        if at < 0 { return }
+        self.bind(symbol.index, self.macro_stack[at + 1])
+        for index in (at + 2)..<self.macro_stack.count() { self.macro_stack[index - 2] = self.macro_stack[index] }
+        self.macro_stack.truncate(count: self.macro_stack.count() - 2)
+    }
+
+    mutating func line_directive(_ name: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) {
+        self.expand_line(0, sources, &symbols, &diagnostics)
+        var text = core.buffer<u8>(capacity: 32)
+        var number: i64 = 0
+        var valid = self.work.count() >= 1 && self.work.count() <= 2 && self.work[0].kind == .number
+        if valid {
+            self.append_text(self.work[0], sources, symbols, &text)
+            for byte in text.span() {
+                if byte < 48 || byte > 57 || number > 214748364 { valid = false; break }
+                number = number * 10 + i64(byte - 48)
+            }
+        }
+        if valid && self.work.count() == 2 { valid = self.work[1].kind == .string && token_prefix(self.work[1].flags) == .none }
+        if !valid || number == 0 {
+            diagnostics.report(self.problem("#line needs a line number from 1 to 2147483647 and at most a file name", name))
+            return
+        }
+        var here = 0
+        if case .some(let place) = self.locations.resolve(SourceLocation(position: name.loc)) {
+            if !place.scratch && place.file.index != 0 && Int(place.file.index) <= sources.count() {
+                if case .some(let location) = sources.at(Int(place.file.index) - 1).pointee.locate(Int(place.offset)) { here = location.line }
+            }
+        }
+        let top = self.files.count() - 1
+        self.files[top].line_shift = number - i64(here) - 1
+        if self.work.count() == 2 {
+            text.clear()
+            self.append_text(self.work[1], sources, symbols, &text)
+            self.files[top].line_name_first = u32(self.line_names.count())
+            self.files[top].line_name_count = u32(text.count() - 2)
+            for index in 1..<(text.count() - 1) { self.line_names.append(text[index]) }
+        }
+    }
+
+    mutating func pack_pragma(_ name: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: borrowing hlcc_core.Interner) -> Bool {
+        let count = self.line.count()
+        if count < 3 || self.line[1].kind != .l_paren || self.line[count - 1].kind != .r_paren { return false }
+        var at = 2
+        var pushes = false
+        var pops = false
+        if at < count - 1 && self.word_is(self.line[at], "push", symbols) {
+            pushes = true
+            at += 1
+            if at < count - 1 {
+                if self.line[at].kind != .comma { return false }
+                at += 1
+                if at >= count - 1 { return false }
+            }
+        } else if at < count - 1 && self.word_is(self.line[at], "pop", symbols) {
+            pops = true
+            at += 1
+        }
+        var value = self.pack
+        var given = false
+        if at < count - 1 {
+            if self.line[at].kind != .number || pops { return false }
+            var text = core.buffer<u8>(capacity: 4)
+            self.append_text(self.line[at], sources, symbols, &text)
+            value = 0
+            for byte in text.span() {
+                if byte < 48 || byte > 57 || value > 16 { return false }
+                value = value * 10 + u32(byte - 48)
+            }
+            if value != 1 && value != 2 && value != 4 && value != 8 && value != 16 { return false }
+            given = true
+            at += 1
+        }
+        if at != count - 1 { return false }
+        if pushes { self.pack_stack.append(self.pack) }
+        if pops {
+            if self.pack_stack.count() != 0 {
+                value = self.pack_stack[self.pack_stack.count() - 1]
+                _ = self.pack_stack.pop()
+            }
+        } else if !pushes && !given { value = 0 }
+        self.pack = value
+        self.output.append(Token(kind: .pragma_pack, flags: flag_start_of_line, loc: name.loc, payload: value))
+        return true
+    }
+
+    mutating func include(_ name: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        let top = self.files.count() - 1
+        self.include_text.clear()
+        self.include_site = name
+        self.include_from = self.files[top].file
+        var found = false
+        if case .some(let header) = self.files[top].lexer.header_name(self.top_bytes(sources)) {
+            var text = core.buffer<u8>(capacity: 64)
+            self.append_text(header, sources, symbols, &text)
+            for index in 1..<(text.count() - 1) { self.include_text.append(text[index]) }
+            self.include_angled = true
+            found = true
+            self.read_line(sources, &symbols, &diagnostics)
+            if self.line.count() != 0 { diagnostics.report(self.problem("extra tokens after the header name", self.line[0])) }
+        } else {
+            self.read_line(sources, &symbols, &diagnostics)
+            found = self.include_from_line(name, sources, &symbols, &diagnostics)
+        }
+        if !found || self.include_text.count() == 0 {
+            diagnostics.report(self.problem("#include needs \"file\" or <file>", name))
+            return false
+        }
+        if self.files.count() >= 200 {
+            diagnostics.report(self.problem("#include is nested too deeply", name))
+            return false
+        }
+        return true
+    }
+
+    mutating func include_from_line(_ name: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        self.expand_line(0, sources, &symbols, &diagnostics)
+        if self.work.count() == 0 { return false }
+        var text = core.buffer<u8>(capacity: 64)
+        if self.work[0].kind == .string && token_prefix(self.work[0].flags) == .none {
+            self.append_text(self.work[0], sources, symbols, &text)
+            for index in 1..<(text.count() - 1) { self.include_text.append(text[index]) }
+            self.include_angled = false
+            if self.work.count() > 1 { diagnostics.report(self.problem("extra tokens after the header name", self.work[1])) }
+            return true
+        }
+        if self.work[0].kind != .less || self.work[self.work.count() - 1].kind != .greater { return false }
+        for index in 1..<(self.work.count() - 1) {
+            if index != 1 && self.work[index].flags & flag_leading_space != 0 { self.include_text.append(32) }
+            text.clear()
+            self.append_text(self.work[index], sources, symbols, &text)
+            for byte in text.span() { self.include_text.append(byte) }
+        }
+        self.include_angled = true
+        return true
+    }
+
+    mutating func expand_line(_ from: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) {
+        self.work.clear()
+        let mark = self.arguments.count()
+        for index in from..<self.line.count() { self.arguments.append(self.line[index]) }
+        let pieces_mark = self.pieces.count()
+        self.expand_argument(mark, self.arguments.count(), sources, &symbols, &diagnostics)
+        self.arguments.truncate(count: mark)
+        for index in pieces_mark..<self.pieces.count() { self.work.append(self.pieces[index]) }
+        self.pieces.truncate(count: pieces_mark)
+    }
+}

@@ -1,0 +1,408 @@
+import core
+import sync
+
+let frame_dropped: u64 = 0xffff_ffff_ffff_ffff
+let frame_is_fde: u64 = 1
+let frame_is_dead: u64 = 2
+
+// Size zero marks the terminator. A negative size means a truncated record or an unsupported
+// 64-bit length.
+func frame_record(_ content: ReadSpan<u8>, _ at: Int) -> (Int, Bool) {
+    if content.count - at < 4 { return (-1, false) }
+    let length = le32(content, at)
+    if length == 0 { return (0, false) }
+    if length == 0xffff_ffff || length < 4 || Int(length) > content.count - at - 4 { return (-1, false) }
+    return (Int(length) + 4, le32(content, at + 4) != 0)
+}
+
+extension Link {
+    func find_frames(_ file: Int, record: Bool, worker: Int, _ counts: Cells, _ cells: Cells, _ bad: Flags) {
+        let section = Int(self.files[file].frame_section)
+        if !self.files[file].live || section == 0 { return }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let row = self.files[file].object.sections[section]
+        let content = bytes[Int(row.offset)..<Int(row.offset) + Int(row.size)]
+        var relocations = 0
+        var table = 0
+        if row.relocations != 0 {
+            let rela = self.files[file].object.sections[Int(row.relocations)]
+            relocations = Int(rela.size) / elf_rela_size
+            table = Int(rela.offset)
+        }
+        let first = Int(self.frame_first[file])
+        var next = 0
+        var at = 0
+        var count = 0
+        var last_offset: u64 = 0
+        while at < content.count {
+            let (size, fde) = frame_record(content, at)
+            if size < 0 { bad.set(file); return }
+            if size == 0 { break }
+            let begin = next
+            while next < relocations && le64(bytes, table + next * elf_rela_size) < u64(at + size) {
+                let offset = le64(bytes, table + next * elf_rela_size)
+                if offset < last_offset || offset < u64(at) { bad.set(file); return }
+                last_offset = offset
+                next += 1
+            }
+            if record {
+                var what: u64 = 0
+                var identity: u64 = 0
+                if fde {
+                    what = frame_is_fde
+                    if !(begin < next && le64(bytes, table + begin * elf_rela_size) == u64(at + 8)) {
+                        what = what | frame_is_dead
+                    } else {
+                        let symbol = Int(le64(bytes, table + begin * elf_rela_size + 8) >> 32)
+                        if symbol < self.files[file].object.symbol_count {
+                            let defined = Int(self.files[file].object.symbol_section(bytes, symbol))
+                            if defined != 0 && defined < self.files[file].places.count() &&
+                                (self.files[file].places[defined].section == 0 || self.files[file].places[defined].folded) {
+                                what = what | frame_is_dead
+                            }
+                        }
+                    }
+                } else {
+                    var pool: u32 = 1
+                    var shared = next - begin <= 1
+                    if next - begin == 1 {
+                        let info = le64(bytes, table + begin * elf_rela_size + 8)
+                        let symbol = Int(info >> 32)
+                        var id = SymId()
+                        if symbol >= self.files[file].object.first_global && symbol < self.files[file].object.symbol_count { id = self.global_id(file, symbol) }
+                        if id.index == 0 || le64(bytes, table + begin * elf_rela_size + 16) != 0 { shared = false }
+                        pool = (id.index &* 0x9e37_79b1) ^ u32(truncating: le64(bytes, table + begin * elf_rela_size) - u64(at)) ^ (u32(truncating: info) << 20)
+                        if pool < 2 { pool = 2 }
+                    }
+                    if shared {
+                        let id = self.frame_ids.intern(file: u32(file), at: u32(Int(row.offset) + at), length: u32(size), pool: pool, worker: worker, self.files)
+                        self.frame_ids.offer(id, u64(first + count))
+                        identity = u64(id.index)
+                    }
+                }
+                cells.put((first + count) * 3, (u64(at) << 32) | u64(size))
+                cells.put((first + count) * 3 + 1, (identity << 8) | what)
+            }
+            count += 1
+            at += size
+        }
+        if !record { counts.put(file, u64(count)) }
+    }
+
+    mutating func plan_frames(_ workers: borrowing Pool) {
+        let files = self.files.count()
+        var any = false
+        for f in 0..<files { if self.files[f].live && self.files[f].frame_section != 0 { any = true } }
+        if !any { return }
+        self.frame_first = core.buffer_zeroed<u64>(count: files + 1)
+        var counted = core.buffer_zeroed<u64>(count: files + 1)
+        var flags = core.buffer_zeroed<u8>(count: files + 1)
+        var counts = Cells(base: nil, count: files + 1)
+        var bad = Flags(base: nil, count: files + 1)
+        unsafe {
+            counts = Cells(base: &counted[0], count: files + 1)
+            bad = Flags(base: &flags[0], count: files + 1)
+        }
+        let nothing = Cells(base: nil, count: 0)
+        let count = { [link = borrow self, to = counts, none = nothing, wrong = bad] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.find_frames(f, record: false, worker: worker, to, none, wrong) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, count)
+        var total = 0
+        for f in 0..<files {
+            self.frame_first[f] = u64(total)
+            total += Int(counted[f])
+        }
+        self.frame_first[files] = u64(total)
+        if !self.frame_ids.reserve(total) {
+            self.problems.append(Problem(code: .input_limit, message: "the inputs have too many call-frame records"))
+            return
+        }
+        self.frames = core.buffer_zeroed<u64>(count: total * 3 + 3)
+        var cells = Cells(base: nil, count: total * 3 + 3)
+        unsafe { cells = Cells(base: &self.frames[0], count: total * 3 + 3) }
+        let find = { [link = borrow self, to = cells, none = nothing, wrong = bad] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.find_frames(f, record: true, worker: worker, none, to, wrong) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, find)
+        for f in 0..<files {
+            if flags[f] != 0 {
+                self.problems.append(Problem(code: .unsupported_input, message: ".eh_frame section that cannot be taken apart", input: u32(f + 1)))
+            }
+        }
+        self.frame_place = core.buffer_zeroed<u64>(count: self.frame_ids.count() + 1)
+        self.frame_base = core.buffer_zeroed<u64>(count: files + 1)
+        var shares = core.buffer_zeroed<u64>(count: files + 1)
+        var share_cells = Cells(base: nil, count: files + 1)
+        var places = Cells(base: nil, count: self.frame_place.count())
+        unsafe {
+            share_cells = Cells(base: &shares[0], count: files + 1)
+            places = Cells(base: &self.frame_place[0], count: self.frame_place.count())
+        }
+        let place = { [link = borrow self, records = cells, at = places, sizes = share_cells] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.place_frames(f, records, at, sizes) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, place)
+        var size: u64 = 0
+        for f in 0..<files {
+            self.frame_base[f] = size
+            size += shares[f]
+        }
+        self.frame_base[files] = size
+        var flags_whole = core.buffer_zeroed<u8>(count: files + 1)
+        var broken = Flags(base: nil, count: files + 1)
+        unsafe { broken = Flags(base: &flags_whole[0], count: files + 1) }
+        let shift = { [link = borrow self, records = cells, at = places, wrong = broken] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end {
+                link.pointee.shift_frames(f, records, at)
+                if !link.pointee.frames_are_whole(f) { wrong.set(f) }
+            }
+            return ()
+        }
+        each(workers, count: files, grain: 8, shift)
+        for f in 0..<files {
+            if flags_whole[f] != 0 {
+                self.problems.append(Problem(code: .malformed_input, message: "frame description entry without its common information entry", input: u32(f + 1)))
+            }
+        }
+        let out = Int(self.frame_output) - 1
+        self.outputs[out].size = size + 4
+        if self.outputs[out].alignment < 8 { self.outputs[out].alignment = 8 }
+    }
+
+    func place_frames(_ file: Int, _ records: Cells, _ places: Cells, _ sizes: Cells) {
+        var size: u64 = 0
+        for i in Int(self.frame_first[file])..<Int(self.frame_first[file + 1]) {
+            let what = records.get(i * 3 + 1)
+            let identity = what >> 8
+            var kept = what & frame_is_dead == 0
+            if what & frame_is_fde == 0 && identity != 0 {
+                kept = self.frame_ids.claim_of(SymId(index: u32(truncating: identity))) == u64(i)
+                if kept { places.put(Int(identity), size) }
+            }
+            if kept {
+                records.put(i * 3 + 2, size)
+                size += records.get(i * 3) & 0xffff_ffff
+            } else {
+                records.put(i * 3 + 2, frame_dropped)
+            }
+        }
+        sizes.put(file, size)
+    }
+
+    func shift_frames(_ file: Int, _ records: Cells, _ places: Cells) {
+        let base = self.frame_base[file]
+        for i in Int(self.frame_first[file])..<Int(self.frame_first[file + 1]) {
+            let at = records.get(i * 3 + 2)
+            if at == frame_dropped { continue }
+            records.put(i * 3 + 2, at + base)
+            let what = records.get(i * 3 + 1)
+            let identity = what >> 8
+            if what & frame_is_fde == 0 && identity != 0 { places.put(Int(identity), places.get(Int(identity)) + base) }
+        }
+    }
+
+    func frame_at(_ file: Int, _ offset: u64) -> Int {
+        var low = Int(self.frame_first[file])
+        var high = Int(self.frame_first[file + 1])
+        if low == high { return -1 }
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if self.frames[middle * 3] >> 32 <= offset { low = middle } else { high = middle }
+        }
+        let start = self.frames[low * 3] >> 32
+        if offset < start || offset >= start + (self.frames[low * 3] & 0xffff_ffff) { return -1 }
+        return low
+    }
+
+    func frame_moved(_ file: Int, _ offset: u64) -> u64 {
+        let record = self.frame_at(file, offset)
+        if record < 0 || self.frames[record * 3 + 2] == frame_dropped { return frame_dropped }
+        return self.frames[record * 3 + 2] + offset - (self.frames[record * 3] >> 32)
+    }
+
+    func frame_symbol(_ file: Int, _ offset: u64) -> u64 {
+        if self.frame_first.count() == 0 { return 0 }
+        let moved = self.frame_moved(file, offset)
+        if moved != frame_dropped { return moved }
+        return self.frame_base[file]
+    }
+
+    func write_frames(_ image: ImageBytes, _ file: Int) {
+        let section = Int(self.files[file].frame_section)
+        if !self.files[file].live || section == 0 { return }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let row = self.files[file].object.sections[section]
+        let base = Int(self.outputs[Int(self.frame_output) - 1].offset)
+        for i in Int(self.frame_first[file])..<Int(self.frame_first[file + 1]) {
+            let place = self.frames[i * 3 + 2]
+            if place == frame_dropped { continue }
+            let start = Int(self.frames[i * 3] >> 32)
+            let size = Int(self.frames[i * 3] & 0xffff_ffff)
+            image.put_bytes(base + Int(place), bytes[Int(row.offset) + start..<Int(row.offset) + start + size])
+            if self.frames[i * 3 + 1] & frame_is_fde == 0 { continue }
+            let pointer = u64(le32(bytes, Int(row.offset) + start + 4))
+            var common = frame_dropped
+            if pointer <= u64(start + 4) {
+                let record = self.frame_at(file, u64(start + 4) - pointer)
+                if record >= 0 && self.frames[record * 3 + 1] & frame_is_fde == 0 && self.frames[record * 3] >> 32 == u64(start + 4) - pointer {
+                    let identity = self.frames[record * 3 + 1] >> 8
+                    if identity != 0 { common = self.frame_place[Int(identity)] } else { common = self.frames[record * 3 + 2] }
+                }
+            }
+            if common == frame_dropped { continue }
+            image.put32(base + Int(place) + 4, u32(truncating: place + 4 - common))
+        }
+    }
+
+    func frames_are_whole(_ file: Int) -> Bool {
+        let section = Int(self.files[file].frame_section)
+        if !self.files[file].live || section == 0 { return true }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let row = self.files[file].object.sections[section]
+        for i in Int(self.frame_first[file])..<Int(self.frame_first[file + 1]) {
+            if self.frames[i * 3 + 2] == frame_dropped || self.frames[i * 3 + 1] & frame_is_fde == 0 { continue }
+            let start = self.frames[i * 3] >> 32
+            let pointer = u64(le32(bytes, Int(row.offset) + Int(start) + 4))
+            if pointer > start + 4 { return false }
+            let record = self.frame_at(file, start + 4 - pointer)
+            if record < 0 || self.frames[record * 3 + 1] & frame_is_fde != 0 || self.frames[record * 3] >> 32 != start + 4 - pointer { return false }
+        }
+        return true
+    }
+}
+
+struct FrameIndexEntry {
+    let start: u64
+    let entry: u64
+}
+
+func read_uleb(_ image: ImageBytes, _ at: Int, _ limit: Int) -> (u64, Int) {
+    var value: u64 = 0
+    var shift: u64 = 0
+    var p = at
+    while p < limit && shift < 64 {
+        let byte = image.get(p)
+        value = value | (u64(byte & 0x7f) << shift)
+        p += 1
+        if byte & 0x80 == 0 { return (value, p) }
+        shift += 7
+    }
+    return (0, -1)
+}
+
+func pointer_size(_ encoding: u8) -> Int {
+    let form = encoding & 0x0f
+    if form == 0 || form == 4 || form == 12 { return 8 }
+    if form == 3 || form == 11 { return 4 }
+    if form == 2 || form == 10 { return 2 }
+    return 0
+}
+
+extension Link {
+    mutating func plan_frame_header() {
+        if !self.eh_frame_hdr || self.frame_output == 0 || self.frame_first.count() == 0 { return }
+        let total = self.frames.count() / 3
+        var kept: u64 = 0
+        for i in 0..<total {
+            if self.frames[i * 3 + 1] & frame_is_fde != 0 && self.frames[i * 3 + 2] != frame_dropped { kept += 1 }
+        }
+        self.frame_header = self.reserve_at(".eh_frame_hdr", kind: section_progbits, flags: flag_alloc, size: 12 + kept * 8, alignment: 4)
+    }
+
+    func fde_encoding(_ image: ImageBytes, _ at: Int) -> Int {
+        let length = Int(le32(image.span(), at))
+        let limit = at + 4 + length
+        if le32(image.span(), at + 4) != 0 { return -1 }
+        let version = image.get(at + 8)
+        var p = at + 9
+        let augmentation = p
+        while p < limit && image.get(p) != 0 { p += 1 }
+        if p >= limit { return -1 }
+        p += 1
+        if image.get(augmentation) != 122 { return 0 }
+        var step = read_uleb(image, p, limit)
+        p = step.1
+        if p < 0 { return -1 }
+        step = read_uleb(image, p, limit)
+        p = step.1
+        if p < 0 { return -1 }
+        if version == 1 { p += 1 } else {
+            step = read_uleb(image, p, limit)
+            p = step.1
+            if p < 0 { return -1 }
+        }
+        step = read_uleb(image, p, limit)
+        p = step.1
+        if p < 0 { return -1 }
+        var letter = augmentation + 1
+        while image.get(letter) != 0 {
+            let c = image.get(letter)
+            if c == 82 { return Int(image.get(p)) }
+            if c == 80 {
+                let size = pointer_size(image.get(p) & 0x7f)
+                if size == 0 { return -1 }
+                p += 1 + size
+            } else if c == 76 { p += 1 }
+            else if c != 83 && c != 66 && c != 71 { return -1 }
+            letter += 1
+        }
+        return 0
+    }
+
+    mutating func write_frame_header(_ image: ImageBytes) {
+        let frames = self.outputs[Int(self.frame_output) - 1]
+        let header = self.reserved_offset(self.frame_header)
+        let header_address = self.reserved_address(self.frame_header)
+        var entries = core.buffer<FrameIndexEntry>(capacity: 1024)
+        var cached_cie = -1
+        var cached_encoding = 0
+        let total = self.frames.count() / 3
+        for i in 0..<total {
+            let place = self.frames[i * 3 + 2]
+            if self.frames[i * 3 + 1] & frame_is_fde == 0 || place == frame_dropped { continue }
+            let at = Int(frames.offset + place)
+            let cie = at + 4 - Int(le32(image.span(), at + 4))
+            if cie != cached_cie {
+                cached_cie = cie
+                cached_encoding = self.fde_encoding(image, cie)
+            }
+            let encoding = cached_encoding
+            let size = pointer_size(u8(truncating: encoding))
+            if encoding < 0 || size == 0 || (encoding & 0x70 != 0 && encoding & 0x70 != 0x10) {
+                self.problems.append(Problem(code: .unsupported_input, message: "call-frame address encoding", number: i64(encoding)))
+                return
+            }
+            var raw: u64 = 0
+            for k in 0..<size { raw = raw | (u64(image.get(at + 8 + k)) << u64(k * 8)) }
+            if encoding & 0x08 != 0 && size < 8 && raw >> u64(size * 8 - 1) != 0 { raw = raw | ~((u64(1) << u64(size * 8)) - 1) }
+            var start = raw
+            if encoding & 0x70 == 0x10 { start = frames.address + place + 8 &+ raw }
+            entries.append(FrameIndexEntry(start: start, entry: frames.address + place))
+        }
+        var before = { [] (a: borrowing FrameIndexEntry, b: borrowing FrameIndexEntry) -> Bool in return a.start < b.start }
+        core.sort(entries.mutable_span(), &before)
+        image.put(header, 1); image.put(header + 1, 27); image.put(header + 2, 3); image.put(header + 3, 59)
+        let pointer = i64(truncating: frames.address &- (header_address + 4))
+        let one: i64 = 1
+        let limit = one << 31
+        image.put32(header + 4, u32(truncating: u64(truncating: pointer)))
+        image.put32(header + 8, u32(entries.count()))
+        for i in 0..<entries.count() {
+            let start = i64(truncating: entries[i].start &- header_address)
+            let entry = i64(truncating: entries[i].entry &- header_address)
+            if start < -limit || start >= limit || entry < -limit || entry >= limit || pointer < -limit || pointer >= limit {
+                self.problems.append(Problem(code: .relocation_range, message: "call-frame index entry does not fit 32 bits"))
+                return
+            }
+            image.put32(header + 12 + i * 8, u32(truncating: u64(truncating: start)))
+            image.put32(header + 16 + i * 8, u32(truncating: u64(truncating: entry)))
+        }
+    }
+}

@@ -1,0 +1,12 @@
+declare asante fn(i32) -> i32
+function osei_later fn(i32) -> i32 {
+b1(%1: i32):
+  jump b3()
+b2():
+  %6 = constant i32 7
+  %7 = add undefined signed i32 %4, %6
+  return %7
+b3():
+  %4 = call asante(%1)
+  jump b2()
+}

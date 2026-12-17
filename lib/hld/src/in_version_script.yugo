@@ -1,0 +1,301 @@
+import core
+
+public struct VersionNode {
+    public let name: u32
+    public let name_length: u32
+    public let parent: u32
+    public let parent_length: u32
+}
+public struct VersionPattern {
+    public let at: u32
+    public let length: u32
+    public let index: u16
+    public let local: Bool
+    public let wildcard: Bool
+    public let cxx: Bool = false
+}
+
+struct VersionExact {
+    let hash: u64
+    let pattern: u32
+}
+public struct VersionScript {
+    public var text: core.Buffer<u8>
+    public var nodes: core.Buffer<VersionNode>
+    public var patterns: core.Buffer<VersionPattern>
+    var exact: core.Buffer<VersionExact>
+    public var has_cxx: Bool = false
+    var wild: core.Buffer<u32>
+
+    public func version_of(_ name: ReadSpan<u8>) -> (Bool, Bool, u16) {
+        let found = self.exact_pattern(name, cxx: false)
+        if found >= 0 {
+            let p = self.patterns[found]
+            return (true, p.local, p.index)
+        }
+        var declared = core.buffer<u8>(capacity: 0)
+        if self.has_cxx {
+            if case .some(let shown) = demangle_cxx(name) { declared = consume shown } else { declared = copied(name) }
+            let exact = self.exact_pattern(declared.span(), cxx: true)
+            if exact >= 0 {
+                let p = self.patterns[exact]
+                return (true, p.local, p.index)
+            }
+        }
+        let all = self.text.span()
+        // Scan backwards because the last matching pattern of each kind wins.
+        var best = 0
+        var local = false
+        var index: u16 = 1
+        var w = self.wild.count()
+        while w > 0 {
+            w -= 1
+            let p = self.patterns[Int(self.wild[w])]
+            let star = p.length == 1 && all[Int(p.at)] == 42
+            var kind = 4
+            if star { kind = 2 }
+            if p.local { kind -= 1 }
+            if kind <= best { continue }
+            if p.cxx {
+                if !glob_matches(all[Int(p.at)..<Int(p.at) + Int(p.length)], declared.span()) { continue }
+            } else if !glob_matches(all[Int(p.at)..<Int(p.at) + Int(p.length)], name) { continue }
+            if kind == 4 { return (true, false, p.index) }
+            best = kind; local = p.local; index = p.index
+        }
+        return (best != 0, local, index)
+    }
+
+    public func exact_pattern(_ name: ReadSpan<u8>, cxx: Bool = false) -> Int {
+        let hash = name_hash(name)
+        var low = 0
+        var high = self.exact.count()
+        while low < high {
+            let middle = (low + high) / 2
+            if self.exact[middle].hash < hash { low = middle + 1 } else { high = middle }
+        }
+        let all = self.text.span()
+        while low < self.exact.count() && self.exact[low].hash == hash {
+            let p = self.patterns[Int(self.exact[low].pattern)]
+            if p.cxx == cxx && core.bytes_equal(all[Int(p.at)..<Int(p.at) + Int(p.length)], name) { return Int(self.exact[low].pattern) }
+            low += 1
+        }
+        return -1
+    }
+
+    public func node_index(_ name: ReadSpan<u8>) -> u16 {
+        for n in 0..<self.nodes.count() { if core.bytes_equal(self.node_name(n), name) { return u16(n + 2) } }
+        return 0
+    }
+
+    public func pattern_text(_ number: Int) -> ReadSpan<u8> from self {
+        let all = self.text.span()
+        return all[Int(self.patterns[number].at)..<Int(self.patterns[number].at) + Int(self.patterns[number].length)]
+    }
+    public func node_name(_ number: Int) -> ReadSpan<u8> from self {
+        let all = self.text.span()
+        return all[Int(self.nodes[number].name)..<Int(self.nodes[number].name) + Int(self.nodes[number].name_length)]
+    }
+}
+public func empty_version_script() -> VersionScript {
+    return VersionScript(text: core.buffer<u8>(capacity: 0), nodes: core.buffer<VersionNode>(capacity: 0), patterns: core.buffer<VersionPattern>(capacity: 0),
+        exact: core.buffer<VersionExact>(capacity: 0), wild: core.buffer<u32>(capacity: 0))
+}
+
+public func glob_matches(_ pattern: ReadSpan<u8>, _ name: ReadSpan<u8>) -> Bool {
+    var p = 0
+    var n = 0
+    var star = -1
+    var resume = 0
+    while n < name.count {
+        if p < pattern.count && pattern[p] == 42 {
+            star = p
+            p += 1
+            resume = n
+            continue
+        }
+        if p < pattern.count {
+            var matched = false
+            var next = p + 1
+            if pattern[p] == 63 { matched = true }
+            else if pattern[p] == 92 && p + 1 < pattern.count {
+                matched = pattern[p + 1] == name[n]
+                next = p + 2
+            } else if pattern[p] == 91 {
+                var q = p + 1
+                var negate = false
+                if q < pattern.count && (pattern[q] == 33 || pattern[q] == 94) { negate = true; q += 1 }
+                var inside = false
+                var first = true
+                while q < pattern.count && (first || pattern[q] != 93) {
+                    first = false
+                    if pattern[q] == 92 && q + 1 < pattern.count {
+                        if name[n] == pattern[q + 1] { inside = true }
+                        q += 2
+                    } else if q + 2 < pattern.count && pattern[q + 1] == 45 && pattern[q + 2] != 93 {
+                        if name[n] >= pattern[q] && name[n] <= pattern[q + 2] { inside = true }
+                        q += 3
+                    } else {
+                        if name[n] == pattern[q] { inside = true }
+                        q += 1
+                    }
+                }
+                if q < pattern.count {
+                    matched = inside != negate
+                    next = q + 1
+                } else { matched = name[n] == 91 }
+            } else { matched = pattern[p] == name[n] }
+            if matched {
+                p = next
+                n += 1
+                continue
+            }
+        }
+        if star < 0 { return false }
+        p = star + 1
+        resume += 1
+        n = resume
+    }
+    while p < pattern.count && pattern[p] == 42 { p += 1 }
+    return p == pattern.count
+}
+func script_space(_ byte: u8) -> Bool { return byte == 32 || byte == 9 || byte == 10 || byte == 13 }
+
+public func read_version_script(_ bytes: ReadSpan<u8>) -> Result<VersionScript, Problem> {
+    var script = empty_version_script()
+    for byte in bytes { script.text.append(byte) }
+    let text = script.text.span()
+    var words = core.buffer<u64>(capacity: 64)
+    var at = 0
+    while at < text.count {
+        let c = text[at]
+        if script_space(c) { at += 1; continue }
+        if c == 35 {
+            while at < text.count && text[at] != 10 { at += 1 }
+            continue
+        }
+        if c == 47 && at + 1 < text.count && text[at + 1] == 42 {
+            at += 2
+            while at + 1 < text.count && !(text[at] == 42 && text[at + 1] == 47) { at += 1 }
+            if at + 1 >= text.count { return .err(malformed("comment in a version script is not closed", at)) }
+            at += 2
+            continue
+        }
+        if c == 123 || c == 125 || c == 59 || c == 58 { words.append((u64(at) << 32) | 1); at += 1; continue }
+        if c == 34 {
+            let begin = at + 1
+            at = begin
+            while at < text.count && text[at] != 34 { at += 1 }
+            if at >= text.count { return .err(malformed("quoted name in a version script is not closed", begin)) }
+            words.append((u64(begin) << 32) | u64(at - begin) | 0x8000_0000)
+            at += 1
+            continue
+        }
+        let begin = at
+        while at < text.count && !script_space(text[at]) && text[at] != 123 && text[at] != 125 && text[at] != 59 && text[at] != 34 &&
+            !(text[at] == 58 && at + 1 < text.count && text[at + 1] != 58 && (at == begin || text[at - 1] != 58)) { at += 1 }
+        if at == begin { return .err(malformed("unexpected character in a version script", at)) }
+        words.append((u64(begin) << 32) | u64(at - begin))
+    }
+    var w = 0
+    var nameless = false
+    while w < words.count() {
+        var name: u64 = 0
+        var named = false
+        if !is_punct(text, words[w], 123) {
+            name = words[w]
+            named = true
+            w += 1
+        }
+        if w >= words.count() || !is_punct(text, words[w], 123) { return .err(malformed("version script node does not start with '{'", word_at(words[w - 1]))) }
+        if (!named && script.nodes.count() != 0) || nameless {
+            return .err(malformed("a version script node without a name must be the only one", word_at(words[w])))
+        }
+        if !named { nameless = true }
+        w += 1
+        var index: u16 = 1
+        if named { index = u16(script.nodes.count() + 2) }
+        var local = false
+        var language = 0
+        while w < words.count() && (language != 0 || !is_punct(text, words[w], 125)) {
+            let word = words[w]
+            if language != 0 && is_punct(text, word, 125) {
+                language = 0
+                w += 1
+                if w < words.count() && is_punct(text, words[w], 59) { w += 1 }
+                continue
+            }
+            if w + 1 < words.count() && is_punct(text, words[w + 1], 58) && word & 0x8000_0000 == 0 {
+                if word_is(text, word, "global") { local = false }
+                else if word_is(text, word, "local") { local = true }
+                else { return .err(malformed("version script section is neither global: nor local:", word_at(word))) }
+                w += 2
+                continue
+            }
+            if word_is(text, word, "extern") && w + 2 < words.count() && words[w + 1] & 0x8000_0000 != 0 && is_punct(text, words[w + 2], 123) {
+                if language != 0 { return .err(unsupported("an extern block inside another in a version script", word_at(word))) }
+                let named = text[word_at(words[w + 1])..<word_at(words[w + 1]) + Int(words[w + 1] & 0x7fff_ffff)]
+                if core.bytes_equal(named, core.string_bytes("C++")) { language = 1 }
+                else if core.bytes_equal(named, core.string_bytes("C")) { language = 2 }
+                else { return .err(unsupported("extern block for a language other than C and C++ in a version script", word_at(words[w + 1]))) }
+                w += 3
+                continue
+            }
+            if word & 1 != 0 && word & 0xffff_ffff == 1 && (text[word_at(word)] == 59 || text[word_at(word)] == 123) {
+                return .err(malformed("unexpected punctuation in a version script", word_at(word)))
+            }
+            let length = Int(word & 0x7fff_ffff)
+            let pattern = text[word_at(word)..<word_at(word) + length]
+            var wildcard = false
+            if word & 0x8000_0000 == 0 { for byte in pattern { if byte == 42 || byte == 63 || byte == 91 || byte == 92 { wildcard = true } } }
+            script.patterns.append(VersionPattern(at: u32(word_at(word)), length: u32(length), index: index, local: local, wildcard: wildcard,
+                cxx: language == 1))
+            if language == 1 { script.has_cxx = true }
+            w += 1
+            if w >= words.count() || !is_punct(text, words[w], 59) {
+                if w < words.count() && is_punct(text, words[w], 125) { continue }
+                return .err(malformed("version script name is not followed by ';'", word_at(word)))
+            }
+            w += 1
+        }
+        if w >= words.count() { return .err(malformed("version script node is not closed", text.count)) }
+        w += 1
+        var parent: u64 = 0
+        if w < words.count() && !is_punct(text, words[w], 59) {
+            parent = words[w]
+            w += 1
+        }
+        if w >= words.count() || !is_punct(text, words[w], 59) { return .err(malformed("version script node is not followed by ';'", text.count)) }
+        w += 1
+        if named {
+            script.nodes.append(VersionNode(name: u32(word_at(name)), name_length: u32(name & 0x7fff_ffff),
+                parent: u32(word_at(parent)), parent_length: u32(parent & 0x7fff_ffff)))
+        }
+    }
+    for i in 0..<script.nodes.count() {
+        let node = script.nodes[i]
+        if node.parent_length == 0 { continue }
+        let wanted = text[Int(node.parent)..<Int(node.parent) + Int(node.parent_length)]
+        var found = false
+        for k in 0..<script.nodes.count() {
+            if core.bytes_equal(text[Int(script.nodes[k].name)..<Int(script.nodes[k].name) + Int(script.nodes[k].name_length)], wanted) { found = true }
+        }
+        if !found { return .err(malformed("version script names a parent version it does not define", Int(node.parent))) }
+    }
+    for i in 0..<script.patterns.count() {
+        if script.patterns[i].wildcard { script.wild.append(u32(i)); continue }
+        script.exact.append(VersionExact(hash: name_hash(script.pattern_text(i)), pattern: u32(i)))
+    }
+    var by_hash = { [] (a: borrowing VersionExact, b: borrowing VersionExact) -> Bool in
+        return a.hash < b.hash || (a.hash == b.hash && a.pattern < b.pattern)
+    }
+    core.sort(script.exact.mutable_span(), &by_hash)
+    return .ok(consume script)
+}
+func word_at(_ word: u64) -> Int { return Int(word >> 32) }
+func is_punct(_ text: ReadSpan<u8>, _ word: u64, _ which: u8) -> Bool {
+    return word & 0x8000_0000 == 0 && word & 0x7fff_ffff == 1 && text[word_at(word)] == which
+}
+func word_is(_ text: ReadSpan<u8>, _ word: u64, _ wanted: StaticString) -> Bool {
+    let length = Int(word & 0x7fff_ffff)
+    return word & 0x8000_0000 == 0 && core.bytes_equal(text[word_at(word)..<word_at(word) + length], core.string_bytes(wanted))
+}

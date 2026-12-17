@@ -1,0 +1,2 @@
+public const plus: u8 = 1
+public const minus: u8 = 2

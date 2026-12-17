@@ -1,0 +1,133 @@
+import core
+
+struct WideInteger: core.Equatable, core.Format {
+    let low: u64 = 0
+    let high: u64 = 0
+
+    func negative() -> Bool { return self.high >> 63 != 0 }
+    func zero() -> Bool { return self.low == 0 && self.high == 0 }
+
+    func in_width(_ width: u64, _ signed: Bool) -> WideInteger {
+        if width >= 128 { return self }
+        if width > 64 { return WideInteger(low: self.low, high: integer_in_width(self.high, width - 64, signed)) }
+        return wide_word(integer_in_width(self.low, width, signed), signed)
+    }
+    func inverted() -> WideInteger { return WideInteger(low: ~self.low, high: ~self.high) }
+    func negated() -> WideInteger {
+        if self.low == 0 { return WideInteger(high: 0 &- self.high) }
+        return WideInteger(low: 0 &- self.low, high: ~self.high)
+    }
+    func plus(_ other: WideInteger) -> WideInteger {
+        let low = self.low &+ other.low
+        var high = self.high &+ other.high
+        if low < self.low { high = high &+ 1 }
+        return WideInteger(low: low, high: high)
+    }
+    func less(_ other: WideInteger, _ signed: Bool) -> Bool {
+        if self.high == other.high { return self.low < other.low }
+        if signed { return i64(truncating: self.high) < i64(truncating: other.high) }
+        return self.high < other.high
+    }
+    // Counts are in 0...127. Separate the word boundary to avoid a
+    // shift by 64 in the host language.
+    func left(_ count: u64) -> WideInteger {
+        if count == 0 { return self }
+        if count >= 64 { return WideInteger(high: self.low << (count - 64)) }
+        return WideInteger(low: self.low << count, high: (self.high << count) | (self.low >> (64 - count)))
+    }
+    func right(_ count: u64, _ signed: Bool) -> WideInteger {
+        if count == 0 { return self }
+        var fill: u64 = 0
+        if signed && self.negative() { fill = ~u64(0) }
+        if count == 64 { return WideInteger(low: self.high, high: fill) }
+        if count > 64 { return WideInteger(low: (self.high >> (count - 64)) | (fill << (128 - count)), high: fill) }
+        return WideInteger(low: (self.low >> count) | (self.high << (64 - count)), high: (self.high >> count) | (fill << (64 - count)))
+    }
+
+    func product(_ other: WideInteger, _ checked: Bool) -> Optional<WideInteger> {
+        var a = self
+        var b = other
+        let negative = checked && a.negative() != b.negative()
+        if checked && a.negative() { a = a.negated() }
+        if checked && b.negative() { b = b.negated() }
+        var result = WideInteger()
+        while !b.zero() {
+            if b.low & 1 != 0 {
+                let sum = result.plus(a)
+                if checked && sum.less(result, false) { return .none }
+                result = sum
+            }
+            b = b.right(1, false)
+            if checked && a.negative() && !b.zero() { return .none }
+            a = a.left(1)
+        }
+        if negative { result = result.negated() }
+        if checked && !result.zero() && result.negative() != negative { return .none }
+        return .some(result)
+    }
+
+    func divide(_ other: WideInteger, _ signed: Bool, _ remainder: Bool) -> Optional<WideInteger> {
+        if other.zero() { return .none }
+        var a = self
+        var b = other
+        if signed && a.negative() { a = a.negated() }
+        if signed && b.negative() { b = b.negated() }
+        var quotient = WideInteger()
+        var rest = WideInteger()
+        if a.high == 0 && b.high == 0 {
+            quotient = WideInteger(low: a.low / b.low)
+            rest = WideInteger(low: a.low % b.low)
+        } else {
+            let minus = b.negated()
+            for _ in 0..<128 {
+                rest = rest.left(1).plus(WideInteger(low: a.high >> 63))
+                a = a.left(1)
+                quotient = quotient.left(1)
+                if !rest.less(b, false) {
+                    rest = rest.plus(minus)
+                    quotient = quotient.plus(WideInteger(low: 1))
+                }
+            }
+        }
+        if remainder {
+            if signed && self.negative() { rest = rest.negated() }
+            return .some(rest)
+        }
+        if signed && self.negative() != other.negative() { quotient = quotient.negated() }
+        return .some(quotient)
+    }
+}
+
+func wide_minimum(_ width: u64 = 128) -> WideInteger {
+    return WideInteger().inverted().left(width - 1)
+}
+
+func wide_word(_ value: u64, _ signed: Bool) -> WideInteger {
+    if signed && value >> 63 != 0 { return WideInteger(low: value, high: ~u64(0)) }
+    return WideInteger(low: value)
+}
+
+func wide_binary(_ kind: ExprKind, _ a: WideInteger, _ b: WideInteger, _ signed: Bool, _ checked: Bool, _ width: u64) -> Optional<WideInteger> {
+    switch kind {
+    case .add, .subtract:
+        var right = b
+        if kind == .subtract { right = right.negated() }
+        let sum = a.plus(right)
+        if checked && sum.negative() != a.negative() && (a.negative() == b.negative()) == (kind == .add) { return .none }
+        return .some(sum)
+    case .multiply: return a.product(b, checked)
+    case .divide, .remainder:
+        if signed && a == wide_minimum(width) && b == WideInteger().inverted() { return .none }
+        return a.divide(b, signed, kind == .remainder)
+    case .bit_and: return .some(WideInteger(low: a.low & b.low, high: a.high & b.high))
+    case .bit_or: return .some(WideInteger(low: a.low | b.low, high: a.high | b.high))
+    case .bit_xor: return .some(WideInteger(low: a.low ^ b.low, high: a.high ^ b.high))
+    case .shift_left, .shift_right:
+        if b.high != 0 || b.low >= width { return .none }
+        if kind == .shift_right { return .some(a.right(b.low, signed)) }
+        let result = a.left(b.low)
+        if checked && (a.negative() || result.negative() || result.right(b.low, false) != a) { return .none }
+        return .some(result)
+    default: return .none
+    }
+}

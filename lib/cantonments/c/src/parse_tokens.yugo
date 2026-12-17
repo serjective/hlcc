@@ -1,0 +1,58 @@
+import core
+import hlcc_core
+
+public struct ParseTokens {
+    public var tokens: core.Buffer<Token>
+    public var text: core.Buffer<u8>
+    public var harmless_attributes: core.Buffer<u8>
+    public var packs: core.Buffer<u32>
+    public var visibilities: core.Buffer<u32>
+    public var builtin_of: core.Buffer<u8>
+    public var builtin_targets: core.Buffer<u32>
+    let builtin_table: BuiltinTable
+
+    public func literal(_ token: Token) -> ReadSpan<u8> from self {
+        let all = self.text.span()
+        let at = Int(token.payload)
+        if at + 4 > all.count { return all[0..<0] }
+        let length = Int(all[at]) | (Int(all[at + 1]) << 8) | (Int(all[at + 2]) << 16) | (Int(all[at + 3]) << 24)
+        if length > all.count - at - 4 { return all[0..<0] }
+        return all[at + 4..<at + 4 + length]
+    }
+}
+public func parse_tokens(_ preprocessor: borrowing Preprocessor, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+    _ symbols: borrowing hlcc_core.Interner, _ keywords: borrowing Keywords) -> ParseTokens {
+    var result = ParseTokens(tokens: core.buffer<Token>(capacity: preprocessor.output.count()),
+        text: core.buffer<u8>(capacity: 4096), harmless_attributes: core.buffer<u8>(capacity: keywords.harmless_attributes.count()), packs: core.buffer<u32>(capacity: 8), visibilities: core.buffer<u32>(capacity: 4), builtin_of: core.buffer<u8>(capacity: keywords.builtins.by_symbol.count()),
+        builtin_targets: core.buffer<u32>(capacity: 116), builtin_table: builtin_entries())
+    for known in keywords.builtins.by_symbol.span() { result.builtin_of.append(known) }
+    for known in keywords.builtins.targets.span() { result.builtin_targets.append(known) }
+
+    for known in keywords.harmless_attributes.span() { result.harmless_attributes.append(known) }
+    var hint = -1
+    for token in borrow preprocessor.output {
+        if token.kind == .pragma_pack {
+            result.packs.append(u32(result.tokens.count()))
+            result.packs.append(token.payload)
+            continue
+        }
+        if token.kind == .pragma_visibility {
+            result.visibilities.append(u32(result.tokens.count()))
+            result.visibilities.append(token.payload & 0xff)
+            continue
+        }
+        var made = Token(kind: token.kind, flags: token.flags, loc: token.loc, payload: token.payload)
+        if made.kind == .identifier {
+            made.kind = keywords.classify(hlcc_core.SymbolId(index: made.payload), preprocessor.dialect)
+        } else if made.kind == .number || made.kind == .character || made.kind == .string {
+            let at = result.text.count()
+            for _ in 0..<4 { result.text.append(0) }
+            preprocessor.append_text_near(made, sources, symbols, &result.text, &hint)
+            let length = result.text.count() - at - 4
+            for index in 0..<4 { result.text[at + index] = u8(truncating: length >> (index * 8)) }
+            made.payload = u32(at)
+        }
+        result.tokens.append(made)
+    }
+    return consume result
+}

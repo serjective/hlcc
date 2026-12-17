@@ -1,0 +1,1387 @@
+import core
+import raw
+import sync
+
+struct InputFile {
+    var bytes: InputBytes
+    var object: ObjectFile
+    let lazy: Bool
+    let origin: u32
+    let member: InputBytes
+    var live: Bool
+    var globals_at: Int = 0
+    var places: core.Buffer<Placement>
+    var sections_at: Int = 0
+    var frame_section: u32 = 0
+    let shared: Bool = false
+    let as_needed: Bool = false
+    var needed: Bool = false
+    let excluded: Bool = false
+    let startup: Bool = false
+    let given_at: u32 = 0
+    let given_length: u32 = 0
+}
+func unread_object() -> ObjectFile {
+    return ObjectFile(machine: 0, flags: 0, sections: core.buffer<InputSection>(capacity: 0), version_names: core.buffer<u64>(capacity: 0))
+}
+// Each worker owns the slots for its files until the join.
+struct ReadSlots {
+    let objects: *mut ObjectFile
+    let failures: *mut Problem
+    let count: Int
+    func put_object(_ at: Int, _ object: ObjectFile) {
+        if at < 0 || at >= self.count { core.panic("read slot out of range") }
+        unsafe { raw.replace(raw.offset(self.objects, by: at), with: consume object) }
+    }
+    func put_failure(_ at: Int, _ problem: Problem) {
+        if at < 0 || at >= self.count { core.panic("read slot out of range") }
+        unsafe { raw.replace(raw.offset(self.failures, by: at), with: problem) }
+    }
+}
+unsafe extension ReadSlots: Send {}
+unsafe extension ReadSlots: Sync {}
+
+public struct LinkWarning {
+    public let input: u32
+    let section: u32
+}
+
+struct PendingInput {
+    let bytes: InputBytes
+    let origin: u32
+    let archive: Bool
+    let shared: Bool
+    let as_needed: Bool
+    let excluded: Bool = false
+    let given_at: u32
+    let given_length: u32
+    let whole: Bool = false
+    let member: InputBytes
+    let is_member: Bool = false
+    let lazy: Bool = false
+    let startup: Bool = false
+}
+
+public struct InputProblem {
+    public let origin: u32
+    public let problem: Problem
+}
+struct CommonBlock {
+    let symbol: SymId
+    var size: u64
+    var alignment: u64
+    var offset: u64 = 0
+}
+
+struct FileChecks {
+    var problems: core.Buffer<Problem>
+    var warnings: core.Buffer<Problem>
+    var commons: core.Buffer<CommonBlock>
+}
+func file_checks() -> FileChecks {
+    return FileChecks(problems: core.buffer<Problem>(capacity: 0), warnings: core.buffer<Problem>(capacity: 0), commons: core.buffer<CommonBlock>(capacity: 0))
+}
+
+struct SymbolBits {
+    let bits: *mut u16
+    let referenced: *mut u8
+    let count: Int
+    @inline(.always) func or(_ at: Int, _ value: u16) {
+        if at < 0 || at >= self.count { core.panic("symbol flag out of range") }
+        // Avoid redundant writes to a cache line shared by all files that mention a popular
+        // symbol.
+        unsafe {
+            let cell = raw.cast<u16, sync.Atomic<u16>>(raw.offset(self.bits, by: at))
+            if (*cell).load(ordering: .relaxed) & value != value { _ = (*cell).fetch_or(value, ordering: .relaxed) }
+        }
+    }
+    @inline(.always) func refer(_ at: Int) {
+        if at < 0 || at >= self.count { core.panic("symbol flag out of range") }
+        unsafe {
+            let cell = raw.cast<u8, sync.Atomic<u8>>(raw.offset(self.referenced, by: at))
+            if (*cell).load(ordering: .relaxed) == 0 { (*cell).store(1, ordering: .relaxed) }
+        }
+    }
+}
+unsafe extension SymbolBits: Send {}
+unsafe extension SymbolBits: Sync {}
+let symbol_imported: u16 = 0x01
+let symbol_exported: u16 = 0x02
+let symbol_hidden: u16 = 0x04
+let symbol_strong_use: u16 = 0x08
+let symbol_shared_mention: u16 = 0x10
+let symbol_absolute: u16 = 0x20
+let symbol_used: u16 = 0x40
+let symbol_protected: u16 = 0x80
+let symbol_preemptible: u16 = 0x100
+let symbol_copied: u16 = 0x200
+let symbol_canonical: u16 = 0x400
+
+public struct PhaseTime {
+    public let name: StaticString
+    public let nanoseconds: Int
+}
+
+public struct Link {
+    let limits: LinkLimits
+    var files: core.Buffer<InputFile>
+    var global_ids: core.Buffer<u64>
+    var discarded: core.Buffer<u8>
+    var read: Int = 0
+    var given_names: core.Buffer<u8>
+    var symbol_flags: core.Buffer<u16>
+    public var dynamic: Bool = false
+    public var pie: Bool = false
+    public var shared: Bool = false
+    public var no_undefined: Bool = false
+    public var no_undefined_version: Bool = false
+    public var tail_heaps_from: Int = 0x2000
+    public var assume_distinct_pieces: Int = -1
+    public var tail_merge_debug: Bool = false
+    public var dynamic_flags: u64 = 0
+    public var dynamic_flags_1: u64 = 0
+    public var symbolic: u8 = 0
+    var symbols: SymbolTable
+    var groups: SymbolTable
+    public var problems: core.Buffer<Problem>
+    public var outputs: core.Buffer<OutputSection>
+    var named_outputs: core.Buffer<u32>
+    var named_count: Int = 0
+    var names: core.Buffer<u8>
+    var segments: core.Buffer<Segment>
+    var header_bytes: u64 = 0
+    var section_end: u64 = 0
+    var entry_address: u64 = 0
+    var values: core.Buffer<u64>
+    var linker_symbols: core.Buffer<LinkerSymbol>
+    var forced: core.Buffer<u8>
+    var forced_required: core.Buffer<Bool>
+    var wraps: core.Buffer<u8>
+    var wrap_file: u32 = 0
+    var symver_files: core.Buffer<u64>
+    var build_id_given: core.Buffer<u8>
+    var filters: core.Buffer<u8>
+    var filter_at: core.Buffer<u32>
+    var package_metadata: core.Buffer<u8>
+    var rewritten: core.Buffer<core.Buffer<u8>>
+    var versioned_uses: core.Buffer<u64>
+    var section_starts: core.Buffer<u8>
+    var section_start_at: core.Buffer<u64>
+    public var symbol_warnings: core.Buffer<Problem>
+    var got: core.Buffer<SymId>
+    var got_entry: core.Buffer<u32>
+    var all_near: Bool = false
+    var got_section: u32 = 0
+    var got_start: u64 = 0
+    var tls_got: core.Buffer<SymId>
+    var tls_got_entry: core.Buffer<u32>
+    var order: core.Buffer<u32>
+    var indirect: core.Buffer<SymId>
+    var indirect_local: core.Buffer<u64>
+    var resolvers: core.Buffer<u64>
+    var stub_section: u32 = 0
+    var stub_base: u64 = 0
+    var slot_section: u32 = 0
+    var slot_base: u64 = 0
+    var request_section: u32 = 0
+    var request_base: u64 = 0
+    public var build_id: Bool = false
+    public var relro: Bool = false
+    public var fix_843419: Bool = false
+    var fixes: core.Buffer<ErratumFix>
+    var fix_section: u32 = 0
+    var fix_base: u64 = 0
+    public var strip: Bool = false
+    public var discard_locals: Bool = false
+    var symtab_section: u32 = 0
+    var symtab_base: u64 = 0
+    var strtab_section: u32 = 0
+    var strtab_base: u64 = 0
+    var first_global_entry: u64 = 0
+    var symbol_plan: core.Buffer<u64>
+    var referenced: core.Buffer<u8>
+    public var warnings: core.Buffer<LinkWarning>
+    var commons: core.Buffer<CommonBlock>
+    var common_of: core.Buffer<u32>
+    var common_section: u32 = 0
+    var pools: core.Buffer<MergePool>
+    var merged: SymbolTable
+    var merge_first: core.Buffer<u64>
+    var merge_count: core.Buffer<u64>
+    var pieces: core.Buffer<u64>
+    var piece_place: core.Buffer<u64>
+    var tail_root: core.Buffer<u32>
+    var tail_delta: core.Buffer<u64>
+    var piece_aligned: core.Buffer<u8>
+    var frame_first: core.Buffer<u64>
+    var frames: core.Buffer<u64>
+    var frame_ids: SymbolTable
+    var frame_place: core.Buffer<u64>
+    var frame_base: core.Buffer<u64>
+    var frame_output: u32 = 0
+    var note_section: u32 = 0
+    var note_base: u64 = 0
+    var dyn: DynamicPlan
+    var pending: core.Buffer<PendingInput>
+    public var input_problems: core.Buffer<InputProblem>
+    public var gc_sections: Bool = false
+    public var relocatable: Bool = false
+    public var nmagic: Bool = false
+    var relocatable_plan: RelocatablePlan
+    var properties: core.Buffer<PropertyValue>
+    public var emit_relocs: Bool = false
+    var emit: EmitPlan
+    var property_section: u32 = 0
+    var property_base: u64 = 0
+    public var whole_archive: Bool = false
+    public var strip_debug: Bool = false
+    public var build_id_sha1: Bool = false
+    public var build_id_md5: Bool = false
+    public var build_id_sha256: Bool = false
+    public var orphan_handling: u8 = 0
+    public var orphan_warnings: core.Buffer<u32>
+    public var pack_relative: Bool = false
+    public var text_relocations: Bool = false
+    public var no_apply_dynamic: Bool = false
+    var no_dynamic_symbols: Bool = false
+    var gc: CollectorState
+    // --icf: 0 no folding, 1 all, 2 safe; and what was folded (sec_icf.yugo).
+    public var icf: u8 = 0
+    var fold: FoldState
+    public var machine: u16 = 183
+    public var machine_given: Bool = false
+    public var no_interpreter: Bool = false
+    public var page_size_given: Bool = false
+    var machine_settled: Bool = false
+    public var forced_features: u32 = 0
+    public var needed_levels: u32 = 0
+    public var gdb_index: Bool = false
+    var gdb: GdbIndexPlan
+    public var script: LinkerScript
+    var script_matcher: ScriptMatcher
+    var script_slot: core.Buffer<u64>
+    var script_layout: ScriptState
+    var thunks: ThunkPlan
+    public var bind_now: Bool = false
+    public var export_dynamic: Bool = false
+    public var eh_frame_hdr: Bool = false
+    var frame_header: Reserved = Reserved()
+    public var base: u64 = 0x20_0000
+    public var base_given: Bool = false
+    public var page_size: u64 = 0x1_0000
+    public var exclude_libs: Bool = false
+    public var startup_objects: Bool = false
+    public var lazy_objects: Bool = false
+    public var execute_only: Bool = false
+    var package_section: u32 = 0
+    var package_base: u64 = 0
+    public var stack_size: u64 = 0
+    public var separate_segments: u8 = 0
+    public var check_libraries: Bool = false
+    public var no_section_headers: Bool = false
+    public var warn_common: Bool = false
+    var section_start_refused: Bool = false
+    public var unresolved: u8 = 0
+    public var hash_style: u8 = 1
+    public var allow_multiple: Bool = false
+    public var discard_all: Bool = false
+    public var entry_missing: Bool = false
+    public var exec_stack: Bool = false
+    public var timed: Bool = false
+    public var timings: core.Buffer<PhaseTime>
+
+    public func file_count() -> Int { return self.files.count() }
+
+    public func erratum_fix_count() -> Int { return self.fixes.count() }
+
+    public mutating func mark(_ name: StaticString) {
+        if !self.timed { return }
+        unsafe { self.timings.append(PhaseTime(name: name, nanoseconds: sync.monotonic_nanoseconds())) }
+    }
+    public func symbol_count() -> Int { return self.symbols.count() }
+
+    public mutating func add_dynamic_list(_ bytes: ReadSpan<u8>, symbolic: Bool) -> Result<(), Problem> {
+        switch read_version_script(bytes) {
+        case .ok(let list):
+            if list.nodes.count() != 0 { return .err(Problem(code: .unsupported_input, message: "version names in a dynamic list")) }
+            self.dyn.lists.append(consume list)
+            if symbolic { self.dyn.list_symbolic = true }
+            return .ok(())
+        case .err(let problem): return .err(problem)
+        }
+    }
+
+    public mutating func list_dynamic_data() {
+        self.dyn.list_data = true
+        self.dyn.list_symbolic = true
+    }
+
+    func listed_dynamic(_ id: SymId, kind: u8) -> Bool {
+        if self.dyn.list_data && (kind == 1 || kind == 5) { return true }
+        if self.dyn.lists.count() == 0 { return false }
+        let name = self.symbols.name_of(id, self.files)
+        for l in 0..<self.dyn.lists.count() {
+            let (matched, local, _) = self.dyn.lists[l].version_of(name)
+            if matched && !local { return true }
+        }
+        return false
+    }
+
+    public mutating func add_section_start(_ name: ReadSpan<u8>, address: u64) {
+        for byte in name { self.section_starts.append(byte) }
+        self.section_starts.append(0)
+        self.section_start_at.append(address)
+    }
+
+    func section_start(_ out: Int) -> (Bool, u64) {
+        if self.section_starts.count() == 0 { return (false, 0) }
+        let name = self.output_section_name(out)
+        let all = self.section_starts.span()
+        var at = 0
+        var number = 0
+        var found = false
+        var address: u64 = 0
+        while at < all.count {
+            var end = at
+            while all[end] != 0 { end += 1 }
+            if core.bytes_equal(all[at..<end], name) { found = true; address = self.section_start_at[number] }
+            number += 1
+            at = end + 1
+        }
+        return (found, address)
+    }
+
+    public mutating func add_filter(_ name: ReadSpan<u8>, auxiliary: Bool) {
+        if auxiliary { self.filters.append(1) } else { self.filters.append(2) }
+        for byte in name { self.filters.append(byte) }
+        self.filters.append(0)
+    }
+
+    public mutating func set_package_metadata(_ text: ReadSpan<u8>) {
+        self.package_metadata.clear()
+        for byte in text { self.package_metadata.append(byte) }
+    }
+
+    public func symbol_mentions(_ name: ReadSpan<u8>) -> core.Buffer<u64> {
+        var found = core.buffer<u64>(capacity: 8)
+        let id = self.symbols.find(name, self.files)
+        if id.index == 0 { return consume found }
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || f == Int(self.wrap_file) && self.wraps.count() != 0 { continue }
+            if self.files[f].object.symbol_count == 0 { continue }
+            for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+                if self.global_id(f, s) != id { continue }
+                var mention = u64(f + 1) << 1
+                if self.defines(f, s) != 0 { mention = mention | 1 }
+                if self.files[f].shared && mention & 1 == 0 { continue }
+                found.append(mention)
+                break
+            }
+        }
+        return consume found
+    }
+
+    public mutating func set_build_id(_ bytes: ReadSpan<u8>) {
+        self.build_id_given.clear()
+        for byte in bytes { self.build_id_given.append(byte) }
+    }
+
+    func build_id_size() -> Int {
+        if self.build_id_given.count() != 0 { return self.build_id_given.count() }
+        if self.build_id_md5 { return 16 }
+        if self.build_id_sha256 { return 32 }
+        return 20
+    }
+
+    public mutating func add_wrap(_ name: ReadSpan<u8>) {
+        if !wrap_fits(self.wraps.count(), name.count) {
+            self.problems.append(Problem(code: .input_limit, message: "--wrap names exceed the 32-bit offset limit"))
+            return
+        }
+        let nul = byte_position(name, 0)
+        if nul >= 0 {
+            self.problems.append(malformed("--wrap name contains a zero byte", nul))
+            return
+        }
+        for byte in core.string_bytes("__wrap_") { self.wraps.append(byte) }
+        for byte in name { self.wraps.append(byte) }
+        self.wraps.append(0)
+    }
+
+    mutating func add_wrap_file() {
+        if self.wraps.count() == 0 { return }
+        var bytes = InputBytes(base: nil, count: 0)
+        unsafe { bytes = input_bytes(raw.as_const(&self.wraps[0]), count: self.wraps.count()) }
+        self.files.append(InputFile(bytes: bytes, object: unread_object(), lazy: false, origin: 0, member: bytes.prefix(0), live: false,
+            places: core.buffer<Placement>(capacity: 0)))
+        self.wrap_file = u32(self.files.count() - 1)
+        self.read = self.files.count()
+    }
+
+    public mutating func add_undefined(_ name: ReadSpan<u8>, required: Bool) {
+        for byte in name { self.forced.append(byte) }
+        self.forced.append(0)
+        self.forced_required.append(required)
+    }
+
+    mutating func check_required_names() {
+        var at = 0
+        var number = 0
+        while at < self.forced.count() {
+            let (id, next) = self.forced_symbol(at)
+            let begin = at
+            at = next
+            number += 1
+            if !self.forced_required[number - 1] { continue }
+            if id.index != 0 && self.symbols.claim_of(id) != claim_none && claim_rank(self.symbols.claim_of(id)) != rank_shared + rank_lazy { continue }
+            self.problems.append(Problem(code: .undefined_symbol, message: "symbol is not defined", number: i64(begin), input: required_name_input))
+        }
+    }
+
+    public func forced_name(_ at: Int) -> ReadSpan<u8> from self {
+        var end = at
+        while end < self.forced.count() && self.forced[end] != 0 { end += 1 }
+        let all = self.forced.span()
+        return all[at..<end]
+    }
+
+    func forced_symbol(_ at: Int) -> (SymId, Int) {
+        var end = at
+        while self.forced[end] != 0 { end += 1 }
+        let all = self.forced.span()
+        return (self.symbols.find(all[at..<end], self.files), end + 1)
+    }
+
+    public mutating func set_version_script(_ bytes: ReadSpan<u8>) -> Result<(), Problem> {
+        switch read_version_script(bytes) {
+        case .ok(let script):
+            self.dyn.script = consume script
+            self.dyn.has_script = true
+            return .ok(())
+        case .err(let problem): return .err(problem)
+        }
+    }
+
+    public mutating func set_default_version() -> Result<(), Problem> {
+        var text = core.buffer<u8>(capacity: 64 + self.dyn.script.text.count())
+        text.append(34)
+        var name = self.dyn.output_name.span()
+        if self.dyn.soname.count() != 0 { name = self.dyn.soname.span() }
+        for byte in name {
+            if byte == 34 || byte < 32 { return .err(Problem(code: .unsupported_input, message: "--default-symver: the output's name cannot name a version")) }
+            text.append(byte)
+        }
+        for byte in core.string_bytes("\" { global: *; };\n") { text.append(byte) }
+        if self.dyn.has_script { for byte in self.dyn.script.text.span() { text.append(byte) } }
+        return self.set_version_script(text.span())
+    }
+
+    public mutating func set_output_name(_ name: ReadSpan<u8>) {
+        self.dyn.output_name.clear()
+        var start = 0
+        for i in 0..<name.count { if name[i] == 47 { start = i + 1 } }
+        for byte in name[start..<name.count] { self.dyn.output_name.append(byte) }
+    }
+
+    public mutating func set_init(_ name: ReadSpan<u8>) {
+        self.dyn.init_name.clear()
+        for byte in name { self.dyn.init_name.append(byte) }
+    }
+    public mutating func set_fini(_ name: ReadSpan<u8>) {
+        self.dyn.fini_name.clear()
+        for byte in name { self.dyn.fini_name.append(byte) }
+    }
+    public mutating func set_soname(_ name: ReadSpan<u8>) {
+        self.dyn.soname.clear()
+        for byte in name { self.dyn.soname.append(byte) }
+    }
+    public mutating func add_runpath(_ directory: ReadSpan<u8>, new_tags: Bool) {
+        let listed = copied(self.dyn.runpath.span())
+        let all = listed.span()
+        var at = 0
+        while at <= all.count && all.count != 0 {
+            var end = at
+            while end < all.count && all[end] != 58 { end += 1 }
+            if core.bytes_equal(all[at..<end], directory) { return }
+            at = end + 1
+        }
+        if self.dyn.runpath.count() != 0 { self.dyn.runpath.append(58) }
+        for byte in directory { self.dyn.runpath.append(byte) }
+        self.dyn.new_tags = new_tags
+    }
+
+    public mutating func set_interpreter(_ path: ReadSpan<u8>) {
+        self.dyn.interpreter.clear()
+        for byte in path { self.dyn.interpreter.append(byte) }
+    }
+
+    public func symbol_name(_ symbol: u32) -> ReadSpan<u8> from self {
+        return self.symbols.name_of(SymId(index: symbol), self.files)
+    }
+    public func is_live(_ file: Int) -> Bool { return self.files[file].live }
+
+    public func origin_of(_ input: u32) -> u32 { return self.files[Int(input) - 1].origin }
+
+    public func warning_text(_ warning: LinkWarning) -> ReadSpan<u8> from self {
+        let file = Int(warning.input) - 1
+        let row = self.files[file].object.sections[Int(warning.section)]
+        let bytes = self.files[file].bytes.span()
+        var end = Int(row.offset + row.size)
+        while end > Int(row.offset) && (bytes[end - 1] == 0 || bytes[end - 1] == 10) { end -= 1 }
+        return bytes[Int(row.offset)..<end]
+    }
+    public func member_of(_ input: u32) -> ReadSpan<u8> from self { return self.files[Int(input) - 1].member.span() }
+
+    public func definer(_ name: ReadSpan<u8>) -> Int {
+        let id = self.symbols.find(name, self.files)
+        if id.index == 0 { return -1 }
+        let value = self.symbols.claim_of(id)
+        if value == claim_none { return -1 }
+        return Int(claim_file(value))
+    }
+
+    public mutating func add_shared(_ bytes: InputBytes, origin: u32 = 0, as_needed: Bool = false, name: ReadSpan<u8>) {
+        let at = u32(self.given_names.count())
+        for byte in name { self.given_names.append(byte) }
+        self.pending.append(PendingInput(bytes: bytes, origin: origin, archive: false, shared: true, as_needed: as_needed,
+            given_at: at, given_length: u32(name.count), member: bytes.prefix(0)))
+    }
+
+    func needed_name(_ file: Int) -> ReadSpan<u8> from self {
+        if self.files[file].object.soname_length != 0 {
+            let bytes = self.files[file].bytes.span()
+            let at = Int(self.files[file].object.soname)
+            return bytes[at..<at + Int(self.files[file].object.soname_length)]
+        }
+        let all = self.given_names.span()
+        let at = Int(self.files[file].given_at)
+        return all[at..<at + Int(self.files[file].given_length)]
+    }
+
+    public mutating func add_object(_ bytes: InputBytes, origin: u32 = 0) -> Result<(), Problem> {
+        self.pending.append(PendingInput(bytes: bytes, origin: origin, archive: false, shared: false, as_needed: false, given_at: 0, given_length: 0,
+            member: bytes.prefix(0), lazy: self.lazy_objects, startup: self.startup_objects))
+        return .ok(())
+    }
+    mutating func add_file(_ bytes: InputBytes, lazy: Bool, origin: u32, member: InputBytes, excluded: Bool = false, startup: Bool = false) {
+        self.files.append(InputFile(bytes: bytes, object: unread_object(), lazy: lazy, origin: origin, member: member, live: !lazy,
+            places: core.buffer<Placement>(capacity: 0), excluded: excluded, startup: startup))
+    }
+
+    mutating func rewrite_inputs(_ workers: borrowing Pool) {
+        var wanted = core.buffer<u32>(capacity: 0)
+        for f in 0..<self.files.count() { if self.files[f].object.rewrite && !self.files[f].shared { wanted.append(u32(f)) } }
+        if wanted.count() == 0 { return }
+        var images = core.buffer<core.Buffer<u8>>(capacity: wanted.count())
+        var failures = core.buffer<Problem>(capacity: wanted.count())
+        for _ in 0..<wanted.count() {
+            images.append(core.buffer<u8>(capacity: 0))
+            failures.append(Problem(code: .malformed_input, message: ""))
+        }
+        let image_slots = slots_of(&images)
+        let failure_slots = slots_of(&failures)
+        let make = { [link = borrow self, these = borrow wanted, to = image_slots, wrong = failure_slots] (begin: Int, end: Int, worker: Int) -> () in
+            for i in begin..<end {
+                let f = Int(these.pointee[i])
+                let original = link.pointee.files[f].bytes
+                var failure: StaticString = ""
+                var section = 0
+                let constructors = !link.pointee.relocatable && !link.pointee.files[f].startup
+                if case .some(let image) = rewritten_image(original.span(), link.pointee.files[f].object, constructors: constructors,
+                    debug: !link.pointee.strip_debug, failure: &failure, failed_section: &section) {
+                    to.put(i, consume image)
+                } else if core.string_bytes(failure).count != 0 {
+                    wrong.put(i, Problem(code: .malformed_input, message: failure, number: i64(section), input: u32(f + 1)))
+                }
+            }
+            return ()
+        }
+        each(workers, count: wanted.count(), grain: 1, make)
+        var i = wanted.count()
+        while i > 0 {
+            i -= 1
+            let f = Int(wanted[i])
+            guard case .some(let image) = images.pop() else { continue }
+            if core.string_bytes(failures[i].message).count != 0 {
+                self.problems.append(failures[i])
+                continue
+            }
+            if image.count() == 0 { continue }
+            switch read_object(image.span(), limits: self.limits) {
+            case .ok(let object):
+                var bytes = InputBytes(base: nil, count: 0)
+                unsafe { bytes = input_bytes(&image[0], count: image.count()) }
+                self.rewritten.append(consume image)
+                self.files[f].bytes = bytes
+                self.files[f].object = consume object
+            case .err(let problem):
+                self.problems.append(Problem(code: problem.code, message: problem.message, number: problem.number, input: u32(f + 1)))
+            }
+        }
+    }
+
+    public mutating func add_archive(_ bytes: InputBytes, origin: u32 = 0) -> Result<(), Problem> {
+        self.pending.append(PendingInput(bytes: bytes, origin: origin, archive: true, shared: false, as_needed: false,
+            excluded: self.exclude_libs, given_at: 0, given_length: 0, whole: self.whole_archive, member: bytes.prefix(0)))
+        return .ok(())
+    }
+
+    public mutating func add_member(_ bytes: InputBytes, origin: u32, member: InputBytes) -> Result<(), Problem> {
+        self.pending.append(PendingInput(bytes: bytes, origin: origin, archive: false, shared: false, as_needed: false,
+            excluded: self.exclude_libs, given_at: 0, given_length: 0, whole: self.whole_archive, member: member, is_member: true))
+        return .ok(())
+    }
+
+    public mutating func list_inputs(_ workers: borrowing Pool) {
+        let count = self.pending.count()
+        if count == 0 { return }
+        var listings = core.buffer<Result<Archive, Problem>>(capacity: count)
+        for _ in 0..<count { listings.append(.err(Problem(code: .malformed_input, message: "not listed"))) }
+        let slots = slots_of(&listings)
+        let list = { [link = borrow self, to = slots] (begin: Int, end: Int, worker: Int) -> () in
+            for i in begin..<end {
+                if !link.pointee.pending[i].archive { continue }
+                let input = link.pointee.pending[i].bytes
+                to.put(i, read_archive(input.span(), limits: link.pointee.limits))
+            }
+            return ()
+        }
+        each(workers, count: count, grain: 1, list)
+        for i in 0..<count {
+            let input = self.pending[i]
+            if input.shared {
+                self.files.append(InputFile(bytes: input.bytes, object: unread_object(), lazy: false, origin: input.origin, member: input.bytes.prefix(0),
+                    live: true, places: core.buffer<Placement>(capacity: 0), shared: true, as_needed: input.as_needed, given_at: input.given_at,
+                    given_length: input.given_length))
+                continue
+            }
+            if !input.archive {
+                if input.is_member { self.add_file(input.bytes, lazy: !input.whole, origin: input.origin, member: input.member, excluded: input.excluded) }
+                else { self.add_file(input.bytes, lazy: input.lazy, origin: input.origin, member: input.bytes.prefix(0), startup: input.startup) }
+                continue
+            }
+            switch core.replace(&listings[i], .err(Problem(code: .malformed_input, message: "listed"))) {
+            case .ok(let archive):
+                if archive.thin {
+                    self.input_problems.append(InputProblem(origin: input.origin, problem: unsupported("thin archives")))
+                    continue
+                }
+                for m in 0..<archive.members.count() {
+                    let row = archive.members[m]
+                    self.add_file(input.bytes.part(Int(row.offset), Int(row.size)), lazy: !input.whole, origin: input.origin,
+                        member: input.bytes.part(Int(row.name), Int(row.name_length)), excluded: input.excluded)
+                }
+            case .err(let problem): self.input_problems.append(InputProblem(origin: input.origin, problem: problem))
+            }
+        }
+        self.pending.clear()
+    }
+
+    func read_file(_ file: Int) -> Result<ObjectFile, Problem> {
+        let input = self.files[file].bytes
+        var read: Result<ObjectFile, Problem> = .err(Problem(code: .malformed_input, message: "unread"))
+        if self.files[file].shared { read = read_shared(input.span(), limits: self.limits) } else { read = read_object(input.span(), limits: self.limits) }
+        switch consume read {
+        case .ok(let object):
+            if object.machine != self.machine || !machine_is_linked(object.machine) {
+                return .err(Problem(code: .unsupported_input, message: "object for another machine than the link's (-m, or the first object's)",
+                    number: i64(object.machine), input: u32(file + 1)))
+            }
+            return .ok(consume object)
+        case .err(let problem):
+            return .err(Problem(code: problem.code, message: problem.message, number: problem.number, input: u32(file + 1)))
+        }
+    }
+
+    mutating func settle_machine() {
+        if self.machine_given || self.machine_settled { return }
+        for f in 0..<self.files.count() {
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            if bytes.count < 20 || bytes[0] != 127 || bytes[1] != 69 || bytes[2] != 76 || bytes[3] != 70 { continue }
+            let machine = u16(bytes[18]) | (u16(bytes[19]) << 8)
+            if !machine_is_linked(machine) { continue }
+            self.machine_settled = true
+            if machine == self.machine { return }
+            self.machine = machine
+            if !self.page_size_given { self.page_size = machine_page_size(machine) }
+            if self.fix_843419 {
+                self.fix_843419 = false
+                self.problems.append(Problem(code: .unsupported_input, message: "--fix-cortex-a53-843419 in a link that is not for AArch64"))
+            }
+            return
+        }
+    }
+    public mutating func read_inputs(_ workers: borrowing Pool) {
+        self.settle_machine()
+        let first = self.read
+        let count = self.files.count() - first
+        if count <= 0 { return }
+        var objects = core.buffer<ObjectFile>(capacity: count)
+        var failures = core.buffer<Problem>(capacity: count)
+        for _ in 0..<count {
+            objects.append(unread_object())
+            failures.append(Problem(code: .malformed_input, message: ""))
+        }
+        var slots = ReadSlots(objects: nil, failures: nil, count: count)
+        unsafe { slots = ReadSlots(objects: &objects[0], failures: &failures[0], count: count) }
+        let read = { [link = borrow self, to = slots, base = first] (begin: Int, end: Int, worker: Int) -> () in
+            for i in begin..<end {
+                switch link.pointee.read_file(base + i) {
+                case .ok(let object): to.put_object(i, consume object)
+                case .err(let problem): to.put_failure(i, problem)
+                }
+            }
+            return ()
+        }
+        each(workers, count: count, grain: 8, read)
+        for i in 0..<count {
+            if core.string_bytes(failures[i].message).count != 0 {
+                self.problems.append(failures[i])
+                self.files[first + i].live = false
+            }
+        }
+        var at = self.files.count()
+        while at > first {
+            at -= 1
+            if case .some(let object) = objects.pop() { self.files[at].object = consume object }
+        }
+        self.read = self.files.count()
+    }
+
+    @inline(.always) func global_id(_ file: Int, _ number: Int) -> SymId {
+        return global_symbol(self.global_ids, self.files[file].globals_at,
+                             self.files[file].object.first_global, number)
+    }
+
+    func name_file(_ file: Int, worker: Int, _ ids: Cells, _ versioned: Cells) -> Int {
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        let first = self.files[file].object.first_global
+        let count = self.files[file].object.symbol_count
+        let strings = self.files[file].object.strings
+        let strings_size = self.files[file].object.string_size
+        let table = self.files[file].object.symbols
+        var bad = 0
+        // Batch independent slot lookups before following the rows so their memory accesses
+        // overlap.
+        let batch = name_batch_limit
+        var at = core.buffer_zeroed<u64>(count: batch)
+        var length = core.buffer_zeroed<u64>(count: batch)
+        var hashes = core.buffer_zeroed<u64>(count: batch)
+        var from = core.buffer_zeroed<u32>(count: batch)
+        let wrapping = self.wraps.count() != 0
+        var s = first
+        while s < count {
+            let held = name_batch_size(s, count)
+            for i in 0..<held {
+                length[i] = 0xffff_ffff_ffff_ffff
+                let text = symbol_text(bytes, table, strings, strings_size, s + i)
+                if text.begin >= 0 {
+                    let name = bytes[text.begin..<text.end]
+                    // Only definitions lose a default version suffix. Only
+                    // undefined references participate in --wrap.
+                    let defined = self.files[file].object.symbol_section(bytes, s + i) != section_index_undefined
+                    let kept = definition_length(name, defined)
+                    at[i] = u64(text.begin)
+                    length[i] = u64(kept)
+                    from[i] = u32(file)
+                    var named = name
+                    if kept < name.count {
+                        named = name[0..<kept]
+                        versioned.put(file, 1)
+                    } else if wrapping && !defined {
+                        let target = wrapped_name(self.wraps.span(), name, self.wrap_file,
+                                                  u32(file), u32(text.begin))
+                        if target.length != 0 {
+                            from[i] = target.file
+                            at[i] = u64(target.at)
+                            length[i] = u64(target.length)
+                            named = self.files[Int(target.file)].bytes.symbol_name(target.at, target.length)
+                        }
+                    }
+                    hashes[i] = self.symbols.hash_of(named, pool: 0)
+                    self.symbols.fetch_slot(hashes[i])
+                }
+            }
+            for i in 0..<held { if length[i] != 0xffff_ffff_ffff_ffff { self.symbols.fetch_row(hashes[i]) } }
+            for i in 0..<held {
+                var id = SymId()
+                if length[i] == 0xffff_ffff_ffff_ffff { bad += 1 } else {
+                    id = self.symbols.intern_hashed(file: from[i], at: u32(truncating: at[i]), length: u32(truncating: length[i]), pool: 0, hash: hashes[i],
+                        worker: worker, limit: -1, self.files)
+                }
+                ids.put_global(self.files[file].globals_at, first, s + i, id)
+            }
+            s += held
+        }
+        return bad
+    }
+
+    mutating func name_symbols(_ workers: borrowing Pool) -> Bool {
+        var total = 0
+        for f in 0..<self.files.count() {
+            self.files[f].globals_at = total
+            total = global_slice_end(total, self.files[f].object.first_global,
+                                     self.files[f].object.symbol_count)
+        }
+        if total > 0xffff_ffff || !self.symbols.reserve(total + self.script_name_count()) {
+            self.problems.append(Problem(code: .input_limit, message: "the inputs have more symbols than the limit"))
+            return false
+        }
+        self.global_ids = core.buffer_zeroed<u64>(count: total + 1)
+        var ids = Cells(base: nil, count: total + 1)
+        unsafe { ids = Cells(base: &self.global_ids[0], count: total + 1) }
+        self.symver_files = core.buffer_zeroed<u64>(count: self.files.count() + 1)
+        var marks = Cells(base: nil, count: self.files.count() + 1)
+        unsafe { marks = Cells(base: &self.symver_files[0], count: self.files.count() + 1) }
+        let unusable = sync.atomic(0)
+        let name = { [link = borrow self, to = ids, bad = borrow unusable, marks = marks] (begin: Int, end: Int, worker: Int) -> () in
+            var found = 0
+            for f in begin..<end { found += link.pointee.name_file(f, worker: worker, to, marks) }
+            if found != 0 { _ = bad.pointee.fetch_add(found, ordering: .relaxed) }
+            return ()
+        }
+        each(workers, count: self.files.count(), grain: 8, name)
+        if unusable.load(ordering: .relaxed) == 0 { return true }
+        for f in 0..<self.files.count() {
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+                if case .err(let problem) = self.files[f].object.symbol_name(bytes, s) {
+                    self.problems.append(Problem(code: problem.code, message: problem.message, number: problem.number, input: u32(f + 1)))
+                }
+            }
+        }
+        return true
+    }
+
+    func defines(_ file: Int, _ number: Int) -> u64 {
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        if self.files[file].shared {
+            if self.files[file].object.symbol_section(bytes, number) == section_index_undefined { return 0 }
+            let versions = self.files[file].object.versions
+            if versions != 0 {
+                if !default_version(version_word(bytes, versions, number)) { return 0 }
+            }
+            return rank_shared
+        }
+        let rank = definition_rank(bytes, self.files[file].object.symbols,
+                                   self.files[file].object.extended_indices, number)
+        if rank == 0 || self.discarded.count() == 0 { return rank }
+        let section = Int(self.files[file].object.symbol_section(bytes, number))
+        if section < self.files[file].object.sections.count() && self.discarded[self.files[file].sections_at + section] != 0 { return 0 }
+        return rank
+    }
+
+    func visit_groups(_ file: Int, decide: Bool, worker: Int, _ marks: Flags) {
+        if !self.files[file].live { return }
+        let input = self.files[file].bytes
+        let bytes = input.span()
+        for s in 0..<self.files[file].object.sections.count() {
+            let row = self.files[file].object.sections[s]
+            if row.kind != section_group || le32(bytes, Int(row.offset)) & 1 == 0 { continue }
+            guard case .ok(let name) = self.files[file].object.symbol_name(bytes, Int(row.info)) else { continue }
+            let at = Int(self.files[file].object.strings) + Int(le32(bytes, Int(self.files[file].object.symbols) + Int(row.info) * elf_symbol_size))
+            let id = self.groups.intern(file: u32(file), at: u32(at), length: u32(name.count), worker: worker, self.files)
+            if !decide {
+                self.groups.offer(id, claim(rank: rank_strong, file: u32(file)))
+            } else if Int(claim_file(self.groups.claim_of(id))) != file {
+                for word in 1..<Int(row.size / 4) {
+                    marks.set(self.files[file].sections_at + Int(le32(bytes, Int(row.offset) + word * 4)))
+                }
+            }
+        }
+    }
+
+    mutating func resolve_groups(_ workers: borrowing Pool) -> Bool {
+        var groups = 0
+        var sections = 0
+        for f in 0..<self.files.count() {
+            self.files[f].sections_at = sections
+            sections += self.files[f].object.sections.count()
+            if !self.files[f].live { continue }
+            for s in 0..<self.files[f].object.sections.count() { if self.files[f].object.sections[s].kind == section_group { groups += 1 } }
+        }
+        if !self.groups.reserve(groups) {
+            self.problems.append(Problem(code: .input_limit, message: "the inputs have too many section groups"))
+            return false
+        }
+        self.discarded = core.buffer_zeroed<u8>(count: sections + 1)
+        if groups == 0 { return true }
+        var marks = Flags(base: nil, count: sections + 1)
+        unsafe { marks = Flags(base: &self.discarded[0], count: sections + 1) }
+        for step in 0..<2 {
+            let visit = { [link = borrow self, to = marks, deciding = step == 1] (begin: Int, end: Int, worker: Int) -> () in
+                for f in begin..<end { link.pointee.visit_groups(f, decide: deciding, worker: worker, to) }
+                return ()
+            }
+            each(workers, count: self.files.count(), grain: 8, visit)
+        }
+        return true
+    }
+
+    mutating func claim_symbols(lazily: Bool, _ workers: borrowing Pool) {
+        self.symbols.forget_claims()
+        let offer = { [link = borrow self, lazy = lazily] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { link.pointee.claim_file_symbols(f, lazily: lazy) }
+            return ()
+        }
+        each(workers, count: self.files.count(), grain: 8, offer)
+    }
+    func claim_file_symbols(_ f: Int, lazily: Bool) {
+        if !self.files[f].live && !lazily { return }
+        let first = self.files[f].object.first_global
+        for s in first..<self.files[f].object.symbol_count {
+            let id = self.global_id(f, s)
+            if id.index == 0 { continue }
+            let rank = self.defines(f, s)
+            if rank == 0 { continue }
+            self.symbols.offer(id, file_claim(rank, u32(f), self.files[f].live, lazily))
+        }
+    }
+
+    func take_for_file(_ f: Int, _ taken: Marks, worker: Int) {
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+            let id = self.global_id(f, s)
+            if id.index == 0 { continue }
+            let common = self.files[f].object.symbol_section(bytes, s) == section_index_common
+            if !common && !is_strong_reference(bytes, self.files[f].object, s) { continue }
+            let value = self.symbols.claim_of(id)
+            if value == claim_none { continue }
+            let owner = Int(claim_file(value))
+            if common {
+                let rank = claim_rank(value)
+                if (rank != rank_lazy + rank_strong && rank != rank_lazy + rank_weak) || self.files[owner].shared { continue }
+            }
+            if owner < self.files.count() && self.files[owner].shared {
+                // A hidden, internal or protected reference can still pull in an archive
+                // member even after a shared library offers the symbol.
+                if !common && !self.files[f].shared && bytes[Int(self.files[f].object.symbols) + s * elf_symbol_size + 5] & 3 != 0 {
+                    taken.undefined_use(worker, u64(id.index))
+                    continue
+                }
+                if owner != f && taken.first_name(owner) { taken.add(worker, u64(owner)) }
+                continue
+            }
+            if taken.first(owner) { taken.add(worker, u64(owner)) }
+        }
+    }
+
+    mutating func take_members(_ workers: borrowing Pool) {
+        let files = self.files.count()
+        var flags = core.buffer_zeroed<u8>(count: files + 1)
+        for f in 0..<files { if self.files[f].live { flags[f] = 1 } }
+        let width = workers.width()
+        var found = core.buffer<core.Buffer<u64>>(capacity: width)
+        var refused = core.buffer<core.Buffer<u64>>(capacity: width)
+        for _ in 0..<width {
+            found.append(core.buffer<u64>(capacity: 16))
+            refused.append(core.buffer<u64>(capacity: 0))
+        }
+        var looked = core.buffer_zeroed<u8>(count: files + 1)
+        var taken = Marks(live: nil, count: 0, found: nil, undefined: nil, workers: 0, named: nil, names: 0, followed: nil, follows: 0)
+        unsafe {
+            taken = Marks(live: &flags[0], count: files + 1, found: &found[0], undefined: &refused[0], workers: width, named: &looked[0], names: files + 1,
+                followed: nil, follows: 0)
+        }
+        var level = core.buffer<u64>(capacity: files)
+        for f in 0..<files {
+            if !self.files[f].live { continue }
+            if self.files[f].shared {
+                if self.files[f].as_needed { continue }
+                looked[f] = 1
+            }
+            level.append(u64(f))
+        }
+        var at = 0
+        while at < self.forced.count() {
+            let (id, next) = self.forced_symbol(at)
+            at = next
+            if id.index == 0 { continue }
+            let value = self.symbols.claim_of(id)
+            if value == claim_none { continue }
+            let owner = Int(claim_file(value))
+            if owner < files && !self.files[owner].shared && taken.first(owner) { level.append(u64(owner)) }
+        }
+        while level.count() != 0 {
+            let take = { [link = borrow self, to = taken, these = borrow level] (begin: Int, end: Int, worker: Int) -> () in
+                for i in begin..<end { link.pointee.take_for_file(Int(these.pointee[i]), to, worker: worker) }
+                return ()
+            }
+            each(workers, count: level.count(), grain: 8, take)
+            level.clear()
+            for w in 0..<width {
+                for i in 0..<found[w].count() { level.append(found[w][i]) }
+                found[w].clear()
+            }
+            var wanted = core.buffer<u32>(capacity: 0)
+            for w in 0..<width {
+                for i in 0..<refused[w].count() { wanted.append(u32(truncating: refused[w][i])) }
+                refused[w].clear()
+            }
+            if wanted.count() == 0 { continue }
+            for f in 0..<files {
+                if flags[f] != 0 || self.files[f].live || self.files[f].shared { continue }
+                var takes = false
+                for symbol in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+                    let id = self.global_id(f, symbol)
+                    if id.index == 0 { continue }
+                    let rank = self.defines(f, symbol)
+                    if rank != rank_strong && rank != rank_weak { continue }
+                    for k in 0..<wanted.count() {
+                        if wanted[k] != id.index { continue }
+                        takes = true
+                        wanted[k] = 0
+                    }
+                }
+                if takes && taken.first(f) { level.append(u64(f)) }
+            }
+        }
+        for f in 0..<files { if flags[f] != 0 { self.files[f].live = true } }
+    }
+
+    func relocation_uses(_ f: Int, _ s: Int) -> Bool {
+        let bytes = self.files[f].bytes.span()
+        let sections = self.files[f].object.sections.count()
+        for r in 1..<sections {
+            let row = self.files[f].object.sections[r]
+            if row.kind != section_rela { continue }
+            let target = Int(row.info)
+            if target < sections && self.discarded.count() != 0 && self.discarded[self.files[f].sections_at + target] != 0 { continue }
+            var at = Int(row.offset)
+            let end = at + Int(row.size)
+            var taken = false
+            while at + elf_rela_size <= end {
+                let info = le64(bytes, at + 8)
+                if Int(info >> 32) == s && !taken { return true }
+                taken = !taken && !self.shared && reloc_takes_next(self.machine, u32(truncating: info))
+                at += elf_rela_size
+            }
+        }
+        return false
+    }
+
+    func unbound(_ id: SymId) -> Bool {
+        let value = self.symbols.claim_of(id)
+        if value == claim_none { return true }
+        let owner = Int(claim_file(value))
+        return owner < self.files.count() && self.files[owner].shared && !self.files[owner].needed
+    }
+    func imported(_ id: SymId) -> Bool {
+        return id.index != 0 && Int(id.index) < self.symbol_flags.count() && self.symbol_flags[Int(id.index)] & symbol_imported != 0
+    }
+
+    func preemptible(_ id: SymId) -> Bool {
+        return id.index != 0 && Int(id.index) < self.symbol_flags.count() &&
+            self.symbol_flags[Int(id.index)] & (symbol_imported | symbol_preemptible) != 0
+    }
+
+    func position_independent() -> Bool { return self.pie || self.shared }
+
+    func check_file_symbols(_ f: Int, _ flags: SymbolBits, _ checks: inout FileChecks) {
+        if !self.files[f].live { return }
+        let first = self.files[f].object.first_global
+        if self.files[f].shared {
+            for s in first..<self.files[f].object.symbol_count {
+                let id = self.global_id(f, s)
+                if id.index != 0 { flags.or(Int(id.index), symbol_shared_mention) }
+            }
+            return
+        }
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        for s in first..<self.files[f].object.symbol_count {
+            let id = self.global_id(f, s)
+            if id.index == 0 { continue }
+            let value = self.symbols.claim_of(id)
+            let rank = self.defines(f, s)
+            let entry = Int(self.files[f].object.symbols) + s * elf_symbol_size
+            var bits: u16 = 0
+            let visibility = bytes[entry + 5] & 3
+            if visibility == 1 || visibility == 2 { bits = bits | symbol_hidden }
+            if rank != 0 && self.files[f].excluded { bits = bits | symbol_hidden }
+            if visibility == 3 { bits = bits | symbol_protected }
+            if rank == 0 {
+                flags.refer(Int(id.index))
+                bits = bits | symbol_used
+                if is_strong_reference(bytes, self.files[f].object, s) { bits = bits | symbol_strong_use }
+            } else if Int(claim_file(value)) == f && self.files[f].object.symbol_section(bytes, s) == section_index_absolute {
+                bits = bits | symbol_absolute
+            }
+            if bits != 0 { flags.or(Int(id.index), bits) }
+            if rank == rank_common && claim_rank(value) == rank_common {
+                checks.commons.append(CommonBlock(symbol: id, size: le64(bytes, entry + 16), alignment: le64(bytes, entry + 8)))
+            }
+            if self.warn_common && rank == rank_common && Int(claim_file(value)) != f {
+                if claim_rank(value) == rank_common {
+                    checks.warnings.append(Problem(code: .duplicate_symbol, message: "common symbol is in more than one file", input: u32(f + 1), symbol: id.index))
+                } else if claim_rank(value) == rank_strong || claim_rank(value) == rank_weak {
+                    checks.warnings.append(Problem(code: .duplicate_symbol, message: "common symbol gives way to a definition", input: u32(f + 1), symbol: id.index))
+                }
+            }
+            if rank == rank_strong && claim_rank(value) == rank_strong && Int(claim_file(value)) != f && !self.allow_multiple {
+                checks.problems.append(Problem(code: .duplicate_symbol, message: "symbol is defined more than once",
+                    number: i64(claim_file(value)) + 1, input: u32(f + 1), symbol: id.index))
+            }
+            let allowed = (self.shared && !self.no_undefined && visibility != 1 && visibility != 2) || self.relocatable
+            if value == claim_none && is_strong_reference(bytes, self.files[f].object, s) && !allowed && !self.gc_sections && self.relocation_uses(f, s) {
+                checks.problems.append(Problem(code: .undefined_symbol, message: "symbol is not defined", input: u32(f + 1), symbol: id.index))
+            }
+        }
+    }
+
+    mutating func check_symbols(_ workers: borrowing Pool) {
+        let count = self.symbols.count() + 1
+        self.referenced = core.buffer_zeroed<u8>(count: count)
+        self.common_of = core.buffer_zeroed<u32>(count: count)
+        self.symbol_flags = core.buffer_zeroed<u16>(count: count)
+        let files = self.files.count()
+        var checks = core.buffer<FileChecks>(capacity: files)
+        for _ in 0..<files { checks.append(file_checks()) }
+        let slots = slots_of(&checks)
+        var flags = SymbolBits(bits: nil, referenced: nil, count: 0)
+        unsafe { flags = SymbolBits(bits: &self.symbol_flags[0], referenced: &self.referenced[0], count: count) }
+        let check = { [link = borrow self, to = slots, marks = flags] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end {
+                var found = file_checks()
+                link.pointee.check_file_symbols(f, marks, &found)
+                to.put(f, consume found)
+            }
+            return ()
+        }
+        each(workers, count: files, grain: 8, check)
+        for f in 0..<files {
+            for p in 0..<checks[f].problems.count() { self.problems.append(checks[f].problems[p]) }
+            for w in 0..<checks[f].warnings.count() { self.symbol_warnings.append(checks[f].warnings[w]) }
+            for c in 0..<checks[f].commons.count() {
+                let block = checks[f].commons[c]
+                let id = Int(block.symbol.index)
+                if self.common_of[id] == 0 {
+                    self.commons.append(block)
+                    self.common_of[id] = u32(self.commons.count())
+                } else {
+                    let at = Int(self.common_of[id]) - 1
+                    if block.size > self.commons[at].size { self.commons[at].size = block.size }
+                    if block.alignment > self.commons[at].alignment { self.commons[at].alignment = block.alignment }
+                }
+            }
+        }
+        if !self.gc_sections { self.decide_imports() }
+    }
+
+    mutating func decide_imports() {
+        let count = self.symbols.count() + 1
+        for f in 0..<self.files.count() {
+            if self.files[f].shared && self.files[f].live && !self.files[f].as_needed { self.files[f].needed = true }
+        }
+        for i in 1..<count {
+            let value = self.symbols.claim_of(SymId(index: u32(i)))
+            if value == claim_none || self.symbol_flags[i] & symbol_strong_use == 0 { continue }
+            let owner = Int(claim_file(value))
+            if owner < self.files.count() && self.files[owner].shared { self.files[owner].needed = true }
+        }
+        for i in 1..<count {
+            let id = SymId(index: u32(i))
+            let value = self.symbols.claim_of(id)
+            if value == claim_none || self.symbol_flags[i] & symbol_used == 0 { continue }
+            let owner = Int(claim_file(value))
+            if owner >= self.files.count() || !self.files[owner].shared || !self.files[owner].needed { continue }
+            if self.symbol_flags[i] & symbol_hidden != 0 {
+                self.problems.append(Problem(code: .undefined_symbol, message: "hidden symbol is only defined in a shared library", symbol: id.index))
+                continue
+            }
+            self.symbol_flags[i] = self.symbol_flags[i] | symbol_imported
+        }
+        if self.no_dynamic_symbols {
+            for f in 0..<self.files.count() {
+                if self.files[f].shared && self.files[f].needed {
+                    self.problems.append(Problem(code: .unsupported_input, message: "shared library needed by an output whose linker script discards .dynsym",
+                        input: u32(f + 1)))
+                }
+            }
+        }
+        if self.shared && !self.no_dynamic_symbols {
+            for i in 1..<count {
+                let id = SymId(index: u32(i))
+                if self.symbol_flags[i] & symbol_used == 0 || self.symbol_flags[i] & symbol_hidden != 0 || !self.unbound(id) { continue }
+                self.symbol_flags[i] = self.symbol_flags[i] | symbol_imported
+            }
+        }
+        self.dynamic = self.pie || self.shared
+        for f in 0..<self.files.count() { if self.files[f].shared && self.files[f].needed { self.dynamic = true } }
+    }
+
+    public mutating func resolve(_ workers: borrowing Pool) {
+        self.list_inputs(workers)
+        for i in 0..<self.input_problems.count() { self.problems.append(self.input_problems[i].problem) }
+        self.input_problems.clear()
+        self.read_inputs(workers); self.mark("read objects")
+        self.rewrite_inputs(workers); self.mark("rewrite inputs")
+        self.add_script_file()
+        self.add_wrap_file()
+        if !self.name_symbols(workers) { return }
+        self.mark("name symbols")
+        self.claim_symbols(lazily: true, workers); self.mark("claim symbols")
+        self.take_members(workers); self.mark("take archive members")
+        if !self.resolve_groups(workers) { return }
+        self.mark("resolve section groups")
+        if self.script.has_sections {
+            self.map_script_sections(workers); self.mark("map sections to the script")
+            self.no_dynamic_symbols = self.script_discards(core.string_bytes(".dynsym"))
+        }
+        self.claim_symbols(lazily: false, workers); self.mark("claim symbols again")
+        self.define_script_symbols()
+        if !self.relocatable { self.define_linker_symbols() }
+        self.check_symbols(workers); self.mark("check symbols")
+        self.classify_script_symbols()
+        self.check_library_needs()
+        self.bind_versioned_uses()
+        self.demote_unresolved()
+    }
+
+    mutating func check_library_needs() {
+        if !self.check_libraries { return }
+        for f in 0..<self.files.count() {
+            if !self.files[f].shared || !self.files[f].live || !self.library_needs_present(f) { continue }
+            let bytes = self.files[f].bytes.span()
+            for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+                if !is_strong_reference(bytes, self.files[f].object, s) { continue }
+                let id = self.global_id(f, s)
+                if id.index == 0 || self.symbols.claim_of(id) != claim_none { continue }
+                if self.any_library_defines(self.symbols.name_of(id, self.files)) { continue }
+                self.problems.append(Problem(code: .undefined_symbol, message: "symbol a shared library uses is not defined", input: u32(f + 1), symbol: id.index))
+            }
+        }
+    }
+
+    func any_library_defines(_ name: ReadSpan<u8>) -> Bool {
+        for f in 0..<self.files.count() {
+            if !self.files[f].shared { continue }
+            let bytes = self.files[f].bytes.span()
+            for s in self.files[f].object.first_global..<self.files[f].object.symbol_count {
+                if self.files[f].object.symbol_section(bytes, s) == section_index_undefined { continue }
+                if case .ok(let other) = self.files[f].object.symbol_name(bytes, s) { if core.bytes_equal(other, name) { return true } }
+            }
+        }
+        return false
+    }
+
+    func library_needs_present(_ f: Int) -> Bool {
+        let bytes = self.files[f].bytes.span()
+        for k in 1..<self.files[f].object.sections.count() {
+            let row = self.files[f].object.sections[k]
+            if row.kind != section_dynamic { continue }
+            var at = Int(row.offset)
+            let end = Int(row.offset + row.size)
+            while at + 16 <= end && at + 16 <= bytes.count {
+                let tag = le64(bytes, at)
+                let value = le64(bytes, at + 8)
+                at += 16
+                if tag == 0 { break }
+                if tag != 1 || value >= self.files[f].object.string_size { continue }
+                let begin = Int(self.files[f].object.strings + value)
+                let name = bytes[begin..<zero_byte_at(bytes, begin, Int(self.files[f].object.strings + self.files[f].object.string_size))]
+                var present = false
+                for other in 0..<self.files.count() {
+                    if self.files[other].shared && core.bytes_equal(self.needed_name(other), name) { present = true; break }
+                }
+                if !present { return false }
+            }
+        }
+        return true
+    }
+
+    mutating func bind_versioned_uses() {
+        var kept = core.buffer<Problem>(capacity: self.problems.count())
+        var changed = false
+        for i in 0..<self.problems.count() {
+            let problem = self.problems[i]
+            let plain = problem.code == .undefined_symbol && problem.input != required_name_input && problem.symbol != 0 &&
+                core.bytes_equal(core.string_bytes(problem.message), core.string_bytes("symbol is not defined"))
+            if !plain { kept.append(problem); continue }
+            let id = SymId(index: problem.symbol)
+            if self.symbols.claim_of(id) != claim_none { changed = true; continue }
+            let name = self.symbols.name_of(id, self.files)
+            let parts = version_suffix(name)
+            if parts.base == name.count { kept.append(problem); continue }
+            let found = library_version_of(self.files, name[0..<parts.base], name[parts.version..<name.count])
+            if found == no_version { kept.append(problem); continue }
+            let library = version_high(found)
+            self.symbols.offer(id, claim(rank: rank_shared, file: u32(library)))
+            self.files[library].needed = true
+            self.symbol_flags[Int(id.index)] = self.symbol_flags[Int(id.index)] | symbol_imported
+            self.dynamic = true
+            self.versioned_uses.append(u64(id.index))
+            self.versioned_uses.append(found)
+            changed = true
+        }
+        if changed { self.problems = consume kept }
+    }
+
+    mutating func demote_unresolved() {
+        if self.unresolved == 0 { return }
+        var kept = core.buffer<Problem>(capacity: self.problems.count())
+        for i in 0..<self.problems.count() {
+            let problem = self.problems[i]
+            let plain = problem.code == .undefined_symbol && problem.input != required_name_input && problem.symbol != 0 &&
+                core.bytes_equal(core.string_bytes(problem.message), core.string_bytes("symbol is not defined"))
+            if !plain { kept.append(problem); continue }
+            if self.unresolved == 1 { self.symbol_warnings.append(problem) }
+        }
+        self.problems = consume kept
+    }
+}
+public func link(limits: LinkLimits = LinkLimits()) -> Link {
+    return Link(limits: limits, files: core.buffer<InputFile>(capacity: 64), global_ids: core.buffer<u64>(capacity: 0),
+        discarded: core.buffer<u8>(capacity: 0), given_names: core.buffer<u8>(capacity: 0), symbol_flags: core.buffer<u16>(capacity: 0), symbols: symbol_table(), groups: symbol_table(),
+        problems: core.buffer<Problem>(capacity: 8), outputs: core.buffer<OutputSection>(capacity: 32), named_outputs: core.buffer<u32>(capacity: 0),
+        names: core.buffer<u8>(capacity: 256), segments: core.buffer<Segment>(capacity: 8),
+        values: core.buffer<u64>(capacity: 0), linker_symbols: core.buffer<LinkerSymbol>(capacity: 16),
+        forced: core.buffer<u8>(capacity: 0), forced_required: core.buffer<Bool>(capacity: 0), wraps: core.buffer<u8>(capacity: 0),
+        symver_files: core.buffer<u64>(capacity: 0), build_id_given: core.buffer<u8>(capacity: 0),
+        filters: core.buffer<u8>(capacity: 0), filter_at: core.buffer<u32>(capacity: 0), package_metadata: core.buffer<u8>(capacity: 0),
+        rewritten: core.buffer<core.Buffer<u8>>(capacity: 0), versioned_uses: core.buffer<u64>(capacity: 0),
+        section_starts: core.buffer<u8>(capacity: 0), section_start_at: core.buffer<u64>(capacity: 0),
+        symbol_warnings: core.buffer<Problem>(capacity: 0),
+        got: core.buffer<SymId>(capacity: 16), got_entry: core.buffer<u32>(capacity: 0), tls_got: core.buffer<SymId>(capacity: 0),
+        tls_got_entry: core.buffer<u32>(capacity: 0),
+        order: core.buffer<u32>(capacity: 32), indirect: core.buffer<SymId>(capacity: 16), indirect_local: core.buffer<u64>(capacity: 0), resolvers: core.buffer<u64>(capacity: 16),
+        fixes: core.buffer<ErratumFix>(capacity: 0), symbol_plan: core.buffer<u64>(capacity: 0), referenced: core.buffer<u8>(capacity: 0),
+        warnings: core.buffer<LinkWarning>(capacity: 0), commons: core.buffer<CommonBlock>(capacity: 0), common_of: core.buffer<u32>(capacity: 0),
+        pools: core.buffer<MergePool>(capacity: 8), merged: symbol_table(), merge_first: core.buffer<u64>(capacity: 0),
+        merge_count: core.buffer<u64>(capacity: 0), pieces: core.buffer<u64>(capacity: 0), piece_place: core.buffer<u64>(capacity: 0), tail_root: core.buffer<u32>(capacity: 0), tail_delta: core.buffer<u64>(capacity: 0), piece_aligned: core.buffer<u8>(capacity: 0),
+        frame_first: core.buffer<u64>(capacity: 0), frames: core.buffer<u64>(capacity: 0), frame_ids: symbol_table(), frame_place: core.buffer<u64>(capacity: 0), frame_base: core.buffer<u64>(capacity: 0), dyn: dynamic_plan(), pending: core.buffer<PendingInput>(capacity: 64), input_problems: core.buffer<InputProblem>(capacity: 0), relocatable_plan: relocatable_plan(), properties: core.buffer<PropertyValue>(capacity: 0), emit: emit_plan(), orphan_warnings: core.buffer<u32>(capacity: 0), gc: collector_state(), fold: fold_state(), gdb: gdb_index_plan(), script: empty_linker_script(), script_matcher: script_matcher(), script_slot: core.buffer<u64>(capacity: 0), script_layout: script_state(), thunks: thunk_plan(), timings: core.buffer<PhaseTime>(capacity: 24))
+}
+
+@verify
+@inline(.always) func definition_rank(_ bytes: ReadSpan<u8>, _ symbols: u64,
+                                      _ extended: u64, _ number: Int) -> u64
+    requires 0 <= number
+    requires MathInt(symbols) + (MathInt(number) + 1) * 24 <= MathInt(bytes.count)
+    requires extended == 0 ||
+        MathInt(extended) + (MathInt(number) + 1) * 4 <= MathInt(bytes.count)
+    ensures result == object_rank(decoded_section(snapshot(bytes), MathInt(symbols),
+        MathInt(extended), MathInt(number)), bytes[MathInt(symbols) + MathInt(number) * 24 + 4])
+{
+    let section = symbol_section_index(bytes, symbols, extended, number)
+    if section == section_index_undefined { return 0 }
+    if section == section_index_common { return rank_common }
+    let binding = bytes[Int(symbols) + number * elf_symbol_size + 4] >> 4
+    if binding == 2 { return rank_weak }
+    return rank_strong
+}
+spec func object_rank(_ section: MathInt, _ info: u8) -> u64 {
+    if section == 0 { return 0 }
+    if section == 0xffff_fff2 { return 3 }
+    if MathInt(info) / 16 == 2 { return 2 }
+    return 1
+}
+
+func is_strong_reference(_ bytes: ReadSpan<u8>, _ object: borrowing ObjectFile, _ number: Int) -> Bool {
+    if object.symbol_section(bytes, number) != section_index_undefined { return false }
+    return bytes[Int(object.symbols) + number * elf_symbol_size + 4] >> 4 != 2
+}

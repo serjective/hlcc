@@ -1,0 +1,112 @@
+import cantonments_c
+import core
+import hlcc_core
+import hlcc_llvm
+import osu
+import io
+import system
+import text
+
+func main() -> Int {
+    let allocator = core.system_allocator()
+    var err = io.stderr()
+    guard case .ok(let arguments) = system.Environment.arguments(allocator: allocator) else { return 2 }
+    if arguments.count() < 4 || arguments.count() > 6 { return 2 }
+    var native = false
+    var with_osu = false
+    for index in 4..<arguments.count() {
+        guard case .ok(let word) = text.validate(arguments[index].span()) else { return 2 }
+        if text.equal(word, text.literal("native")) { native = true }
+        else if text.equal(word, text.literal("osu")) { with_osu = true }
+        else { return 2 }
+    }
+    guard case .ok(let input) = text.validate(arguments[1].span()) else { return 2 }
+    guard case .ok(let output) = text.validate(arguments[2].span()) else { return 2 }
+    guard case .ok(let level) = text.validate(arguments[3].span()) else { return 2 }
+    var optimization: u32 = 0
+    if text.equal(level, text.literal("2")) { optimization = 2 }
+    else if !text.equal(level, text.literal("0")) { return 2 }
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    guard case .ok(let bytes) = io.read_file(input, max_bytes: context.limits.source_bytes, allocator: allocator) else { return 1 }
+    let length = bytes.count()
+    guard case .ok(let copied) = text.copy(input, allocator: allocator) else { return 1 }
+    guard case .ok(let name) = text.share(consume copied) else { return 1 }
+    guard case .ok(let id) = context.add_source(consume name, consume bytes) else { return 1 }
+    let dialect = cantonments_c.Dialect(standard: .c17)
+    var engine = cantonments_c.preprocessor(dialect)
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    engine.define_target(context.mir.target, &context.symbols, context.sources, &context.diagnostics)
+    guard case .ok(let base) = engine.locations.enter(id, length: length) else { return 1 }
+    engine.enter(id, base: base, context.sources)
+    while engine.run(context.sources, &context.symbols, &context.diagnostics) != .finished {
+        engine.include_failed(&context.symbols, &context.diagnostics)
+    }
+    if !context.diagnostics.has_errors() {
+        if case .ok(let table) = cantonments_c.keywords(&context.symbols) {
+            let tokens = cantonments_c.parse_tokens(engine, context.sources, context.symbols, table)
+            var unit = cantonments_c.parser(consume tokens, dialect, context.mir.target)
+            unit.translation_unit(context.symbols)
+            cantonments_c.report_problems(unit, engine.locations, &context.diagnostics)
+            if !context.diagnostics.has_errors() {
+                var lowered = cantonments_c.lowering()
+                lowered.contracts = true
+                lowered.unit(unit.collect, &context.mir, &context.symbols)
+                cantonments_c.report_lowering(lowered, engine.locations, &context.diagnostics)
+            }
+        }
+    }
+    if context.diagnostics.has_errors() {
+        var messages = core.buffer<u8>(capacity: 256)
+        hlcc_core.render(context.diagnostics, context.sources, context.symbols, &messages)
+        _ = io.write_all(&err, messages.span())
+        return 1
+    }
+    let wanted = context.symbols.find(core.string_bytes("main"))
+    var entry: u32 = 0
+    var number: u32 = 0
+    for function in borrow context.mir.functions {
+        number += 1
+        if function.pointee.name == wanted && !function.pointee.is_declaration() { entry = number }
+    }
+    var answer: Optional<i64> = .none
+    if entry != 0 && !native {
+        switch hlcc_core.interpret_entry(context.mir, context.symbols, entry: hlcc_core.FunctionId(index: entry),
+            limits: hlcc_core.Limits(steps: 100000000)) {
+        case .ok(let result): print(result); answer = .some(result)
+        case .err(let problem):
+            print(hlcc_core.code_name(problem.code))
+            print(problem.message)
+            return 1
+        }
+    }
+    let emission = hlcc_core.EmitOptions(kind: .object, optimization: optimization)
+    var emitted: Result<hlcc_core.Artifact, hlcc_core.Diagnostic> = .err(hlcc_core.Diagnostic(code: .backend_failure, message: "no backend ran"))
+    if with_osu {
+        switch osu.optimize(&context.mir, context.symbols, level: optimization) {
+        case .err(let problem): emitted = .err(problem)
+        case .ok(_):
+            if case .some(let before) = answer {
+                switch hlcc_core.interpret_entry(context.mir, context.symbols, entry: hlcc_core.FunctionId(index: entry), limits: hlcc_core.Limits(steps: 100000000)) {
+                case .ok(let after):
+                    if after != before { print("the optimized MIR answers differently"); print(after); return 1 }
+                case .err(let problem):
+                    print("the optimized MIR does not run"); print(problem.message)
+                    return 1
+                }
+            }
+            emitted = osu.OsuBackend().emit(context.mir, context.symbols, emission)
+        }
+    }
+    else { emitted = hlcc_llvm.LlvmBackend().emit(context.mir, context.symbols, emission) }
+    switch consume emitted {
+    case .err(let problem):
+        print(hlcc_core.code_name(problem.code))
+        print(problem.message)
+        return 1
+    case .ok(let artifact):
+        switch io.write_file(output, artifact.bytes.span(), mode: .truncate, allocator: allocator) {
+        case .ok(_): return 0
+        case .err(_): return 1
+        }
+    }
+}

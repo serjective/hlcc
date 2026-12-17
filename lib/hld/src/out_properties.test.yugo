@@ -1,0 +1,230 @@
+import core
+import test
+
+func property_note(_ properties: borrowing core.Buffer<u64>) -> core.Buffer<u8> {
+    var note = core.buffer<u8>(capacity: 64)
+    let words: [u32; 3] = [4, u32(properties.count() * 16), 5]
+    for word in words { for b in 0..<4 { note.append(u8(truncating: word >> u32(b * 8))) } }
+    for byte in core.string_bytes("GNU") { note.append(byte) }
+    note.append(0)
+    for k in 0..<properties.count() {
+        let fields: [u32; 4] = [u32(truncating: properties[k] >> 32), 4, u32(truncating: properties[k]), 0]
+        for word in fields { for b in 0..<4 { note.append(u8(truncating: word >> u32(b * 8))) } }
+    }
+    return consume note
+}
+
+func property_object(_ defines: StaticString, calls: StaticString, _ properties: borrowing core.Buffer<u64>, noted: Bool, indirect: Bool) -> core.Buffer<u8> {
+    var made = fixture()
+    let calling = core.string_bytes(calls).count != 0
+    var code = core.buffer<u8>(capacity: 8)
+    if calling { for byte in core.static_bytes(b"\x00\x00\x00\x94") { code.append(byte) } } else { for byte in core.static_bytes(b"\xc0\x03\x5f\xd6") { code.append(byte) } }
+    for byte in core.static_bytes(b"\xc0\x03\x5f\xd6") { code.append(byte) }
+    let text = made.add(".text", kind: section_progbits, flags: 6, code.span(), alignment: 4)
+    if noted {
+        let note = property_note(properties)
+        _ = made.add(".note.gnu.property", kind: section_note, flags: 2, note.span(), alignment: 8)
+    }
+    var names = core.buffer<u8>(capacity: 32)
+    names.append(0)
+    for byte in core.string_bytes(defines) { names.append(byte) }
+    names.append(0)
+    let called_at = u32(names.count())
+    for byte in core.string_bytes(calls) { names.append(byte) }
+    names.append(0)
+    let strings = made.add(".strtab", kind: section_strtab, names.span())
+    var symbols = core.buffer<u8>(capacity: 72)
+    symbol_entry(&symbols, name: 0, info: 0, section: 0, value: 0, size: 0)
+    var info: u8 = 18
+    if indirect { info = 26 }
+    symbol_entry(&symbols, name: 1, info: info, section: u16(text), value: 0, size: 8)
+    if calling { symbol_entry(&symbols, name: called_at, info: 16, section: 0, value: 0, size: 0) }
+    let table = made.add(".symtab", kind: section_symtab, symbols.span(), link: strings, info: 1, entry_size: 24)
+    if calling {
+        var calls_table = core.buffer<u8>(capacity: 24)
+        rela_entry(&calls_table, offset: 0, kind: aarch64_call26, symbol: 2, addend: 0)
+        _ = made.add(".rela.text", kind: section_rela, flags: 64, calls_table.span(), link: table, info: text, entry_size: 24)
+    }
+    return made.finish(machine: elf_machine_aarch64)
+}
+func features(_ value: u64) -> core.Buffer<u64> {
+    var properties = core.buffer<u64>(capacity: 1)
+    properties.append((u64(0xc000_0000) << 32) | value)
+    return consume properties
+}
+func property_link(_ first: borrowing core.Buffer<u8>, _ second: borrowing core.Buffer<u8>) -> (Link, Optional<core.Buffer<u8>>) {
+    var linked = link()
+    _ = test.expect_ok(linked.add_object(handle(first)))
+    _ = test.expect_ok(linked.add_object(handle(second)))
+    let image = linked.link_executable(entry: named("main"), pool(threads: 2))
+    return (consume linked, consume image)
+}
+
+func segment_of(_ linked: borrowing Link, _ kind: u32) -> Int {
+    for s in 0..<linked.segments.count() { if linked.segments[s].kind == kind { return s } }
+    return -1
+}
+
+@test func yeji_properties_merge_as_gnu_ld_merges_them() {
+    let first = property_object("main", calls: "kofi", features(7), noted: true, indirect: false)
+    let second = property_object("kofi", calls: "", features(3), noted: true, indirect: false)
+    let (linked, made) = property_link(first, second)
+    let image = test.expect_some(consume made)
+    assert(linked.problems.count() == 0 && linked.properties.count() == 1 && linked.properties[0].value == 3)
+    let bytes = image.span()
+    let note = linked.outputs[output_named(linked, ".note.gnu.property")]
+    assert(note.size == 32 && note.alignment == 8)
+    let at = Int(note.offset)
+    assert(le32(bytes, at) == 4 && le32(bytes, at + 4) == 16 && le32(bytes, at + 8) == 5)
+    assert(le32(bytes, at + 16) == 0xc000_0000 && le32(bytes, at + 20) == 4 && le32(bytes, at + 24) == 3)
+    let property = segment_of(linked, segment_gnu_property)
+    assert(property >= 0 && linked.segments[property].address == note.address && linked.segments[property].file_size == 32)
+    var noted = false
+    for s in 0..<linked.segments.count() {
+        let segment = linked.segments[s]
+        if segment.kind == segment_note && segment.address == note.address && segment.alignment == 8 { noted = true }
+    }
+    assert(noted)
+}
+@test func kintampo_an_input_without_the_note_takes_the_properties_away() {
+    let first = property_object("main", calls: "kofi", features(7), noted: true, indirect: false)
+    let none = core.buffer<u64>(capacity: 0)
+    let second = property_object("kofi", calls: "", none, noted: false, indirect: false)
+    let (linked, made) = property_link(first, second)
+    _ = test.expect_some(consume made)
+    assert(linked.problems.count() == 0 && linked.properties.count() == 0)
+    assert(output_named(linked, ".note.gnu.property") < 0 && segment_of(linked, segment_gnu_property) < 0)
+}
+@test func techiman_and_and_or_properties_and_the_order_they_are_written() {
+    var mine = core.buffer<u64>(capacity: 3)
+    mine.append((u64(0xc000_0000) << 32) | 7)
+    mine.append((u64(0xb000_8000) << 32) | 1)
+    mine.append((u64(0xb000_0000) << 32) | 5)
+    var theirs = core.buffer<u64>(capacity: 2)
+    theirs.append((u64(0xb000_0000) << 32) | 4)
+    theirs.append((u64(0xc000_0000) << 32) | 3)
+    let first = property_object("main", calls: "kofi", mine, noted: true, indirect: false)
+    let second = property_object("kofi", calls: "", theirs, noted: true, indirect: false)
+    let (linked, made) = property_link(first, second)
+    let image = test.expect_some(consume made)
+    assert(linked.problems.count() == 0 && linked.properties.count() == 3)
+    let bytes = image.span()
+    let at = Int(linked.outputs[output_named(linked, ".note.gnu.property")].offset)
+    assert(le32(bytes, at + 4) == 48)
+    let wanted: [u32; 6] = [0xb000_0000, 4, 0xb000_8000, 1, 0xc000_0000, 3]
+    for k in 0..<3 {
+        assert(le32(bytes, at + 16 + k * 16) == wanted[k * 2] && le32(bytes, at + 24 + k * 16) == wanted[k * 2 + 1])
+    }
+}
+@test func wenchi_a_property_hld_does_not_merge_is_refused() {
+    var odd = core.buffer<u64>(capacity: 1)
+    odd.append((u64(1) << 32) | 67)
+    let first = property_object("main", calls: "kofi", odd, noted: true, indirect: false)
+    let second = property_object("kofi", calls: "", features(3), noted: true, indirect: false)
+    let (linked, made) = property_link(first, second)
+    test.expect_none(consume made)
+    assert(linked.problems.count() == 1 && linked.problems[0].code == .unsupported_input && linked.problems[0].number == 1)
+}
+@test func atebubu_with_bti_the_ifunc_stub_has_a_landing_pad() {
+    for bti in [false, true] {
+        var value: u64 = 2
+        if bti { value = 3 }
+        let first = property_object("main", calls: "kente", features(value), noted: true, indirect: false)
+        let second = property_object("kente", calls: "", features(value), noted: true, indirect: true)
+        let (linked, made) = property_link(first, second)
+        let image = test.expect_some(consume made)
+        assert(linked.problems.count() == 0)
+        let stubs = linked.outputs[output_named(linked, ".iplt")]
+        let at = Int(stubs.offset + linked.stub_base)
+        let bytes = image.span()
+        if bti {
+            assert(stubs.size == 24 && le32(bytes, at) == instruction_bti_c && le32(bytes, at + 20) == instruction_nop)
+        } else {
+            assert(stubs.size == 16 && le32(bytes, at) != instruction_bti_c)
+        }
+        let main = test.expect_some(linked.address_of(named("main")))
+        let call = le32(bytes, Int(linked.outputs[output_named(linked, ".text")].offset))
+        assert(main + u64((call & 0x03ff_ffff) * 4) == stubs.address + linked.stub_base)
+    }
+}
+@test func berekum_a_script_may_discard_the_note_and_a_relocatable_link_keeps_it() {
+    let first = property_object("main", calls: "kofi", features(3), noted: true, indirect: false)
+    let second = property_object("kofi", calls: "", features(3), noted: true, indirect: false)
+    var text = core.buffer<u8>(capacity: 128)
+    for byte in core.string_bytes("SECTIONS { /DISCARD/ : { *(.note.gnu.property) } .text : { *(.text) } }\n") { text.append(byte) }
+    var scripted = link()
+    scripted.script = test.expect_ok(read_linker_script(text.span()))
+    _ = test.expect_ok(scripted.add_object(handle(first)))
+    _ = test.expect_ok(scripted.add_object(handle(second)))
+    _ = test.expect_some(scripted.link_executable(entry: named("main"), pool(threads: 2)))
+    assert(scripted.problems.count() == 0 && scripted.properties.count() == 0 && segment_of(scripted, segment_gnu_property) < 0)
+    var joined = link()
+    joined.relocatable = true
+    _ = test.expect_ok(joined.add_object(handle(first)))
+    _ = test.expect_ok(joined.add_object(handle(second)))
+    let image = test.expect_some(joined.link_executable(entry: named("main"), pool(threads: 2)))
+    let bytes = image.span()
+    let object = test.expect_ok(read_object(bytes, limits: LinkLimits()))
+    let note = object_section(object, bytes, ".note.gnu.property")
+    assert(note > 0 && object.sections[note].size == 32 && le32(bytes, Int(object.sections[note].offset) + 24) == 3)
+}
+
+@test func accra_plugin_notes_survive_without_section_headers() {
+    let metadata = core.static_bytes(b"\x0c\0\0\0\x08\0\0\0\x01\0\x51\x74qt-project!\0\x01\x06\x08\0\xbf\xff\0\0")
+    let other = core.static_bytes(b"\x04\0\0\0\x04\0\0\0\x43\0\0\0DEV\0\x43\0\0\0")
+    var made = fixture()
+    _ = made.add(".note.qt.metadata", kind: section_note, flags: flag_alloc, metadata, alignment: 8)
+    _ = made.add(".vendor", kind: section_note, flags: flag_alloc, other, alignment: 4)
+    _ = made.add(".note.file", kind: section_note, other, alignment: 4)
+    _ = made.add(".note.bytes", kind: section_progbits, flags: flag_alloc, other, alignment: 4)
+    let strings = made.add(".strtab", kind: section_strtab, core.static_bytes(b"\0"))
+    var symbols = core.buffer<u8>(capacity: 24)
+    symbol_entry(&symbols, name: 0, info: 0, section: 0, value: 0, size: 0)
+    _ = made.add(".symtab", kind: section_symtab, symbols.span(), link: strings, info: 1, entry_size: 24)
+    let object = made.finish(machine: elf_machine_aarch64)
+    var linked = link()
+    linked.shared = true
+    linked.no_section_headers = true
+    linked.build_id = true
+    linked.set_package_metadata(core.string_bytes("{}"))
+    _ = test.expect_ok(linked.add_object(handle(object)))
+    let image = test.expect_some(linked.link_executable(entry: named("_start"), pool(threads: 2)))
+    let bytes = image.span()
+    let table = Int(le64(bytes, 32))
+    assert(le64(bytes, 40) == 0)
+    let stride = Int(le16(bytes, 54))
+    let count = Int(le16(bytes, 56))
+    assert(table == 64 && stride == 56)
+    var notes = 0
+    var saw_metadata = false
+    var saw_vendor = false
+    for i in 0..<count {
+        let header = table + i * stride
+        if le32(bytes, header) != segment_note { continue }
+        notes += 1
+        let offset = Int(le64(bytes, header + 8))
+        let size = Int(le64(bytes, header + 32))
+        assert(offset >= table + count * stride && offset + size <= bytes.count)
+        assert(le64(bytes, header + 40) == u64(size))
+        assert(le64(bytes, header + 16) == u64(offset))
+        let alignment = le64(bytes, header + 48)
+        if core.bytes_equal(bytes[offset..<offset + size], metadata) {
+            saw_metadata = true
+            assert(alignment == 8 && offset % 8 == 0)
+        } else {
+            if core.bytes_equal(bytes[offset..<offset + size], other) { saw_vendor = true }
+            assert(alignment == 4 && offset % 4 == 0)
+        }
+    }
+    assert(notes == 4 && saw_metadata && saw_vendor)
+    for name in [".note.qt.metadata", ".vendor", ".note.gnu.build-id", ".note.package"] {
+        let section = linked.outputs[output_named(linked, name)]
+        var matches = 0
+        for i in 0..<count {
+            let header = table + i * stride
+            if le32(bytes, header) == segment_note && le64(bytes, header + 8) == section.offset &&
+                le64(bytes, header + 32) == section.size { matches += 1 }
+        }
+        assert(matches == 1)
+    }
+}

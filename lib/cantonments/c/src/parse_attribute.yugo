@@ -1,0 +1,192 @@
+import core
+import hlcc_core
+
+func standard_attributes() -> [StaticString; 14] {
+    return ["maybe_unused", "__maybe_unused__", "nodiscard", "__nodiscard__", "deprecated", "__deprecated__",
+        "noreturn", "__noreturn__", "fallthrough", "__fallthrough__", "reproducible", "__reproducible__",
+        "unsequenced", "__unsequenced__"]
+}
+func attribute_version(_ spelling: ReadSpan<u8>) -> StaticString {
+    if core.bytes_equal(spelling, core.string_bytes("_Noreturn")) { return "202311L" }
+    for name in standard_attributes() {
+        if core.bytes_equal(spelling, core.string_bytes(name)) { return "202311L" }
+    }
+    return "0"
+}
+const attribute_unused: u8 = 0x01
+const attribute_nodiscard: u8 = 0x02
+const attribute_deprecated: u8 = 0x04
+const attribute_noreturn: u8 = 0x08
+const attribute_fallthrough: u8 = 0x10
+const attribute_reproducible: u8 = 0x20
+const attribute_unsequenced: u8 = 0x40
+const function_properties: u8 = attribute_reproducible | attribute_unsequenced
+
+struct MessageRange {
+    let loc: u32
+    let first: Int
+    let end: Int
+}
+public struct CAttributes {
+    var bits: u8 = 0
+    var deprecated: u32 = 0
+    var nodiscard: u32 = 0
+    func merged(_ other: CAttributes) -> CAttributes {
+        return CAttributes(bits: self.bits | other.bits,
+            deprecated: core.max(self.deprecated, other.deprecated),
+            nodiscard: core.max(self.nodiscard, other.nodiscard))
+    }
+}
+extension Collect {
+    mutating func check_deprecated(_ message: u32, _ name: hlcc_core.SymbolId, _ loc: u32) {
+        if message != 0 && !self.in_deprecated {
+            self.warn("'{}' is deprecated", loc, hlcc_core.warning_deprecated_declarations, subject: name, detail: message)
+        }
+    }
+}
+extension Parser {
+    mutating func read_message() -> u32 {
+        if self.kind() != .string { return 0 }
+        let loc = self.token().loc
+        let first = self.message_bytes.count()
+        var units = core.buffer<u32>(capacity: 32)
+        while self.kind() == .string {
+            let token = self.token()
+            self.advance()
+            let text = self.input.literal(token)
+            var start = 0
+            while start < text.count && text[start] != 34 { start += 1 }
+            units.clear()
+            if !decode_units(text[start..<text.count], 1, &units) {
+                self.fail_at("invalid escape in a diagnostic message", token.loc)
+            } else {
+                for unit in units.span() { self.message_bytes.append(u8(truncating: unit)) }
+            }
+        }
+        self.messages.append(MessageRange(loc: loc, first: first, end: self.message_bytes.count()))
+        return u32(self.messages.count()) + 1
+    }
+    func report_detail(_ detail: u32, _ locations: borrowing Locations, _ diagnostics: inout hlcc_core.Diagnostics) {
+        if detail < 2 { return }
+        let message = self.messages[Int(detail) - 2]
+        let bytes = self.message_bytes.span()
+        diagnostics.note_text(bytes[message.first..<message.end],
+            span: locations.span(SourceLocation(position: message.loc), length: 1))
+    }
+    func bracketed_attribute() -> Bool {
+        return self.kind() == .l_bracket && self.dialect.attributes() && self.kind_ahead(1) == .l_bracket
+    }
+    mutating func read_attributes() -> CAttributes {
+        var result = CAttributes()
+        while self.bracketed_attribute() {
+            self.advance()
+            self.advance()
+            while self.kind() != .r_bracket && self.kind() != .end_of_file {
+                if self.accept(.comma) { continue }
+                let name = self.token()
+                var attribute: u8 = 0
+                if name.kind == .identifier && name.payload != 0 {
+                    for index in 0..<14 {
+                        if name.payload == self.attribute_names[index] { attribute = 1 << u8(index / 2) }
+                    }
+                }
+                if name.kind == .kw_Noreturn { attribute = attribute_noreturn }
+                if attribute == 0 {
+                    self.unsupported("this C attribute is not supported")
+                    while self.kind() != .r_bracket && self.kind() != .end_of_file && self.kind() != .semi { self.advance() }
+                    break
+                }
+                self.advance()
+                var message: u32 = 1
+                if self.accept(.l_paren) {
+                    if attribute != attribute_nodiscard && attribute != attribute_deprecated {
+                        self.fail_at("this attribute takes no arguments", name.loc)
+                    }
+                    if self.kind() != .string { self.fail("expected an attribute message") }
+                    else { message = self.read_message() }
+                    _ = self.expect(.r_paren, "expected ')' after the attribute message")
+                }
+                result.bits = result.bits | attribute
+                if attribute == attribute_nodiscard { result.nodiscard = core.max(result.nodiscard, message) }
+                if attribute == attribute_deprecated { result.deprecated = core.max(result.deprecated, message) }
+                if !self.accept(.comma) { break }
+            }
+            _ = self.expect(.r_bracket, "expected ']]' after an attribute")
+            _ = self.expect(.r_bracket, "expected ']]' after an attribute")
+        }
+        return result
+    }
+    func attributes_of(_ ty: QualType) -> CAttributes {
+        let at = Int(ty.index())
+        if at >= self.tag_attributes.count() { return CAttributes() }
+        return self.tag_attributes[at]
+    }
+    mutating func tag_declaration(_ ty: QualType, _ tag: hlcc_core.SymbolId, _ attributes: CAttributes, _ loc: u32, _ defines: Bool) {
+        if !defines && self.kind() != .semi {
+            self.collect.check_deprecated(self.attributes_of(ty).deprecated, tag, loc)
+        }
+        if attributes.bits == 0 { return }
+        if !defines || attributes.bits & (attribute_unused | attribute_deprecated | attribute_nodiscard) != attributes.bits {
+            self.fail_at("invalid attribute on this tag declaration", loc)
+            return
+        }
+        let at = Int(ty.index())
+        while self.tag_attributes.count() <= at { self.tag_attributes.append(CAttributes()) }
+        self.tag_attributes[at] = self.tag_attributes[at].merged(attributes)
+    }
+    mutating func check_name_attributes(_ attributes: CAttributes, _ loc: u32) {
+        if attributes.bits & (attribute_unused | attribute_deprecated) != attributes.bits {
+            self.fail_at("only maybe_unused and deprecated apply to this declaration", loc)
+        }
+    }
+    mutating func note_attributes(_ made: DeclId, _ attributes: CAttributes, _ declared: Declarator, _ alias: Bool) {
+        if attributes.bits == 0 { return }
+        let loc = declared.loc
+        if attributes.bits & function_properties != 0 {
+            self.fail_at("place this function type attribute after the parameter list or a function type specifier", loc)
+            return
+        }
+        if alias {
+            self.check_name_attributes(attributes, loc)
+            let found = self.collect.scopes.lookup(.ordinary, declared.name)
+            if found.index != 0 && self.collect.scopes.binding(found).kind == .typedef {
+                let at = Int(found.index) - 1
+                self.collect.scopes.rows[at].deprecated = core.max(self.collect.scopes.rows[at].deprecated, attributes.deprecated)
+            }
+            return
+        }
+        if made.index == 0 { return }
+        let at = Int(made.index) - 1
+        let row = self.collect.ast.decls[at]
+        if attributes.bits & attribute_fallthrough != 0 { self.fail_at("fallthrough needs a null statement in a switch", loc) }
+        if row.kind != .function { self.check_name_attributes(attributes, loc) }
+        if attributes.bits & attribute_noreturn != 0 && row.loc != loc && row.marks & decl_mark_noreturn == 0 {
+            self.fail_at("noreturn must appear on the first declaration of a function", loc)
+        }
+        self.collect.ast.decls[at].attributes = row.attributes.merged(attributes)
+        var marks = row.marks
+        if attributes.bits & attribute_unused != 0 { marks = marks | decl_mark_unused }
+        if attributes.bits & attribute_noreturn != 0 { marks = marks | decl_mark_noreturn }
+        self.collect.ast.decls[at].marks = marks
+    }
+    mutating func discarded_call(_ value: ExprId, _ loc: u32) {
+        if value.index == 0 || self.collect.unevaluated != 0 { return }
+        var call = self.collect.ast.expr_row(value)
+        while call.kind == .comma && call.b != 0 { call = self.collect.ast.exprs[Int(call.b) - 1] }
+        if call.kind != .call || call.a == 0 { return }
+        var function = self.collect.ast.exprs[Int(call.a) - 1]
+        while function.kind == .convert && function.a != 0 { function = self.collect.ast.exprs[Int(function.a) - 1] }
+        let result = self.attributes_of(call.ty).nodiscard
+        if function.kind == .declaration {
+            let row = self.collect.ast.decls[Int(function.a) - 1]
+            if row.attributes.nodiscard != 0 || result != 0 {
+                var message = row.attributes.nodiscard
+                if message < 2 { message = core.max(message, result) }
+                self.collect.warn("the return value of '{}' is discarded", loc, hlcc_core.warning_unused_result,
+                    subject: row.name, detail: message)
+            }
+        } else if result != 0 {
+            self.collect.warn("a nodiscard return value is discarded", loc, hlcc_core.warning_unused_result, detail: result)
+        }
+    }
+}

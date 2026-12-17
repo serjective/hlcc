@@ -1,0 +1,1237 @@
+import core
+import hlcc_core
+import osu_core
+
+func integer_condition(_ predicate: hlcc_core.Predicate, _ signed: Bool) -> u32 {
+    switch predicate {
+    case .equal: return condition_equal
+    case .not_equal: return condition_not_equal
+    case .less: if signed { return condition_less } else { return condition_lower }
+    case .less_equal: if signed { return condition_less_equal } else { return condition_lower_same }
+    case .greater: if signed { return condition_greater } else { return condition_higher }
+    case .greater_equal: if signed { return condition_greater_equal } else { return condition_higher_same }
+    }
+}
+
+func as_signed(_ value: i64, _ bits: u32) -> i64 {
+    if bits >= 64 { return value }
+    let shift = u64(64 - bits)
+    return i64(truncating: u64(truncating: value) << shift) >> i64(shift)
+}
+
+func float_size(_ bits: u32) -> u32 {
+    if bits == 16 { return 1 }
+    if bits <= 32 { return 2 }
+    if bits <= 64 { return 3 }
+    return 4
+}
+func float_condition(_ predicate: hlcc_core.Predicate) -> u32 {
+    switch predicate {
+    case .equal: return condition_equal
+    case .not_equal: return condition_not_equal
+    case .less: return condition_minus
+    case .less_equal: return condition_lower_same
+    case .greater: return condition_greater
+    case .greater_equal: return condition_greater_equal
+    }
+}
+extension DebugCompiler {
+    mutating func instruction(_ value: u32, _ block: u32, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module,
+        _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        let made = f.instructions[Int(value) - 1]
+        if self.bare {
+            if made.opcode == .assembly { return self.assembly(value, made, block, f, module, symbols) }
+            if made.opcode == .ret || made.opcode == .unreachable || made.opcode == .constant || made.opcode == .parameter { return .ok(()) }
+            return .err(unsupported("Osu compiles only asm statements in a function without a frame (naked)", span: made.span))
+        }
+        switch made.opcode {
+        case .constant:
+            if self.optimized && in_float_register(self.kinds[Int(value)]) && Int(value) < self.fixed.count() && self.fixed[Int(value)] > 32 {
+                self.fetch_float(value, u32(self.fixed[Int(value)]) - 33, f, module)
+            }
+            return .ok(())
+        case .parameter, .slot, .function_address: return .ok(())
+        case .global_address:
+            if !module.globals[Int(made.a) - 1].thread_local { return .ok(()) }
+            let symbol = self.global_symbol(made.a, module, symbols)
+            if self.elf {
+                self.object.relocate(self.text, self.here(), symbol, .descriptor_page21)
+                self.put(enc_adrp(0, 0))
+                self.object.relocate(self.text, self.here(), symbol, .descriptor_load)
+                self.put(enc_load(3, 1, 0, 0))
+                self.object.relocate(self.text, self.here(), symbol, .descriptor_add)
+                self.put(enc_add_immediate(true, 0, 0, 0))
+                self.object.relocate(self.text, self.here(), symbol, .descriptor_call)
+                self.note_call()
+                self.put(enc_blr(1))
+                self.put(enc_read_thread_pointer(8))
+                let result = self.define(value, f, module)
+                self.put(enc_add(true, result, 8, 0))
+                return .ok(())
+            }
+            self.object.relocate(self.text, self.here(), symbol, .thread_page21)
+            self.put(enc_adrp(0, 0))
+            self.object.relocate(self.text, self.here(), symbol, .thread_page_offset)
+            self.put(enc_load(3, 0, 0, 0))
+            self.put(enc_load(3, 8, 0, 0))
+            self.note_call()
+            self.put(enc_blr(8))
+            let result = self.define(value, f, module)
+            self.put(enc_mov(true, result, 0))
+        case .add, .subtract, .multiply, .bit_and, .bit_or, .bit_xor, .shift_left:
+            if self.folded[Int(value)] == fold_shift || self.folded[Int(value)] == fold_mask || self.folded[Int(value)] == fold_product { return .ok(()) }
+            if made.opcode == .add && self.kinds[Int(value)] == kind_general && made.overflow != .checked && self.product_added(value, made, f, module, symbols) { return .ok(()) }
+            return self.plain_binary(value, made, f, module, symbols)
+        case .divide, .remainder, .shift_right:
+            if self.folded[Int(value)] == fold_field { return .ok(()) }
+            return self.extending_binary(value, made, f, module, symbols)
+        case .compare: return self.compare(value, made, f, module, symbols)
+        case .extend:
+            if module.types.is_vector(made.ty) { return self.vector_resize(value, made, f, module, symbols) }
+            if self.folded[Int(value)] == fold_alias { return .ok(()) }
+            let from = self.use(made.a, f, module, symbols)
+            let bits = module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target)
+            if self.kinds[Int(value)] == kind_wide {
+                if bits < 64 && bits != 0 { self.put(enc_extend(temporary_a, from, bits, signed: made.signed)) }
+                else { self.put(enc_mov(true, temporary_a, from)) }
+                if made.signed { self.put(enc_sbfm(true, temporary_b, temporary_a, 63, 63)) } else { self.put(enc_movz(true, temporary_b, 0, 0)) }
+                self.keep_wide(value, temporary_a, temporary_b)
+                return .ok(())
+            }
+            let result = self.define(value, f, module)
+            if bits < 64 && bits != 0 { self.put(enc_extend(result, from, bits, signed: made.signed)) }
+            else { self.put(enc_mov(true, result, from)) }
+        case .byte_swap, .leading_zeros, .trailing_zeros:
+            let from = self.use(made.a, f, module, symbols)
+            let bits = module.types.bits(made.ty, module.target)
+            let wide = bits == 64
+            let result = self.define(value, f, module)
+            if made.opcode == .leading_zeros { self.put(enc_bits(wide, 4, result, from)) }
+            else if made.opcode == .trailing_zeros {
+                self.put(enc_bits(wide, 0, result, from))
+                self.put(enc_bits(wide, 4, result, result))
+            } else if wide { self.put(enc_bits(true, 3, result, from)) }
+            else {
+                self.put(enc_bits(false, 2, result, from))
+                if bits == 16 { self.put(enc_ubfm(false, result, result, 16, 31)) }
+            }
+        case .truncate, .pointer_to_integer, .integer_to_pointer:
+            if module.types.is_vector(made.ty) { return self.vector_resize(value, made, f, module, symbols) }
+            if self.folded[Int(value)] == fold_alias { return .ok(()) }
+            if self.kinds[Int(made.a)] == kind_wide {
+                let result = self.define(value, f, module)
+                self.fetch(made.a, result, f, module, symbols)
+                return .ok(())
+            }
+            let from = self.use(made.a, f, module, symbols)
+            let result = self.define(value, f, module)
+            self.put(enc_mov(true, result, from))
+        case .load: return self.load(value, made, f, module, symbols)
+        case .store: return self.store(made, f, module, symbols)
+        case .offset:
+            if self.folded[Int(value)] == fold_address || self.folded[Int(value)] == fold_indexed { return .ok(()) }
+            if self.product_added(value, made, f, module, symbols) { return .ok(()) }
+            let adds = Int(self.real(made.b))
+            if self.folded[adds] == fold_shift {
+                let base = self.use(made.a, f, module, symbols)
+                let index = self.use(self.fold_value[adds], f, module, symbols)
+                let result = self.define(value, f, module)
+                self.put(enc_add(true, result, base, index) | (self.fold_amount[adds] << 10))
+                return .ok(())
+            }
+            if self.with_constant(value, made, f, module, symbols) { return .ok(()) }
+            let base = self.use(made.a, f, module, symbols)
+            let bytes = self.use(made.b, f, module, symbols)
+            let result = self.define(value, f, module)
+            self.put(enc_add(true, result, base, bytes))
+        case .copy, .fill: return self.block_operation(value, made, f, module, symbols)
+        case .float_add, .float_subtract, .float_multiply, .float_divide, .float_negate: return self.float_arithmetic(value, made, f, module, symbols)
+        case .float_compare:
+            if module.types.is_vector(f.instructions[Int(made.a) - 1].ty) {
+                let given = f.instructions[Int(made.a) - 1].ty
+                let full = module.types.bits(given, module.target) == 128
+                let double = lane_size(given, module) == 3
+                var left = self.use(made.a, f, module, symbols)
+                var right = self.use(made.b, f, module, symbols)
+                if made.predicate == .less || made.predicate == .less_equal {
+                    let exchanged = left
+                    left = right
+                    right = exchanged
+                }
+                var operation = vector_float_equal
+                if made.predicate == .less || made.predicate == .greater { operation = vector_float_greater }
+                if made.predicate == .less_equal || made.predicate == .greater_equal { operation = vector_float_greater_equal }
+                let result = self.define(value, f, module)
+                self.put(enc_vector_float(operation, full, double, result, left, right))
+                if made.predicate == .not_equal { self.put(enc_vector_not(full, result, result)) }
+                return .ok(())
+            }
+            if self.kinds[Int(made.a)] == kind_vector {
+                // binary128: a routine per comparison, whose answer compares
+                // with zero as the operands compare, and never so for a NaN
+                // (but "not equal", which is then true).
+                self.read_into(made.a, 0, f, module, symbols)
+                self.read_into(made.b, 1, f, module, symbols)
+                var routine = support_quad_equal
+                switch made.predicate {
+                case .equal, .not_equal: routine = support_quad_equal
+                case .less: routine = support_quad_less
+                case .less_equal: routine = support_quad_less_equal
+                case .greater: routine = support_quad_greater
+                case .greater_equal: routine = support_quad_greater_equal
+                }
+                self.support_call(value, routine, f)
+                let answer = self.define(value, f, module)
+                self.put(enc_sub(false, register_zero, 0, register_zero, flags: true))
+                self.put(enc_cset(answer, integer_condition(made.predicate, true)))
+                return .ok(())
+            }
+            let ty = f.instructions[Int(made.a) - 1].ty
+            let double = ty == hlcc_core.mir_f64
+            var left = self.use(made.a, f, module, symbols)
+            var right = self.use(made.b, f, module, symbols)
+            if ty == hlcc_core.mir_f16 { self.expand_halves(&left, &right) }
+            if self.folded[Int(value)] == fold_test || self.folded[Int(value)] == fold_flags {
+                self.put(enc_fcmp(double, left, right))
+                self.test_kind = test_flags
+                self.test_condition = float_condition(made.predicate)
+                return .ok(())
+            }
+            let result = self.define(value, f, module)
+            self.put(enc_fcmp(double, left, right))
+            self.put(enc_cset(result, float_condition(made.predicate)))
+        case .float_convert, .integer_to_float, .float_to_integer, .float_saturate: return self.conversion(value, made, f, module, symbols)
+        case .call, .call_indirect: return self.call(value, made, f, module, symbols)
+        case .piece:
+            let result = self.define(value, f, module)
+            if self.kinds[Int(value)] == kind_general { self.put(enc_mov(true, result, made.b)) }
+            else { self.put(enc_vector_move(result, made.b)) }
+        case .jump:
+            guard case .some(let list) = f.list(Int(made.b)) else { return .err(unsupported("Osu found a jump without a target")) }
+            self.pass_edge(made.a, list.first, list.count, f, module, symbols)
+            if self.optimized && !self.far && Int(made.a) <= f.blocks.count() {
+                let target = f.blocks[Int(made.a) - 1]
+                if target.count != 0 && f.parameter_count(target) + 1 == Int(target.count) {
+                    let end = f.instructions[Int(target.first) + Int(target.count) - 1]
+                    if (end.opcode == .multiway || end.opcode == .dispatch) && self.by_table(end, f, module) {
+                        return self.multiway(end, block, f, module, symbols, shared: made.a)
+                    }
+                }
+            }
+            if made.a != self.next_block { self.branch_to(made.a) }
+        case .branch: return self.branch(made, block, f, module, symbols)
+        case .multiway, .dispatch: return self.multiway(made, block, f, module, symbols)
+        case .ret: return self.ret(made, f, module, symbols)
+        case .unreachable: self.put(enc_brk(1))
+        case .variable_arguments:
+            if module.target.system() != .macos { return .err(unsupported("Osu does not compile variadic functions for this target yet", span: made.span)) }
+            let result = self.define(value, f, module)
+            self.add_offset(result, self.base, u64(self.incoming) + u64(self.named_stack))
+        case .stack_allocate, .stack_save, .stack_restore: return self.dynamic_stack(value, made, f, module, symbols)
+        case .frame_address, .return_address:
+            let result = self.define(value, f, module)
+            self.put(enc_mov(true, result, register_frame))
+            for _ in 0..<made.b { self.put(enc_load(3, result, result, 0)) }
+            if made.opcode == .return_address {
+                self.put(enc_load(3, result, result, 1))
+                if self.sign != 0 {
+                    self.put(enc_mov(true, scratch_far, register_link))
+                    self.put(enc_mov(true, register_link, result))
+                    self.put(0xd503_20ff)
+                    self.put(enc_mov(true, result, register_link))
+                    self.put(enc_mov(true, register_link, scratch_far))
+                }
+            }
+        case .is_constant:
+            let result = self.define(value, f, module)
+            self.put(enc_movz(true, result, 0, 0))
+        case .barrier: self.put(enc_barrier())
+        case .atomic_update, .atomic_replace: return self.atomic(value, made, f, module, symbols)
+        case .splat, .reinterpret, .table_lookup, .polynomial_multiply: return self.vector_other(value, made, f, module, symbols)
+        case .extract, .reduce_add: return self.vector_lanes(value, made, f, module, symbols)
+        case .part, .join: return self.vector_resize(value, made, f, module, symbols)
+        case .select: return self.select(value, made, f, module, symbols)
+        case .float_fused: return self.fused(value, made, f, module, symbols)
+        case .register_read:
+            let words = f.text.span()
+            if Int(made.a) + Int(made.b) > words.count { return .err(unsupported("Osu found a register's name outside the function's text", span: made.span)) }
+            let name = words[Int(made.a)..<Int(made.a) + Int(made.b)]
+            let result = self.define(value, f, module)
+            if name.count == 2 && name[0] == b's' && name[1] == b'p' { self.put(enc_add_immediate(true, result, register_stack, 0)); return .ok(()) }
+            guard case .some(let register) = register_of(name) else { return .err(unsupported("Osu reads only the stack pointer and the general registers by name", span: made.span)) }
+            if register >= 32 { return .err(unsupported("Osu reads only the stack pointer and the general registers by name", span: made.span)) }
+            self.put(enc_mov(true, result, register))
+        case .argument_record:
+            if !self.keeps_arguments { return .err(unsupported("Osu found an argument record outside a variadic function of the standard convention", span: made.span)) }
+            let record = self.use(made.a, f, module, symbols)
+            self.add_offset(temporary_a, self.base, u64(self.incoming) + u64(self.named_stack))
+            self.put(enc_store(3, temporary_a, record, 0))
+            self.add_offset(temporary_a, self.base, u64(self.kept_general) + 64)
+            self.put(enc_store(3, temporary_a, record, 1))
+            self.add_offset(temporary_a, self.base, u64(self.kept_float) + 128)
+            self.put(enc_store(3, temporary_a, record, 2))
+            self.materialize(temporary_a, u64(u32(truncating: u64(truncating: 0 - i64(8 - self.named_general) * 8))))
+            self.put(enc_store(2, temporary_a, record, 6))
+            var float_room: i64 = 0
+            if !self.general_only { float_room = 0 - i64(8 - self.named_float) * 16 }
+            self.materialize(temporary_a, u64(u32(truncating: u64(truncating: float_room))))
+            self.put(enc_store(2, temporary_a, record, 7))
+        case .assembly, .assembly_branch: return self.assembly(value, made, block, f, module, symbols)
+        }
+        return .ok(())
+    }
+
+    mutating func plain_binary(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        if made.overflow == .checked { return .err(unsupported("Osu does not compile checked arithmetic yet", span: made.span)) }
+        if self.kinds[Int(value)] == kind_wide { return self.wide_binary(value, made, f, module, symbols) }
+        if self.kinds[Int(value)] == kind_vector { return self.vector_binary(value, made, f, module, symbols) }
+        if self.with_constant(value, made, f, module, symbols) { return .ok(()) }
+        let left = self.use(made.a, f, module, symbols)
+        let right = self.use(made.b, f, module, symbols)
+        let result = self.define(value, f, module)
+        switch made.opcode {
+        case .add: self.put(enc_add(true, result, left, right))
+        case .subtract: self.put(enc_sub(true, result, left, right))
+        case .multiply: self.put(enc_mul(true, result, left, right))
+        case .bit_and: self.put(enc_and(true, result, left, right))
+        case .bit_or: self.put(enc_orr(true, result, left, right))
+        case .bit_xor: self.put(enc_eor(true, result, left, right))
+        default: self.put(enc_lslv(true, result, left, right))
+        }
+        return .ok(())
+    }
+
+    mutating func extending_binary(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        if self.kinds[Int(value)] == kind_wide { return self.wide_binary(value, made, f, module, symbols) }
+        if self.kinds[Int(value)] == kind_vector { return self.vector_binary(value, made, f, module, symbols) }
+        var bits = module.types.bits(made.ty, module.target)
+        if bits == 0 || bits > 64 { bits = 64 }
+        if made.opcode == .shift_right {
+            if case .some(let count) = self.integer_constant(made.b, f, module) {
+                if count >= 0 && count < i64(bits) {
+                    let from = self.use(made.a, f, module, symbols)
+                    let result = self.define(value, f, module)
+                    if made.signed { self.put(enc_sbfm(true, result, from, u32(count), bits - 1)) }
+                    else { self.put(enc_ubfm(true, result, from, u32(count), bits - 1)) }
+                    return .ok(())
+                }
+            }
+        }
+        let whole = bits != 32
+        var left = self.use(made.a, f, module, symbols)
+        var right = self.use(made.b, f, module, symbols)
+        let result = self.define(value, f, module)
+        if whole { left = self.widened(made.a, left, temporary_a, signed: made.signed, f, module) }
+        if made.opcode == .shift_right {
+            if made.signed { self.put(enc_asrv(whole, result, left, right)) } else { self.put(enc_lsrv(whole, result, left, right)) }
+            return .ok(())
+        }
+        if whole { right = self.widened(made.b, right, temporary_b, signed: made.signed, f, module) }
+        var quotient = result
+        if made.opcode == .remainder { quotient = scratch_far }
+        if made.signed { self.put(enc_sdiv(whole, quotient, left, right)) } else { self.put(enc_udiv(whole, quotient, left, right)) }
+        if made.opcode == .remainder { self.put(enc_msub(whole, result, quotient, right, left)) }
+        return .ok(())
+    }
+
+    mutating func support_call(_ value: u32, _ number: Int, _ f: borrowing hlcc_core.MirFunction) {
+        self.note_call()
+        self.settle(Int(value) - 1, f)
+        self.save_all()
+        let symbol = self.support_symbol(number)
+        self.object.relocate(self.text, self.here(), symbol, .branch26)
+        self.put(enc_bl(0))
+    }
+
+    mutating func wide_binary(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        var routine = -1
+        switch made.opcode {
+        case .divide: if made.signed { routine = support_divide } else { routine = support_divide_unsigned }
+        case .remainder: if made.signed { routine = support_remainder } else { routine = support_remainder_unsigned }
+        default: routine = -1
+        }
+        if routine >= 0 {
+            self.load_wide(made.a, 0, 1, f)
+            self.load_wide(made.b, 2, 3, f)
+            self.support_call(value, routine, f)
+            self.keep_wide(value, 0, 1)
+            return .ok(())
+        }
+        let low = self.take(false)
+        let high = self.take(false)
+        let other_low = self.take(false)
+        let other_high = self.take(false)
+        self.load_wide(made.a, low, high, f)
+        self.load_wide(made.b, other_low, other_high, f)
+        switch made.opcode {
+        case .add:
+            self.put(enc_add(true, low, low, other_low, flags: true))
+            self.put(enc_adc(high, high, other_high))
+        case .subtract:
+            self.put(enc_sub(true, low, low, other_low, flags: true))
+            self.put(enc_sbc(high, high, other_high))
+        case .multiply:
+            self.put(enc_umulh(temporary_a, low, other_low))
+            self.put(enc_madd(true, temporary_a, low, other_high, temporary_a))
+            self.put(enc_madd(true, temporary_a, high, other_low, temporary_a))
+            self.put(enc_mul(true, low, low, other_low))
+            self.put(enc_mov(true, high, temporary_a))
+        case .shift_left, .shift_right:
+            // AArch64 masks register shift counts modulo 64. Split a cross-word shift of 64
+            // - n into shifts by 1 and 63 - n so n = 0 shifts every bit out.
+            let left = made.opcode == .shift_left
+            var into = high
+            var from = low
+            if !left { into = low; from = high }
+            if left { self.put(enc_lslv(true, temporary_a, into, other_low)) } else { self.put(enc_lsrv(true, temporary_a, into, other_low)) }
+            self.put(enc_mvn(true, other_high, other_low))
+            if left {
+                self.put(enc_ubfm(true, temporary_b, from, 1, 63))
+                self.put(enc_lsrv(true, temporary_b, temporary_b, other_high))
+            } else {
+                self.put(enc_ubfm(true, temporary_b, from, 63, 62))
+                self.put(enc_lslv(true, temporary_b, temporary_b, other_high))
+            }
+            self.put(enc_orr(true, temporary_a, temporary_a, temporary_b))
+            if left { self.put(enc_lslv(true, scratch_far, from, other_low)) }
+            else if made.signed { self.put(enc_asrv(true, scratch_far, from, other_low)) }
+            else { self.put(enc_lsrv(true, scratch_far, from, other_low)) }
+            self.put(enc_ubfm(true, other_high, other_low, 6, 6))
+            self.put(enc_sub(true, register_zero, other_high, register_zero, flags: true))
+            self.put(enc_csel(true, into, scratch_far, temporary_a, condition_not_equal))
+            if !left && made.signed {
+                self.put(enc_sbfm(true, temporary_b, from, 63, 63))
+                self.put(enc_csel(true, from, temporary_b, scratch_far, condition_not_equal))
+            } else { self.put(enc_csel(true, from, register_zero, scratch_far, condition_not_equal)) }
+        case .bit_and:
+            self.put(enc_and(true, low, low, other_low))
+            self.put(enc_and(true, high, high, other_high))
+        case .bit_or:
+            self.put(enc_orr(true, low, low, other_low))
+            self.put(enc_orr(true, high, high, other_high))
+        default:
+            self.put(enc_eor(true, low, low, other_low))
+            self.put(enc_eor(true, high, high, other_high))
+        }
+        self.keep_wide(value, low, high)
+        return .ok(())
+    }
+    mutating func wide_compare(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction) -> Result<(), hlcc_core.Diagnostic> {
+        let low = self.take(false)
+        let high = self.take(false)
+        let other_low = self.take(false)
+        let other_high = self.take(false)
+        let own = self.fixed[Int(value)]
+        var result = u32(own) &- 1
+        if own == 0 { result = self.take(false) }
+        var first = made.a
+        var second = made.b
+        var predicate = made.predicate
+        if predicate == .greater { first = made.b; second = made.a; predicate = .less }
+        if predicate == .less_equal { first = made.b; second = made.a; predicate = .greater_equal }
+        self.load_wide(first, low, high, f)
+        self.load_wide(second, other_low, other_high, f)
+        if predicate == .equal || predicate == .not_equal {
+            self.put(enc_eor(true, low, low, other_low))
+            self.put(enc_eor(true, high, high, other_high))
+            self.put(enc_orr(true, low, low, high))
+            self.put(enc_sub(true, register_zero, low, register_zero, flags: true))
+        } else {
+            self.put(enc_sub(true, register_zero, low, other_low, flags: true))
+            self.put(enc_sbc(register_zero, high, other_high, flags: true))
+        }
+        self.put(enc_cset(result, integer_condition(predicate, made.signed)))
+        if own != 0 { return .ok(()) }
+        self.holds[Int(result)] = value
+        self.held_in[Int(value)] = u8(result + 1)
+        self.unsaved[Int(value)] = 1
+        return .ok(())
+    }
+
+    mutating func vector_binary(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        if !module.types.has_integer_lanes(made.ty) { return .err(unsupported("Osu does not compile binary128 arithmetic yet", span: made.span)) }
+        let full = module.types.bits(made.ty, module.target) == 128
+        let lane = lane_size(made.ty, module)
+        let left = self.use(made.a, f, module, symbols)
+        let right = self.use(made.b, f, module, symbols)
+        let result = self.define(value, f, module)
+        switch made.opcode {
+        case .add: self.put(enc_vector(vector_add, full, lane, result, left, right))
+        case .subtract: self.put(enc_vector(vector_subtract, full, lane, result, left, right))
+        case .multiply:
+            if lane != 3 { self.put(enc_vector(vector_multiply, full, lane, result, left, right)) }
+            else {
+                for half in 0..<2 {
+                    self.put(enc_half_to_general(half == 1, temporary_a, left))
+                    self.put(enc_half_to_general(half == 1, temporary_b, right))
+                    self.put(enc_mul(true, temporary_a, temporary_a, temporary_b))
+                    self.put(enc_half_from_general(half == 1, result, temporary_a))
+                }
+            }
+        case .bit_and: self.put(enc_vector_bits(0, full, result, left, right))
+        case .bit_or: self.put(enc_vector_bits(1, full, result, left, right))
+        case .bit_xor: self.put(enc_vector_bits(2, full, result, left, right))
+        case .shift_left: self.put(enc_vector(vector_shift_unsigned, full, lane, result, left, right))
+        case .shift_right:
+            self.put(enc_vector_negate(full, lane, float_temporary, right))
+            if made.signed { self.put(enc_vector(vector_shift_signed, full, lane, result, left, float_temporary)) }
+            else { self.put(enc_vector(vector_shift_unsigned, full, lane, result, left, float_temporary)) }
+        default: return .err(unsupported("Osu found vector arithmetic it does not know", span: made.span))
+        }
+        return .ok(())
+    }
+
+    mutating func vector_compare(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        let full = module.types.bits(made.ty, module.target) == 128
+        let lane = lane_size(made.ty, module)
+        var left = self.use(made.a, f, module, symbols)
+        var right = self.use(made.b, f, module, symbols)
+        let result = self.define(value, f, module)
+        var predicate = made.predicate
+        if predicate == .less || predicate == .less_equal {
+            let exchanged = left
+            left = right
+            right = exchanged
+            if predicate == .less { predicate = .greater } else { predicate = .greater_equal }
+        }
+        var operation = vector_equal
+        if predicate == .greater { if made.signed { operation = vector_greater } else { operation = vector_higher } }
+        if predicate == .greater_equal { if made.signed { operation = vector_greater_equal } else { operation = vector_higher_same } }
+        self.put(enc_vector(operation, full, lane, result, left, right))
+        if predicate == .not_equal { self.put(enc_vector_not(full, result, result)) }
+        return .ok(())
+    }
+
+    mutating func fused(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        guard case .some(let others) = f.pair(Int(made.b)) else { return .err(unsupported("Osu found a fused multiply-add without its values", span: made.span)) }
+        let x = self.use(made.a, f, module, symbols)
+        let y = self.use(others.first, f, module, symbols)
+        let z = self.use(others.second, f, module, symbols)
+        if module.types.is_vector(made.ty) {
+            if self.kinds[Int(value)] != kind_vector { return .err(unsupported("Osu does not compile vectors wider than 128 bits yet", span: made.span)) }
+            let full = module.types.bits(made.ty, module.target) == 128
+            let double = lane_size(made.ty, module) == 3
+            let result = self.define(value, f, module)
+            if result != x && result != y {
+                if result != z { self.put(enc_vector_move(result, z)) }
+                self.put(enc_vector_float(vector_float_fused, full, double, result, x, y))
+                return .ok(())
+            }
+            self.put(enc_vector_move(float_temporary, z))
+            self.put(enc_vector_float(vector_float_fused, full, double, float_temporary, x, y))
+            self.put(enc_vector_move(result, float_temporary))
+            return .ok(())
+        }
+        let sort = self.kinds[Int(value)]
+        if sort != 1 && sort != 2 { return .err(unsupported("Osu compiles a fused multiply-add of binary32 and binary64 only", span: made.span)) }
+        let result = self.define(value, f, module)
+        self.put(enc_fused(sort == 2, result, x, y, z))
+        return .ok(())
+    }
+
+    mutating func select(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        guard case .some(let chosen) = f.pair(Int(made.b)) else { return .err(unsupported("Osu found a select without its values", span: made.span)) }
+        let sort = self.kinds[Int(value)]
+        if sort == kind_wide || sort == kind_none { return .err(unsupported("Osu does not select between 128-bit integers or wide vectors yet", span: made.span)) }
+        let in_flags = self.folded[Int(made.a)] == fold_flags && self.test_kind == test_flags
+        var holds = condition_not_equal
+        var condition: u32 = 0
+        if in_flags { holds = self.test_condition; self.test_kind = test_none } else { condition = self.use(made.a, f, module, symbols) }
+        let first = self.use(chosen.first, f, module, symbols)
+        let second = self.use(chosen.second, f, module, symbols)
+        if module.types.is_vector(made.ty) {
+            self.put(enc_vector_move(float_temporary, condition))
+            self.put(enc_vector_select(module.types.bits(made.ty, module.target) == 128, float_temporary, first, second))
+            let result = self.define(value, f, module)
+            self.put(enc_vector_move(result, float_temporary))
+            return .ok(())
+        }
+        if !in_flags { self.put(enc_test_low_bit(condition)) }
+        let result = self.define(value, f, module)
+        if sort == kind_general { self.put(enc_csel(true, result, first, second, holds)) }
+        else if sort == kind_vector { return .err(unsupported("Osu does not select between binary128 values yet", span: made.span)) }
+        else { self.put(enc_float_select(sort == 2, result, first, second, holds)) }
+        return .ok(())
+    }
+
+    mutating func vector_resize(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        let given = f.instructions[Int(made.a) - 1].ty
+        let from_bits = module.types.bits(given, module.target)
+        let to_bits = module.types.bits(made.ty, module.target)
+        let grows = from_bits == 64 && to_bits == 128
+        let shrinks = from_bits == 128 && to_bits == 64
+        let fits = (made.opcode == .extend && grows) || (made.opcode == .truncate && shrinks) || (made.opcode == .part && shrinks) || (made.opcode == .join && grows)
+        if !fits { return .err(unsupported("Osu does not compile a vector made wider or narrower beyond 128 bits yet", span: made.span)) }
+        let from = self.use(made.a, f, module, symbols)
+        if made.opcode == .join {
+            var high = self.use(made.b, f, module, symbols)
+            let result = self.define(value, f, module)
+            if result != from {
+                if result == high { self.put(enc_vector_move(float_temporary, high)); high = float_temporary }
+                self.put(enc_vector_move(result, from))
+            }
+            self.put(enc_insert_high(result, high))
+            return .ok(())
+        }
+        let result = self.define(value, f, module)
+        if made.opcode == .extend { self.put(enc_lengthen(made.signed, lane_size(given, module), result, from)) }
+        else if made.opcode == .truncate { self.put(enc_shorten(lane_size(made.ty, module), result, from)) }
+        else if made.b == 0 { self.put(enc_fmov(true, result, from)) }
+        else { self.put(enc_lane_to_float(true, 1, result, from)) }
+        return .ok(())
+    }
+
+    mutating func vector_lanes(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        if self.kinds[Int(made.a)] != kind_vector { return .err(unsupported("Osu does not compile vectors wider than 128 bits yet", span: made.span)) }
+        let given = f.instructions[Int(made.a) - 1].ty
+        let full = module.types.bits(given, module.target) == 128
+        let lane = lane_size(given, module)
+        let from = self.use(made.a, f, module, symbols)
+        if made.opcode == .extract {
+            let result = self.define(value, f, module)
+            if module.types.has_integer_lanes(given) { self.put(enc_lane_to_general(lane, made.b, result, from)) }
+            else { self.put(enc_lane_to_float(lane == 3, made.b, result, from)) }
+            return .ok(())
+        }
+        if module.types.lanes(given) == 2 {
+            if lane == 3 { self.put(enc_sum_pair(float_temporary, from)) }
+            else { self.put(enc_vector(vector_add_pairs, false, lane, float_temporary, from, from)) }
+        } else { self.put(enc_sum_lanes(full, lane, float_temporary, from)) }
+        let result = self.define(value, f, module)
+        self.put(enc_fmov_to_general(lane == 3, result, float_temporary))
+        return .ok(())
+    }
+    mutating func vector_other(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        if self.kinds[Int(value)] != kind_vector { return .err(unsupported("Osu does not compile vectors wider than 128 bits yet", span: made.span)) }
+        let full = module.types.bits(made.ty, module.target) == 128
+        let from = self.use(made.a, f, module, symbols)
+        if made.opcode == .splat {
+            let result = self.define(value, f, module)
+            if module.types.has_integer_lanes(made.ty) { self.put(enc_duplicate(full, lane_size(made.ty, module), result, from)) }
+            else { self.put(enc_duplicate_lane(full, lane_size(made.ty, module) == 3, result, from)) }
+            return .ok(())
+        }
+        if made.opcode == .reinterpret {
+            let result = self.define(value, f, module)
+            self.put(enc_vector_move(result, from))
+            return .ok(())
+        }
+        let other = self.use(made.b, f, module, symbols)
+        let result = self.define(value, f, module)
+        if made.opcode == .table_lookup { self.put(enc_table_lookup(full, result, from, other)) }
+        else { self.put(enc_vector(vector_polynomial_multiply, full, 0, result, from, other)) }
+        return .ok(())
+    }
+    mutating func load(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        let sort = self.kinds[Int(value)]
+        if made.atomic != .none && sort != 0 { return .err(unsupported("Osu does not compile atomic access to floats, vectors or 128-bit integers yet", span: made.span)) }
+        let bits = module.types.bits(made.ty, module.target)
+        if made.atomic == .none && !self.strict && sort != kind_wide {
+            self.reach(made.a, f, module, symbols)
+            let result = self.define(value, f, module)
+            if sort == 0 { self.access_reached(false, size_of_bits(bits), result, float: false) }
+            else { self.access_reached(false, float_size(bits), result, float: true) }
+            return .ok(())
+        }
+        let address = self.use(made.a, f, module, symbols)
+        let bytewise = self.strict && bits > 8 && u64(made.b) * 8 < u64(bits)
+        if bytewise && sort == kind_vector { return .err(unsupported("Osu does not read unaligned vectors under strict alignment yet", span: made.span)) }
+        if sort == kind_wide {
+            if bytewise {
+                self.load_bytes(temporary_a, address, 8, 0)
+                self.load_bytes(temporary_b, address, 8, 8)
+            } else { self.put(enc_load_pair(temporary_a, temporary_b, address, 0)) }
+            self.keep_wide(value, temporary_a, temporary_b)
+            return .ok(())
+        }
+        let result = self.define(value, f, module)
+        if bytewise {
+            if sort == 0 { self.load_bytes(result, address, bits / 8, 0) }
+            else {
+                self.load_bytes(temporary_a, address, bits / 8, 0)
+                self.put(enc_fmov_from_general(bits == 64, result, temporary_a))
+            }
+            return .ok(())
+        }
+        if sort == 0 {
+            let size = size_of_bits(bits)
+            if made.atomic != .none && made.atomic != .relaxed { self.put(enc_load_acquire(size, result, address)) }
+            else { self.put(enc_load(size, result, address, 0)) }
+        } else { self.put(enc_load(float_size(bits), result, address, 0, float: true)) }
+        return .ok(())
+    }
+    mutating func store(_ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        guard case .some(let what) = f.pair(Int(made.b)) else { return .err(unsupported("Osu found a store without a value")) }
+        let ty = f.instructions[Int(what.first) - 1].ty
+        let sort = self.kinds[Int(what.first)]
+        if made.atomic != .none && sort != 0 { return .err(unsupported("Osu does not compile atomic access to floats, vectors or 128-bit integers yet", span: made.span)) }
+        let bits = module.types.bits(ty, module.target)
+        if made.atomic == .none && !self.strict && sort != kind_wide {
+            self.reach(made.a, f, module, symbols)
+            if sort != 0 {
+                let from = self.use(what.first, f, module, symbols)
+                self.access_reached(true, float_size(bits), from, float: true)
+                return .ok(())
+            }
+            var from = register_zero
+            var zero = false
+            if case .some(let number) = self.integer_constant(what.first, f, module) { zero = number == 0 }
+            if !zero {
+                from = self.use(what.first, f, module, symbols)
+                if bits == 1 { from = self.widened(what.first, from, temporary_a, signed: false, f, module) }
+            }
+            self.access_reached(true, size_of_bits(bits), from, float: false)
+            return .ok(())
+        }
+        let address = self.use(made.a, f, module, symbols)
+        let bytewise = self.strict && bits > 8 && u64(what.second) * 8 < u64(bits)
+        if bytewise && sort == kind_vector { return .err(unsupported("Osu does not write unaligned vectors under strict alignment yet", span: made.span)) }
+        if sort == kind_wide {
+            self.load_wide(what.first, temporary_a, temporary_b, f)
+            if bytewise {
+                self.store_bytes(temporary_a, address, 8, 0)
+                self.store_bytes(temporary_b, address, 8, 8)
+            } else { self.put(enc_store_pair(temporary_a, temporary_b, address, 0)) }
+            return .ok(())
+        }
+        var from = self.use(what.first, f, module, symbols)
+        if bytewise {
+            if sort != 0 {
+                self.put(enc_fmov_to_general(bits == 64, temporary_a, from))
+                from = temporary_a
+            }
+            self.store_bytes(from, address, bits / 8, 0)
+            return .ok(())
+        }
+        if sort == 0 {
+            if bits == 1 { from = self.widened(what.first, from, temporary_a, signed: false, f, module) }
+            if made.atomic != .none && made.atomic != .relaxed {
+                self.put(enc_store_release(size_of_bits(bits), from, address))
+                if made.atomic == .sequential { self.put(enc_barrier()) }
+            } else { self.put(enc_store(size_of_bits(bits), from, address, 0)) }
+        } else { self.put(enc_store(float_size(bits), from, address, 0, float: true)) }
+        return .ok(())
+    }
+
+    mutating func block_operation(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        guard case .some(let what) = f.triple(Int(made.b)) else { return .err(unsupported("Osu found a copy without a source")) }
+        if self.small_block(made, what.first, what.second, f, module, symbols) { return .ok(()) }
+        self.read_into(made.a, 0, f, module, symbols)
+        self.read_into(what.first, 1, f, module, symbols)
+        self.read_into(what.second, 2, f, module, symbols)
+        self.settle(Int(value) - 1, f)
+        self.save_all()
+        var symbol = self.copy_symbol
+        if made.opcode == .copy {
+            if symbol.index == 0 { symbol = self.library_function("memcpy", module, symbols); self.copy_symbol = symbol }
+        } else {
+            symbol = self.fill_symbol
+            if symbol.index == 0 { symbol = self.library_function("memset", module, symbols); self.fill_symbol = symbol }
+        }
+        self.object.relocate(self.text, self.here(), symbol, .branch26)
+        self.put(enc_bl(0))
+        return .ok(())
+    }
+
+    mutating func small_block(_ made: hlcc_core.Instruction, _ source: u32, _ length: u32, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Bool {
+        if self.strict { return false }
+        guard case .some(let bytes) = self.integer_constant(length, f, module) else { return false }
+        if bytes < 0 || bytes > small_block_limit { return false }
+        var from = register_zero
+        var pattern: u64 = 0
+        if made.opcode == .fill {
+            guard case .some(let byte) = self.integer_constant(source, f, module) else { return false }
+            pattern = (u64(truncating: byte) & 0xff) &* 0x0101_0101_0101_0101
+        }
+        let to = self.use(made.a, f, module, symbols)
+        var other: u32 = 0
+        if made.opcode == .copy { other = self.use(source, f, module, symbols) }
+        else if pattern != 0 {
+            self.materialize(temporary_a, pattern)
+            from = temporary_a
+        }
+        var done: i64 = 0
+        var size: u32 = 3
+        while done < bytes {
+            while (i64(1) << i64(size)) > bytes - done { size -= 1 }
+            if made.opcode == .copy {
+                self.access_at(false, size, temporary_a, other, done, float: false)
+                from = temporary_a
+            }
+            self.access_at(true, size, from, to, done, float: false)
+            done += i64(1) << i64(size)
+        }
+        return true
+    }
+    // Armv8.0 has half conversions but needs single precision for arithmetic.
+    mutating func expand_halves(_ left: inout u32, _ right: inout u32) {
+        let extra = self.take(true) - 32
+        self.put(enc_half_convert(false, false, float_temporary, left))
+        self.put(enc_half_convert(false, false, extra, right))
+        left = float_temporary
+        right = extra
+    }
+
+    mutating func float_arithmetic(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        let sort = self.kinds[Int(value)]
+        if sort == kind_vector && module.types.has_float_lanes(made.ty) {
+            let full = module.types.bits(made.ty, module.target) == 128
+            let wide = lane_size(made.ty, module) == 3
+            let first = self.use(made.a, f, module, symbols)
+            var second = first
+            if made.opcode != .float_negate { second = self.use(made.b, f, module, symbols) }
+            let made_in = self.define(value, f, module)
+            switch made.opcode {
+            case .float_add: self.put(enc_vector_float(vector_float_add, full, wide, made_in, first, second))
+            case .float_subtract: self.put(enc_vector_float(vector_float_subtract, full, wide, made_in, first, second))
+            case .float_multiply: self.put(enc_vector_float(vector_float_multiply, full, wide, made_in, first, second))
+            case .float_divide: self.put(enc_vector_float(vector_float_divide, full, wide, made_in, first, second))
+            default: self.put(enc_vector_float_negate(full, wide, made_in, first))
+            }
+            return .ok(())
+        }
+        if sort == kind_vector && module.types.is_float(made.ty) {
+            self.read_into(made.a, 0, f, module, symbols)
+            var routine = support_quad_negate
+            if made.opcode != .float_negate {
+                self.read_into(made.b, 1, f, module, symbols)
+                switch made.opcode {
+                case .float_add: routine = support_quad_add
+                case .float_subtract: routine = support_quad_subtract
+                case .float_multiply: routine = support_quad_multiply
+                default: routine = support_quad_divide
+                }
+            }
+            self.support_call(value, routine, f)
+            let made_in = self.define(value, f, module)
+            self.put(enc_vector_move(made_in, 0))
+            return .ok(())
+        }
+        if sort != 1 && sort != 2 { return .err(unsupported("Osu does not compile this floating-point type", span: made.span)) }
+        let double = sort == 2
+        var left = self.use(made.a, f, module, symbols)
+        var right = left
+        if made.opcode != .float_negate { right = self.use(made.b, f, module, symbols) }
+        let result = self.define(value, f, module)
+        if made.ty == hlcc_core.mir_f16 {
+            if made.opcode == .float_negate {
+                self.put(enc_fmov_to_general(false, temporary_a, left))
+                self.materialize(temporary_b, 0x8000)
+                self.put(enc_eor(false, temporary_a, temporary_a, temporary_b))
+                self.put(enc_fmov_from_general(false, result, temporary_a))
+                return .ok(())
+            }
+            self.expand_halves(&left, &right)
+        }
+        switch made.opcode {
+        case .float_add: self.put(enc_fadd(double, result, left, right))
+        case .float_subtract: self.put(enc_fsub(double, result, left, right))
+        case .float_multiply: self.put(enc_fmul(double, result, left, right))
+        case .float_divide: self.put(enc_fdiv(double, result, left, right))
+        default: self.put(enc_fneg(double, result, left))
+        }
+        if made.ty == hlcc_core.mir_f16 { self.put(enc_half_convert(true, false, result, result)) }
+        return .ok(())
+    }
+    mutating func conversion(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        let from = self.kinds[Int(made.a)]
+        let to = self.kinds[Int(value)]
+        if made.opcode == .float_saturate && module.types.is_vector(made.ty) {
+            let source = self.use(made.a, f, module, symbols)
+            let result = self.define(value, f, module)
+            self.put(enc_lanes_to_integer(made.signed, module.types.bits(made.ty, module.target) == 128, lane_size(made.ty, module) == 3, result, source))
+            return .ok(())
+        }
+        if made.opcode == .integer_to_float && module.types.is_vector(made.ty) {
+            let source = self.use(made.a, f, module, symbols)
+            let result = self.define(value, f, module)
+            self.put(enc_lanes_to_float(made.signed, module.types.bits(made.ty, module.target) == 128, lane_size(made.ty, module) == 3, result, source))
+            return .ok(())
+        }
+        let from_half = f.instructions[Int(made.a) - 1].ty == hlcc_core.mir_f16
+        let to_half = made.ty == hlcc_core.mir_f16
+        if from == kind_vector || to == kind_vector {
+            if to_half { return .err(unsupported("Osu does not narrow binary128 directly to binary16", span: made.span)) }
+            return self.quad_conversion(value, made, f, module, symbols)
+        }
+        if made.opcode == .integer_to_float && from == kind_wide {
+            self.load_wide(made.a, 0, 1, f)
+            var routine = support_to_single
+            if made.signed { if to == 2 { routine = support_to_double } }
+            else if to == 2 { routine = support_unsigned_to_double } else { routine = support_unsigned_to_single }
+            self.support_call(value, routine, f)
+            let result = self.define(value, f, module)
+            if to_half { self.put(enc_half_convert(true, false, result, 0)) }
+            else { self.put(enc_fmov(true, result, 0)) }
+            return .ok(())
+        }
+        if made.opcode == .float_to_integer && to == kind_wide {
+            self.read_into(made.a, 0, f, module, symbols)
+            if from_half { self.put(enc_half_convert(false, false, 0, 0)) }
+            var routine = support_from_single
+            if made.signed { if from == 2 { routine = support_from_double } }
+            else if from == 2 { routine = support_unsigned_from_double } else { routine = support_unsigned_from_single }
+            self.support_call(value, routine, f)
+            self.keep_wide(value, 0, 1)
+            return .ok(())
+        }
+        var source = self.use(made.a, f, module, symbols)
+        let result = self.define(value, f, module)
+        if made.opcode == .integer_to_float {
+            let narrow = module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target) == 32
+            if !narrow { source = self.widened(made.a, source, temporary_a, signed: made.signed, f, module) }
+            self.put(enc_integer_to_float(to == 2, !narrow, made.signed, result, source))
+            if to_half { self.put(enc_half_convert(true, false, result, result)) }
+        } else if made.opcode == .float_to_integer || made.opcode == .float_saturate {
+            let wide = module.types.bits(made.ty, module.target) == 64
+            if from_half { self.put(enc_half_convert(false, false, float_temporary, source)); source = float_temporary }
+            self.put(enc_float_to_integer(from == 2, wide, made.signed, result, source))
+        } else if from_half || to_half { self.put(enc_half_convert(to_half, from == 2 || to == 2, result, source)) }
+        else if from != to { self.put(enc_fcvt(to == 2, result, source)) }
+        else { self.put(enc_fmov(true, result, source)) }
+        return .ok(())
+    }
+
+    mutating func quad_conversion(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        let from = self.kinds[Int(made.a)]
+        let to = self.kinds[Int(value)]
+        let source = f.instructions[Int(made.a) - 1].ty
+        if (from == kind_vector && !module.types.is_float(source)) || (to == kind_vector && !module.types.is_float(made.ty)) {
+            return .err(unsupported("Osu does not convert vectors", span: made.span))
+        }
+        if made.opcode == .float_convert {
+            self.read_into(made.a, 0, f, module, symbols)
+            if source == hlcc_core.mir_f16 { self.put(enc_half_convert(false, false, 0, 0)) }
+            var routine = support_quad_from_single
+            if from == 2 { routine = support_quad_from_double }
+            if from == kind_vector { if to == 2 { routine = support_quad_to_double } else { routine = support_quad_to_single } }
+            self.support_call(value, routine, f)
+            let result = self.define(value, f, module)
+            self.put(enc_vector_move(result, 0))
+            return .ok(())
+        }
+        var width = 1
+        var unsigned = 0
+        if !made.signed { unsigned = 3 }
+        if made.opcode == .integer_to_float {
+            let bits = module.types.bits(source, module.target)
+            if from == kind_wide { self.load_wide(made.a, 0, 1, f); width = 2 }
+            else {
+                self.read_into(made.a, 0, f, module, symbols)
+                if bits == 32 { width = 0 } else if bits < 64 { self.put(enc_extend(0, 0, bits, signed: made.signed)) }
+            }
+            self.support_call(value, support_quad_from_integer + unsigned + width, f)
+            let result = self.define(value, f, module)
+            self.put(enc_vector_move(result, 0))
+            return .ok(())
+        }
+        let bits = module.types.bits(made.ty, module.target)
+        self.read_into(made.a, 0, f, module, symbols)
+        if to == kind_wide { width = 2 } else if bits == 32 { width = 0 }
+        self.support_call(value, support_quad_to_integer + unsigned + width, f)
+        if to == kind_wide { self.keep_wide(value, 0, 1); return .ok(()) }
+        let result = self.define(value, f, module)
+        self.put(enc_mov(true, result, 0))
+        return .ok(())
+    }
+    mutating func call(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        var signature = hlcc_core.TypeId()
+        var at = Int(made.b)
+        if made.opcode == .call {
+            let complains = module.functions[Int(made.a) - 1].complains
+            if complains == 1 || (complains == 2 && self.complaints == 2) {
+                var message: StaticString = "call to a function declared with attribute error: {}"
+                if complains == 2 { message = "call to a function declared with attribute warning: {} [-Werror=attribute-warning]" }
+                return .err(hlcc_core.Diagnostic(code: .backend_failure, message: message, span: made.span, subject: module.functions[Int(made.a) - 1].complaint))
+            }
+            if complains == 2 && self.complaints == 1 {
+                self.warnings.append(hlcc_core.Diagnostic(code: .backend_failure, message: "call to a function declared with attribute warning: {}", span: made.span,
+                    severity: .warning, subject: module.functions[Int(made.a) - 1].complaint, warning: hlcc_core.warning_attribute_warning))
+            }
+            signature = module.functions[Int(made.a) - 1].signature
+        } else {
+            signature = hlcc_core.TypeId(index: f.pool[at])
+            at += 1
+        }
+        guard case .some(let list) = f.list(at) else { return .err(unsupported("Osu found a call without arguments")) }
+        self.note_call()
+        var passing = core.buffer<Passed>(capacity: list.count)
+        let stacked = self.assign(list.first, list.count, signature, f, module, &passing)?
+        let last = stacked == 0 && self.is_last_call(value, made, f, module)
+        for index in 0..<list.count {
+            let argument = f.pool[list.first + index]
+            let to = passing[index]
+            let sort = self.kinds[Int(argument)]
+            if to.kind == passed_pair { self.load_wide(argument, to.at, to.at + 1, f); continue }
+            if sort == kind_wide {
+                self.load_wide(argument, temporary_a, temporary_b, f)
+                self.access(true, 3, temporary_a, register_stack, u64(to.at), float: false)
+                self.access(true, 3, temporary_b, register_stack, u64(to.at) + 8, float: false)
+                continue
+            }
+            let float = in_float_register(sort)
+            if to.kind != passed_stack { self.read_into(argument, to.at, f, module, symbols); continue }
+            var temporary = temporary_a
+            if float { temporary = float_temporary }
+            let from = self.peek(argument, temporary, f, module, symbols)
+            self.access(true, to.size, from, register_stack, u64(to.at), float: float)
+        }
+        if made.opcode == .call_indirect { self.read_into(made.a, temporary_a, f, module, symbols) }
+        self.settle(Int(value) - 1, f)
+        self.save_all()
+        if last {
+            self.epilogue(jump: true)
+            if made.opcode == .call_indirect { self.put(enc_mov(true, scratch_far, temporary_a)) }
+        }
+        if made.opcode == .call {
+            let callee = Int(made.a) - 1
+            let fixed = (module.functions[callee].linkage == .local && module.functions[callee].section == f.section) || made.a == self.current
+            if !module.functions[callee].is_declaration() && fixed && !module.functions[callee].weak {
+                self.local_calls.append(TableEntry(at: self.here(), block: made.a, table: self.text.index))
+            } else {
+                let symbol = self.function_symbol(made.a, module, symbols)
+                self.object.relocate(self.text, self.here(), symbol, .branch26)
+            }
+            if last { self.put(enc_b(0)) } else { self.put(enc_bl(0)) }
+        } else if last { self.put(enc_br(scratch_far)) } else { self.put(enc_blr(temporary_a)) }
+        if last { self.tail_done = true; return .ok(()) }
+        if module.types.is_value(made.ty) && (self.remaining[Int(value)] != 0 || self.escapes[Int(value)] != 0) {
+            if self.kinds[Int(value)] == kind_wide { self.keep_wide(value, 0, 1); return .ok(()) }
+            let result = self.define(value, f, module)
+            if self.kinds[Int(value)] == kind_general { self.put(enc_mov(true, result, 0)) } else { self.put(enc_vector_move(result, 0)) }
+        }
+        return .ok(())
+    }
+
+    mutating func by_table(_ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Bool {
+        guard case .some(let count) = f.arm_count(Int(made.b)) else { return false }
+        let bits = module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target)
+        if bits > 64 || bits == 0 { return false }
+        var least: i64 = 0
+        var greatest: i64 = 0
+        for index in 0..<count {
+            let value = as_signed(f.arm(Int(made.b), index).value, bits)
+            if index == 0 || value < least { least = value }
+            if index == 0 || value > greatest { greatest = value }
+        }
+        self.table_least = least
+        self.table_span = u64(truncating: greatest) &- u64(truncating: least)
+        if !(count >= 4 && self.table_span < u64(count) * 3) { return false }
+        if least > 0 && least <= 8 {
+            self.table_span += u64(truncating: least)
+            self.table_least = 0
+        }
+        return true
+    }
+
+    mutating func multiway(_ made: hlcc_core.Instruction, _ block: u32, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner, shared: u32 = 0) -> Result<(), hlcc_core.Diagnostic> {
+        guard case .some(let count) = f.arm_count(Int(made.b)) else { return .err(unsupported("Osu found a multiway branch without arms")) }
+        let bits = module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target)
+        if bits > 64 || bits == 0 { return .err(unsupported("Osu does not compile 128-bit or vector values yet", span: made.span)) }
+        let otherwise = f.pool[Int(made.b)]
+        if self.by_table(made, f, module) {
+            let least = self.table_least
+            let span = self.table_span
+            var index = self.peek(made.a, temporary_a, f, module, symbols)
+            index = self.widened(made.a, index, temporary_a, signed: true, f, module)
+            if least != 0 {
+                if fits_add(0 &- least) && least != -0x8000_0000_0000_0000 { self.add_constant(temporary_a, index, 0 &- least) }
+                else {
+                    self.materialize(temporary_b, u64(truncating: least))
+                    self.put(enc_sub(true, temporary_a, index, temporary_b))
+                }
+            } else if index != temporary_a { self.put(enc_mov(true, temporary_a, index)) }
+            // An unreachable default makes out-of-range selectors undefined, so this table
+            // needs no bounds check.
+            let other = f.blocks[Int(otherwise) - 1]
+            var nowhere = false
+            for at in Int(other.first)..<Int(other.first) + Int(other.count) {
+                if f.instructions[at].opcode == .parameter { continue }
+                nowhere = f.instructions[at].opcode == .unreachable
+                break
+            }
+            if !nowhere {
+                if span < 0x1000 { self.put(enc_sub_immediate(true, register_zero, temporary_a, u32(span)) | 0x2000_0000) }
+                else {
+                    self.materialize(temporary_b, span)
+                    self.put(enc_sub(true, register_zero, temporary_a, temporary_b, flags: true))
+                }
+                if self.far {
+                    self.put(enc_b_condition(condition_lower_same, 2))
+                    self.branch_to(otherwise)
+                } else {
+                    self.fixups.append(Fixup(at: self.here(), block: otherwise, conditional: true))
+                    self.put(enc_b_condition(condition_higher, 0))
+                }
+            }
+            if shared != 0 {
+                self.table_uses.append(Fixup(at: self.here(), block: shared))
+                self.put(enc_adr(temporary_b, 0))
+                self.put(enc_load_entry(scratch_far, temporary_b, temporary_a))
+                self.put(enc_add(true, temporary_b, temporary_b, scratch_far))
+                self.put(enc_br(temporary_b))
+                return .ok(())
+            }
+            self.put(enc_adr(temporary_b, 16))
+            self.put(enc_load_entry(scratch_far, temporary_b, temporary_a))
+            self.put(enc_add(true, temporary_b, temporary_b, scratch_far))
+            self.put(enc_br(temporary_b))
+            let table = self.here()
+            self.table_at[Int(block)] = table
+            var targets = core.buffer_repeating<u32>(otherwise, count: Int(span) + 1)
+            for position in 0..<count {
+                let arm = f.arm(Int(made.b), position)
+                targets[Int(u64(truncating: as_signed(arm.value, bits)) &- u64(truncating: least))] = arm.target.index
+            }
+            for position in 0..<targets.count() {
+                self.entries.append(TableEntry(at: self.here(), block: targets[position], table: table))
+                self.put(0)
+            }
+            self.object.data_ranges.append(osu_core.DataRange(section: self.text, first: table, end: self.here()))
+            return .ok(())
+        }
+        var mask: u64 = 0xffff_ffff_ffff_ffff
+        if bits < 64 { mask = (u64(1) << u64(bits)) - 1 }
+        var selector = self.peek(made.a, temporary_a, f, module, symbols)
+        selector = self.widened(made.a, selector, temporary_a, signed: false, f, module)
+        for index in 0..<count {
+            let arm = f.arm(Int(made.b), index)
+            let wanted = u64(truncating: arm.value) & mask
+            if wanted < 0x1000 { self.put(enc_sub_immediate(true, register_zero, selector, u32(wanted)) | 0x2000_0000) }
+            else {
+                self.materialize(temporary_b, wanted)
+                self.put(enc_sub(true, register_zero, selector, temporary_b, flags: true))
+            }
+            if self.far {
+                self.put(enc_b_condition(condition_not_equal, 2))
+                self.branch_to(arm.target.index)
+            } else {
+                self.fixups.append(Fixup(at: self.here(), block: arm.target.index, conditional: true))
+                self.put(enc_b_condition(condition_equal, 0))
+            }
+        }
+        if otherwise != self.next_block { self.branch_to(otherwise) }
+        return .ok(())
+    }
+    mutating func ret(_ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        if self.tail_done { self.tail_done = false; return .ok(()) }
+        self.result_general = 0
+        self.result_float = 0
+        if made.a != 0 {
+            if self.kinds[Int(made.a)] == kind_wide { self.load_wide(made.a, 0, 1, f); self.result_general = 3 }
+            else {
+                self.read_into(made.a, 0, f, module, symbols)
+                if in_float_register(self.kinds[Int(made.a)]) { self.result_float = 1 } else { self.result_general = 1 }
+            }
+            if made.b != 0 {
+                guard case .some(let rest) = f.list(Int(made.b) - 1) else { return .err(unsupported("Osu found a return without its values")) }
+                for index in 0..<rest.count {
+                    self.read_into(f.pool[rest.first + index], u32(index) + 1, f, module, symbols)
+                    if in_float_register(self.kinds[Int(f.pool[rest.first + index])]) { self.result_float = self.result_float | (u32(2) << u32(index)) }
+                    else { self.result_general = self.result_general | (u32(2) << u32(index)) }
+                }
+            }
+        }
+        self.epilogue()
+        return .ok(())
+    }
+
+    mutating func dynamic_stack(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        if made.opcode == .stack_save {
+            let result = self.define(value, f, module)
+            self.put(enc_add_immediate(true, result, register_stack, 0))
+            return .ok(())
+        }
+        let given = self.use(made.a, f, module, symbols)
+        if made.opcode == .stack_restore {
+            self.put(enc_add_immediate(true, register_stack, given, 0))
+            return .ok(())
+        }
+        let result = self.define(value, f, module)
+        var alignment = u64(made.b)
+        if alignment <= 16 { alignment = 0 }
+        self.add_offset(temporary_a, given, 15 + alignment)
+        self.put(enc_ubfm(true, temporary_a, temporary_a, 4, 63))
+        self.put(enc_ubfm(true, temporary_a, temporary_a, 60, 59))
+        self.put(enc_add_immediate(true, temporary_b, register_stack, 0))
+        self.put(enc_sub(true, temporary_b, temporary_b, temporary_a))
+        self.put(enc_add_immediate(true, register_stack, temporary_b, 0))
+        if alignment == 0 { self.add_offset(result, temporary_b, u64(self.outgoing)) }
+        else {
+            var power: u32 = 0
+            while (u64(1) << u64(power)) < alignment { power += 1 }
+            self.add_offset(result, temporary_b, u64(self.outgoing) + alignment - 1)
+            self.put(enc_ubfm(true, result, result, power, 63))
+            self.put(enc_ubfm(true, result, result, (64 - power) & 0x3f, 63 - power))
+        }
+        return .ok(())
+    }
+
+    mutating func atomic(_ value: u32, _ made: hlcc_core.Instruction, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+        if scalar_class(made.ty, module) != 0 { return .err(unsupported("Osu does not compile atomic operations on 128-bit or floating-point values yet", span: made.span)) }
+        let bits = module.types.bits(made.ty, module.target)
+        let size = size_of_bits(bits)
+        let status = temporary_b
+        let address = self.use(made.a, f, module, symbols)
+        if made.opcode == .atomic_update {
+            guard case .some(let what) = f.triple(Int(made.b)) else { return .err(unsupported("Osu found an atomic update without an operand")) }
+            let operand = self.use(what.first, f, module, symbols)
+            let old = self.define(value, f, module)
+            let next = temporary_a
+            let again = self.here()
+            self.put(enc_load_exclusive(size, old, address))
+            switch what.third {
+            case hlcc_core.atomic_exchange: self.put(enc_mov(true, next, operand))
+            case hlcc_core.atomic_add: self.put(enc_add(true, next, old, operand))
+            case hlcc_core.atomic_subtract: self.put(enc_sub(true, next, old, operand))
+            case hlcc_core.atomic_and: self.put(enc_and(true, next, old, operand))
+            case hlcc_core.atomic_nand:
+                self.put(enc_and(true, next, old, operand))
+                self.put(enc_mvn(true, next, next))
+            case hlcc_core.atomic_or: self.put(enc_orr(true, next, old, operand))
+            case hlcc_core.atomic_xor: self.put(enc_eor(true, next, old, operand))
+            default: return .err(unsupported("Osu found an atomic update it does not know", span: made.span))
+            }
+            self.put(enc_store_exclusive(size, status, next, address))
+            let back = (i64(again) - i64(self.here())) / 4
+            self.put(enc_cbnz(false, status, back))
+            return .ok(())
+        }
+        guard case .some(let expected) = f.pair(Int(made.b)) else { return .err(unsupported("Osu found an atomic replacement without its values")) }
+        var wanted = self.use(expected.first, f, module, symbols)
+        let next = self.use(expected.second, f, module, symbols)
+        let old = self.define(value, f, module)
+        // What is loaded has zeros above its width; so must what it is compared with.
+        wanted = self.widened(expected.first, wanted, temporary_a, signed: false, f, module)
+        self.put(enc_load_exclusive(size, old, address))
+        self.put(enc_sub(true, register_zero, old, wanted, flags: true))
+        self.put(enc_b_condition(condition_not_equal, 4))
+        self.put(enc_store_exclusive(size, status, next, address))
+        self.put(enc_cbnz(false, status, -4))
+        self.put(enc_b(2))
+        self.put(enc_clear_exclusive())
+        return .ok(())
+    }
+}

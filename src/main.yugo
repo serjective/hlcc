@@ -1,0 +1,1313 @@
+import cantonments_c
+import core
+import hld
+import hlcc_core
+import hlcc_llvm
+import osu
+import io
+import system
+import text
+import time
+import time_os
+
+func main() -> Int {
+    let allocator = core.system_allocator()
+    guard case .ok(let arguments) = system.Environment.arguments(allocator: allocator)
+    else { return 1 }
+    if arguments.count() >= 2 && core.bytes_equal(arguments[1].span(), core.string_bytes("cc")) {
+        return compile_c(arguments, 2)
+    }
+    if arguments.count() >= 1 {
+        let own = arguments[0].span()
+        let launcher = core.string_bytes("hlcc-cc")
+        if own.count >= launcher.count && core.bytes_equal(own[own.count - launcher.count..<own.count], launcher) &&
+            (own.count == launcher.count || own[own.count - launcher.count - 1] == 47) {
+            return compile_c(arguments, 1)
+        }
+    }
+    if arguments.count() != 2 {
+        var err = io.stderr()
+        _ = io.write_literal(&err, "usage: hlcc --version|--help|--targets|--self-check, or hlcc cc [options] file...\n")
+        return 2
+    }
+    guard case .ok(let argument) = text.validate(arguments[1].span()) else { return 2 }
+    if text.equal(argument, text.literal("--version")) {
+        print("hlcc 0.1.0-dev — Humanity's Last Compiler Collection")
+        return 0
+    }
+    if text.equal(argument, text.literal("--help")) {
+        print("hlcc --version | --targets | --self-check")
+        print("hlcc cc [-E|-c|-S|--check|--emit-mir|--dump-tokens|--dump-ast] [-std=c89|c99|c11|c17|c23|gnu89|...] [-O0|-O1|-O2|-O3|-Os]")
+        print("        [-o FILE] [-I DIR] [-isystem DIR] [-isysroot DIR] [-nostdinc] [-undef] [-D NAME[=VALUE]] [-U NAME]")
+        print("        [-L DIR] [-l NAME] [-g] [-w] [-Wall] [-Wextra] [-W[no-]NAME] [-Werror[=NAME]] [-pedantic] [-include FILE]")
+        print("        [-M|-MM|-MD|-MMD] [-MF FILE] [-MT TARGET] [-MQ TARGET] [-MP] [-fsyntax-only] [-fPIC|-fPIE] [-fwrapv]")
+        print("        [-f[un]signed-char] [-f[no-]omit-frame-pointer] [-f[no-]asynchronous-unwind-tables] [-fstack-protector[-strong|-all]]")
+        print("        [-fvisibility=default|hidden|protected] [-ffreestanding] [-fno-builtin] [-f[no-]function-sections] [-f[no-]data-sections]")
+        print("        [--target=arm64-apple-darwin|aarch64-linux-gnu] [--sysroot=DIR] [-mgeneral-regs-only] [-mstrict-align]")
+        print("        [-shared] [-pthread] [-Wl,OPTION] [-framework NAME] [-fuse-ld=hld|lld] FILE...")
+        print("Use -fuse-ld=hld for in-process linking on arm64 macOS or Linux. macOS defaults to /usr/bin/cc.")
+        print("Link inputs include .o, .a, .dylib, .so and .tbd files. --dump-ast is not implemented.")
+        print("--self-check verifies and interprets a built-in MIR example; no source compilation yet.")
+        return 0
+    }
+    if text.equal(argument, text.literal("--targets")) {
+        print("aarch64-apple-darwin")
+        print("aarch64-unknown-linux-gnu")
+        print("Target descriptions only; Linux native execution is not yet validated.")
+        return 0
+    }
+    if text.equal(argument, text.literal("--self-check")) {
+        var symbols = hlcc_core.interner()
+        switch hlcc_core.demonstration(hlcc_core.Target(platform: .macos_arm64), &symbols) {
+        case .err(let diagnostic): print(hlcc_core.code_name(diagnostic.code)); return 1
+        case .ok(let program):
+            switch hlcc_core.interpret_entry(program, symbols) {
+            case .ok(let result): print(result); return 0
+            case .err(let diagnostic): print(hlcc_core.code_name(diagnostic.code)); return 1
+            }
+        }
+    }
+    var err = io.stderr()
+    _ = io.write_literal(&err, "H0300: unsupported command; no language frontend is implemented yet\n")
+    return 2
+}
+
+func include_binaries(_ assembly: inout core.Buffer<u8>, _ limit: Int) -> Bool uses system.Files {
+    let allocator = core.system_allocator()
+    let marker = core.string_bytes(".incbin")
+    var out = core.buffer<u8>(capacity: assembly.count())
+    var at = 0
+    var found = false
+    while at < assembly.count() {
+        var stop = at
+        while stop < assembly.count() && assembly[stop] != 10 { stop += 1 }
+        var first = at
+        while first < stop && (assembly[first] == 32 || assembly[first] == 9) { first += 1 }
+        var is_marker = first + marker.count < stop
+        if is_marker { for index in 0..<marker.count { if assembly[first + index] != marker[index] { is_marker = false } } }
+        if is_marker && assembly[first + marker.count] != 32 && assembly[first + marker.count] != 9 { is_marker = false }
+        if !is_marker {
+            for index in at..<core.min(stop + 1, assembly.count()) { let byte = assembly[index]; out.append(byte) }
+            at = stop + 1
+            continue
+        }
+        found = true
+        var open = first + marker.count
+        while open < stop && assembly[open] != 34 { open += 1 }
+        var close = open + 1
+        while close < stop && assembly[close] != 34 { close += 1 }
+        var rest = close + 1
+        while rest < stop && (assembly[rest] == 32 || assembly[rest] == 9 || assembly[rest] == 13) { rest += 1 }
+        if open >= stop || close >= stop || rest < stop {
+            var err = io.stderr()
+            _ = io.write_literal(&err, "H0300: Osu's assembler takes .incbin with a file name in quotes and nothing after it\n")
+            return false
+        }
+        var name = core.buffer<u8>(capacity: close - open)
+        for index in (open + 1)..<close { let byte = assembly[index]; name.append(byte) }
+        guard case .ok(let path) = text.validate(name.span()), case .ok(let bytes) = io.read_file(path, max_bytes: limit, allocator: allocator) else {
+            tell("H0002: cannot read the file an .incbin names: '", name.span(), "'\n")
+            return false
+        }
+        for byte in core.string_bytes(".base64 \"") { out.append(byte) }
+        let letters = core.string_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+        let data = bytes.span()
+        var index = 0
+        while index < data.count {
+            var group: u32 = u32(data[index]) << 16
+            if index + 1 < data.count { group = group | (u32(data[index + 1]) << 8) }
+            if index + 2 < data.count { group = group | u32(data[index + 2]) }
+            out.append(letters[Int((group >> 18) & 0x3f)])
+            out.append(letters[Int((group >> 12) & 0x3f)])
+            if index + 1 < data.count { out.append(letters[Int((group >> 6) & 0x3f)]) } else { out.append(b'=') }
+            if index + 2 < data.count { out.append(letters[Int(group & 0x3f)]) } else { out.append(b'=') }
+            index += 3
+        }
+        out.append(34)
+        out.append(10)
+        at = stop + 1
+    }
+    if found { assembly = consume out }
+    return true
+}
+func tell(_ start: StaticString, _ name: ReadSpan<u8>, _ end: StaticString) {
+    var line = core.buffer<u8>(capacity: 128)
+    for byte in core.string_bytes(start) { line.append(byte) }
+    for byte in name { line.append(byte) }
+    for byte in core.string_bytes(end) { line.append(byte) }
+    var err = io.stderr()
+    _ = io.write_all(&err, line.span())
+}
+
+func compile_c(_ arguments: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Int uses system.Files, system.Process, system.Environment, system.Clock, system.Entropy {
+    var parser = hlcc_core.c_option_parser()
+    var err = io.stderr()
+    var problem: Optional<hlcc_core.Diagnostic> = .none
+    var failed = false
+    for index in first..<arguments.count() {
+        if case .err(let failure) = parser.feed(arguments[index].span()) { problem = .some(failure); failed = true; break }
+    }
+    if !failed {
+        if case .err(let failure) = parser.finish() { problem = .some(failure) }
+    }
+    if case .some(let failure) = problem {
+        var line = core.buffer<u8>(capacity: 128)
+        for byte in core.string_bytes(hlcc_core.code_name(failure.code)) { line.append(byte) }
+        for byte in core.string_bytes(": ") { line.append(byte) }
+        for byte in core.string_bytes(failure.message) { line.append(byte) }
+        if parser.offending.count != 0 {
+            for byte in core.string_bytes(": '") { line.append(byte) }
+            for byte in parser.offending_bytes() { line.append(byte) }
+            line.append(39)
+        }
+        line.append(10)
+        _ = io.write_all(&err, line.span())
+        return 2
+    }
+    if !parser.options.warnings.silent && !parser.options.quiet_unknown {
+        for unknown in parser.options.unknown_warnings.span() {
+            if parser.options.warnings.all_fatal { tell("error[H0302]: hlcc has no warning for this option: '", parser.options.bytes(unknown), "'\n") }
+            else { tell("warning[H0302]: hlcc has no warning for this option: '", parser.options.bytes(unknown), "'\n") }
+        }
+        if parser.options.warnings.all_fatal && parser.options.unknown_warnings.count() != 0 { return 2 }
+    }
+    if case .ok(let here) = system.Files.directory(core.string_bytes("."), allocator: core.system_allocator()) {
+        if case .ok(_) = here.info(core.string_bytes("/proc/self"), follow_links: false, allocator: core.system_allocator()) { parser.options.host_linux = true }
+    }
+    if parser.options.host_linux && !parser.options.target_given { parser.options.target = .linux_arm64 }
+    let linux = parser.options.target == .linux_arm64
+    if linux && parser.options.no_pie && !parser.options.pic_given { parser.options.code.position_independent = 0 }
+    if parser.options.question == 1 {
+        print("hlcc 0.1.0-dev (Cantonments, the C Embassy)")
+        if linux { print("Target: aarch64-unknown-linux-gnu") } else { print("Target: arm64-apple-darwin") }
+        return 0
+    }
+    if parser.options.question == 2 { print("0.1.0"); return 0 }
+    if parser.options.question == 4 {
+        var out = io.stdout()
+        if core.bytes_equal(parser.options.bytes(parser.options.asked_file), core.string_bytes("include")) {
+            _ = io.write_literal(&out, builtin_directory)
+            _ = io.write_literal(&out, "\n")
+            return 0
+        }
+        _ = io.write_all(&out, parser.options.bytes(parser.options.asked_file))
+        _ = io.write_literal(&out, "\n")
+        return 0
+    }
+    if parser.options.question == 3 {
+        if linux { print("aarch64-unknown-linux-gnu") } else { print("arm64-apple-darwin") }
+        return 0
+    }
+    if parser.options.code.position_independent == 0 && !linux {
+        _ = io.write_literal(&err, "H0301: code for macOS is always position independent; -fno-pic cannot be honoured\n")
+        return 2
+    }
+    if parser.options.code.shadow_call_stack && linux && !parser.options.code.reserved_platform_register {
+        // x18 holds the shadow stack's pointer: no code may use it otherwise.
+        _ = io.write_literal(&err, "H0301: -fsanitize=shadow-call-stack needs -ffixed-x18\n")
+        return 2
+    }
+    if parser.options.code.sanitize != 0 && !linux {
+        _ = io.write_literal(&err, "H0301: hlcc's sanitizers are the Linux kernel's, for ELF targets only\n")
+        return 2
+    }
+    if parser.options.checks != 0 && parser.options.action == .executable && parser.options.inputs.count() != 0 {
+        _ = io.write_literal(&err, "H0301: hlcc's checks for undefined behaviour call the program's __ubsan_handle_* functions, and hlcc links no library that has them; compile with -c\n")
+        return 2
+    }
+    if parser.options.action == .executable && parser.options.inputs.count() != 0 && parser.options.has_output &&
+        core.bytes_equal(parser.options.bytes(parser.options.output), core.string_bytes("-")) {
+        _ = io.write_literal(&err, "H0301: an executable cannot be written to standard output (-o -)\n")
+        return 2
+    }
+    if parser.options.code.sanitize & hlcc_core.sanitize_thread != 0 && parser.options.action == .executable {
+        // The kernel brings its own runtime (KCSAN); a program would need ThreadSanitizer's library.
+        _ = io.write_literal(&err, "H0301: -fsanitize=thread needs ThreadSanitizer's runtime, which hlcc does not link; compile with -c\n")
+        return 2
+    }
+    hlcc_llvm.configure_sanitizers(parser.options.code)
+    if parser.options.code.tiny && !linux {
+        _ = io.write_literal(&err, "H0301: -mcmodel=tiny is for ELF targets only\n")
+        return 2
+    }
+    if parser.options.action == .dump_tokens { return dump_c_tokens(parser.options) }
+    if parser.options.action == .emit_mir && parser.options.inputs.count() != 1 {
+        _ = io.write_literal(&err, "H0300: --emit-mir takes exactly one input file\n")
+        return 2
+    }
+    if parser.options.action == .dump_ast {
+        _ = io.write_literal(&err, "H0300: --dump-ast is not implemented yet\n")
+        return 2
+    }
+    return compile_c_files(parser.options)
+}
+
+func dump_c_tokens(_ options: borrowing hlcc_core.COptions) -> Int uses system.Files {
+    let allocator = core.system_allocator()
+    var err = io.stderr()
+    var out = io.stdout()
+    var context = hlcc_core.compilation(hlcc_core.Target(platform: .macos_arm64))
+    var places = cantonments_c.locations()
+    let dialect = cantonments_c.Dialect(standard: options.standard, gnu: options.gnu)
+    var output = core.buffer<u8>(capacity: 65536)
+    for input in options.inputs.span() {
+        guard case .ok(let path) = text.validate(options.bytes(input)) else {
+            _ = io.write_literal(&err, "H0302: input file name is not valid UTF-8\n")
+            return 2
+        }
+        guard case .ok(let bytes) = io.read_file(path, max_bytes: context.limits.source_bytes, allocator: allocator) else {
+            tell("H0002: cannot read input file: '", options.bytes(input), "'\n")
+            return 1
+        }
+        guard case .ok(let copied) = text.copy(path, allocator: allocator) else { return 1 }
+        guard case .ok(let name) = text.share(consume copied) else { return 1 }
+        switch context.add_source(consume name, consume bytes) {
+        case .err(let problem): context.diagnostics.report(problem)
+        case .ok(let id):
+            let file = context.sources.at(Int(id.index) - 1)
+            switch places.enter(id, length: file.pointee.bytes.count()) {
+            case .err(let problem): context.diagnostics.report(problem)
+            case .ok(let base):
+                cantonments_c.dump_tokens(file.pointee, base: base, dialect, &context.symbols, &context.diagnostics, &output)
+            }
+        }
+    }
+    var written = true
+    if options.has_output && !context.diagnostics.has_errors() {
+        written = write_output(options.bytes(options.output), output.span())
+        if !written { _ = io.write_literal(&err, "H0002: cannot write the output file\n") }
+    } else { _ = io.write_all(&out, output.span()) }
+    var messages = core.buffer<u8>(capacity: 256)
+    hlcc_core.render(context.diagnostics, context.sources, context.symbols, &messages)
+    _ = io.write_all(&err, messages.span())
+    if context.diagnostics.has_errors() || !written { return 1 }
+    return 0
+}
+
+struct LoadedFiles {
+    var by_path: core.Buffer<u32>
+    var root: core.Buffer<u8>
+    var root_known: Bool = false
+}
+
+func load_c_file(_ path: ReadSpan<u8>, _ loaded: inout LoadedFiles, _ context: inout hlcc_core.Compilation) -> hlcc_core.FileId uses system.Files {
+    let allocator = core.system_allocator()
+    guard case .ok(let symbol) = context.symbols.intern(path) else { return hlcc_core.FileId() }
+    while loaded.by_path.count() <= Int(symbol.index) { loaded.by_path.append(0) }
+    if loaded.by_path[Int(symbol.index)] != 0 { return hlcc_core.FileId(index: loaded.by_path[Int(symbol.index)]) }
+    let device: StaticString = "/dev/stdin"
+    let title_text: StaticString = "<stdin>"
+    var place = path
+    var shown = path
+    if path.count == 1 && path[0] == b'-' { place = core.string_bytes(device); shown = core.string_bytes(title_text) }
+    guard case .ok(let view) = text.validate(place) else { return hlcc_core.FileId() }
+    guard case .ok(let bytes) = io.read_file(view, max_bytes: context.limits.source_bytes, allocator: allocator) else { return hlcc_core.FileId() }
+    guard case .ok(let title) = text.validate(shown) else { return hlcc_core.FileId() }
+    guard case .ok(let copied) = text.copy(title, allocator: allocator) else { return hlcc_core.FileId() }
+    guard case .ok(let name) = text.share(consume copied) else { return hlcc_core.FileId() }
+    switch context.add_source(consume name, consume bytes) {
+    case .err(let problem):
+        context.diagnostics.report(problem)
+        return hlcc_core.FileId()
+    case .ok(let id):
+        loaded.by_path[Int(symbol.index)] = id.index
+        return id
+    }
+}
+
+func join_path(_ directory: ReadSpan<u8>, _ name: ReadSpan<u8>, _ path: inout core.Buffer<u8>) {
+    path.clear()
+    for byte in directory { path.append(byte) }
+    if directory.count != 0 && directory[directory.count - 1] != 47 { path.append(47) }
+    for byte in name { path.append(byte) }
+}
+
+func include_from(_ directory: ReadSpan<u8>, _ name: ReadSpan<u8>, _ system: Bool, _ engine: inout cantonments_c.Preprocessor,
+    _ loaded: inout LoadedFiles, _ context: inout hlcc_core.Compilation) -> hlcc_core.FileId uses system.Files {
+    var path = core.buffer<u8>(capacity: 256)
+    join_path(directory, name, &path)
+    let found = load_c_file(path.span(), &loaded, &context)
+    if found.index != 0 && system { engine.mark_system(found) }
+    return found
+}
+
+func same_directory(_ directory: ReadSpan<u8>, _ home: ReadSpan<u8>) -> Bool {
+    var count = directory.count
+    if count != 0 && directory[count - 1] == 47 { count -= 1 }
+    return home.count == count + 1 && core.bytes_equal(home[0..<count], directory[0..<count])
+}
+
+func find_include(_ engine: inout cantonments_c.Preprocessor, _ options: borrowing hlcc_core.COptions,
+    _ loaded: inout LoadedFiles, _ context: inout hlcc_core.Compilation) -> hlcc_core.FileId uses system.Files, system.Environment {
+    var name = core.buffer<u8>(capacity: 64)
+    for byte in engine.include_name() { name.append(byte) }
+    if engine.embedding() && name.count() != 0 && name[0] == 47 { return load_c_file(name.span(), &loaded, &context) }
+    let angled = engine.include_is_angled()
+    let asker = engine.includer()
+    if engine.include_is_next() && asker.index != 0 {
+        let found = find_named(name.span(), angled, asker, &engine, options, &loaded, &context, next: true)
+        if found.index != 0 { return found }
+    }
+    return find_named(name.span(), angled, asker, &engine, options, &loaded, &context)
+}
+const builtin_directory: StaticString = "/hlcc/include"
+
+func builtin_file(_ name: ReadSpan<u8>, _ engine: inout cantonments_c.Preprocessor, _ loaded: inout LoadedFiles,
+    _ context: inout hlcc_core.Compilation) -> hlcc_core.FileId {
+    guard case .some(let content) = cantonments_c.builtin_header(name) else { return hlcc_core.FileId() }
+    var path = core.buffer<u8>(capacity: 32)
+    for byte in core.string_bytes("<hlcc>/") { path.append(byte) }
+    for byte in name { path.append(byte) }
+    guard case .ok(let symbol) = context.symbols.intern(path.span()) else { return hlcc_core.FileId() }
+    while loaded.by_path.count() <= Int(symbol.index) { loaded.by_path.append(0) }
+    if loaded.by_path[Int(symbol.index)] != 0 { return hlcc_core.FileId(index: loaded.by_path[Int(symbol.index)]) }
+    var bytes = core.buffer<u8>(capacity: 512)
+    for byte in core.string_bytes(content) { bytes.append(byte) }
+    guard case .ok(let view) = text.validate(path.span()) else { return hlcc_core.FileId() }
+    guard case .ok(let copied) = text.copy(view, allocator: core.system_allocator()) else { return hlcc_core.FileId() }
+    guard case .ok(let shared) = text.share(consume copied) else { return hlcc_core.FileId() }
+    guard case .ok(let id) = context.add_source(consume shared, consume bytes) else { return hlcc_core.FileId() }
+    loaded.by_path[Int(symbol.index)] = id.index
+    engine.mark_system(id)
+    return id
+}
+
+func find_named(_ wanted: ReadSpan<u8>, _ angled: Bool, _ asker: hlcc_core.FileId, _ engine: inout cantonments_c.Preprocessor,
+    _ options: borrowing hlcc_core.COptions, _ loaded: inout LoadedFiles, _ context: inout hlcc_core.Compilation, next: Bool = false)
+    -> hlcc_core.FileId uses system.Files, system.Environment {
+    var name = core.buffer<u8>(capacity: 64)
+    for byte in wanted { name.append(byte) }
+    var home = core.buffer<u8>(capacity: 128)
+    var passed = !next
+    if next {
+        let includer = text.bytes(context.sources.at(Int(asker.index) - 1).pointee.name.view())
+        var slash = -1
+        for index in 0..<includer.count { if includer[index] == 47 { slash = index } }
+        for index in 0..<(slash + 1) { home.append(includer[index]) }
+    }
+    if !next && !angled && asker.index != 0 {
+        var directory = core.buffer<u8>(capacity: 128)
+        let includer = text.bytes(context.sources.at(Int(asker.index) - 1).pointee.name.view())
+        var slash = -1
+        for index in 0..<includer.count { if includer[index] == 47 { slash = index } }
+        for index in 0..<(slash + 1) { directory.append(includer[index]) }
+        let found = include_from(directory.span(), name.span(), false, &engine, &loaded, &context)
+        if found.index != 0 { return found }
+    }
+    for entry in options.include_directories.span() {
+        if !passed { passed = same_directory(options.bytes(entry), home.span()); continue }
+        let found = include_from(options.bytes(entry), name.span(), false, &engine, &loaded, &context)
+        if found.index != 0 { return found }
+    }
+    if options.no_standard_includes {
+        for entry in options.system_directories.span() {
+            if core.bytes_equal(options.bytes(entry), core.string_bytes(builtin_directory)) {
+                if !passed { passed = same_directory(core.string_bytes("<hlcc>"), home.span()); continue }
+                let own = builtin_file(name.span(), &engine, &loaded, &context)
+                if own.index != 0 { return own }
+                continue
+            }
+            if !passed { passed = same_directory(options.bytes(entry), home.span()); continue }
+            let found = include_from(options.bytes(entry), name.span(), true, &engine, &loaded, &context)
+            if found.index != 0 { return found }
+        }
+        return hlcc_core.FileId()
+    }
+    if !passed { passed = same_directory(core.string_bytes("<hlcc>"), home.span()) }
+    else {
+        let found = builtin_file(name.span(), &engine, &loaded, &context)
+        if found.index != 0 { return found }
+    }
+    for entry in options.system_directories.span() {
+        if !passed { passed = same_directory(options.bytes(entry), home.span()); continue }
+        let found = include_from(options.bytes(entry), name.span(), true, &engine, &loaded, &context)
+        if found.index != 0 { return found }
+    }
+    if options.target == .linux_arm64 {
+        if !options.has_sysroot && !options.host_linux { return hlcc_core.FileId() }
+        let places: [StaticString; 3] = ["/usr/local/include", "/usr/include/aarch64-linux-gnu", "/usr/include"]
+        for place in places {
+            var directory = core.buffer<u8>(capacity: 128)
+            if options.has_sysroot { for byte in options.bytes(options.sysroot) { directory.append(byte) } }
+            for byte in core.string_bytes(place) { directory.append(byte) }
+            if !passed { passed = same_directory(directory.span(), home.span()); continue }
+            let found = include_from(directory.span(), name.span(), true, &engine, &loaded, &context)
+            if found.index != 0 { return found }
+        }
+        return hlcc_core.FileId()
+    }
+    if !passed { return hlcc_core.FileId() }
+    if !loaded.root_known {
+        loaded.root_known = true
+        if options.has_sysroot { for byte in options.bytes(options.sysroot) { loaded.root.append(byte) } }
+        else if case .ok(let variables) = system.Environment.variables(allocator: core.system_allocator()) {
+            let wanted = core.string_bytes("SDKROOT=")
+            for variable in variables.span() {
+                let bytes = variable.span()
+                if bytes.count > wanted.count && core.bytes_equal(bytes[0..<wanted.count], wanted) {
+                    for index in wanted.count..<bytes.count { loaded.root.append(bytes[index]) }
+                }
+            }
+        }
+        if loaded.root.count() != 0 { for byte in core.string_bytes("/usr/include") { loaded.root.append(byte) } }
+    }
+    if loaded.root.count() != 0 {
+        var root = core.buffer<u8>(capacity: loaded.root.count())
+        for byte in loaded.root.span() { root.append(byte) }
+        return include_from(root.span(), name.span(), true, &engine, &loaded, &context)
+    }
+    let usual: [StaticString; 2] = ["/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include"]
+    for directory in usual {
+        let found = include_from(core.string_bytes(directory), name.span(), true, &engine, &loaded, &context)
+        if found.index != 0 { return found }
+    }
+    return hlcc_core.FileId()
+}
+
+func translation_time() -> core.Buffer<u8> uses system.Clock, system.Environment, system.Files {
+    var stamp = core.buffer<u8>(capacity: 48)
+    for byte in core.string_bytes("__DATE__ \"??? ?? ????\"__TIME__ \"??:??:??\"") { stamp.append(byte) }
+    guard case .ok(let now) = time_os.now() else { return consume stamp }
+    var moment = time.date_time(now, offset: time.utc())
+    if case .ok(let zone) = time_os.local_zone(allocator: core.system_allocator()) {
+        if case .ok(let local) = zone.local(now) { moment = .ok(local) }
+    }
+    guard case .ok(let shown) = moment else { return consume stamp }
+    let months = core.string_bytes("JanFebMarAprMayJunJulAugSepOctNovDec")
+    let month = shown.date.month() - 1
+    for index in 0..<3 { stamp[10 + index] = months[month * 3 + index] }
+    let day = shown.date.day()
+    stamp[14] = 32
+    if day >= 10 { stamp[14] = u8(48 + day / 10) }
+    stamp[15] = u8(48 + day % 10)
+    var year = shown.date.year()
+    for index in 0..<4 {
+        stamp[20 - index] = u8(48 + year % 10)
+        year /= 10
+    }
+    let parts: [Int; 3] = [shown.time.hour(), shown.time.minute(), shown.time.second()]
+    for index in 0..<3 {
+        stamp[32 + index * 3] = u8(48 + parts[index] / 10)
+        stamp[33 + index * 3] = u8(48 + parts[index] % 10)
+    }
+    return consume stamp
+}
+func compile_c_files(_ options: borrowing hlcc_core.COptions) -> Int uses system.Files, system.Process, system.Environment, system.Clock, system.Entropy {
+    var err = io.stderr()
+    var out = io.stdout()
+    var output = core.buffer<u8>(capacity: 65536)
+    var failed = false
+    var executable = core.buffer<u8>(capacity: 64)
+    if options.has_output { for byte in options.bytes(options.output) { executable.append(byte) } }
+    else { for byte in core.string_bytes("a.out") { executable.append(byte) } }
+    var objects = core.buffer<core.Array<u8>>(capacity: options.inputs.count())
+    var number = 0
+    var position = 0
+    var scratch = core.buffer<u8>(capacity: 96)
+    let base = temporary_base()
+    var made: Optional<system.TemporaryDirectory> = .none
+    if options.action == .executable && options.inputs.count() != 0 {
+        if case .ok(let parent) = system.Files.directory(base.span(), allocator: core.system_allocator()) {
+            if case .ok(let directory) = system.temporary_directory(parent: parent, allocator: core.system_allocator()) {
+                for byte in base.span() { scratch.append(byte) }
+                scratch.append(47)
+                for byte in directory.name() { scratch.append(byte) }
+                scratch.append(47)
+                made = .some(consume directory)
+            }
+        }
+    }
+    for input in options.inputs.span() {
+        let assembler = options.input_kinds[position]
+        position += 1
+        var object = core.buffer<u8>(capacity: 64)
+        if options.action == .executable {
+            if scratch.count() != 0 { for byte in scratch.span() { object.append(byte) } }
+            else { for byte in executable.span() { object.append(byte) } }
+            for byte in core.string_bytes(".hlcc-") { object.append(byte) }
+            var digits: [u8; 20] = [0; 20]
+            var count = 0
+            var left = number
+            while left > 0 || count == 0 { digits[count] = u8(48 + left % 10); left /= 10; count += 1 }
+            while count > 0 { count -= 1; object.append(digits[count]) }
+            for byte in core.string_bytes(".o") { object.append(byte) }
+            number += 1
+        }
+        if !compile_c_file(options, input, assembler, object.span(), &output) { failed = true }
+        else if options.action == .executable { objects.append(core.freeze(consume object)) }
+    }
+    if options.action == .executable {
+        var linked = false
+        if !failed {
+            if options.target == .linux_arm64 && (!options.host_linux || options.has_sysroot || options.linker != 0) {
+                linked = link_linux(options, objects, executable.span())
+            } else if options.target == .macos_arm64 && options.linker == 1 && !options.host_linux {
+                linked = link_darwin(options, objects, executable.span())
+            } else if options.target == .macos_arm64 && options.linker == 2 {
+                _ = io.write_literal(&err, "H0003: -fuse-ld=lld is only supported for Linux targets\n")
+            } else if options.target == .macos_arm64 && options.host_linux {
+                _ = io.write_literal(&err, "H0003: there is no linker for macOS on this machine\n")
+            } else { linked = link_objects(options, objects, executable.span()) }
+        }
+        if !failed && !linked {
+            _ = io.write_literal(&err, "H0003: linking failed\n")
+            failed = true
+        }
+        // The macOS linker leaves debug info in the object files. Run dsymutil before
+        // deleting them.
+        if !failed && options.debug && options.target == .macos_arm64 && !options.host_linux && objects.count() != 0 && !collect_debug(executable.span()) {
+            _ = io.write_literal(&err, "H0003: collecting the debug information (dsymutil) failed\n")
+            failed = true
+        }
+        if case .ok(let here) = system.Files.directory(core.string_bytes("."), allocator: core.system_allocator()) {
+            for object in objects.span() { _ = here.remove(object.span(), allocator: core.system_allocator()) }
+        }
+        if case .some(var directory) = consume made { _ = directory.cleanup() }
+    }
+    if failed { return 1 }
+    let text_output = options.action == .preprocess || options.action == .emit_mir
+    if text_output && options.has_output {
+        if !write_output(options.bytes(options.output), output.span()) {
+            _ = io.write_literal(&err, "H0002: cannot write the output file\n")
+            return 1
+        }
+    } else { _ = io.write_all(&out, output.span()) }
+    return 0
+}
+
+func temporary_base() -> core.Buffer<u8> uses system.Environment {
+    var base = core.buffer<u8>(capacity: 64)
+    if case .ok(let variables) = system.Environment.variables(allocator: core.system_allocator()) {
+        let wanted = core.string_bytes("TMPDIR=")
+        for variable in variables.span() {
+            let bytes = variable.span()
+            if bytes.count > wanted.count && core.bytes_equal(bytes[0..<wanted.count], wanted) && base.count() == 0 {
+                for index in wanted.count..<bytes.count { base.append(bytes[index]) }
+            }
+        }
+    }
+    while base.count() > 1 && base[base.count() - 1] == 47 { _ = base.pop() }
+    if base.count() == 0 { for byte in core.string_bytes("/tmp") { base.append(byte) } }
+    return consume base
+}
+
+func link_objects(_ options: borrowing hlcc_core.COptions, _ objects: borrowing core.Buffer<core.Array<u8>>, _ executable: ReadSpan<u8>) -> Bool
+    uses system.Process, system.Environment {
+    let allocator = core.system_allocator()
+    var arguments = core.buffer<core.Array<u8>>(capacity: objects.count() + options.link_inputs.count() + 2)
+    for object in objects.span() { arguments.append(object) }
+    for given in options.link_inputs.span() {
+        var copy = core.buffer<u8>(capacity: Int(given.count))
+        for byte in options.bytes(given) { copy.append(byte) }
+        arguments.append(core.freeze(consume copy))
+    }
+    var flag = core.buffer<u8>(capacity: 2)
+    for byte in core.string_bytes("-o") { flag.append(byte) }
+    arguments.append(core.freeze(consume flag))
+    var name = core.buffer<u8>(capacity: executable.count)
+    for byte in executable { name.append(byte) }
+    arguments.append(core.freeze(consume name))
+    let empty: [core.Array<u8>; 0] = []
+    guard case .ok(var command) = system.command_bytes(core.string_bytes("/usr/bin/cc"), arguments: arguments.span(),
+        environment: core.read_span(empty), allocator: allocator) else { return false }
+    _ = command.inherit_environment(allocator: allocator)
+    guard case .ok(var child) = command.spawn(allocator: allocator) else { return false }
+    guard case .ok(let status) = child.wait() else { return false }
+    return status.success()
+}
+
+func put_argument(_ arguments: inout core.Buffer<core.Array<u8>>, _ first: ReadSpan<u8>, _ second: ReadSpan<u8>) {
+    var made = core.buffer<u8>(capacity: first.count + second.count)
+    for byte in first { made.append(byte) }
+    for byte in second { made.append(byte) }
+    arguments.append(core.freeze(consume made))
+}
+
+func darwin_sdk(_ options: borrowing hlcc_core.COptions) -> core.Buffer<u8> uses system.Environment, system.Files {
+    let allocator = core.system_allocator()
+    if options.has_sysroot { return copy_darwin_path(options.bytes(options.sysroot)) }
+    if case .ok(let vars) = system.Environment.variables(allocator: allocator) {
+        for arg in vars.span() {
+            let b = arg.span()
+            if b.count > 8 && core.bytes_equal(b[0..<8], core.string_bytes("SDKROOT=")) {
+                return copy_darwin_path(b[8..<b.count])
+            }
+        }
+    }
+    let roots: [StaticString; 2] = ["/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"]
+    for root in roots {
+        if case .ok(_) = system.Files.open(core.string_bytes(root), mode: .read, allocator: allocator) {
+            return copy_darwin_path(core.string_bytes(root))
+        }
+    }
+    return core.buffer<u8>(capacity: 0)
+}
+func copy_darwin_path(_ b: ReadSpan<u8>) -> core.Buffer<u8> {
+    var path = core.buffer<u8>(capacity: b.count)
+    for c in b { path.append(c) }
+    return consume path
+}
+func darwin_version(_ root: ReadSpan<u8>) -> core.Buffer<u8> uses system.Files {
+    var settings = copy_darwin_path(root)
+    for byte in core.string_bytes("/SDKSettings.json") { settings.append(byte) }
+    if case .ok(let path) = text.validate(settings.span()) {
+        if case .ok(let file) = io.read_file(path, max_bytes: 1048576, allocator: core.system_allocator()) {
+            let b = file.span()
+            let key = core.string_bytes("\"Version\"")
+            for i in 0..<b.count {
+                if i + key.count >= b.count || !core.bytes_equal(b[i..<i + key.count], key) { continue }
+                var j = i + key.count
+                while j < b.count && (b[j] == 58 || b[j] <= 32) { j += 1 }
+                if j == b.count || b[j] != 34 { continue }
+                j += 1
+                let from = j
+                while j < b.count && (b[j] == 46 || (b[j] >= 48 && b[j] <= 57)) { j += 1 }
+                if j > from && j < b.count && b[j] == 34 { return copy_darwin_path(b[from..<j]) }
+            }
+        }
+    }
+    return copy_darwin_path(core.string_bytes("0"))
+}
+func link_darwin(_ options: borrowing hlcc_core.COptions, _ objects: borrowing core.Buffer<core.Array<u8>>,
+    _ executable: ReadSpan<u8>) -> Bool uses system.Process, system.Environment, system.Files {
+    let root = darwin_sdk(options)
+    var err = io.stderr()
+    if root.count() == 0 {
+        _ = io.write_literal(&err, "H0003: Mach-O linking needs a macOS SDK (-isysroot or SDKROOT)\n")
+        return false
+    }
+    var args = core.buffer<core.Array<u8>>(capacity: 32)
+    let empty = core.string_bytes("")
+    let fixed: [StaticString; 6] = ["--flavor=darwin", "-arch", "arm64", "-platform_version", "macos", "14.0"]
+    for word in fixed { put_argument(&args, core.string_bytes(word), empty) }
+    let version = darwin_version(root.span())
+    put_argument(&args, version.span(), empty)
+    put_argument(&args, core.string_bytes("-syslibroot"), empty)
+    put_argument(&args, root.span(), empty)
+    put_argument(&args, core.string_bytes("-o"), empty)
+    put_argument(&args, executable, empty)
+    for object in objects.span() { args.append(object) }
+    var standard = true
+    var literal = false
+    for given in options.link_inputs.span() {
+        let b = options.bytes(given)
+        if literal { put_argument(&args, b, empty); literal = false; continue }
+        if core.bytes_equal(b, core.string_bytes("-Xlinker")) { literal = true; continue }
+        if core.bytes_equal(b, core.string_bytes("-shared")) || core.bytes_equal(b, core.string_bytes("-dynamiclib")) {
+            put_argument(&args, core.string_bytes("-dylib"), empty); continue
+        }
+        if core.bytes_equal(b, core.string_bytes("-rdynamic")) { put_argument(&args, core.string_bytes("-export_dynamic"), empty); continue }
+        // Darwin supplies pthread through libSystem, and has no separate crt1 on this target.
+        if core.bytes_equal(b, core.string_bytes("-pthread")) || core.bytes_equal(b, core.string_bytes("-nostartfiles")) { continue }
+        if core.bytes_equal(b, core.string_bytes("-nostdlib")) || core.bytes_equal(b, core.string_bytes("-nodefaultlibs")) { standard = false; continue }
+        if b.count > 4 && core.bytes_equal(b[0..<4], core.string_bytes("-Wl,")) {
+            var start = 4
+            for end in 4..<(b.count + 1) {
+                if end == b.count || b[end] == 44 {
+                    put_argument(&args, b[start..<end], empty)
+                    start = end + 1
+                }
+            }
+        } else { put_argument(&args, b, empty) }
+    }
+    if standard {
+        put_argument(&args, core.string_bytes("-lSystem"), empty)
+        let runtimes: [StaticString; 2] = ["/Library/Developer/CommandLineTools/usr/lib/clang/",
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/"]
+        var found = false
+        for prefix in runtimes {
+            if found { break }
+            for v in 0..<20 {
+                let major = 30 - v
+                var path = copy_darwin_path(core.string_bytes(prefix))
+                path.append(u8(48 + major / 10)); path.append(u8(48 + major % 10))
+                for c in core.string_bytes("/lib/darwin/libclang_rt.osx.a") { path.append(c) }
+                if case .ok(_) = system.Files.open(path.span(), mode: .read, allocator: core.system_allocator()) {
+                    put_argument(&args, path.span(), empty); found = true; break
+                }
+            }
+        }
+    }
+    return hld.run(core.freeze(consume args), first: 0) == 0
+}
+
+func link_linux(_ options: borrowing hlcc_core.COptions, _ objects: borrowing core.Buffer<core.Array<u8>>, _ executable: ReadSpan<u8>) -> Bool
+    uses system.Process, system.Environment, system.Files {
+    let allocator = core.system_allocator()
+    var err = io.stderr()
+    if !options.has_sysroot && !options.host_linux {
+        _ = io.write_literal(&err, "H0003: linking for Linux needs the --sysroot directory that holds its C library\n")
+        return false
+    }
+    let nothing: [u8; 0] = []
+    var root = nothing[0..<0]
+    if options.has_sysroot { root = options.bytes(options.sysroot) }
+    var library = core.buffer<u8>(capacity: 128)
+    for byte in root { library.append(byte) }
+    for byte in core.string_bytes("/usr/lib/aarch64-linux-gnu/") { library.append(byte) }
+    var compiler = core.buffer<u8>(capacity: 128)
+    guard case .ok(let here) = system.Files.directory(core.string_bytes("."), allocator: allocator) else { return false }
+    var version = 30
+    while version >= 4 {
+        compiler.clear()
+        for byte in root { compiler.append(byte) }
+        for byte in core.string_bytes("/usr/lib/gcc/aarch64-linux-gnu/") { compiler.append(byte) }
+        if version >= 10 { compiler.append(u8(48 + version / 10)) }
+        compiler.append(u8(48 + version % 10))
+        compiler.append(47)
+        var probe = core.buffer<u8>(capacity: compiler.count() + 12)
+        for byte in compiler.span() { probe.append(byte) }
+        for byte in core.string_bytes("crtbeginS.o") { probe.append(byte) }
+        if case .ok(_) = here.info(probe.span(), follow_links: true, allocator: allocator) { break }
+        version -= 1
+    }
+    if version < 4 {
+        _ = io.write_literal(&err, "H0003: the --sysroot has no usr/lib/gcc/aarch64-linux-gnu/VERSION/crtbeginS.o\n")
+        return false
+    }
+    var shared = false
+    var bare = false
+    var startup = true
+    for given in options.link_inputs.span() {
+        let text = options.bytes(given)
+        if core.bytes_equal(text, core.string_bytes("-shared")) { shared = true }
+        if core.bytes_equal(text, core.string_bytes("-nostdlib")) { bare = true; startup = false }
+        if core.bytes_equal(text, core.string_bytes("-nostartfiles")) { startup = false }
+        if core.bytes_equal(text, core.string_bytes("-nodefaultlibs")) { bare = true }
+    }
+    let none: [u8; 0] = []
+    var arguments = core.buffer<core.Array<u8>>(capacity: objects.count() + options.link_inputs.count() + 32)
+    let fixed: [StaticString; 5] = ["-m", "aarch64linux", "--eh-frame-hdr", "--hash-style=gnu", "--build-id"]
+    for word in fixed { put_argument(&arguments, core.string_bytes(word), none[0..<0]) }
+    if root.count != 0 { put_argument(&arguments, core.string_bytes("--sysroot="), root) }
+    let fixed_address = options.code.position_independent == 0 && !shared
+    if shared { put_argument(&arguments, core.string_bytes("-shared"), none[0..<0]) }
+    else {
+        if fixed_address { put_argument(&arguments, core.string_bytes("-no-pie"), none[0..<0]) }
+        else { put_argument(&arguments, core.string_bytes("-pie"), none[0..<0]) }
+        put_argument(&arguments, core.string_bytes("-dynamic-linker"), none[0..<0])
+        put_argument(&arguments, core.string_bytes("/lib/ld-linux-aarch64.so.1"), none[0..<0])
+    }
+    put_argument(&arguments, core.string_bytes("-o"), none[0..<0])
+    put_argument(&arguments, executable, none[0..<0])
+    if startup {
+        if fixed_address { put_argument(&arguments, library.span(), core.string_bytes("crt1.o")) }
+        else if !shared { put_argument(&arguments, library.span(), core.string_bytes("Scrt1.o")) }
+        put_argument(&arguments, library.span(), core.string_bytes("crti.o"))
+        if fixed_address { put_argument(&arguments, compiler.span(), core.string_bytes("crtbegin.o")) }
+        else { put_argument(&arguments, compiler.span(), core.string_bytes("crtbeginS.o")) }
+    }
+    put_argument(&arguments, core.string_bytes("-L"), library.span())
+    put_argument(&arguments, core.string_bytes("-L"), compiler.span())
+    for object in objects.span() { arguments.append(object) }
+    for given in options.link_inputs.span() {
+        let text = options.bytes(given)
+        if core.bytes_equal(text, core.string_bytes("-shared")) || core.bytes_equal(text, core.string_bytes("-nostdlib")) ||
+            core.bytes_equal(text, core.string_bytes("-nostartfiles")) || core.bytes_equal(text, core.string_bytes("-nodefaultlibs")) ||
+            core.bytes_equal(text, core.string_bytes("-pthread")) { continue }
+        if core.bytes_equal(text, core.string_bytes("-rdynamic")) { put_argument(&arguments, core.string_bytes("--export-dynamic"), none[0..<0]); continue }
+        if core.bytes_equal(text, core.string_bytes("-Xlinker")) { continue }
+        if text.count > 4 && core.bytes_equal(text[0..<4], core.string_bytes("-Wl,")) {
+            var start = 4
+            for index in 4..<(text.count + 1) {
+                if index == text.count || text[index] == 44 {
+                    if index > start { put_argument(&arguments, text[start..<index], none[0..<0]) }
+                    start = index + 1
+                }
+            }
+            continue
+        }
+        put_argument(&arguments, text, none[0..<0])
+    }
+    if !bare {
+        let usual: [StaticString; 3] = ["-lgcc", "-lc", "-lgcc"]
+        for word in usual { put_argument(&arguments, core.string_bytes(word), none[0..<0]) }
+    }
+    if startup {
+        if fixed_address { put_argument(&arguments, compiler.span(), core.string_bytes("crtend.o")) }
+        else { put_argument(&arguments, compiler.span(), core.string_bytes("crtendS.o")) }
+        put_argument(&arguments, library.span(), core.string_bytes("crtn.o"))
+    }
+    if options.linker == 1 { return hld.run(core.freeze(consume arguments), first: 0) == 0 }
+    var linker = core.buffer<u8>(capacity: 128)
+    if case .ok(let variables) = system.Environment.variables(allocator: allocator) {
+        let wanted = core.string_bytes("PATH=")
+        for variable in variables.span() {
+            let bytes = variable.span()
+            if bytes.count <= wanted.count || !core.bytes_equal(bytes[0..<wanted.count], wanted) || linker.count() != 0 { continue }
+            var start = wanted.count
+            for index in wanted.count..<(bytes.count + 1) {
+                if index != bytes.count && bytes[index] != 58 { continue }
+                if index > start && linker.count() == 0 {
+                    for byte in bytes[start..<index] { linker.append(byte) }
+                    for byte in core.string_bytes("/ld.lld") { linker.append(byte) }
+                    if case .err(_) = here.info(linker.span(), follow_links: true, allocator: allocator) { linker.clear() }
+                }
+                start = index + 1
+            }
+        }
+    }
+    if linker.count() == 0 {
+        _ = io.write_literal(&err, "H0003: no ld.lld, the linker for Linux, in the directories of PATH\n")
+        return false
+    }
+    let empty: [core.Array<u8>; 0] = []
+    guard case .ok(var command) = system.command_bytes(linker.span(), arguments: arguments.span(),
+        environment: core.read_span(empty), allocator: allocator) else { return false }
+    _ = command.inherit_environment(allocator: allocator)
+    guard case .ok(var child) = command.spawn(allocator: allocator) else {
+        _ = io.write_literal(&err, "H0003: cannot run ld.lld, the linker for Linux\n")
+        return false
+    }
+    guard case .ok(let status) = child.wait() else { return false }
+    return status.success()
+}
+func collect_debug(_ executable: ReadSpan<u8>) -> Bool uses system.Process, system.Environment {
+    let allocator = core.system_allocator()
+    var arguments = core.buffer<core.Array<u8>>(capacity: 1)
+    var name = core.buffer<u8>(capacity: executable.count)
+    for byte in executable { name.append(byte) }
+    arguments.append(core.freeze(consume name))
+    let empty: [core.Array<u8>; 0] = []
+    guard case .ok(var command) = system.command_bytes(core.string_bytes("/usr/bin/dsymutil"), arguments: arguments.span(),
+        environment: core.read_span(empty), allocator: allocator) else { return false }
+    _ = command.inherit_environment(allocator: allocator)
+    guard case .ok(var child) = command.spawn(allocator: allocator) else { return false }
+    guard case .ok(let status) = child.wait() else { return false }
+    return status.success()
+}
+
+func write_output(_ path: ReadSpan<u8>, _ bytes: ReadSpan<u8>) -> Bool uses system.Files {
+    if core.bytes_equal(path, core.string_bytes("-")) {
+        var out = io.stdout()
+        if case .ok(_) = io.write_all(&out, bytes) { return true }
+        return false
+    }
+    guard case .ok(let name) = text.validate(path) else { return false }
+    if case .ok(_) = io.write_file(name, bytes, mode: .truncate, allocator: core.system_allocator()) { return true }
+    return false
+}
+
+func put_make_name(_ name: ReadSpan<u8>, _ rule: inout core.Buffer<u8>) {
+    for byte in name {
+        if byte == 36 { rule.append(36) }
+        if byte == 32 || byte == 35 || byte == 9 { rule.append(92) }
+        rule.append(byte)
+    }
+}
+
+func beside_name(_ input: ReadSpan<u8>, _ suffix: u8, _ path: inout core.Buffer<u8>) {
+    var start = 0
+    var end = input.count
+    for index in 0..<input.count {
+        if input[index] == 47 { start = index + 1; end = input.count }
+        if input[index] == 46 { end = index }
+    }
+    if end <= start { end = input.count }
+    for index in start..<end { path.append(input[index]) }
+    path.append(46)
+    path.append(suffix)
+}
+
+func dependency_rule(_ options: borrowing hlcc_core.COptions, _ input: ReadSpan<u8>, _ entered: borrowing core.Buffer<u32>,
+    _ engine: borrowing cantonments_c.Preprocessor, _ context: borrowing hlcc_core.Compilation, _ rule: inout core.Buffer<u8>) {
+    if options.dependency_targets.count() != 0 {
+        var first = true
+        for target in options.dependency_targets.span() {
+            if !first { rule.append(32) }
+            first = false
+            for byte in options.bytes(target) { rule.append(byte) }
+        }
+    } else {
+        var target = core.buffer<u8>(capacity: 64)
+        if options.action == .object || options.action == .assembly {
+            var suffix: u8 = 111
+            if options.action == .assembly { suffix = 115 }
+            artifact_path(options, input, suffix, &target)
+        } else { beside_name(input, 111, &target) }
+        put_make_name(target.span(), &rule)
+    }
+    rule.append(58)
+    let builtin = core.string_bytes("<hlcc>/")
+    for pass in 0..<2 {
+        var first = true
+        for number in entered.span() {
+            let file = hlcc_core.FileId(index: number)
+            let name = text.bytes(context.sources.at(Int(number) - 1).pointee.name.view())
+            if name.count >= builtin.count && core.bytes_equal(name[0..<builtin.count], builtin) { continue }
+            if options.dependencies == 2 && engine.is_system_file(file) { continue }
+            if pass == 0 {
+                if first { rule.append(32) } else { for byte in core.string_bytes(" \\\n  ") { rule.append(byte) } }
+                put_make_name(name, &rule)
+            } else if !first {
+                put_make_name(name, &rule)
+                rule.append(58)
+                rule.append(10)
+            }
+            first = false
+        }
+        if pass == 0 { rule.append(10) }
+        if !options.phony_dependencies { break }
+    }
+}
+
+func artifact_path(_ options: borrowing hlcc_core.COptions, _ input: ReadSpan<u8>, _ suffix: u8, _ path: inout core.Buffer<u8>) {
+    if options.has_output {
+        for byte in options.bytes(options.output) { path.append(byte) }
+        return
+    }
+    var start = 0
+    var end = input.count
+    for index in 0..<input.count {
+        if input[index] == 47 { start = index + 1; end = input.count }
+        if input[index] == 46 { end = index }
+    }
+    if end <= start { end = input.count }
+    for index in start..<end { path.append(input[index]) }
+    path.append(46)
+    path.append(suffix)
+}
+
+// LLVM module assembly implicitly enables .subsections_via_symbols on Darwin.
+// Standalone input must opt in itself, or ordinary labels split local fixups.
+func assemble_darwin(_ module: borrowing hlcc_core.Module, _ code: hlcc_core.CodeOptions, _ symbols: borrowing hlcc_core.Interner)
+    -> Result<hlcc_core.Artifact, hlcc_core.Diagnostic> uses system.Process, system.Clock {
+    let allocator = core.system_allocator()
+    let tool = hlcc_llvm.assembler_path()
+    var arguments = core.buffer<core.Array<u8>>(capacity: 5)
+    let empty = core.string_bytes("")
+    let features = hlcc_llvm.target_features(code)
+    put_argument(&arguments, core.string_bytes("--triple="), core.string_bytes(hlcc_llvm.target_triple(module.target)))
+    if code.cpu != .generic { put_argument(&arguments, core.string_bytes("--mcpu="), core.string_bytes(code.cpu_name())) }
+    put_argument(&arguments, core.string_bytes("--mattr="), features.span())
+    put_argument(&arguments, core.string_bytes("--filetype=obj"), empty)
+    if code.fatal_assembler_warnings { put_argument(&arguments, core.string_bytes("--fatal-warnings"), empty) }
+    let environment: [core.Array<u8>; 0] = []
+    guard case .ok(let command) = system.command_bytes(tool.span(), arguments: arguments.span(),
+        environment: core.read_span(environment), allocator: allocator) else {
+        return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "cannot locate llvm-mc beside the LLVM library"))
+    }
+    var source = hlcc_llvm.assembly_prefix(code, symbols)
+    var input = module.assembly.span()
+    if source.count() != 0 {
+        for byte in input { source.append(byte) }
+        input = source.span()
+    }
+    let capture_limit = 64 * 1024 * 1024
+    switch command.output(input: input, max_bytes: capture_limit, allocator: allocator) {
+    case .ok(let result):
+        var err = io.stderr()
+        _ = io.write_all(&err, result.stderr.span())
+        if !result.status.success() {
+            return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "the assembly text has errors"))
+        }
+        var bytes = core.buffer<u8>(capacity: result.stdout.count())
+        for byte in result.stdout.span() { bytes.append(byte) }
+        return .ok(hlcc_core.artifact(.object, consume bytes))
+    case .err(let problem):
+        if problem.kind == .resource_exhausted {
+            return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "llvm-mc output exceeds the 64 MiB capture limit"))
+        }
+        if problem.kind == .timed_out {
+            return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "llvm-mc timed out"))
+        }
+        return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "cannot run llvm-mc from the LLVM installation"))
+    }
+}
+
+func compile_c_file(_ options: borrowing hlcc_core.COptions, _ input: hlcc_core.OptionText, _ assembler: u8, _ object: ReadSpan<u8>,
+    _ output: inout core.Buffer<u8>) -> Bool uses system.Files, system.Environment, system.Clock, system.Process {
+    var err = io.stderr()
+    let target = hlcc_core.Target(platform: options.target)
+    var context = hlcc_core.compilation(target)
+    context.diagnostics.policy = options.warnings
+    if options.silence_preprocessor { context.diagnostics.policy.silent = true }
+    var loaded = LoadedFiles(by_path: core.buffer<u32>(capacity: 64), root: core.buffer<u8>(capacity: 160))
+    let dialect = cantonments_c.Dialect(standard: options.standard, gnu: options.gnu, assembler: assembler != 0, comments: options.keep_comments)
+    var engine = cantonments_c.preprocessor(dialect)
+    engine.define_builtins(&context.symbols, context.sources, &context.diagnostics)
+    var mapping = 0
+    while mapping + 1 < options.macro_prefix_maps.count() {
+        engine.map_file_prefix(options.bytes(options.macro_prefix_maps[mapping]), options.bytes(options.macro_prefix_maps[mapping + 1]))
+        mapping += 2
+    }
+    if options.freestanding {
+        if case .ok(let symbol) = context.symbols.intern(core.string_bytes("__STDC_HOSTED__")) { engine.undefine_symbol(symbol) }
+        engine.define_text(core.string_bytes("__STDC_HOSTED__ 0"), &context.symbols, context.sources, &context.diagnostics)
+    }
+    if !options.no_predefined_macros {
+        engine.define_target(target, &context.symbols, context.sources, &context.diagnostics)
+        if (options.code.explicit_neon || options.code.cpu == .cortex_a53) && !options.code.general_registers_only {
+            engine.define_text(core.string_bytes("__ARM_NEON 1"), &context.symbols, context.sources, &context.diagnostics)
+            engine.define_text(core.string_bytes("__ARM_NEON__ 1"), &context.symbols, context.sources, &context.diagnostics)
+        }
+        let stamp = translation_time()
+        let both = stamp.span()
+        engine.define_text(both[0..<22], &context.symbols, context.sources, &context.diagnostics)
+        engine.define_text(both[22..<41], &context.symbols, context.sources, &context.diagnostics)
+        if options.optimization != 0 { engine.define_text(core.string_bytes("__OPTIMIZE__ 1"), &context.symbols, context.sources, &context.diagnostics) }
+        if options.code.sanitize & hlcc_core.sanitize_address != 0 { engine.define_text(core.string_bytes("__SANITIZE_ADDRESS__ 1"), &context.symbols, context.sources, &context.diagnostics) }
+        if options.code.sanitize & hlcc_core.sanitize_hwaddress != 0 { engine.define_text(core.string_bytes("__SANITIZE_HWADDRESS__ 1"), &context.symbols, context.sources, &context.diagnostics) }
+        if options.code.sanitize & hlcc_core.sanitize_thread != 0 { engine.define_text(core.string_bytes("__SANITIZE_THREAD__ 1"), &context.symbols, context.sources, &context.diagnostics) }
+        if options.short_wchar {
+            let names: [StaticString; 2] = ["__WCHAR_TYPE__", "__SIZEOF_WCHAR_T__"]
+            for name in names {
+                if case .ok(let symbol) = context.symbols.intern(core.string_bytes(name)) { engine.undefine_symbol(symbol) }
+            }
+            engine.define_text(core.string_bytes("__WCHAR_TYPE__ unsigned short"), &context.symbols, context.sources, &context.diagnostics)
+            engine.define_text(core.string_bytes("__SIZEOF_WCHAR_T__ 2"), &context.symbols, context.sources, &context.diagnostics)
+        }
+        if options.gnuc_given {
+            let names: [StaticString; 3] = ["__GNUC__", "__GNUC_MINOR__", "__GNUC_PATCHLEVEL__"]
+            for index in 0..<3 {
+                var claim = core.buffer<u8>(capacity: 32)
+                for byte in core.string_bytes(names[index]) { claim.append(byte) }
+                if case .ok(let symbol) = context.symbols.intern(claim.span()) { engine.undefine_symbol(symbol) }
+                claim.append(32)
+                var digits: [u8; 10] = [0; 10]
+                var count = 0
+                var left = options.gnuc[index]
+                while left > 0 || count == 0 { digits[count] = u8(48 + left % 10); left /= 10; count += 1 }
+                while count > 0 { count -= 1; claim.append(digits[count]) }
+                engine.define_text(claim.span(), &context.symbols, context.sources, &context.diagnostics)
+            }
+        }
+        if assembler != 0 { engine.define_text(core.string_bytes("__ASSEMBLER__ 1"), &context.symbols, context.sources, &context.diagnostics) }
+        if options.threads { engine.define_text(core.string_bytes("_REENTRANT 1"), &context.symbols, context.sources, &context.diagnostics) }
+        if options.code.position_independent != 0 {
+            var level = core.buffer<u8>(capacity: 16)
+            for byte in core.string_bytes("__PIC__ ") { level.append(byte) }
+            level.append(48 + options.code.position_independent)
+            engine.define_text(level.span(), &context.symbols, context.sources, &context.diagnostics)
+            level[2] = 112; level[3] = 105; level[4] = 99
+            engine.define_text(level.span(), &context.symbols, context.sources, &context.diagnostics)
+        }
+        if case .ok(let symbol) = context.symbols.intern(core.string_bytes("__CHAR_UNSIGNED__")) {
+            if options.char_sign == 1 { engine.undefine_symbol(symbol) }
+            if options.char_sign == 2 && target.platform == .macos_arm64 {
+                engine.define_text(core.string_bytes("__CHAR_UNSIGNED__ 1"), &context.symbols, context.sources, &context.diagnostics)
+            }
+        }
+    }
+    for macro in options.macros.span() {
+        if macro.undefine {
+            if case .ok(let symbol) = context.symbols.intern(options.bytes(macro.name)) { engine.undefine_symbol(symbol) }
+            continue
+        }
+        var definition = core.buffer<u8>(capacity: 64)
+        for byte in options.bytes(macro.name) { definition.append(byte) }
+        definition.append(32)
+        for byte in options.bytes(macro.value) { definition.append(byte) }
+        engine.define_text(definition.span(), &context.symbols, context.sources, &context.diagnostics)
+    }
+    var path = core.buffer<u8>(capacity: 128)
+    for byte in options.bytes(input) { path.append(byte) }
+    var file = load_c_file(path.span(), &loaded, &context)
+    if file.index == 0 {
+        tell("H0002: cannot read input file: '", options.bytes(input), "'\n")
+        return false
+    }
+    var from = cantonments_c.SourceLocation()
+    var entered = core.buffer<u32>(capacity: 32)
+    var seen = core.buffer<u8>(capacity: 64)
+    var started = false
+    let main_file = file
+    while assembler != 2 {
+        if file.index != 0 && !engine.skips_reinclusion(file) {
+            let length = context.sources.at(Int(file.index) - 1).pointee.bytes.count()
+            switch engine.locations.enter(file, length: length, included_from: from) {
+            case .err(let problem): context.diagnostics.report(problem)
+            case .ok(let base): engine.enter(file, base: base, context.sources)
+            }
+            while seen.count() <= Int(file.index) { seen.append(0) }
+            if seen[Int(file.index)] == 0 { seen[Int(file.index)] = 1; entered.append(file.index) }
+        }
+        if !started {
+            // Push forced includes in reverse order so the first one is on top of the input
+            // stack.
+            started = true
+            var left = options.forced_includes.count()
+            while left > 0 {
+                left -= 1
+                var wanted = core.buffer<u8>(capacity: 64)
+                for byte in options.bytes(options.forced_includes[left]) { wanted.append(byte) }
+                var found = load_c_file(wanted.span(), &loaded, &context)
+                if found.index == 0 { found = find_named(wanted.span(), false, hlcc_core.FileId(), &engine, options, &loaded, &context) }
+                if found.index == 0 {
+                    tell("H0002: cannot read the -include file: '", wanted.span(), "'\n")
+                    return false
+                }
+                let length = context.sources.at(Int(found.index) - 1).pointee.bytes.count()
+                switch engine.locations.enter(found, length: length, included_from: cantonments_c.SourceLocation()) {
+                case .err(let problem): context.diagnostics.report(problem)
+                case .ok(let base): engine.enter(found, base: base, context.sources)
+                }
+                while seen.count() <= Int(found.index) { seen.append(0) }
+                if seen[Int(found.index)] == 0 { seen[Int(found.index)] = 1; entered.append(found.index) }
+            }
+        }
+        if engine.run(context.sources, &context.symbols, &context.diagnostics) == .finished { break }
+        if engine.embedding() {
+            let found = find_include(&engine, options, &loaded, &context)
+            if found.index != 0 && !engine.probing() {
+                while seen.count() <= Int(found.index) { seen.append(0) }
+                if seen[Int(found.index)] == 0 { seen[Int(found.index)] = 1; entered.append(found.index) }
+            }
+            engine.supply_resource(found, context.sources, &context.symbols, &context.diagnostics)
+            file = hlcc_core.FileId()
+            continue
+        }
+        if engine.probing() {
+            let found = find_include(&engine, options, &loaded, &context)
+            engine.answer_probe(found.index != 0)
+            file = hlcc_core.FileId()
+            continue
+        }
+        from = engine.include_location()
+        file = find_include(&engine, options, &loaded, &context)
+        if file.index == 0 { engine.include_failed(&context.symbols, &context.diagnostics) }
+    }
+    context.diagnostics.policy = options.warnings
+    var wrote = true
+    if options.dependencies != 0 && !context.diagnostics.has_errors() {
+        var rule = core.buffer<u8>(capacity: 512)
+        dependency_rule(options, options.bytes(input), entered, engine, context, &rule)
+        if options.has_dependency_file { wrote = write_output(options.bytes(options.dependency_file), rule.span()) }
+        else if options.dependencies_only { for byte in rule.span() { output.append(byte) } }
+        else {
+            var destination = core.buffer<u8>(capacity: 128)
+            if options.has_output && options.action != .executable {
+                let named = options.bytes(options.output)
+                var end = named.count
+                for index in 0..<named.count {
+                    if named[index] == 47 { end = named.count }
+                    if named[index] == 46 { end = index }
+                }
+                for index in 0..<end { destination.append(named[index]) }
+                destination.append(46)
+                destination.append(100)
+            } else { beside_name(options.bytes(input), 100, &destination) }
+            wrote = write_output(destination.span(), rule.span())
+        }
+        if !wrote { _ = io.write_literal(&err, "H0002: cannot write the dependency file\n") }
+    }
+    if assembler != 0 && !context.diagnostics.has_errors() && !options.dependencies_only && options.action != .preprocess {
+        if assembler == 1 { cantonments_c.render_output(engine, context.sources, context.symbols, &context.mir.assembly) }
+        else { for byte in context.sources.at(Int(main_file.index) - 1).pointee.bytes.span() { context.mir.assembly.append(byte) } }
+        if options.backend == .osu && options.action != .assembly && !include_binaries(&context.mir.assembly, context.limits.source_bytes) { return false }
+    }
+    if options.dependencies_only {
+    } else if options.action == .preprocess {
+        if assembler == 2 { for byte in context.sources.at(Int(main_file.index) - 1).pointee.bytes.span() { output.append(byte) } }
+        else { cantonments_c.render_output(engine, context.sources, context.symbols, &output) }
+    } else if !context.diagnostics.has_errors() {
+        if assembler == 0 { switch cantonments_c.keywords(&context.symbols) {
+        case .err(let problem): context.diagnostics.report(problem)
+        case .ok(let table):
+            let tokens = cantonments_c.parse_tokens(engine, context.sources, context.symbols, table)
+            var unit = cantonments_c.parser(consume tokens, dialect, target)
+            if options.char_sign != 0 { unit.collect.types.char_signed = options.char_sign == 1 }
+            unit.collect.types.short_wchar = options.short_wchar
+            unit.collect.strict_flex_arrays = options.strict_flex_arrays
+            unit.translation_unit(context.symbols)
+            cantonments_c.report_user_problems(unit, engine, context.sources, &context.diagnostics)
+            if options.action != .check && !context.diagnostics.has_errors() {
+                var lowered = cantonments_c.lowering()
+                lowered.traced = options.debug
+                lowered.wrapping = options.wrap_signed
+                lowered.contracts = options.fp_contract && target.fuses()
+                lowered.filling = options.auto_var_init
+                lowered.visibility = options.visibility
+                lowered.checks = options.checks
+                lowered.unit(unit.collect, &context.mir, &context.symbols)
+                if options.backend == .osu && (options.action == .object || options.action == .executable) && context.mir.assembly.count() != 0 &&
+                    !include_binaries(&context.mir.assembly, context.limits.source_bytes) { return false }
+                cantonments_c.resolve_checks(lowered, &context.mir, engine.locations, context.sources, &context.symbols)
+                cantonments_c.report_user_lowering(lowered, engine, &context.diagnostics)
+                for plain in options.plain_names.span() {
+                    if case .ok(let symbol) = context.symbols.intern(options.bytes(plain)) { context.mir.plain_names.append(symbol) }
+                }
+                if options.debug {
+                    var base_only = core.string_bytes("")
+                    if options.struct_debug_base_only { base_only = options.bytes(input) }
+                    cantonments_c.resolve_places(&context.mir, engine.locations, context.sources, &context.symbols, base_only: base_only)
+                }
+            }
+        } }
+        if options.action != .check && !context.diagnostics.has_errors() {
+            if assembler != 0 && options.action == .assembly {
+                var destination = core.buffer<u8>(capacity: 128)
+                artifact_path(options, options.bytes(input), 115, &destination)
+                wrote = write_output(destination.span(), context.mir.assembly.span())
+                if !wrote { _ = io.write_literal(&err, "H0002: cannot write the output file\n") }
+            } else if options.action == .emit_mir {
+                var checked = hlcc_core.verify(context.mir, context.symbols)
+                if case .ok(_) = checked { if options.backend == .osu { checked = osu.optimize(&context.mir, context.symbols, level: options.optimization, library: !options.code.no_builtins,
+                    vectors: !options.code.general_registers_only) } }
+                if case .ok(_) = checked { if options.backend == .osu { checked = osu.instrument(&context.mir, &context.symbols, options.code) } }
+                switch checked {
+                case .ok(_): hlcc_core.print_module(context.mir, context.symbols, &output)
+                case .err(let problem): context.diagnostics.report(problem)
+                }
+            } else {
+                var kind = hlcc_core.OutputKind.object
+                var suffix: u8 = 111
+                if options.action == .assembly { kind = .assembly; suffix = 115 }
+                var unit_name = hlcc_core.SymbolId()
+                var directory = hlcc_core.SymbolId()
+                if options.debug {
+                    if case .ok(let symbol) = context.symbols.intern(options.bytes(input)) { unit_name = symbol }
+                    if case .ok(let here) = system.Files.current_directory(allocator: core.system_allocator()) {
+                        if case .ok(let symbol) = context.symbols.intern(here.span()) { directory = symbol }
+                    }
+                }
+                var code = options.code
+                if options.has_assembler_arch {
+                    if case .ok(let symbol) = context.symbols.intern(options.bytes(options.assembler_arch)) { code.assembler_arch = symbol }
+                }
+                if !options.guard_sysreg { code.guard_register = 0 }
+                if options.warnings.shows(hlcc_core.warning_frame_larger_than) && options.warnings.frame_limit != 0 {
+                    code.frame_limit = options.warnings.frame_limit
+                    code.frame_limit_fatal = options.warnings.is_error(hlcc_core.warning_frame_larger_than)
+                }
+                code.attribute_warnings = 0
+                if options.warnings.shows(hlcc_core.warning_attribute_warning) {
+                    code.attribute_warnings = 1
+                    if options.warnings.is_error(hlcc_core.warning_attribute_warning) { code.attribute_warnings = 2 }
+                }
+                let emission = hlcc_core.EmitOptions(kind: kind, optimization: options.optimization,
+                    debug: options.debug, unit_name: unit_name, directory: directory, code: code)
+                var emitted: Result<hlcc_core.Artifact, hlcc_core.Diagnostic> = .err(hlcc_core.Diagnostic(code: .backend_failure, message: "no backend ran"))
+                if options.backend == .osu {
+                    var ready = osu.optimize(&context.mir, context.symbols, level: options.optimization, library: !options.code.no_builtins,
+                    vectors: !options.code.general_registers_only)
+                    if case .ok(_) = ready { ready = osu.instrument(&context.mir, &context.symbols, emission.code) }
+                    switch ready {
+                    case .err(let problem): emitted = .err(problem)
+                    case .ok(_): emitted = osu.OsuBackend().emit(context.mir, context.symbols, emission)
+                    }
+                } else if assembler != 0 && context.mir.target.platform == .macos_arm64 {
+                    emitted = assemble_darwin(context.mir, code, context.symbols)
+                } else { emitted = hlcc_llvm.LlvmBackend().emit(context.mir, context.symbols, emission) }
+                switch consume emitted {
+                case .err(let problem): context.diagnostics.report(problem)
+                case .ok(let artifact):
+                    for warning in artifact.warnings.span() { context.diagnostics.report(warning) }
+                    if !context.diagnostics.has_errors() {
+                        var destination = core.buffer<u8>(capacity: 128)
+                        if options.action == .executable { for byte in object { destination.append(byte) } }
+                        else { artifact_path(options, options.bytes(input), suffix, &destination) }
+                        wrote = write_output(destination.span(), artifact.bytes.span())
+                        if !wrote { _ = io.write_literal(&err, "H0002: cannot write the output file\n") }
+                    }
+                }
+            }
+        }
+    }
+    var messages = core.buffer<u8>(capacity: 256)
+    hlcc_core.render(context.diagnostics, context.sources, context.symbols, &messages)
+    _ = io.write_all(&err, messages.span())
+    return wrote && !context.diagnostics.has_errors()
+}

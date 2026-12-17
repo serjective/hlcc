@@ -1,0 +1,42 @@
+import core
+import raw
+import sync
+import test
+
+struct Tally { let cells: *mut u64 }
+unsafe extension Tally: Sync {}
+
+@test func techiman_every_index_runs_exactly_once_at_any_width() {
+    for threads in [1, 2, 3, 8] {
+        let workers = pool(threads: threads)
+        assert(workers.width() == threads)
+        var seen = core.buffer_zeroed<u64>(count: 6700)
+        var tally = Tally(cells: nil)
+        unsafe { tally = Tally(cells: &seen[0]) }
+        let widest = sync.atomic(0)
+        for grain in [1, 7, 67, 10000] {
+            let body = { [t = tally, w = borrow widest] (begin: Int, end: Int, worker: Int) -> () in
+                _ = w.pointee.fetch_max(worker, ordering: .relaxed)
+                for i in begin..<end { unsafe { *raw.offset(t.cells, by: i) = *raw.offset(t.cells, by: i) + 1 } }
+                return ()
+            }
+            each(workers, count: 6700, grain: grain, body)
+        }
+        for i in 0..<6700 { assert(seen[i] == 4) }
+        assert(widest.load(ordering: .relaxed) < threads)
+        let never = { [] (begin: Int, end: Int, worker: Int) -> () in test.fail("an empty loop ran its body") }
+        each(workers, count: 0, grain: 1, never)
+    }
+}
+@test func kragujevac_loops_can_follow_each_other_closely() {
+    let workers = pool(threads: 4)
+    let total = sync.atomic(0)
+    for _ in 0..<6700 {
+        let body = { [t = borrow total] (begin: Int, end: Int, worker: Int) -> () in
+            _ = t.pointee.fetch_add(end - begin, ordering: .relaxed)
+            return ()
+        }
+        each(workers, count: 67, grain: 5, body)
+    }
+    assert(total.load(ordering: .relaxed) == 6700 * 67)
+}

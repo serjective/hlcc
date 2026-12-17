@@ -1,0 +1,453 @@
+import core
+import hlcc_core
+
+extension Collect {
+    mutating func library_type(_ signature: u8) -> QualType {
+        let int = self.types.int()
+        let size = self.types.unsigned_long()
+        var pointer = QualType()
+        var constant = QualType()
+        var text = QualType()
+        var constant_text = QualType()
+        if case .ok(let made) = self.types.pointer(self.types.void()) { pointer = made }
+        if case .ok(let made) = self.types.pointer(self.types.void().with(qualifier_const)) { constant = made }
+        if case .ok(let made) = self.types.pointer(self.types.char()) { text = made }
+        if case .ok(let made) = self.types.pointer(self.types.char().with(qualifier_const)) { constant_text = made }
+        var result = int
+        var parameters = core.buffer<QualType>(capacity: 3)
+        switch signature {
+        case 1: result = self.types.double(); parameters.append(result)
+        case 2: result = self.types.float(); parameters.append(result)
+        case 3: result = self.types.long_double(); parameters.append(result)
+        case 4: result = pointer; parameters.append(pointer); parameters.append(constant); parameters.append(size)
+        case 5: result = pointer; parameters.append(pointer); parameters.append(int); parameters.append(size)
+        case 6: parameters.append(constant); parameters.append(constant); parameters.append(size)
+        case 7: result = size; parameters.append(constant_text)
+        case 8: result = text; parameters.append(text); parameters.append(constant_text)
+        case 9: parameters.append(constant_text); parameters.append(constant_text)
+        case 10: parameters.append(constant_text); parameters.append(constant_text); parameters.append(size)
+        case 11: result = text; parameters.append(constant_text); parameters.append(int)
+        case 12: result = text; parameters.append(text); parameters.append(constant_text); parameters.append(size)
+        case 13: parameters.append(int)
+        case 14: result = self.types.long(); parameters.append(result)
+        case 15: result = self.types.void()
+        case 16: result = self.types.double(); parameters.append(result); parameters.append(result)
+        case 17: result = pointer; parameters.append(size)
+        case 19: result = self.types.void(); parameters.append(pointer); parameters.append(size)
+        case 20: result = self.types.float(); parameters.append(result); parameters.append(result)
+        case 21: result = self.types.long_double(); parameters.append(result); parameters.append(result)
+        case 22: result = self.types.double(); parameters.append(result); parameters.append(result); parameters.append(result)
+        case 23: result = self.types.float(); parameters.append(result); parameters.append(result); parameters.append(result)
+        default: result = self.types.long_long(); parameters.append(result)
+        }
+        if case .ok(let made) = self.types.function(result, parameters.span()) { return made }
+        return QualType()
+    }
+
+    mutating func library_function(_ name: hlcc_core.SymbolId, _ signature: u8, _ loc: u32) -> ExprId {
+        let found = self.scopes.lookup(.ordinary, name)
+        if found.index != 0 && self.scopes.binding(found).kind == .function { return self.name(name, loc) }
+        let ty = self.library_type(signature)
+        let made = self.ast.decl(DeclRow(kind: .function, storage: .external, flags: decl_file_scope | decl_not_inline, name: name, ty: ty, loc: loc))
+        self.ast.top.append(made.index)
+        return self.node(.declaration, ty, loc, made.index)
+    }
+    // Align the NaN payload at the high end of the binary64 fraction to avoid a host cast
+    // for float.
+    mutating func nan_fraction(_ argument: ExprId, _ ty: QualType, _ signaling: Bool, _ loc: u32) -> Optional<u64> {
+        let row = self.ast.expr_row(argument)
+        if row.kind != .string || self.types.element(row.ty) != self.types.char() {
+            self.fail("a NaN payload must be a string literal", loc)
+            return .none
+        }
+        let start = Int(self.ast.string_starts[Int(row.a)])
+        let count = Int(self.types.array_count(row.ty)) - 1
+        var payload: u64 = 0
+        if count > 0 {
+            let bytes = self.ast.string_bytes.span()
+            let number = parse_integer(bytes[start..<(start + count)], self.dialect)
+            if !number.valid || number.overflow || number.long_suffix != 0 || number.unsigned_suffix || number.bit_precise {
+                self.fail("invalid NaN payload", loc)
+                return .none
+            }
+            payload = number.value
+        }
+        if self.types.kind(ty) == .long_double && self.types.target.platform != .macos_arm64 && payload != 0 {
+            self.unsupported("nonzero NaN payloads in binary128 are not supported", loc)
+            return .none
+        }
+        var shift: u64 = 0
+        if self.types.kind(ty) == .float { shift = 29 }
+        let mask = (u64(1) << (51 - shift)) - 1
+        if signaling && payload > mask {
+            self.fail("NaN payload does not fit the floating type", loc)
+            return .none
+        }
+        var fraction = (payload & mask) << shift
+        if !signaling { fraction = fraction | (u64(1) << 51) }
+        else if fraction == 0 { fraction = u64(1) << 50 }
+        return .some(fraction)
+    }
+
+    func checked_integer_type(_ ty: QualType) -> Bool {
+        let kind = self.types.kind(ty)
+        return self.types.is_integer(ty) && kind != .char && kind != .boolean &&
+            kind != .enumeration && self.types.bit_precision(ty) == 0
+    }
+    public mutating func builtin(_ entry: BuiltinEntry, _ target: hlcc_core.SymbolId, _ arguments: ReadSpan<u32>, _ loc: u32) -> ExprId {
+        let kind = entry.kind
+        let a = entry.a
+        var wanted = 1
+        if kind == .infinity || kind == .unreachable || kind == .trap || kind == .barrier { wanted = 0 }
+        if kind == .object_size { wanted = 2 }
+        if kind == .choose_expr || kind == .overflow || kind == .checked_integer { wanted = 3 }
+        let flexible = kind == .library || kind == .expect || kind == .prefetch || kind == .atomic
+        if kind == .lanes {
+            if a == 2 { return self.lanes_to_float(arguments, loc) }
+            if a == 5 { return self.lanes_fused(arguments, loc) }
+            if a == 3 || a == 4 { return self.lanes_to_integer(arguments, a == 4, loc) }
+            if a == 0 { return self.vector_builtin(.table_lookup, arguments, loc) }
+            return self.vector_builtin(.polynomial_multiply, arguments, loc)
+        }
+        if !flexible && arguments.count != wanted {
+            self.fail("wrong number of arguments to a builtin", loc)
+            return ExprId()
+        }
+        switch kind {
+        case .atomic: return self.atomic(entry, arguments, loc)
+        case .sign_bit:
+            // copysign(1, x) < 0: one with the sign of x is negative when x's sign is set, also for zeros and NaNs.
+            let function = self.library_function(target, a, loc)
+            let real = self.types.result(self.type_of(function))
+            let one = self.convert(self.integer(1, self.types.int(), loc), real, loc)
+            let pair: [u32; 2] = [one.index, arguments[0]]
+            let signed = self.call(function, pair[0..<2], loc)
+            return self.binary(.less, signed, self.convert(self.integer(0, self.types.int(), loc), real, loc), loc)
+        case .frame_address:
+            if a == 2 {
+                guard case .ok(let plain) = self.types.pointer(self.types.void()) else { return ExprId() }
+                return self.convert(self.value(ExprId(index: arguments[0])), plain, loc, explicit: true)
+            }
+            let level = self.value(ExprId(index: arguments[0]))
+            if case .some(let known) = self.constant_value(level) {
+                if known <= 63 {
+                    if case .ok(let pointer) = self.types.pointer(self.types.void()) { return self.node(.frame_address, pointer, loc, u32(a), u32(known)) }
+                }
+            }
+            self.fail("the level of a frame or return address is a constant from 0 to 63", loc)
+            return ExprId()
+        case .library:
+            let function = self.library_function(target, a, loc)
+            return self.call(function, arguments, loc)
+        case .trap:
+            let function = self.library_function(target, a, loc)
+            let stop = self.call(function, arguments, loc)
+            let never = self.node(.unreachable, self.types.void(), loc)
+            return self.node(.comma, self.types.void(), loc, stop.index, never.index)
+        case .unreachable: return self.node(.unreachable, self.types.void(), loc)
+        case .barrier: return self.node(.barrier, self.types.void(), loc)
+        case .allocate:
+            let given = self.value(ExprId(index: arguments[0]))
+            let size = self.convert(given, self.types.unsigned_long(), loc)
+            if size.index == 0 { return size }
+            if case .ok(let pointer) = self.types.pointer(self.types.void()) { return self.node(.allocate, pointer, loc, size.index) }
+            return ExprId()
+        case .overflow, .checked_integer:
+            let left = self.value(ExprId(index: arguments[0]))
+            let right = self.value(ExprId(index: arguments[1]))
+            let place = self.value(ExprId(index: arguments[2]))
+            if left.index == 0 || right.index == 0 || place.index == 0 { return ExprId() }
+            let stored = self.types.pointee(self.type_of(place))
+            if kind == .checked_integer {
+                if !self.checked_integer_type(self.type_of(left)) || !self.checked_integer_type(self.type_of(right)) {
+                    self.fail("stdckdint operands must be standard or extended signed or unsigned integers", loc)
+                    return ExprId()
+                }
+                if !self.checked_integer_type(stored) || stored.is_const() || stored.is_atomic() {
+                    self.fail("stdckdint result requires a pointer to a writable non-atomic standard or extended signed or unsigned integer", loc)
+                    return ExprId()
+                }
+            } else if !self.types.is_integer(self.type_of(left)) || !self.types.is_integer(self.type_of(right)) ||
+                self.types.kind(self.type_of(place)) != .pointer || !self.types.is_integer(stored) || stored.is_const() ||
+                self.types.kind(stored) == .boolean {
+                self.fail("checked arithmetic needs two integers and a pointer to an integer", loc)
+                return ExprId()
+            }
+            let at = u32(self.ast.pool.count())
+            self.ast.pool.append(u32(a))
+            self.ast.pool.append(left.index)
+            self.ast.pool.append(right.index)
+            self.ast.pool.append(place.index)
+            return self.node(.overflow, self.types.int(), loc, at)
+        case .infinity, .not_a_number, .signaling_nan:
+            var ty = self.types.double()
+            if a == 1 { ty = self.types.float() }
+            if a == 2 { ty = self.types.long_double() }
+            var bits: u64 = 0x7ff0000000000000
+            if kind != .infinity {
+                guard case .some(let fraction) = self.nan_fraction(ExprId(index: arguments[0]), ty, kind == .signaling_nan, loc) else { return ExprId() }
+                bits = bits | fraction
+            }
+            return self.node(.floating, ty, loc, u32(truncating: bits), u32(truncating: bits >> 32))
+        case .expect:
+            if arguments.count < 2 {
+                self.fail("wrong number of arguments to a builtin", loc)
+                return ExprId()
+            }
+            let first = self.value(ExprId(index: arguments[0]))
+            return self.convert(first, self.types.long(), loc)
+        case .lanes: return ExprId()
+        case .prefetch:
+            if arguments.count < 1 { self.fail("wrong number of arguments to a builtin", loc) }
+            let address = self.value(ExprId(index: arguments[0]))
+            return self.conversion(.to_void, address, self.types.void(), loc)
+        case .constant_p:
+            var known: u64 = 0
+            let tested = self.value(ExprId(index: arguments[0]))
+            if self.is_constant(tested) { known = 1 }
+            if known == 0 && tested.index != 0 && self.scopes.depth() > 0 && self.types.is_scalar(self.type_of(tested)) && self.repeatable(tested) {
+                return self.node(.is_constant, self.types.int(), loc, tested.index)
+            }
+            return self.integer(known, self.types.int(), loc)
+        case .object_size:
+            // The size is never known here: "unknown" is the largest value
+            // for kinds 0 and 1 and zero for kinds 2 and 3.
+            var unknown: u64 = 0xffff_ffff_ffff_ffff
+            var whole = true
+            let kind_of = self.value(ExprId(index: arguments[1]))
+            if case .some(let which) = self.constant_value(kind_of) {
+                if which >= 2 { unknown = 0 }
+                whole = which & 1 == 0
+            } else { self.fail("the second argument of __builtin_object_size must be a constant", loc) }
+            let pointed = self.value(ExprId(index: arguments[0]))
+            if pointed.index != 0 {
+                let row = self.ast.exprs[Int(pointed.index) - 1]
+                if (row.kind == .convert && row.conversion == .array_to_pointer) || row.kind == .address_of {
+                    if case .some(let size) = self.extent(ExprId(index: row.a), whole) { unknown = size }
+                }
+            }
+            return self.integer(unknown, self.types.unsigned_long(), loc)
+        case .choose_expr:
+            let condition = self.value(ExprId(index: arguments[0]))
+            if condition.index != 0 && self.ast.exprs[Int(condition.index) - 1].kind == .is_constant { return ExprId(index: arguments[2]) }
+            guard case .some(let chosen) = self.integer_condition(condition) else {
+                self.fail("the first argument of __builtin_choose_expr must be a constant", loc)
+                return ExprId()
+            }
+            if chosen != 0 { return ExprId(index: arguments[1]) }
+            return ExprId(index: arguments[2])
+        case .offsetof, .types_compatible: return ExprId()
+        case .byte_swap, .leading_zeros, .trailing_zeros, .ones, .parity, .first_set:
+            var operand = self.types.unsigned_int()
+            if a == 16 { operand = self.types.unsigned_short() }
+            if a == 64 { operand = self.types.unsigned_long() }
+            if a == 65 { operand = self.types.unsigned_long_long() }
+            let given = self.value(ExprId(index: arguments[0]))
+            let value = self.convert(given, operand, loc)
+            if value.index == 0 { return value }
+            var code: u32 = 1
+            var result = self.types.int()
+            switch kind {
+            case .byte_swap: result = operand
+            case .leading_zeros: code = 2
+            case .trailing_zeros: code = 3
+            case .ones, .parity: code = 4
+            default: code = 5
+            }
+            let bits = self.node(.bits, result, loc, value.index, code)
+            if kind == .parity { return self.binary(.bit_and, bits, self.integer(1, result, loc), loc) }
+            return bits
+        }
+    }
+}
+extension Collect {
+    func extent(_ object: ExprId, _ whole: Bool) -> Optional<u64> {
+        if object.index == 0 { return .none }
+        let row = self.ast.exprs[Int(object.index) - 1]
+        guard case .ok(let layout) = self.types.layout(row.ty) else { return .none }
+        if row.kind == .declaration {
+            if self.ast.decls[Int(row.a) - 1].kind != .variable { return .none }
+            return .some(layout.size)
+        }
+        if row.kind != .member { return .none }
+        if whole {
+            var inner = ExprId(index: row.a)
+            var offset = u64(row.b)
+            while true {
+                let outer = self.ast.exprs[Int(inner.index) - 1]
+                if outer.kind == .member { offset += u64(outer.b); inner = ExprId(index: outer.a); continue }
+                if outer.kind != .declaration || self.ast.decls[Int(outer.a) - 1].kind != .variable { return .none }
+                guard case .ok(let all) = self.types.layout(outer.ty) else { return .none }
+                if offset > all.size { return .none }
+                return .some(all.size - offset)
+            }
+        }
+        let record = self.type_of(ExprId(index: row.a))
+        let count = self.types.field_count(record)
+        if count == 0 || self.types.is_union(record) { return .none }
+        let last = self.types.field(record, count - 1)
+        if last.offset != u64(row.b) { return .some(layout.size) }
+        let kind = self.types.kind(row.ty)
+        if kind == .unsized_array { return .none }
+        if kind != .array { return .some(layout.size) }
+        let length = self.types.array_count(row.ty)
+        if self.strict_flex_arrays == 0 { return .none }
+        if self.strict_flex_arrays == 1 && length <= 1 { return .none }
+        if self.strict_flex_arrays == 2 && length == 0 { return .none }
+        return .some(layout.size)
+    }
+}
+public const atomic_do_load: u32 = 1
+public const atomic_do_store: u32 = 2
+public const atomic_do_update: u32 = 3
+public const atomic_do_replace: u32 = 4
+public const atomic_do_fence: u32 = 5
+const atomic_return_old: u32 = 0
+const atomic_return_new: u32 = 1
+const atomic_compare_expected_pointer: u32 = 0
+const atomic_compare_success: u32 = 1
+const atomic_compare_old: u32 = 2
+
+extension Collect {
+    // Consume uses acquire. A dynamic order requires the strongest ordering.
+    mutating func atomic_order(_ argument: u32) -> hlcc_core.Ordering {
+        let given = self.value(ExprId(index: argument))
+        if given.index == 0 { return .sequential }
+        if case .some(let known) = self.constant_value(given) {
+            switch known {
+            case 0: return .relaxed
+            case 1, 2: return .acquire
+            case 3: return .release
+            case 4: return .acquire_release
+            default: return .sequential
+            }
+        }
+        return .sequential
+    }
+    mutating func atomic_node(_ what: u32, _ pointer: ExprId, _ first: ExprId, _ second: ExprId, _ order: hlcc_core.Ordering, _ other: hlcc_core.Ordering,
+        _ update: u32, _ mode: u32, _ scale: u32, _ ty: QualType, _ loc: u32) -> ExprId {
+        let at = u32(self.ast.pool.count())
+        let words: [u32; 9] = [what, pointer.index, first.index, second.index,
+            hlcc_core.ordering_code(order), hlcc_core.ordering_code(other), update, mode, scale]
+        for word in words { self.ast.pool.append(word) }
+        return self.node(.atomic, ty, loc, at)
+    }
+    mutating func atomic(_ entry: BuiltinEntry, _ arguments: ReadSpan<u32>, _ loc: u32) -> ExprId {
+        let form = entry.form
+        if form == .none || arguments.count != atomic_arity(form) {
+            self.fail("wrong number of arguments to a builtin", loc)
+            return ExprId()
+        }
+        let none = ExprId()
+        if form == .thread_fence || form == .signal_fence {
+            var order: hlcc_core.Ordering = .relaxed
+            if form == .thread_fence { order = self.atomic_order(arguments[0]) }
+            return self.atomic_node(atomic_do_fence, none, none, none, order, .none, 0, 0, 1, self.types.void(), loc)
+        }
+        if form == .lock_free {
+            let size = self.value(ExprId(index: arguments[0]))
+            guard case .some(let bytes) = self.constant_value(size) else {
+                self.fail("the size asked about must be a constant", loc)
+                return ExprId()
+            }
+            var free: u64 = 0
+            if bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8 { free = 1 }
+            return self.integer(free, self.types.int(), loc)
+        }
+        var pointer = self.value(ExprId(index: arguments[0]))
+        if pointer.index == 0 { return pointer }
+        if self.types.kind(self.type_of(pointer)) != .pointer {
+            self.fail("an atomic operation needs a pointer to its object", loc)
+            return ExprId()
+        }
+        var object = self.types.pointee(self.type_of(pointer)).unqualified()
+        if form == .test_and_set || form == .clear {
+            object = self.types.unsigned_char()
+            if case .ok(let bytes) = self.types.pointer(object) { pointer = self.convert(pointer, bytes, loc, explicit: true) }
+        }
+        var size: u64 = 0
+        if case .ok(let layout) = self.types.layout(object) { size = layout.size }
+        let is_pointer = self.types.kind(object) == .pointer
+        if !(self.types.is_integer(object) || is_pointer) || !(size == 1 || size == 2 || size == 4 || size == 8) {
+            self.fail("an atomic operation needs an object that is an integer or a pointer of 1, 2, 4 or 8 bytes", loc)
+            return ExprId()
+        }
+        let int = self.types.int()
+        switch form {
+        case .load_n, .load:
+            var order = self.atomic_order(arguments[arguments.count - 1])
+            if order == .release || order == .acquire_release { order = .sequential }
+            let loaded = self.atomic_node(atomic_do_load, pointer, none, none, order, .none, 0, 0, 1, object, loc)
+            if form == .load_n { return loaded }
+            return self.assign(self.dereference(ExprId(index: arguments[1]), loc), loaded, loc)
+        case .store_n, .clear, .store, .sync_lock_release:
+            var order: hlcc_core.Ordering = .sequential
+            if form != .sync_lock_release { order = self.atomic_order(arguments[arguments.count - 1]) }
+            if order == .acquire || order == .acquire_release { order = .sequential }
+            var stored = self.integer(0, object, loc)
+            if form == .store_n { stored = self.convert(self.value(ExprId(index: arguments[1])), object, loc) }
+            if form == .store { stored = self.convert(self.value(self.dereference(ExprId(index: arguments[1]), loc)), object, loc) }
+            if stored.index == 0 { return stored }
+            return self.atomic_node(atomic_do_store, pointer, stored, none, order, .none, 0, 0, 1, self.types.void(), loc)
+        case .compare_exchange_n, .compare_exchange, .sync_bool_compare_and_swap, .sync_val_compare_and_swap:
+            var order: hlcc_core.Ordering = .sequential
+            var otherwise: hlcc_core.Ordering = .sequential
+            if form == .compare_exchange_n || form == .compare_exchange {
+                order = self.atomic_order(arguments[4])
+                otherwise = self.atomic_order(arguments[5])
+                if otherwise == .release { otherwise = .relaxed }
+                if otherwise == .acquire_release { otherwise = .acquire }
+            }
+            var expected = self.value(ExprId(index: arguments[1]))
+            var replacement = self.value(ExprId(index: arguments[2]))
+            if form == .compare_exchange { replacement = self.value(self.dereference(ExprId(index: arguments[2]), loc)) }
+            replacement = self.convert(replacement, object, loc)
+            var mode = atomic_compare_expected_pointer
+            if form == .sync_bool_compare_and_swap { mode = atomic_compare_success }
+            if form == .sync_val_compare_and_swap { mode = atomic_compare_old }
+            if mode == atomic_compare_expected_pointer {
+                if expected.index != 0 && (self.types.kind(self.type_of(expected)) != .pointer ||
+                    !self.types.compatible(self.types.pointee(self.type_of(expected)).unqualified(), object)) {
+                    self.fail("the expected value is given through a pointer to the object's type", loc)
+                    return ExprId()
+                }
+            } else { expected = self.convert(expected, object, loc) }
+            if expected.index == 0 || replacement.index == 0 { return ExprId() }
+            var result = int
+            if mode == atomic_compare_old { result = object }
+            return self.atomic_node(atomic_do_replace, pointer, expected, replacement, order, otherwise, 0, mode, 1, result, loc)
+        case .exchange_n, .exchange, .test_and_set, .sync_lock_test_and_set, .update, .c11_update, .sync_update:
+            var mode = atomic_return_old
+            if entry.returns_new { mode = atomic_return_new }
+            var order: hlcc_core.Ordering = .sequential
+            if form != .sync_update && form != .sync_lock_test_and_set { order = self.atomic_order(arguments[arguments.count - 1]) }
+            var operand = self.integer(1, object, loc)
+            if form == .exchange { operand = self.value(self.dereference(ExprId(index: arguments[1]), loc)) }
+            else if form != .test_and_set { operand = self.value(ExprId(index: arguments[1])) }
+            let arithmetic = entry.update != hlcc_core.atomic_exchange
+            var scale: u32 = 1
+            if arithmetic && self.types.kind(object) == .boolean {
+                self.fail("atomic arithmetic cannot be done on a _Bool", loc)
+                return ExprId()
+            }
+            if arithmetic && is_pointer {
+                operand = self.convert(operand, self.types.long(), loc)
+                if form == .c11_update {
+                    if case .ok(let layout) = self.types.layout(self.types.pointee(object)) { scale = u32(truncating: core.max(layout.size, 1)) }
+                    else {
+                        self.fail("the pointer's target has no size to move by", loc)
+                        return ExprId()
+                    }
+                }
+            } else { operand = self.convert(operand, object, loc) }
+            if operand.index == 0 { return operand }
+            let made = self.atomic_node(atomic_do_update, pointer, operand, none, order, .none, entry.update, mode, scale, object, loc)
+            if form == .test_and_set { return self.convert(made, int, loc) }
+            if form == .exchange { return self.assign(self.dereference(ExprId(index: arguments[2]), loc), made, loc) }
+            return made
+        case .none, .lock_free, .thread_fence, .signal_fence:
+            self.fail("invalid atomic builtin", loc)
+            return ExprId()
+        }
+    }
+}

@@ -1,0 +1,9 @@
+build/
+docs/
+!/tests/build/
+/.yugo/
+/private/
+__pycache__/
+.DS_Store
+
+/yugo.local.toml

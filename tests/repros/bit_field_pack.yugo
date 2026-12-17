@@ -1,0 +1,90 @@
+import bits
+import core
+import io
+import system
+import text
+
+func number(_ data: borrowing core.Array<core.Array<u8>>, _ index: Int) -> Int {
+    guard case .ok(let view) = text.validate(data[index].span()) else { return -1 }
+    guard case .ok(let value) = text.parse_integer<Int>(view) else { return -1 }
+    return value
+}
+typealias Kind = bits.Field<0, 8>
+typealias Flags = bits.Field<8, 8>
+typealias Aux = bits.Field<16, 16>
+struct Zaglavlje {
+    var kind: u8
+    var flags: u8
+    var aux: u16
+}
+@inline(.never)
+func manual_pass(_ words: inout core.Buffer<u32>, _ phase: u32) -> u64 {
+    var sum: u64 = 0
+    for word in inout words {
+        let w = word.pointee
+        let kind = w & 255
+        let aux = (w >> 16) & 65535
+        sum = sum &+ u64(kind) &+ u64(aux)
+        let flags = (kind &+ phase) & 255
+        word.pointee = (w & ~(255 << 8)) | (flags << 8)
+    }
+    return sum
+}
+@inline(.never)
+func field_pass(_ words: inout core.Buffer<u32>, _ phase: u32) -> u64 {
+    var sum: u64 = 0
+    for word in inout words {
+        let w = word.pointee
+        let kind = Kind.get<u32>(w)
+        let aux = Aux.get<u32>(w)
+        sum = sum &+ u64(kind) &+ u64(aux)
+        word.pointee = Flags.set_truncating<u32>(w, to: kind &+ phase)
+    }
+    return sum
+}
+@inline(.never)
+func checked_pass(_ words: inout core.Buffer<u32>, _ phase: u32) -> u64 {
+    var sum: u64 = 0
+    for word in inout words {
+        let w = word.pointee
+        let kind = Kind.get<u32>(w)
+        let aux = Aux.get<u32>(w)
+        sum = sum &+ u64(kind) &+ u64(aux)
+        word.pointee = Flags.set<u32>(w, to: (kind &+ phase) & 255)
+    }
+    return sum
+}
+@inline(.never)
+func struct_pass(_ rows: inout core.Buffer<Zaglavlje>, _ phase: u32) -> u64 {
+    var sum: u64 = 0
+    for row in inout rows {
+        let kind = u32(row.pointee.kind)
+        sum = sum &+ u64(kind) &+ u64(row.pointee.aux)
+        row.pointee.flags = u8(truncating: kind &+ phase)
+    }
+    return sum
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else { return 2 }
+    if args.count() != 4 { return 2 }
+    let mode = number(args, 1)
+    let count = number(args, 2)
+    let rounds = number(args, 3)
+    if mode < 0 || mode > 3 || count < 1 || count > 16000000 || rounds < 1 || rounds > 1000000 { return 2 }
+    var sum: u64 = 0
+    if mode == 3 {
+        var rows = core.buffer<Zaglavlje>(capacity: count)
+        for i in 0..<count { rows.append(Zaglavlje(kind: u8(i % 61), flags: 0, aux: u16(i % 6700))) }
+        for pass in 0..<rounds { sum = sum &+ struct_pass(&rows, u32(pass % 67)) }
+    } else {
+        var words = core.buffer<u32>(capacity: count)
+        for i in 0..<count { words.append(u32(i % 61) | (u32(i % 6700) << 16)) }
+        for pass in 0..<rounds {
+            if mode == 0 { sum = sum &+ manual_pass(&words, u32(pass % 67)) }
+            else if mode == 1 { sum = sum &+ field_pass(&words, u32(pass % 67)) }
+            else { sum = sum &+ checked_pass(&words, u32(pass % 67)) }
+        }
+    }
+    print(sum)
+    return 0
+}

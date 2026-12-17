@@ -1,0 +1,201 @@
+import core
+import hlcc_core
+
+func operands(_ f: borrowing hlcc_core.MirFunction, _ index: Int, _ into: inout core.Buffer<u32>) {
+    into.clear()
+    let made = f.instructions[index]
+    switch made.opcode {
+    case .parameter, .constant, .slot, .global_address, .function_address, .stack_save, .frame_address, .return_address,
+         .variable_arguments, .barrier, .unreachable, .register_read:
+        return
+    case .assembly, .assembly_branch:
+        let at = Int(made.a)
+        if at < 0 || at + 5 > f.pool.count() { return }
+        for position in 0..<Int(f.pool[at + 4]) {
+            let entry = at + 5 + position * 6
+            if entry + 2 < f.pool.count() { into.append(f.pool[entry + 2]) }
+        }
+    case .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .compare,
+         .float_add, .float_subtract, .float_multiply, .float_divide, .float_compare, .offset, .table_lookup, .polynomial_multiply, .join:
+        into.append(made.a)
+        into.append(made.b)
+    case .extend, .truncate, .pointer_to_integer, .integer_to_pointer, .float_negate, .float_convert, .integer_to_float,
+         .float_to_integer, .float_saturate, .splat, .reinterpret, .is_constant, .stack_restore, .argument_record, .load, .stack_allocate, .piece, .byte_swap, .leading_zeros, .trailing_zeros, .extract, .reduce_add, .part,
+         .multiway, .dispatch:
+        into.append(made.a)
+    case .store, .atomic_update:
+        into.append(made.a)
+        if Int(made.b) < f.pool.count() { into.append(f.pool[Int(made.b)]) }
+    case .copy, .fill, .atomic_replace, .select, .float_fused:
+        into.append(made.a)
+        if Int(made.b) + 1 < f.pool.count() {
+            into.append(f.pool[Int(made.b)])
+            into.append(f.pool[Int(made.b) + 1])
+        }
+    case .call, .jump:
+        if case .some(let list) = f.list(Int(made.b)) { for position in 0..<list.count { into.append(f.pool[list.first + position]) } }
+    case .call_indirect:
+        into.append(made.a)
+        if case .some(let list) = f.list(Int(made.b) + 1) { for position in 0..<list.count { into.append(f.pool[list.first + position]) } }
+    case .branch:
+        into.append(made.a)
+        if case .some(let then) = f.edge(Int(made.b)) {
+            for position in 0..<then.count { into.append(f.pool[then.first + position]) }
+            if case .some(let otherwise) = f.edge(then.first + then.count) {
+                for position in 0..<otherwise.count { into.append(f.pool[otherwise.first + position]) }
+            }
+        }
+    case .ret:
+        if made.a != 0 { into.append(made.a) }
+        if made.b != 0 {
+            if case .some(let rest) = f.list(Int(made.b) - 1) { for position in 0..<rest.count { into.append(f.pool[rest.first + position]) } }
+        }
+    }
+}
+
+struct Way {
+    let target: u32
+    let word: u32
+    let first: Int = 0
+    let count: Int = 0
+}
+
+func ways(_ f: borrowing hlcc_core.MirFunction, _ index: Int, _ into: inout core.Buffer<Way>) {
+    into.clear()
+    let made = f.instructions[index]
+    if made.opcode == .jump {
+        if case .some(let list) = f.list(Int(made.b)) { into.append(Way(target: made.a, word: 0, first: list.first, count: list.count)) }
+    } else if made.opcode == .branch {
+        if case .some(let then) = f.edge(Int(made.b)) {
+            into.append(Way(target: then.target, word: made.b, first: then.first, count: then.count))
+            if case .some(let otherwise) = f.edge(then.first + then.count) {
+                into.append(Way(target: otherwise.target, word: u32(then.first + then.count), first: otherwise.first, count: otherwise.count))
+            }
+        }
+    } else if made.opcode == .multiway || made.opcode == .dispatch {
+        let at = Int(made.b)
+        if case .some(let arms) = f.arm_count(at) {
+            into.append(Way(target: f.pool[at], word: made.b))
+            for arm in 0..<arms { into.append(Way(target: f.pool[at + 2 + arm * 3 + 2], word: u32(at + 2 + arm * 3 + 2))) }
+        }
+    } else if made.opcode == .assembly_branch {
+        let at = Int(made.b)
+        if at >= 0 && at + 2 <= f.pool.count() && at + 2 + Int(f.pool[at + 1]) <= f.pool.count() {
+            into.append(Way(target: f.pool[at], word: made.b))
+            for label in 0..<Int(f.pool[at + 1]) { into.append(Way(target: f.pool[at + 2 + label], word: u32(at + 2 + label))) }
+        }
+    }
+}
+
+func last_of(_ block: hlcc_core.Block) -> Int { return Int(block.first) + Int(block.count) - 1 }
+
+struct Shape {
+    var order: core.Buffer<u32>
+    var reached: core.Buffer<Bool>
+    var incoming: core.Buffer<u32>
+}
+func shape_of(_ f: borrowing hlcc_core.MirFunction) -> Shape {
+    let none = core.buffer<u32>(capacity: 0)
+    return shape_taking(f, none)
+}
+
+func shape_taking(_ f: borrowing hlcc_core.MirFunction, _ straight: borrowing core.Buffer<u32>) -> Shape {
+    let count = f.blocks.count()
+    var shape = Shape(order: core.buffer<u32>(capacity: count), reached: core.buffer_repeating<Bool>(false, count: count),
+        incoming: core.buffer_repeating<u32>(0, count: count))
+    if count == 0 { return consume shape }
+    var stack = core.buffer<u32>(capacity: 64)
+    var followed = core.buffer<u32>(capacity: 64)
+    var out = core.buffer<Way>(capacity: 8)
+    var finished = core.buffer<u32>(capacity: count)
+    stack.append(0)
+    followed.append(0)
+    shape.reached[0] = true
+    while stack.count() != 0 {
+        let top = stack.count() - 1
+        let block = Int(stack[top])
+        let last = last_of(f.blocks[block])
+        ways(f, last, &out)
+        var next = Int(followed[top])
+        if straight.count() != 0 && straight[last] != 0 {
+            if next == 0 { next = Int(straight[last]) - 1; followed[top] = u32(out.count()) } else { next = out.count() }
+        }
+        if next >= out.count() {
+            finished.append(u32(block))
+            _ = stack.pop()
+            _ = followed.pop()
+            continue
+        }
+        if followed[top] < u32(next + 1) { followed[top] = u32(next + 1) }
+        let target = Int(out[next].target) - 1
+        if target < 0 || target >= count { continue }
+        shape.incoming[target] += 1
+        if !shape.reached[target] {
+            shape.reached[target] = true
+            stack.append(u32(target))
+            followed.append(0)
+        }
+    }
+    var index = finished.count()
+    while index > 0 { index -= 1; shape.order.append(finished[index]) }
+    return consume shape
+}
+
+struct Before {
+    var above: core.Buffer<u32>
+    var from: core.Buffer<u32>
+    var which: core.Buffer<u32>
+}
+const no_block: u32 = 0xffff_ffff
+func before_of(_ f: borrowing hlcc_core.MirFunction, _ shape: borrowing Shape) -> Before {
+    let blocks = f.blocks.count()
+    var before = Before(above: core.buffer_repeating<u32>(no_block, count: blocks), from: core.buffer_repeating<u32>(no_block, count: blocks),
+        which: core.buffer_repeating<u32>(0, count: blocks))
+    if blocks == 0 { return consume before }
+    let reached = shape.order.count()
+    var place = core.buffer_repeating<u32>(no_block, count: blocks)
+    for at in 0..<reached { place[Int(shape.order[at])] = u32(at) }
+    var first = core.buffer_repeating<u32>(0, count: blocks + 1)
+    var out = core.buffer<Way>(capacity: 8)
+    for at in 0..<reached {
+        ways(f, last_of(f.blocks[Int(shape.order[at])]), &out)
+        for which in 0..<out.count() { first[Int(out[which].target)] += 1 }
+    }
+    for block in 0..<blocks { first[block + 1] += first[block] }
+    var leading = core.buffer_repeating<u32>(0, count: Int(first[blocks]))
+    var filled = core.buffer_repeating<u32>(0, count: blocks)
+    for at in 0..<reached {
+        let block = Int(shape.order[at])
+        let last = last_of(f.blocks[block])
+        ways(f, last, &out)
+        for which in 0..<out.count() {
+            let target = Int(out[which].target) - 1
+            leading[Int(first[target]) + Int(filled[target])] = u32(block)
+            filled[target] += 1
+            if shape.incoming[target] == 1 { before.from[target] = u32(last); before.which[target] = u32(which) }
+        }
+    }
+    before.above[0] = 0
+    var changed = true
+    while changed {
+        changed = false
+        for at in 1..<reached {
+            let block = Int(shape.order[at])
+            var chosen = no_block
+            for index in Int(first[block])..<Int(first[block + 1]) {
+                let other = leading[index]
+                if before.above[Int(other)] == no_block { continue }
+                if chosen == no_block { chosen = other; continue }
+                var one = other
+                var two = chosen
+                while one != two {
+                    while place[Int(one)] > place[Int(two)] { one = before.above[Int(one)] }
+                    while place[Int(two)] > place[Int(one)] { two = before.above[Int(two)] }
+                }
+                chosen = one
+            }
+            if chosen != no_block && before.above[block] != chosen { before.above[block] = chosen; changed = true }
+        }
+    }
+    return consume before
+}

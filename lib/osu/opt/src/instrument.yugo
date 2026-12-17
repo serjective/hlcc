@@ -1,0 +1,834 @@
+import core
+import hlcc_core
+
+struct Runtime {
+    var trace_pc: u32 = 0
+    var compares: [u32; 8] = [0; 8]
+    var reads: [u32; 5] = [0; 5]
+    var writes: [u32; 5] = [0; 5]
+    var volatile_reads: [u32; 5] = [0; 5]
+    var volatile_writes: [u32; 5] = [0; 5]
+    var read_writes: [u32; 5] = [0; 5]
+    var atomics: [u32; 36] = [0; 36]
+    var checked_loads: [u32; 5] = [0; 5]
+    var checked_stores: [u32; 5] = [0; 5]
+    var checked_load: u32 = 0
+    var checked_store: u32 = 0
+    var checked_copy: u32 = 0
+    var checked_move: u32 = 0
+    var checked_fill: u32 = 0
+    var clear_shadow: u32 = 0
+    var mark_taken: u32 = 0
+    var clear_taken: u32 = 0
+    var read_range: u32 = 0
+    var write_range: u32 = 0
+    var entered: u32 = 0
+    var left: u32 = 0
+}
+
+func runtime_function(_ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner, _ name: ReadSpan<u8>,
+    _ parameters: ReadSpan<hlcc_core.TypeId>, result: hlcc_core.TypeId = hlcc_core.mir_void) -> Result<u32, hlcc_core.Diagnostic> {
+    let symbol = symbols.intern(name)?
+    for index in 0..<module.functions.count() { if module.functions[index].name == symbol { return .ok(u32(index) + 1) } }
+    let signature = module.types.function(result, parameters)?
+    return .ok(module.add(hlcc_core.declaration(symbol, signature)).index)
+}
+
+func numbered_name(_ stem: StaticString, _ number: Int) -> core.Buffer<u8> {
+    var name = core.buffer<u8>(capacity: 40)
+    for byte in core.string_bytes(stem) { name.append(byte) }
+    if number >= 10 { name.append(u8(48 + number / 10)) }
+    name.append(u8(48 + number % 10))
+    return consume name
+}
+
+func put_call(_ out: inout hlcc_core.MirFunction, _ callee: u32, _ arguments: ReadSpan<u32>, _ place: hlcc_core.Place, _ span: hlcc_core.Span,
+    _ void: hlcc_core.TypeId) {
+    let at = u32(out.pool.count())
+    out.pool.append(u32(arguments.count))
+    for value in arguments { out.pool.append(value) }
+    out.instructions.append(hlcc_core.Instruction(opcode: .call, ty: void, a: callee, b: at, span: span))
+    if out.traced { out.places.append(place) }
+}
+// 0 to 4 for 1, 2, 4, 8 and 16 bytes; -1 for another size.
+func size_slot(_ bytes: u64) -> Int {
+    if bytes == 1 { return 0 }
+    if bytes == 2 { return 1 }
+    if bytes == 4 { return 2 }
+    if bytes == 8 { return 3 }
+    if bytes == 16 { return 4 }
+    return -1
+}
+
+func own_addresses(_ f: borrowing hlcc_core.MirFunction) -> core.Buffer<Bool> {
+    let count = f.instructions.count()
+    var slot_of = core.buffer_repeating<u32>(0, count: count + 1)
+    var escaped = core.buffer_repeating<Bool>(false, count: count + 1)
+    var read = core.buffer<u32>(capacity: 8)
+    for index in 0..<count {
+        let made = f.instructions[index]
+        if made.opcode == .slot { slot_of[index + 1] = u32(index) + 1; continue }
+        if made.opcode == .offset && Int(made.a) <= count && slot_of[Int(made.a)] != 0 {
+            slot_of[index + 1] = slot_of[Int(made.a)]
+            if Int(made.b) <= count && slot_of[Int(made.b)] != 0 { escaped[Int(slot_of[Int(made.b)])] = true }
+            continue
+        }
+        operands(f, index, &read)
+        for position in 0..<read.count() {
+            let value = Int(read[position])
+            if value == 0 || value > count || slot_of[value] == 0 { continue }
+            if made.opcode == .assembly || made.opcode == .assembly_branch {
+                let entry = Int(made.a) + 5 + position * 6
+                if entry + 1 < f.pool.count() && f.pool[entry] != hlcc_core.assembly_memory && (f.pool[entry + 1] & hlcc_core.assembly_output) != 0 { continue }
+            }
+            var address = (made.opcode == .load || made.opcode == .store) && value == Int(made.a) && position == 0
+            if made.opcode == .copy || made.opcode == .fill {
+                address = value == Int(made.a) && position == 0
+                if made.opcode == .copy { if case .some(let what) = f.triple(Int(made.b)) { if Int(what.first) == value && Int(what.second) != value { address = true } } }
+            }
+            var stored_itself = false
+            if made.opcode == .store { if case .some(let what) = f.pair(Int(made.b)) { stored_itself = Int(what.first) == value } }
+            if !address || stored_itself { escaped[Int(slot_of[value])] = true }
+        }
+    }
+    // A debugger is told where the variable is; that does not hand it to another thread.
+    var own = core.buffer_repeating<Bool>(false, count: count + 1)
+    for value in 1..<count + 1 { if slot_of[value] != 0 && !escaped[Int(slot_of[value])] { own[value] = true } }
+    return consume own
+}
+
+func inside_bytes(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> core.Buffer<u64> {
+    let count = f.instructions.count()
+    var room = core.buffer_repeating<u64>(0, count: count + 1)
+    for index in 0..<count {
+        let made = f.instructions[index]
+        if made.opcode == .slot {
+            if case .some(let shape) = f.triple(Int(made.a)) { room[index + 1] = u64(shape.first) | (u64(shape.second) << 32) }
+        } else if made.opcode == .global_address {
+            let global = module.globals[Int(made.a) - 1]
+            if global.defined && !global.weak { room[index + 1] = global.size }
+        } else if made.opcode == .offset && made.a != 0 && Int(made.a) <= count && made.b != 0 && Int(made.b) <= count {
+            let by = f.instructions[Int(made.b) - 1]
+            if by.opcode == .constant && room[Int(made.a)] != 0 {
+                let distance = by.immediate()
+                if distance >= 0 && u64(truncating: distance) < room[Int(made.a)] { room[index + 1] = room[Int(made.a)] - u64(truncating: distance) }
+            }
+        }
+    }
+    return consume room
+}
+
+struct Guarded {
+    var place: core.Buffer<u32>
+    var size: u64 = 0
+    var alignment: u32 = 32
+    var first: u32 = 0
+    var marks: core.Buffer<u8>
+}
+const mark_left: u8 = 0xf1
+const mark_between: u8 = 0xf2
+const mark_right: u8 = 0xf3
+func guarded_of(_ f: borrowing hlcc_core.MirFunction, _ own: borrowing core.Buffer<Bool>, _ inside: borrowing core.Buffer<u64>) -> Guarded {
+    let count = f.instructions.count()
+    var guarded = Guarded(place: core.buffer_repeating<u32>(0, count: count + 1), marks: core.buffer<u8>(capacity: 64))
+    var needs = core.buffer_repeating<Bool>(false, count: count + 1)
+    var slot_of = core.buffer_repeating<u32>(0, count: count + 1)
+    for index in 0..<count {
+        let made = f.instructions[index]
+        if made.opcode == .slot { slot_of[index + 1] = u32(index) + 1; if !own[index + 1] { needs[index + 1] = true } }
+        else if made.opcode == .offset && Int(made.a) <= count && slot_of[Int(made.a)] != 0 {
+            slot_of[index + 1] = slot_of[Int(made.a)]
+            if inside[index + 1] == 0 { needs[Int(slot_of[index + 1])] = true }
+        }
+    }
+    var offset: u64 = 32
+    var last_end: u64 = 0
+    var any = false
+    for index in 0..<count {
+        let made = f.instructions[index]
+        if made.opcode != .slot || !needs[index + 1] { continue }
+        guard case .some(let shape) = f.triple(Int(made.a)) else { continue }
+        let size = u64(shape.first) | (u64(shape.second) << 32)
+        let alignment = u64(core.max(shape.third, 8))
+        if size == 0 || size > 0x0100_0000 { continue }
+        if !any { guarded.first = u32(index) + 1; any = true }
+        if u32(truncating: alignment) > guarded.alignment { guarded.alignment = u32(truncating: alignment) }
+        offset = (offset + alignment - 1) & ~(alignment - 1)
+        guarded.place[index + 1] = u32(truncating: offset) + 1
+        last_end = offset + size
+        offset = (last_end + 32 + 31) & ~u64(0x1f)
+    }
+    if !any { return consume guarded }
+    guarded.size = offset
+    for _ in 0..<offset / 8 { guarded.marks.append(mark_between) }
+    var first_start = offset
+    for index in 0..<count {
+        if guarded.place[index + 1] == 0 { continue }
+        guard case .some(let shape) = f.triple(Int(f.instructions[index].a)) else { continue }
+        let size = u64(shape.first) | (u64(shape.second) << 32)
+        let start = u64(guarded.place[index + 1] - 1)
+        if start < first_start { first_start = start }
+        for granule in 0..<size / 8 { guarded.marks[Int(start / 8 + granule)] = 0 }
+        if (size & 7) != 0 { guarded.marks[Int(start / 8 + size / 8)] = u8(size & 7) }
+    }
+    for granule in 0..<first_start / 8 { guarded.marks[Int(granule)] = mark_left }
+    var granule = (last_end + 7) / 8
+    while granule < offset / 8 { guarded.marks[Int(granule)] = mark_right; granule += 1 }
+    return consume guarded
+}
+
+func put_one(_ out: inout hlcc_core.MirFunction, _ made: hlcc_core.Instruction, _ place: hlcc_core.Place) -> u32 {
+    out.instructions.append(made)
+    if out.traced { out.places.append(place) }
+    return u32(out.instructions.count())
+}
+func put_constant(_ out: inout hlcc_core.MirFunction, _ ty: hlcc_core.TypeId, _ bits: u64, _ place: hlcc_core.Place, _ span: hlcc_core.Span) -> u32 {
+    return put_one(&out, hlcc_core.Instruction(opcode: .constant, ty: ty, a: u32(truncating: bits), b: u32(truncating: bits >> 32), span: span), place)
+}
+
+func put_marks(_ out: inout hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ guarded: borrowing Guarded, _ piece: u32, _ shadow_offset: u64,
+    _ clear_function: u32, clear: Bool, _ place: hlcc_core.Place, _ span: hlcc_core.Span) -> Result<(), hlcc_core.Diagnostic> {
+    let wide = module.types.integer(64)?
+    let word = module.types.integer(32)?
+    let pointer = module.types.pointer()
+    let void = module.types.void()
+    let number = put_one(&out, hlcc_core.Instruction(opcode: .pointer_to_integer, ty: wide, a: piece, b: 0, span: span), place)
+    let three = put_constant(&out, wide, 3, place, span)
+    let shifted = put_one(&out, hlcc_core.Instruction(opcode: .shift_right, signed: false, ty: wide, a: number, b: three, span: span), place)
+    let begins = put_constant(&out, wide, shadow_offset, place, span)
+    let mapped = put_one(&out, hlcc_core.Instruction(opcode: .add, overflow: .wrapping, signed: false, ty: wide, a: shifted, b: begins, span: span), place)
+    let words = guarded.marks.count() / 4
+    if clear || words > 64 {
+        if words > 16 {
+            let size = put_constant(&out, wide, u64(guarded.marks.count()), place, span)
+            let both: [u32; 2] = [mapped, size]
+            put_call(&out, clear_function, both[0..<2], place, span, void)
+            if clear { return .ok(()) }
+        }
+    }
+    let base = put_one(&out, hlcc_core.Instruction(opcode: .integer_to_pointer, ty: pointer, a: mapped, b: 0, span: span), place)
+    for index in 0..<words {
+        var bits: u64 = 0
+        if !clear { for byte in 0..<4 { bits = bits | (u64(guarded.marks[index * 4 + byte]) << u64(byte * 8)) } }
+        if !clear && bits == 0 && words > 64 { continue }
+        let value = put_constant(&out, word, bits, place, span)
+        var target = base
+        if index != 0 {
+            let distance = put_constant(&out, wide, u64(index * 4), place, span)
+            target = put_one(&out, hlcc_core.Instruction(opcode: .offset, ty: pointer, a: base, b: distance, span: span), place)
+        }
+        let at = u32(out.pool.count())
+        out.pool.append(value)
+        out.pool.append(1)
+        _ = put_one(&out, hlcc_core.Instruction(opcode: .store, a: target, b: at, span: span), place)
+    }
+    return .ok(())
+}
+
+struct Asked {
+    var coverage: Bool = false
+    var comparisons: Bool = false
+    var thread: Bool = false
+    var address: Bool = false
+    var own_memory: Bool = false
+    var guarding: Bool = false
+    var shadow_offset: u64 = 0
+    var taking: Bool = false
+    var distinguish: Bool = false
+    var rounds: Bool = true
+    var compound: Bool = false
+    var void: hlcc_core.TypeId = hlcc_core.TypeId()
+    var pointer: hlcc_core.TypeId = hlcc_core.TypeId()
+    var wide: hlcc_core.TypeId = hlcc_core.TypeId()
+    var word: hlcc_core.TypeId = hlcc_core.TypeId()
+    var plain_copy: u32 = 0
+    var plain_move: u32 = 0
+    var plain_fill: u32 = 0
+}
+func asked_of(_ module: borrowing hlcc_core.Module, _ sanitize: u8, _ parameters: hlcc_core.SanitizerParameters) -> Result<Asked, hlcc_core.Diagnostic> {
+    var asked = Asked()
+    asked.void = module.types.void()
+    asked.pointer = module.types.pointer()
+    asked.wide = module.types.integer(64)?
+    asked.word = module.types.integer(32)?
+    asked.coverage = (sanitize & hlcc_core.sanitize_coverage) != 0
+    asked.comparisons = (sanitize & hlcc_core.sanitize_comparisons) != 0
+    asked.thread = (sanitize & hlcc_core.sanitize_thread) != 0
+    asked.address = (sanitize & hlcc_core.sanitize_address) != 0
+    asked.own_memory = asked.address && (parameters.given & (u32(1) << 4)) != 0 && parameters.values[4] != 0
+    asked.guarding = asked.address && (parameters.given & (u32(1) << 1)) != 0 && parameters.values[1] != 0 && (parameters.given & (u32(1) << 13)) != 0
+    asked.shadow_offset = parameters.values[13]
+    asked.taking = asked.address && (parameters.given & (u32(1) << 2)) != 0 && parameters.values[2] != 0
+    asked.distinguish = (parameters.given & (u32(1) << 10)) != 0 && parameters.values[10] != 0
+    asked.rounds = !((parameters.given & (u32(1) << 12)) != 0 && parameters.values[12] == 0)
+    asked.compound = (parameters.given & (u32(1) << 11)) != 0 && parameters.values[11] != 0
+    return .ok(asked)
+}
+
+func declare_coverage(_ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner, _ asked: Asked, _ runtime: inout Runtime) -> Result<(), hlcc_core.Diagnostic> {
+    let coverage = asked.coverage
+    let comparisons = asked.comparisons
+    if coverage && runtime.trace_pc == 0 {
+        let none: [hlcc_core.TypeId; 0] = []
+        runtime.trace_pc = runtime_function(&module, &symbols, core.string_bytes("__sanitizer_cov_trace_pc"), none[0..<0])?
+    }
+    if comparisons && runtime.compares[0] == 0 {
+        for slot in 0..<4 {
+            let ty = module.types.integer(u32(8) << u32(slot))?
+            let two: [hlcc_core.TypeId; 2] = [ty, ty]
+            let plain = numbered_name("__sanitizer_cov_trace_cmp", 1 << slot)
+            runtime.compares[slot] = runtime_function(&module, &symbols, plain.span(), two[0..<2])?
+            let constant = numbered_name("__sanitizer_cov_trace_const_cmp", 1 << slot)
+            runtime.compares[4 + slot] = runtime_function(&module, &symbols, constant.span(), two[0..<2])?
+        }
+    }
+    return .ok(())
+}
+func declare_thread(_ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner, _ asked: Asked, _ runtime: inout Runtime) -> Result<(), hlcc_core.Diagnostic> {
+    let thread = asked.thread
+    let pointer = asked.pointer
+    let wide = asked.wide
+    if thread && runtime.read_range == 0 {
+        let one: [hlcc_core.TypeId; 1] = [pointer]
+        let two: [hlcc_core.TypeId; 2] = [pointer, wide]
+        let none: [hlcc_core.TypeId; 0] = []
+        for slot in 0..<5 {
+            let read = numbered_name("__tsan_read", 1 << slot)
+            runtime.reads[slot] = runtime_function(&module, &symbols, read.span(), one[0..<1])?
+            let write = numbered_name("__tsan_write", 1 << slot)
+            runtime.writes[slot] = runtime_function(&module, &symbols, write.span(), one[0..<1])?
+            let volatile_read = numbered_name("__tsan_volatile_read", 1 << slot)
+            runtime.volatile_reads[slot] = runtime_function(&module, &symbols, volatile_read.span(), one[0..<1])?
+            let volatile_write = numbered_name("__tsan_volatile_write", 1 << slot)
+            runtime.volatile_writes[slot] = runtime_function(&module, &symbols, volatile_write.span(), one[0..<1])?
+            let read_write = numbered_name("__tsan_read_write", 1 << slot)
+            runtime.read_writes[slot] = runtime_function(&module, &symbols, read_write.span(), one[0..<1])?
+        }
+        let order_type = module.types.integer(32)?
+        let endings: [StaticString; 9] = ["_load", "_store", "_exchange", "_fetch_add", "_fetch_sub", "_fetch_and", "_fetch_nand", "_fetch_or", "_fetch_xor"]
+        for slot in 0..<4 {
+            let ty = module.types.integer(u32(8) << u32(slot))?
+            for which in 0..<9 {
+                var name = numbered_name("__tsan_atomic", 8 << slot)
+                for byte in core.string_bytes(endings[which]) { name.append(byte) }
+                let loads: [hlcc_core.TypeId; 2] = [pointer, order_type]
+                let others: [hlcc_core.TypeId; 3] = [pointer, ty, order_type]
+                if which == 0 { runtime.atomics[slot * 9] = runtime_function(&module, &symbols, name.span(), loads[0..<2], result: ty)? }
+                else if which == 1 { runtime.atomics[slot * 9 + 1] = runtime_function(&module, &symbols, name.span(), others[0..<3])? }
+                else { runtime.atomics[slot * 9 + which] = runtime_function(&module, &symbols, name.span(), others[0..<3], result: ty)? }
+            }
+        }
+        runtime.read_range = runtime_function(&module, &symbols, core.string_bytes("__tsan_read_range"), two[0..<2])?
+        runtime.write_range = runtime_function(&module, &symbols, core.string_bytes("__tsan_write_range"), two[0..<2])?
+        runtime.entered = runtime_function(&module, &symbols, core.string_bytes("__tsan_func_entry"), one[0..<1])?
+        runtime.left = runtime_function(&module, &symbols, core.string_bytes("__tsan_func_exit"), none[0..<0])?
+    }
+    return .ok(())
+}
+func declare_address(_ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner, _ asked: Asked, _ runtime: inout Runtime) -> Result<(), hlcc_core.Diagnostic> {
+    let address = asked.address
+    let pointer = asked.pointer
+    let wide = asked.wide
+    if address && runtime.checked_load == 0 {
+        let one: [hlcc_core.TypeId; 1] = [wide]
+        let two: [hlcc_core.TypeId; 2] = [wide, wide]
+        for slot in 0..<5 {
+            var load = numbered_name("__asan_load", 1 << slot)
+            for byte in core.string_bytes("_noabort") { load.append(byte) }
+            runtime.checked_loads[slot] = runtime_function(&module, &symbols, load.span(), one[0..<1])?
+            var store = numbered_name("__asan_store", 1 << slot)
+            for byte in core.string_bytes("_noabort") { store.append(byte) }
+            runtime.checked_stores[slot] = runtime_function(&module, &symbols, store.span(), one[0..<1])?
+        }
+        runtime.checked_load = runtime_function(&module, &symbols, core.string_bytes("__asan_loadN_noabort"), two[0..<2])?
+        runtime.checked_store = runtime_function(&module, &symbols, core.string_bytes("__asan_storeN_noabort"), two[0..<2])?
+        let moving: [hlcc_core.TypeId; 3] = [pointer, pointer, wide]
+        let filling: [hlcc_core.TypeId; 3] = [pointer, module.types.integer(32)?, wide]
+        runtime.checked_copy = runtime_function(&module, &symbols, core.string_bytes("__asan_memcpy"), moving[0..<3], result: pointer)?
+        runtime.checked_move = runtime_function(&module, &symbols, core.string_bytes("__asan_memmove"), moving[0..<3], result: pointer)?
+        runtime.checked_fill = runtime_function(&module, &symbols, core.string_bytes("__asan_memset"), filling[0..<3], result: pointer)?
+        runtime.clear_shadow = runtime_function(&module, &symbols, core.string_bytes("__asan_set_shadow_00"), two[0..<2])?
+        let taken: [hlcc_core.TypeId; 2] = [pointer, wide]
+        runtime.mark_taken = runtime_function(&module, &symbols, core.string_bytes("__asan_alloca_poison"), taken[0..<2])?
+        runtime.clear_taken = runtime_function(&module, &symbols, core.string_bytes("__asan_allocas_unpoison"), taken[0..<2])?
+    }
+    return .ok(())
+}
+
+func compound_pairs(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ with_store: inout core.Buffer<Bool>, _ with_load: inout core.Buffer<Bool>) {
+    let count = f.instructions.count()
+    var read_at = core.buffer_repeating<u32>(0, count: count + 1)
+    var read_addresses = core.buffer<u32>(capacity: 16)
+    for block in f.blocks.span() {
+        for index in 0..<read_addresses.count() { read_at[Int(read_addresses[index])] = 0 }
+        read_addresses.clear()
+        for at in Int(block.first)..<Int(block.first) + Int(block.count) {
+            let made = f.instructions[at]
+            if made.opcode == .call || made.opcode == .call_indirect || made.opcode == .assembly || made.opcode == .assembly_branch {
+                for index in 0..<read_addresses.count() { read_at[Int(read_addresses[index])] = 0 }
+                read_addresses.clear()
+                continue
+            }
+            if made.a == 0 || Int(made.a) > count || made.atomic != .none || made.volatile { continue }
+            if made.opcode == .load { read_at[Int(made.a)] = u32(at) + 1; read_addresses.append(made.a); continue }
+            if made.opcode != .store || read_at[Int(made.a)] == 0 { continue }
+            let load = Int(read_at[Int(made.a)]) - 1
+            if case .some(let what) = f.pair(Int(made.b)) {
+                if what.first != 0 && Int(what.first) <= count &&
+                    module.types.bits(f.instructions[Int(what.first) - 1].ty, module.target) == module.types.bits(f.instructions[load].ty, module.target) {
+                    with_store[load] = true
+                    with_load[at] = true
+                }
+            }
+            read_at[Int(made.a)] = 0
+        }
+    }
+}
+
+struct Site {
+    let at: Int
+    let made: hlcc_core.Instruction
+    let place: hlcc_core.Place
+}
+
+func put_lowest(_ out: inout hlcc_core.MirFunction, _ asked: Asked, _ site: Site) -> u32 {
+    let made = site.made
+    let place = site.place
+    let pointer = asked.pointer
+    let wide = asked.wide
+    var lowest: u32 = 0
+    let shape = u32(out.pool.count())
+    out.pool.append(8)
+    out.pool.append(0)
+    out.pool.append(8)
+    lowest = put_one(&out, hlcc_core.Instruction(opcode: .slot, ty: pointer, a: shape, span: made.span), place)
+    let nothing = put_constant(&out, wide, 0, place, made.span)
+    let stored = u32(out.pool.count())
+    out.pool.append(nothing)
+    out.pool.append(8)
+    _ = put_one(&out, hlcc_core.Instruction(opcode: .store, a: lowest, b: stored, span: made.span), place)
+    return lowest
+}
+
+func put_taken(_ out: inout hlcc_core.MirFunction, _ asked: Asked, _ runtime: Runtime, _ names: borrowing core.Buffer<u32>, _ lowest: u32, _ site: Site,
+    _ arguments: inout core.Buffer<u32>) -> u32 {
+    let made = site.made
+    let place = site.place
+    let pointer = asked.pointer
+    let wide = asked.wide
+    let void = asked.void
+    // 32 bytes before, the size up to a multiple of 32, and 32 after.
+    let round = put_constant(&out, wide, 31, place, made.span)
+    let up = put_one(&out, hlcc_core.Instruction(opcode: .add, overflow: .wrapping, signed: false, ty: wide, a: names[Int(made.a)], b: round, span: made.span), place)
+    let mask = put_constant(&out, wide, 0xffff_ffff_ffff_ffe0, place, made.span)
+    let whole = put_one(&out, hlcc_core.Instruction(opcode: .bit_and, ty: wide, a: up, b: mask, span: made.span), place)
+    let margins = put_constant(&out, wide, 64, place, made.span)
+    let all = put_one(&out, hlcc_core.Instruction(opcode: .add, overflow: .wrapping, signed: false, ty: wide, a: whole, b: margins, span: made.span), place)
+    let base = put_one(&out, hlcc_core.Instruction(opcode: .stack_allocate, ty: pointer, a: all, b: core.max(made.b, 32), span: made.span), place)
+    let before = put_constant(&out, wide, 32, place, made.span)
+    let given = put_one(&out, hlcc_core.Instruction(opcode: .offset, ty: pointer, a: base, b: before, span: made.span), place)
+    arguments.clear()
+    arguments.append(given)
+    arguments.append(names[Int(made.a)])
+    put_call(&out, runtime.mark_taken, arguments.span(), place, made.span, void)
+    let stored = u32(out.pool.count())
+    out.pool.append(base)
+    out.pool.append(8)
+    _ = put_one(&out, hlcc_core.Instruction(opcode: .store, a: lowest, b: stored, span: made.span), place)
+    return given
+}
+
+func put_untaken(_ out: inout hlcc_core.MirFunction, _ asked: Asked, _ runtime: Runtime, _ names: borrowing core.Buffer<u32>, _ lowest: u32, _ site: Site,
+    _ arguments: inout core.Buffer<u32>) {
+    let made = site.made
+    let place = site.place
+    let pointer = asked.pointer
+    let wide = asked.wide
+    let void = asked.void
+    let top = put_one(&out, hlcc_core.Instruction(opcode: .load, ty: pointer, a: lowest, b: 8, span: made.span), place)
+    var back: u32 = 0
+    if made.opcode == .ret { back = put_one(&out, hlcc_core.Instruction(opcode: .frame_address, ty: pointer, a: 0, b: 0, span: made.span), place) }
+    else { back = names[Int(made.a)] }
+    let bottom = put_one(&out, hlcc_core.Instruction(opcode: .pointer_to_integer, ty: wide, a: back, b: 0, span: made.span), place)
+    arguments.clear()
+    arguments.append(top)
+    arguments.append(bottom)
+    put_call(&out, runtime.clear_taken, arguments.span(), place, made.span, void)
+    if made.opcode == .stack_restore {
+        let stored = u32(out.pool.count())
+        out.pool.append(back)
+        out.pool.append(8)
+        _ = put_one(&out, hlcc_core.Instruction(opcode: .store, a: lowest, b: stored, span: made.span), place)
+    }
+}
+
+func put_compared(_ out: inout hlcc_core.MirFunction, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ asked: Asked, _ runtime: Runtime,
+    _ names: borrowing core.Buffer<u32>, _ site: Site, _ arguments: inout core.Buffer<u32>) {
+    let made = site.made
+    let place = site.place
+    let void = asked.void
+    let ty = f.instructions[Int(made.a) - 1].ty
+    if module.types.is_integer(ty) {
+        let slot = size_slot(u64(module.types.bits(ty, module.target)) / 8)
+        if slot >= 0 && slot < 4 && (module.types.bits(ty, module.target) & 7) == 0 {
+            let left_constant = f.instructions[Int(made.a) - 1].opcode == .constant
+            let right_constant = f.instructions[Int(made.b) - 1].opcode == .constant
+            arguments.clear()
+            if right_constant && !left_constant { arguments.append(names[Int(made.b)]); arguments.append(names[Int(made.a)]) }
+            else { arguments.append(names[Int(made.a)]); arguments.append(names[Int(made.b)]) }
+            var callee = runtime.compares[slot]
+            if left_constant || right_constant { callee = runtime.compares[4 + slot] }
+            put_call(&out, callee, arguments.span(), place, made.span, void)
+        }
+    }
+}
+
+func put_checked(_ out: inout hlcc_core.MirFunction, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ asked: Asked, _ runtime: Runtime,
+    _ names: borrowing core.Buffer<u32>, _ inside: borrowing core.Buffer<u64>, _ site: Site, _ arguments: inout core.Buffer<u32>) {
+    let made = site.made
+    let place = site.place
+    let void = asked.void
+    let wide = asked.wide
+    let count = f.instructions.count()
+    var ty = made.ty
+    if made.opcode == .store {
+        if case .some(let what) = f.pair(Int(made.b)) { if what.first != 0 && Int(what.first) <= count { ty = f.instructions[Int(what.first) - 1].ty } }
+    }
+    let bytes = (u64(module.types.bits(ty, module.target)) + 7) / 8
+    if bytes != 0 && inside[Int(made.a)] < bytes {
+        out.instructions.append(hlcc_core.Instruction(opcode: .pointer_to_integer, ty: wide, a: names[Int(made.a)], b: 0, span: made.span))
+        if out.traced { out.places.append(place) }
+        arguments.clear()
+        arguments.append(u32(out.instructions.count()))
+        let slot = size_slot(bytes)
+        if slot >= 0 {
+            var callee = runtime.checked_stores[slot]
+            if made.opcode == .load { callee = runtime.checked_loads[slot] }
+            put_call(&out, callee, arguments.span(), place, made.span, void)
+        } else {
+            out.instructions.append(hlcc_core.Instruction(opcode: .constant, ty: wide, a: u32(truncating: bytes), b: u32(truncating: bytes >> 32), span: made.span))
+            if out.traced { out.places.append(place) }
+            arguments.append(u32(out.instructions.count()))
+            var callee = runtime.checked_store
+            if made.opcode == .load { callee = runtime.checked_load }
+            put_call(&out, callee, arguments.span(), place, made.span, void)
+        }
+    }
+}
+
+func put_own_memory(_ out: inout hlcc_core.MirFunction, _ f: borrowing hlcc_core.MirFunction, _ asked: Asked, _ runtime: Runtime,
+    _ names: borrowing core.Buffer<u32>, _ inside: borrowing core.Buffer<u64>, _ site: Site, _ arguments: inout core.Buffer<u32>) -> u32 {
+    let made = site.made
+    let place = site.place
+    let pointer = asked.pointer
+    let count = f.instructions.count()
+    if case .some(let what) = f.triple(Int(made.b)) {
+        if what.second != 0 && Int(what.second) <= count && f.instructions[Int(what.second) - 1].opcode == .constant {
+            let size = u64(truncating: f.instructions[Int(what.second) - 1].immediate())
+            var known = inside[Int(made.a)] >= size
+            if made.opcode == .copy && (what.first == 0 || Int(what.first) > count || inside[Int(what.first)] < size) { known = false }
+            if known { return 0 }
+        }
+    }
+    // MIR copy permits overlapping ranges, so use the runtime's overlap-safe operation.
+    if case .some(let what) = f.triple(Int(made.b)) {
+        if what.first != 0 && Int(what.first) <= count && what.second != 0 && Int(what.second) <= count {
+            arguments.clear()
+            arguments.append(names[Int(made.a)])
+            if made.opcode == .fill {
+                out.instructions.append(hlcc_core.Instruction(opcode: .extend, signed: false, ty: asked.word, a: names[Int(what.first)], b: 0, span: made.span))
+                if out.traced { out.places.append(place) }
+                arguments.append(u32(out.instructions.count()))
+            } else { arguments.append(names[Int(what.first)]) }
+            arguments.append(names[Int(what.second)])
+            var callee = runtime.checked_move
+            if made.opcode == .fill { callee = runtime.checked_fill }
+            put_call(&out, callee, arguments.span(), place, made.span, pointer)
+            return u32(out.instructions.count())
+        }
+    }
+    return 0
+}
+
+func put_atomic(_ out: inout hlcc_core.MirFunction, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ asked: Asked, _ runtime: Runtime,
+    _ names: borrowing core.Buffer<u32>, _ site: Site, _ arguments: inout core.Buffer<u32>) -> u32 {
+    let made = site.made
+    let place = site.place
+    let void = asked.void
+    let count = f.instructions.count()
+    var ty = made.ty
+    var operand: u32 = 0
+    var which = 0
+    if made.opcode == .store {
+        which = 1
+        if case .some(let what) = f.pair(Int(made.b)) { operand = what.first }
+    } else if made.opcode == .atomic_update {
+        if case .some(let what) = f.triple(Int(made.b)) { operand = what.first; which = 2 + Int(what.third) }
+    }
+    if operand != 0 && Int(operand) <= count && made.opcode == .store { ty = f.instructions[Int(operand) - 1].ty }
+    let bits = module.types.bits(ty, module.target)
+    let slot = size_slot(u64(bits) / 8)
+    if module.types.is_integer(ty) && slot >= 0 && slot < 4 && (bits & 7) == 0 && which < 9 && (which == 0 || operand != 0) {
+        let orders: [u32; 6] = [5, 0, 2, 3, 4, 5]
+        out.instructions.append(hlcc_core.Instruction(opcode: .constant, ty: asked.word, a: orders[Int(hlcc_core.ordering_code(made.atomic))], b: 0, span: made.span))
+        if out.traced { out.places.append(place) }
+        let order = u32(out.instructions.count())
+        arguments.clear()
+        arguments.append(names[Int(made.a)])
+        if which != 0 { arguments.append(names[Int(operand)]) }
+        arguments.append(order)
+        var result = ty
+        if which == 1 { result = void }
+        put_call(&out, runtime.atomics[slot * 9 + which], arguments.span(), place, made.span, result)
+        return u32(out.instructions.count())
+    }
+    return 0
+}
+
+func put_told(_ out: inout hlcc_core.MirFunction, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ asked: Asked, _ runtime: Runtime,
+    _ names: borrowing core.Buffer<u32>, _ with_load: Bool, _ site: Site, _ arguments: inout core.Buffer<u32>) {
+    let made = site.made
+    let place = site.place
+    let void = asked.void
+    let wide = asked.wide
+    let count = f.instructions.count()
+    var ty = made.ty
+    if made.opcode == .store {
+        if case .some(let what) = f.pair(Int(made.b)) { if what.first != 0 && Int(what.first) <= count { ty = f.instructions[Int(what.first) - 1].ty } }
+    }
+    let bytes = (u64(module.types.bits(ty, module.target)) + 7) / 8
+    let slot = size_slot(bytes)
+    arguments.clear()
+    arguments.append(names[Int(made.a)])
+    if bytes != 0 && slot >= 0 {
+        var callee = runtime.reads[slot]
+        if made.opcode == .store { callee = runtime.writes[slot] }
+        if with_load { callee = runtime.read_writes[slot] }
+        if made.volatile && asked.distinguish {
+            callee = runtime.volatile_reads[slot]
+            if made.opcode == .store { callee = runtime.volatile_writes[slot] }
+        }
+        put_call(&out, callee, arguments.span(), place, made.span, void)
+    } else if bytes != 0 {
+        out.instructions.append(hlcc_core.Instruction(opcode: .constant, ty: wide, a: u32(truncating: bytes), b: u32(truncating: bytes >> 32), span: made.span))
+        if out.traced { out.places.append(place) }
+        arguments.append(u32(out.instructions.count()))
+        var callee = runtime.read_range
+        if made.opcode == .store { callee = runtime.write_range }
+        put_call(&out, callee, arguments.span(), place, made.span, void)
+    }
+}
+
+func instrumented(_ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner, _ index: Int, _ sanitize: u8,
+    _ parameters: hlcc_core.SanitizerParameters, _ runtime: inout Runtime) -> Result<hlcc_core.MirFunction, hlcc_core.Diagnostic> {
+    var asked = asked_of(module, sanitize, parameters)?
+    declare_coverage(&module, &symbols, asked, &runtime)?
+    declare_thread(&module, &symbols, asked, &runtime)?
+    declare_address(&module, &symbols, asked, &runtime)?
+    if asked.own_memory {
+        for number in 0..<module.functions.count() {
+            let name = symbols.bytes(module.functions[number].name)
+            if core.bytes_equal(name, core.string_bytes("memcpy")) { asked.plain_copy = u32(number) + 1 }
+            else if core.bytes_equal(name, core.string_bytes("memmove")) { asked.plain_move = u32(number) + 1 }
+            else if core.bytes_equal(name, core.string_bytes("memset")) { asked.plain_fill = u32(number) + 1 }
+        }
+    }
+    return written_anew(module, index, asked, runtime)
+}
+func written_anew(_ module: borrowing hlcc_core.Module, _ index: Int, _ asked: Asked, _ runtime: Runtime) -> Result<hlcc_core.MirFunction, hlcc_core.Diagnostic> {
+    let f = module.functions.at(index)
+    let count = f.pointee.instructions.count()
+    var out = hlcc_core.shell_of(f.pointee)
+    for word in f.pointee.pool.span() { out.pool.append(word) }
+    var types = core.buffer<hlcc_core.TypeId>(capacity: 8)
+    var blocks = core.buffer<u32>(capacity: f.pointee.blocks.count() + 1)
+    blocks.append(0)
+    for block in 0..<f.pointee.blocks.count() {
+        types.clear()
+        let old = f.pointee.blocks[block]
+        for at in Int(old.first)..<Int(old.first) + f.pointee.parameter_count(old) { types.append(f.pointee.instructions[at].ty) }
+        blocks.append(out.block_taking(types.span()).index)
+    }
+    let own = own_addresses(f.pointee)
+    let inside = inside_bytes(f.pointee, module)
+    var guarded = Guarded(place: core.buffer<u32>(capacity: 0), marks: core.buffer<u8>(capacity: 0))
+    if asked.guarding { guarded = guarded_of(f.pointee, own, inside) }
+    var piece: u32 = 0
+    var takes = false
+    if asked.taking { for made in f.pointee.instructions.span() { if made.opcode == .stack_allocate { takes = true } } }
+    var lowest: u32 = 0
+    var with_store = core.buffer_repeating<Bool>(false, count: count)
+    var with_load = core.buffer_repeating<Bool>(false, count: count)
+    if asked.thread && asked.compound { compound_pairs(f.pointee, module, &with_store, &with_load) }
+    var names = core.buffer_repeating<u32>(0, count: count + 1)
+    let order = standing_order(f.pointee)
+    var arguments = core.buffer<u32>(capacity: 2)
+    for turn in 0..<order.count() {
+        let block = Int(order[turn])
+        let old = f.pointee.blocks[block]
+        let began = out.instructions.count()
+        var opened = false
+        for at in Int(old.first)..<Int(old.first) + Int(old.count) {
+            let made = f.pointee.instructions[at]
+            var place = hlcc_core.Place()
+            if f.pointee.traced && at < f.pointee.places.count() { place = f.pointee.places[at] }
+            let site = Site(at: at, made: made, place: place)
+            let addressed = made.a != 0 && Int(made.a) <= count
+            if made.opcode != .parameter && !opened {
+                opened = true
+                arguments.clear()
+                if asked.coverage { put_call(&out, runtime.trace_pc, arguments.span(), place, made.span, asked.void) }
+                if takes && block == 0 { lowest = put_lowest(&out, asked, site) }
+                if asked.thread && asked.rounds && block == 0 {
+                    arguments.append(put_one(&out, hlcc_core.Instruction(opcode: .return_address, ty: asked.pointer, a: 0, b: 0, span: made.span), place))
+                    put_call(&out, runtime.entered, arguments.span(), place, made.span, asked.void)
+                }
+            }
+            if guarded.size != 0 && made.opcode == .slot && guarded.place[at + 1] != 0 {
+                if piece == 0 {
+                    let shape = u32(out.pool.count())
+                    out.pool.append(u32(truncating: guarded.size))
+                    out.pool.append(u32(truncating: guarded.size >> 32))
+                    out.pool.append(guarded.alignment)
+                    piece = put_one(&out, hlcc_core.Instruction(opcode: .slot, ty: asked.pointer, a: shape, span: made.span), place)
+                    put_marks(&out, module, guarded, piece, asked.shadow_offset, runtime.clear_shadow, clear: false, place, made.span)?
+                }
+                let distance = put_constant(&out, asked.wide, u64(guarded.place[at + 1] - 1), place, made.span)
+                names[at + 1] = put_one(&out, hlcc_core.Instruction(opcode: .offset, ty: asked.pointer, a: piece, b: distance, span: made.span), place)
+                continue
+            }
+            if takes && lowest != 0 && made.opcode == .stack_allocate && addressed {
+                names[at + 1] = put_taken(&out, asked, runtime, names, lowest, site, &arguments)
+                continue
+            }
+            if takes && lowest != 0 && (made.opcode == .ret || made.opcode == .stack_restore) { put_untaken(&out, asked, runtime, names, lowest, site, &arguments) }
+            if guarded.size != 0 && piece != 0 && made.opcode == .ret {
+                put_marks(&out, module, guarded, piece, asked.shadow_offset, runtime.clear_shadow, clear: true, place, made.span)?
+            }
+            if asked.comparisons && made.opcode == .compare && addressed && made.b != 0 && Int(made.b) <= count {
+                put_compared(&out, f.pointee, module, asked, runtime, names, site, &arguments)
+            }
+            if asked.address && addressed && (made.opcode == .load || made.opcode == .store || made.opcode == .atomic_update || made.opcode == .atomic_replace) {
+                put_checked(&out, f.pointee, module, asked, runtime, names, inside, site, &arguments)
+            }
+            if asked.own_memory && (made.opcode == .copy || made.opcode == .fill) && addressed {
+                let call = put_own_memory(&out, f.pointee, asked, runtime, names, inside, site, &arguments)
+                if call != 0 { names[at + 1] = call; continue }
+            }
+            if asked.thread && (made.opcode == .load || made.opcode == .store || made.opcode == .atomic_update) && made.atomic != .none && addressed {
+                let call = put_atomic(&out, f.pointee, module, asked, runtime, names, site, &arguments)
+                if call != 0 { names[at + 1] = call; continue }
+            }
+            if asked.thread && (made.opcode == .load || made.opcode == .store) && made.atomic == .none && addressed && !own[Int(made.a)] && !with_store[at] {
+                put_told(&out, f.pointee, module, asked, runtime, names, with_load[at], site, &arguments)
+            }
+            if asked.thread && asked.rounds && made.opcode == .ret {
+                arguments.clear()
+                put_call(&out, runtime.left, arguments.span(), place, made.span, asked.void)
+            }
+            carry(&out, f.pointee, at, names, blocks, 0, place)
+            names[at + 1] = u32(out.instructions.count())
+            if asked.own_memory && made.opcode == .call {
+                var other: u32 = 0
+                if made.a == asked.plain_copy && asked.plain_copy != 0 { other = runtime.checked_copy }
+                else if made.a == asked.plain_move && asked.plain_move != 0 { other = runtime.checked_move }
+                else if made.a == asked.plain_fill && asked.plain_fill != 0 { other = runtime.checked_fill }
+                if other != 0 && module.functions[Int(made.a) - 1].signature == module.functions[Int(other) - 1].signature {
+                    let last = out.instructions.count() - 1
+                    let written = out.instructions[last]
+                    out.instructions[last] = hlcc_core.Instruction(opcode: .call, ty: written.ty, a: other, b: written.b, span: written.span)
+                }
+            }
+        }
+        out.blocks[block].first = u32(began)
+        out.blocks[block].count = u32(out.instructions.count() - began)
+        out.blocks[block].begun = true
+    }
+    for position in 0..<out.variables.count() {
+        let variable = out.variables[position]
+        var storage = variable.storage.index
+        if storage != 0 && Int(storage) <= count && guarded.size != 0 && guarded.place[Int(storage)] != 0 { storage = 0 }
+        else if storage != 0 && Int(storage) <= count { storage = names[Int(storage)] }
+        out.variables[position] = hlcc_core.DebugVariable(name: variable.name, ty: variable.ty, place: variable.place,
+            storage: hlcc_core.ValueId(index: storage), argument: variable.argument, scope: variable.scope)
+    }
+    return .ok(consume out)
+}
+
+func guard_globals(_ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner) -> Result<(), hlcc_core.Diagnostic> {
+    let wide = module.types.integer(64)?
+    let void = module.types.void()
+    let pointer = module.types.pointer()
+    var names = core.buffer<u8>(capacity: 256)
+    names.append(0)
+    var chosen = core.buffer<u32>(capacity: 16)
+    var name_at = core.buffer<u32>(capacity: 16)
+    let before = module.globals.count()
+    for index in 0..<before {
+        let global = module.globals[index]
+        if !global.defined || global.thread_local || global.weak || global.section.index != 0 || global.size == 0 || global.margin != 0 { continue }
+        let name = symbols.bytes(global.name)
+        if name.count == 0 || name[0] == b'.' { continue }
+        var room = ((global.size / 4) + 31) & ~u64(0x1f)
+        if room < 32 { room = 32 }
+        if room > 0x4_0000 { room = 0x4_0000 }
+        let whole = (global.size + room + 31) & ~u64(0x1f)
+        module.guard_global(hlcc_core.GlobalId(index: u32(index) + 1), room: whole - global.size, alignment: 32)
+        chosen.append(u32(index) + 1)
+        name_at.append(u32(names.count()))
+        for byte in name { names.append(byte) }
+        names.append(0)
+    }
+    if chosen.count() == 0 { return .ok(()) }
+    let names_global = module.add_global(symbols.intern(core.string_bytes(".asan.names"))?, size: u64(names.count()), alignment: 1, bytes: names.span(),
+        constant: true, linkage: .local)
+    var table = core.buffer<u8>(capacity: chosen.count() * 64)
+    for position in 0..<chosen.count() {
+        let global = module.globals[Int(chosen[position]) - 1]
+        let words: [u64; 8] = [0, global.size, global.size + global.margin, 0, 0, 0, 0, 0]
+        for word in words { for byte in 0..<8 { table.append(u8(truncating: word >> u64(byte * 8))) } }
+    }
+    let table_global = module.add_global(symbols.intern(core.string_bytes(".asan.globals"))?, size: u64(table.count()), alignment: 8, bytes: table.span(),
+        linkage: .local)
+    for position in 0..<chosen.count() {
+        let base = u64(position * 64)
+        module.relocate(hlcc_core.Relocation(global: table_global, offset: base, target: chosen[position]))
+        module.relocate(hlcc_core.Relocation(global: table_global, offset: base + 24, target: names_global.index, addend: i64(name_at[position])))
+        module.relocate(hlcc_core.Relocation(global: table_global, offset: base + 32, target: names_global.index))
+    }
+    let both: [hlcc_core.TypeId; 2] = [pointer, wide]
+    let register = runtime_function(&module, &symbols, core.string_bytes("__asan_register_globals"), both[0..<2])?
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = module.types.function(void, none[0..<0])?
+    var starter = hlcc_core.function(symbols.intern(core.string_bytes(".asan.register"))?, signature, module.types, linkage: .local)
+    let address = starter.global_address(table_global)
+    let count = starter.constant(wide, i64(chosen.count()))
+    let handed: [hlcc_core.ValueId; 2] = [address, count]
+    _ = starter.call(hlcc_core.FunctionId(index: register), void, handed[0..<2])
+    starter.ret()
+    starter.unsanitized = hlcc_core.sanitize_all
+    let made = module.add(consume starter)
+    module.initializers.append(hlcc_core.Initializer(function: made, priority: 1))
+    return .ok(())
+}
+
+public func instrument(_ module: inout hlcc_core.Module, _ symbols: inout hlcc_core.Interner, sanitize: u8,
+    parameters: hlcc_core.SanitizerParameters) -> Result<(), hlcc_core.Diagnostic> {
+    let made_here = hlcc_core.sanitize_coverage | hlcc_core.sanitize_comparisons | hlcc_core.sanitize_thread | hlcc_core.sanitize_address
+    if (sanitize & made_here) == 0 { return .ok(()) }
+    var runtime = Runtime()
+    if (sanitize & hlcc_core.sanitize_address) != 0 && (parameters.given & (u32(1) << 3)) != 0 && parameters.values[3] != 0 { guard_globals(&module, &symbols)? }
+    let functions = module.functions.count()
+    for index in 0..<functions {
+        if module.functions[index].is_declaration() || module.functions[index].bare { continue }
+        let wanted = sanitize & made_here & ~module.functions[index].unsanitized
+        if wanted == 0 { continue }
+        let made = instrumented(&module, &symbols, index, wanted, parameters, &runtime)?
+        module.functions[index] = consume made
+        if case .err(let problem) = hlcc_core.verify_one(module, hlcc_core.FunctionId(index: u32(index) + 1)) {
+            return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's instrumentation wrote MIR that does not verify, in function '{}'", span: problem.span,
+                subject: module.functions[index].name))
+        }
+    }
+    return .ok(())
+}

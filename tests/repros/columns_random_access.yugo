@@ -1,0 +1,87 @@
+import core
+import io
+import system
+import text
+
+func number(_ data: borrowing core.Array<core.Array<u8>>, _ index: Int) -> Int {
+    guard case .ok(let view) = text.validate(data[index].span()) else { return -1 }
+    guard case .ok(let value) = text.parse_integer<Int>(view) else { return -1 }
+    return value
+}
+
+struct Izraz: core.Columnar {
+    let kind: u8
+    let flags: u8
+    var type_id: u32
+    let loc: u32
+    let a: u32
+    let b: u32
+}
+func make_row(_ i: Int, _ count: Int) -> Izraz {
+    let left = if i == 0 { 0 } else { (i * 40503) % i }
+    let right = if i == 0 { 0 } else { (i * 30011 + 67) % i }
+    return Izraz(kind: u8(i % 61), flags: u8(i % 4), type_id: u32(i % 11),
+        loc: u32(i * 4), a: u32(left), b: u32(right))
+}
+@inline(.never)
+func buffer_walk(_ rows: inout core.Buffer<Izraz>, _ phase: u32) -> u64 {
+    var sum: u64 = 0
+    let count = rows.count()
+    for i in 0..<count {
+        let left = Int(rows[i].a)
+        let right = Int(rows[i].b)
+        sum = sum &+ u64(rows[left].type_id) &+ u64(rows[right].kind)
+        rows[i].type_id = rows[left].type_id &+ phase
+    }
+    return sum
+}
+@inline(.never)
+func column_walk(_ rows: inout core.Columns<Izraz>, _ phase: u32) -> u64 {
+    var sum: u64 = 0
+    let count = rows.count()
+    for i in 0..<count {
+        let left = Int(rows[i].a)
+        let right = Int(rows[i].b)
+        sum = sum &+ u64(rows[left].type_id) &+ u64(rows[right].kind)
+        rows[i].type_id = rows[left].type_id &+ phase
+    }
+    return sum
+}
+@inline(.never)
+func view_walk(_ view: core.ColumnsWrite<Izraz>, _ phase: u32) -> u64 {
+    var sum: u64 = 0
+    let count = view.a.count
+    for i in 0..<count {
+        let left = Int(view.a[i])
+        let right = Int(view.b[i])
+        sum = sum &+ u64(view.type_id[left]) &+ u64(view.kind[right])
+        view.type_id[i] = view.type_id[left] &+ phase
+    }
+    return sum
+}
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else { return 2 }
+    if args.count() != 4 { return 2 }
+    let mode = number(args, 1)
+    let count = number(args, 2)
+    let rounds = number(args, 3)
+    if mode < 0 || mode > 2 || count < 1 || count > 4000000 || rounds < 1 || rounds > 100000 { return 2 }
+    var sum: u64 = 0
+    if mode == 0 {
+        var rows = core.buffer<Izraz>(capacity: count)
+        for i in 0..<count { rows.append(make_row(i, count)) }
+        for pass in 0..<rounds { sum = sum &+ buffer_walk(&rows, u32(pass % 67)) }
+    } else {
+        var rows = core.columns<Izraz>(capacity: count)
+        for i in 0..<count { rows.append(make_row(i, count)) }
+        for pass in 0..<rounds {
+            if mode == 1 { sum = sum &+ column_walk(&rows, u32(pass % 67)) }
+            else {
+                let view = rows.mutable_columns()
+                sum = sum &+ view_walk(consume view, u32(pass % 67))
+            }
+        }
+    }
+    print(sum)
+    return 0
+}

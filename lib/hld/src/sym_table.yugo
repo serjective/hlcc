@@ -1,0 +1,512 @@
+import core
+import raw
+import sync
+
+public struct SymId: core.Equatable, core.Format { public let index: u32 = 0 }
+
+public const claim_none: u64 = 0xffff_ffff_ffff_ffff
+const row_block: Int = 64
+const row_block_workers: Int = 64
+public const rank_strong: u64 = 1
+public const rank_weak: u64 = 2
+public const rank_common: u64 = 3
+public const rank_lazy: u64 = 4
+public const rank_shared: u64 = 5
+@verify
+@inline(.always) public func claim(rank: u64, file: u32) -> u64
+    requires rank < 0x1_0000_0000
+    ensures MathInt(result) == MathInt(rank) * 0x1_0000_0000 + MathInt(file)
+{
+    return (rank << 32) | u64(file)
+}
+@verify
+@inline(.always) public func claim_rank(_ value: u64) -> u64
+    ensures MathInt(result) == MathInt(value) / 0x1_0000_0000
+{
+    return value >> 32
+}
+@verify
+@inline(.always) public func claim_file(_ value: u64) -> u32
+    ensures MathInt(result) == MathInt(value) % 0x1_0000_0000
+{
+    return u32(truncating: value)
+}
+
+struct ClaimAttempt {
+    let value: u64
+    let seen: u64
+    let swapped: Bool
+    let after: u64
+}
+
+spec func needs_swap(_ value: u64, _ seen: u64) -> Bool {
+    return seen > value
+}
+
+// A stale load can observe an older, larger claim. A weak compare-exchange
+// can fail even at equality. A failed attempt makes no change to the cell.
+spec func valid_attempt(_ current: u64, _ step: ClaimAttempt) -> Bool {
+    if current > step.seen { return false }
+    if step.swapped {
+        return needs_swap(step.value, step.seen) && current == step.seen &&
+            step.after == step.value
+    }
+    return step.after == current
+}
+spec func finished_offer(_ step: ClaimAttempt) -> Bool {
+    return step.swapped || !needs_swap(step.value, step.seen)
+}
+
+proof func claim_transition(_ current: u64, _ step: ClaimAttempt, _ bound: u64)
+    ensures valid_attempt(current, step) ==> step.after <= current
+    ensures valid_attempt(current, step) ==>
+        ((bound <= step.after) == (bound <= current &&
+            (!finished_offer(step) || bound <= step.value)))
+{}
+
+spec func claim_after(_ trace: Seq<ClaimAttempt>, _ count: MathInt) -> u64 {
+    if count <= 0 || count > trace.count { return claim_none }
+    return trace[count - 1].after
+}
+
+spec func valid_claims(_ trace: Seq<ClaimAttempt>, _ count: MathInt) -> Bool {
+    if count < 0 || count > trace.count { return false }
+    return forall (i: MathInt) { 0 <= i && i < count ==>
+        valid_attempt(claim_after(trace, i), trace[i]) }
+}
+
+spec func lower_bound_on_offers(_ trace: Seq<ClaimAttempt>, _ count: MathInt, _ bound: u64) -> Bool {
+    if count < 0 || count > trace.count { return false }
+    return forall (i: MathInt) { 0 <= i && i < count && finished_offer(trace[i]) ==>
+        bound <= trace[i].value }
+}
+
+// Characterize the minimum by all its lower bounds. This covers the empty
+// trace (all ones), arbitrarily interleaved offers and any number of retries.
+proof func claim_minimum(_ trace: Seq<ClaimAttempt>, _ count: MathInt, _ bound: u64)
+    requires 0 <= count && count <= trace.count
+    ensures valid_claims(trace, count) ==>
+        ((bound <= claim_after(trace, count)) == lower_bound_on_offers(trace, count, bound))
+    decreases count
+{
+    if count > 0 {
+        claim_minimum(trace, count - 1, bound)
+        claim_transition(claim_after(trace, count - 1), trace[count - 1], bound)
+    }
+}
+
+spec func covers_offers(_ a: Seq<ClaimAttempt>, _ b: Seq<ClaimAttempt>) -> Bool {
+    return forall (i: MathInt) { 0 <= i && i < a.count && finished_offer(a[i]) ==>
+        exists (j: MathInt) { 0 <= j && j < b.count && finished_offer(b[j]) &&
+            a[i].value == b[j].value } }
+}
+
+proof func claim_order(_ a: Seq<ClaimAttempt>, _ b: Seq<ClaimAttempt>)
+    ensures valid_claims(a, a.count) && valid_claims(b, b.count) &&
+        covers_offers(a, b) && covers_offers(b, a) ==>
+        claim_after(a, a.count) == claim_after(b, b.count)
+{
+    let left = claim_after(a, a.count)
+    let right = claim_after(b, b.count)
+    claim_minimum(a, a.count, left)
+    claim_minimum(b, b.count, right)
+    claim_minimum(a, a.count, right)
+    claim_minimum(b, b.count, left)
+}
+
+// A value writer needs a real winning offer. The initial all-ones cell
+// cannot authorize a writer, even if all attempted exchanges failed.
+proof func claim_origin(_ trace: Seq<ClaimAttempt>, _ count: MathInt)
+    requires 0 <= count && count <= trace.count
+    ensures valid_claims(trace, count) && claim_after(trace, count) != claim_none ==>
+        exists (i: MathInt) { 0 <= i && i < count && trace[i].swapped &&
+            trace[i].value == claim_after(trace, count) }
+    decreases count
+{
+    if count > 0 { claim_origin(trace, count - 1) }
+}
+
+proof func winning_writer(_ trace: Seq<ClaimAttempt>, _ id: SymId, _ file: Int, _ slot: Int)
+    ensures valid_claims(trace, trace.count) &&
+        writes_value(id, claim_after(trace, trace.count), file, slot) ==>
+        exists (i: MathInt) { 0 <= i && i < trace.count && trace[i].swapped &&
+            MathInt(trace[i].value) % 0x1_0000_0000 == MathInt(file) &&
+            lower_bound_on_offers(trace, trace.count, trace[i].value) }
+{
+    claim_origin(trace, trace.count)
+    claim_minimum(trace, trace.count, claim_after(trace, trace.count))
+}
+
+@verify
+@inline(.always) func better_claim(_ value: u64, _ seen: u64) -> Bool
+    ensures result == needs_swap(value, seen)
+    ensures result == (MathInt(value) / 0x1_0000_0000 < MathInt(seen) / 0x1_0000_0000 ||
+        (MathInt(value) / 0x1_0000_0000 == MathInt(seen) / 0x1_0000_0000 &&
+         MathInt(value) % 0x1_0000_0000 < MathInt(seen) % 0x1_0000_0000))
+{
+    return value < seen
+}
+
+@verify
+@inline(.always) func file_claim(_ rank: u64, _ file: u32, _ live: Bool, _ lazily: Bool) -> u64
+    requires 1 <= rank && rank <= 5
+    ensures MathInt(result) % 0x1_0000_0000 == MathInt(file)
+    ensures MathInt(result) / 0x1_0000_0000 ==
+        (if lazily && rank == 3 { if live { 7 } else { 8 } }
+         else { MathInt(rank) + (if live { 0 } else { 4 }) })
+{
+    var lowered: u64 = 0
+    if !live { lowered = rank_lazy }
+    if lazily && rank == rank_common {
+        lowered = rank_lazy
+        if !live { lowered = rank_lazy + 1 }
+    }
+    return claim(rank: rank + lowered, file: file)
+}
+
+// Room for one unfinished block per worker, including a pending row
+// that lost a slot race. Zero signals that the u32 counter could wrap.
+@verify
+func row_capacity(_ names: Int) -> Int
+    ensures (result == 0) == (names < 0 || MathInt(names) + 4096 > 0xffff_ffff)
+    ensures result != 0 ==> MathInt(result) == MathInt(names) + 4096
+    ensures 0 <= result && result <= 0xffff_ffff
+{
+    let extra = row_block * row_block_workers
+    if names < 0 || names > 0xffff_ffff - extra { return 0 }
+    return names + extra
+}
+
+proof func reservation_fits(_ names: Int, _ capacity: Int, _ used: MathInt,
+                            _ counter: u32, _ block: Bool)
+    requires 0 <= used && used < MathInt(names)
+    requires MathInt(capacity) == MathInt(names) + 4096 && capacity <= 0xffff_ffff
+    requires MathInt(counter) <= used + (if block { 63 * 64 } else { 64 * 64 })
+    ensures MathInt(counter) + (if block { 64 } else { 1 }) <= MathInt(capacity)
+{}
+
+@verify
+@inline(.always) unsafe func row_cursor(_ base: *mut u64, _ worker: Int) -> *mut u64
+    requires 0 <= worker && worker < row_block_workers
+    requires raw_aligned(base, 8)
+    requires raw_writable(base, (MathInt(worker) + 1) * 128, 16)
+    requires raw_initialized(base, (MathInt(worker) + 1) * 128, 16)
+    ensures raw_derived(result, base, (MathInt(worker) + 1) * 128)
+    ensures raw_aligned(result, 8) && raw_writable(result, 0, 16)
+    ensures raw_initialized(result, 0, 16)
+    ensures raw_disjoint(base, (MathInt(worker) + 1) * 128, result, 16)
+{
+    return raw.offset(base, by: (worker + 1) * 16)
+}
+
+spec func row_end(_ begin: MathInt, _ count: MathInt) -> MathInt {
+    return if begin + 64 < count { begin + 64 } else { count }
+}
+
+proof func separate_row_blocks(_ first: MathInt, _ second: MathInt, _ count: MathInt,
+                               _ a: SymId, _ b: SymId)
+    requires 0 <= first && first + 64 <= second && second < count
+    requires first < MathInt(a.index) && MathInt(a.index) <= row_end(first, count)
+    requires second < MathInt(b.index) && MathInt(b.index) <= row_end(second, count)
+    ensures a.index < b.index
+{}
+
+@verify
+@inline(.always) func row_limit(_ begin: Int, _ count: Int) -> Int
+    requires 0 <= begin && begin < count && count <= 0xffff_ffff
+    ensures begin < result && result <= count
+    ensures MathInt(result) == row_end(MathInt(begin), MathInt(count))
+{
+    let stop = begin + row_block
+    if stop > count { return count }
+    return stop
+}
+
+@verify
+@inline(.always) unsafe func start_rows(_ cursor: *mut u64, _ begin: Int, _ end: Int)
+    requires 0 <= begin && begin < end && end <= 0xffff_ffff
+    requires raw_aligned(cursor, 8) && raw_writable(cursor, 0, 16)
+    requires raw_initialized(cursor, 0, 16)
+    modifies raw_bytes(cursor, 0, 16)
+    ensures encodes_le64(raw_bytes(cursor, 0, 8), u64(begin))
+    ensures encodes_le64(raw_bytes(cursor, 8, 8), u64(end))
+{
+    *cursor = u64(begin)
+    *raw.offset(cursor, by: 1) = u64(end)
+}
+
+@verify
+@inline(.always) unsafe func rows_exhausted(_ cursor: *mut u64) -> Bool
+    requires raw_aligned(cursor, 8) && raw_readable(cursor, 0, 16)
+    ensures result == (little64(raw_bytes(cursor, 0, 8), 0) == little64(raw_bytes(cursor, 8, 8), 0))
+{
+    return *cursor == *raw.offset(cursor, by: 1)
+}
+
+@verify
+@inline(.always) unsafe func pending_row(_ cursor: *mut u64) -> SymId
+    requires raw_aligned(cursor, 8) && raw_readable(cursor, 0, 16)
+    requires little64(raw_bytes(cursor, 0, 8), 0) < little64(raw_bytes(cursor, 8, 8), 0)
+    requires little64(raw_bytes(cursor, 8, 8), 0) <= 0xffff_ffff
+    ensures MathInt(result.index) == little64(raw_bytes(cursor, 0, 8), 0) + 1
+    ensures 1 <= result.index && MathInt(result.index) <= little64(raw_bytes(cursor, 8, 8), 0)
+{
+    return SymId(index: u32(*cursor) + 1)
+}
+
+// The losing side of a slot race can reuse its row. Only a successful
+// publication consumes it. The end is outside the write footprint.
+@verify
+@inline(.always) unsafe func advance_row(_ cursor: *mut u64) -> u64
+    requires raw_aligned(cursor, 8) && raw_writable(cursor, 0, 8)
+    requires raw_initialized(cursor, 0, 8)
+    requires little64(raw_bytes(cursor, 0, 8), 0) < 0xffff_ffff
+    modifies raw_bytes(cursor, 0, 8)
+    ensures MathInt(result) == old(little64(raw_bytes(cursor, 0, 8), 0)) + 1
+    ensures encodes_le64(raw_bytes(cursor, 0, 8), result)
+{
+    let position = *cursor + 1
+    *cursor = position
+    return position
+}
+
+struct SymbolRow: ZeroValid {
+    var key: SymbolKey
+    var claim: sync.Atomic<u64>
+}
+
+@verify
+public func name_hash(_ bytes: ReadSpan<u8>) -> u64 {
+    var state: u64 = 0x61c8_8646_80b5_83eb ^ u64(bytes.count)
+    var i = 0
+    if bytes.count >= 64 {
+        var a: u64 = state
+        var b: u64 = 0xc2b2_ae3d_27d4_eb4f
+        var c: u64 = 0x85eb_ca77_c2b2_ae63
+        var d: u64 = 0x9e37_79b1_85eb_ca87
+        while i <= bytes.count - 32
+            invariant 0 <= i && i <= bytes.count
+            decreases MathInt(bytes.count) - MathInt(i)
+        {
+            a = (a ^ le64(bytes, i)) &* 0x9e37_79b1_85eb_ca87
+            b = (b ^ le64(bytes, i + 8)) &* 0x85eb_ca77_c2b2_ae63
+            c = (c ^ le64(bytes, i + 16)) &* 0xc2b2_ae3d_27d4_eb4f
+            d = (d ^ le64(bytes, i + 24)) &* 0x9e37_79b1_85eb_ca87
+            a = a ^ (a >> 29)
+            b = b ^ (b >> 31)
+            c = c ^ (c >> 29)
+            d = d ^ (d >> 31)
+            i += 32
+        }
+        state = (a ^ ((b << 7) | (b >> 57))) &* 0x9e37_79b1_85eb_ca87
+        state = (state ^ c ^ ((d << 13) | (d >> 51))) &* 0x85eb_ca77_c2b2_ae63
+        state = state ^ (state >> 29)
+    }
+    while i <= bytes.count - 8
+        invariant 0 <= i && i <= bytes.count
+        decreases MathInt(bytes.count) - MathInt(i)
+    {
+        let word = le64(bytes, i)
+        state = (state ^ word) &* 0x9e37_79b9_7f4a_7c15
+        state = state ^ (state >> 29)
+        i += 8
+    }
+    var tail: u64 = 0
+    if i < bytes.count && bytes.count >= 8 {
+        // The last eight bytes, some of them hashed already: one read instead of
+        // up to seven (most debug strings are short, and this was most of their hash).
+        tail = le64(bytes, bytes.count - 8)
+    } else {
+        var shift: u64 = 0
+        while i < bytes.count
+            invariant 0 <= i && i <= bytes.count
+            invariant MathInt(shift) + (MathInt(bytes.count) - MathInt(i)) * 8 <= 56
+            decreases MathInt(bytes.count) - MathInt(i)
+        {
+            tail = tail | (u64(bytes[i]) << shift)
+            shift += 8
+            i += 1
+        }
+    }
+    state = (state ^ tail) &* 0xc2b2_ae3d_27d4_eb4f
+    return state ^ (state >> 32)
+}
+// Initialize each row before publishing its ID in a slot. A worker that loses the race can
+// reuse its unpublished row. Reserve rows in per-worker blocks to prevent false sharing.
+public struct SymbolTable {
+    var row_storage: core.Buffer<SymbolRow>
+    var slot_storage: core.Buffer<sync.Atomic<u32>>
+    var rows: *mut SymbolRow
+    var slots: *mut sync.Atomic<u32>
+    var row_count: Int
+    var slot_count: Int
+    var counter_storage: core.Buffer<sync.Atomic<u32>>
+    var next: *mut sync.Atomic<u32>
+    var cursor_storage: core.Buffer<u64>
+    var cursors: *mut u64
+    public func count() -> Int {
+        var used = 0
+        unsafe { used = Int((*self.next).load(ordering: .acquiring)) }
+        if used > self.row_count { return self.row_count }
+        return used
+    }
+    @inline(.always) func row(_ id: SymId) -> *mut SymbolRow {
+        unsafe { return raw.offset(self.rows, by: row_index(id, self.row_count)) }
+    }
+    @inline(.always) func slot(_ at: Int) -> *mut sync.Atomic<u32> {
+        if at < 0 || at >= self.slot_count { core.panic("symbol slot out of range") }
+        unsafe { return raw.offset(self.slots, by: at) }
+    }
+    public func claim_of(_ id: SymId) -> u64 {
+        unsafe { return (*self.row(id)).claim.load(ordering: .relaxed) }
+    }
+    func name_of(_ id: SymId, _ files: borrowing core.Buffer<InputFile>) -> ReadSpan<u8> from files {
+        unsafe { return published_name((*self.row(id)).key, files) }
+    }
+
+    @inline(.always) func length_of(_ id: SymId) -> Int {
+        unsafe { return Int((*self.row(id)).key.length) }
+    }
+
+    mutating func reserve(_ names: Int, distinct: Int = -1) -> Bool {
+        let rows = row_capacity(names)
+        if rows == 0 { return false }
+        let slots = slot_capacity(names, distinct)
+        self.row_storage = core.buffer_zeroed<SymbolRow>(count: rows)
+        self.slot_storage = core.buffer_zeroed<sync.Atomic<u32>>(count: slots)
+        unsafe {
+            self.rows = &self.row_storage[0]
+            self.slots = &self.slot_storage[0]
+        }
+        self.row_count = rows
+        self.slot_count = slots
+        // 384 bytes with the counter at byte 192: whatever the allocation's
+        // alignment, the 128-byte line that holds it holds nothing else.
+        self.counter_storage = core.buffer_zeroed<sync.Atomic<u32>>(count: 96)
+        unsafe { self.next = &self.counter_storage[48] }
+        self.cursor_storage = core.buffer_zeroed<u64>(count: (row_block_workers + 2) * 16)
+        unsafe { self.cursors = &self.cursor_storage[0] }
+        return true
+    }
+
+    @inline(.always) func matches(_ id: SymId, _ hash: u64, _ pool: u32,
+                                  _ name: ReadSpan<u8>, _ files: borrowing core.Buffer<InputFile>) -> Bool {
+        unsafe { return published_match((*self.row(id)).key, hash, pool, name, files) }
+    }
+
+    func find(_ name: ReadSpan<u8>, _ files: borrowing core.Buffer<InputFile>) -> SymId {
+        let hash = name_hash(name)
+        let mask = self.slot_count - 1
+        var at = first_probe(hash, mask)
+        var remaining = self.slot_count
+        while remaining > 0 {
+            var current: u32 = 0
+            unsafe { current = (*self.slot(at)).load(ordering: .acquiring) }
+            if current == 0 { return SymId() }
+            let id = SymId(index: current)
+            if self.matches(id, hash, 0, name, files) { return id }
+            at = next_probe(at, mask, &remaining)
+        }
+        return SymId()
+    }
+
+    func next_row(_ worker: Int) -> SymId {
+        if worker < 0 || worker >= row_block_workers {
+            var taken: u32 = 0
+            unsafe { taken = (*self.next).fetch_add(1, ordering: .relaxed) }
+            if Int(taken) >= self.row_count { core.panic("symbol table is full") }
+            unsafe { (*raw.offset(self.rows, by: Int(taken))).claim.store(claim_none, ordering: .relaxed) }
+            return SymId(index: taken + 1)
+        }
+        unsafe {
+            let cursor = row_cursor(self.cursors, worker)
+            if rows_exhausted(cursor) {
+                let begin = Int((*self.next).fetch_add(u32(row_block), ordering: .relaxed))
+                if begin >= self.row_count { core.panic("symbol table is full") }
+                let stop = row_limit(begin, self.row_count)
+                for r in begin..<stop { (*raw.offset(self.rows, by: r)).claim.store(claim_none, ordering: .relaxed) }
+                start_rows(cursor, begin, stop)
+            }
+            return pending_row(cursor)
+        }
+    }
+
+    func used_row(_ worker: Int) {
+        if worker < 0 || worker >= row_block_workers { return }
+        unsafe { _ = advance_row(row_cursor(self.cursors, worker)) }
+    }
+
+    func intern(file: u32, at: u32, length: u32, pool: u32 = 0, worker: Int, _ files: borrowing core.Buffer<InputFile>) -> SymId {
+        let name = files[Int(file)].bytes.symbol_name(at, length)
+        return self.intern_hashed(file: file, at: at, length: length, pool: pool, hash: self.hash_of(name, pool: pool),
+            worker: worker, limit: -1, files)
+    }
+
+    @inline(.always) func hash_of(_ name: ReadSpan<u8>, pool: u32) -> u64 { return name_hash(name) ^ (u64(pool) &* 0xc2b2_ae3d_27d4_eb4f) }
+    @inline(.always) func fetch_slot(_ hash: u64) {
+        unsafe { raw.prefetch(raw.as_const(self.slot(first_probe(hash, self.slot_count - 1)))) }
+    }
+    @inline(.always) func fetch_row(_ hash: u64) {
+        unsafe {
+            let current = (*self.slot(first_probe(hash, self.slot_count - 1))).load(ordering: .acquiring)
+            if current != 0 { raw.prefetch(raw.as_const(self.row(SymId(index: current)))) }
+        }
+    }
+    // Search at most one circuit. A nonnegative limit can shorten it.
+    // A miss at the limit returns the invalid ID so merging can retry.
+    func intern_hashed(file: u32, at: u32, length: u32, pool: u32, hash: u64, worker: Int, limit: Int, _ files: borrowing core.Buffer<InputFile>) -> SymId {
+        let key = symbol_key(file, at, length, pool, hash)
+        let name = published_name(key, files)
+        let mask = self.slot_count - 1
+        var position = first_probe(hash, mask)
+        var mine: u32 = 0
+        var remaining = probe_count(self.slot_count, limit)
+        while remaining > 0 {
+            var current: u32 = 0
+            unsafe { current = (*self.slot(position)).load(ordering: .acquiring) }
+            if current == 0 {
+                if mine == 0 {
+                    mine = self.next_row(worker).index
+                    unsafe { (*self.row(SymId(index: mine))).key = key }
+                }
+                unsafe {
+                    switch (*self.slot(position)).compare_exchange(expected: 0, desired: mine, ordering: .acquiring_and_releasing, failure_ordering: .acquiring) {
+                    case .ok(_):
+                        self.used_row(worker)
+                        return SymId(index: mine)
+                    case .err(let taken): current = taken
+                    }
+                }
+            }
+            let id = SymId(index: current)
+            if self.matches(id, hash, pool, name, files) { return id }
+            position = next_probe(position, mask, &remaining)
+        }
+        return SymId()
+    }
+
+    func offer(_ id: SymId, _ value: u64) {
+        unsafe {
+            let row = self.row(id)
+            var seen = (*row).claim.load(ordering: .relaxed)
+            while better_claim(value, seen) {
+                switch (*row).claim.compare_exchange_weak(expected: seen, desired: value, ordering: .relaxed, failure_ordering: .relaxed) {
+                case .ok(_): return
+                case .err(let now): seen = now
+                }
+            }
+        }
+    }
+    func forget_claims() {
+        for i in 0..<self.count() { unsafe { (*raw.offset(self.rows, by: i)).claim.store(claim_none, ordering: .relaxed) } }
+    }
+}
+unsafe extension SymbolTable: Send {}
+unsafe extension SymbolTable: Sync {}
+func symbol_table() -> SymbolTable {
+    var table = SymbolTable(row_storage: core.buffer<SymbolRow>(capacity: 0), slot_storage: core.buffer<sync.Atomic<u32>>(capacity: 0),
+        rows: nil, slots: nil, row_count: 0, slot_count: 0, counter_storage: core.buffer<sync.Atomic<u32>>(capacity: 0), next: nil,
+        cursor_storage: core.buffer<u64>(capacity: 0), cursors: nil)
+    _ = table.reserve(256)
+    return consume table
+}

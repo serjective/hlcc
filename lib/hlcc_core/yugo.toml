@@ -1,0 +1,13 @@
+[package]
+name = "hlcc_core"
+version = "0.1.0"
+kind = "library"
+yugo = "0.1"
+
+[profile.debug]
+optimization = 0
+overflow-checks = true
+
+[profile.release]
+optimization = 2
+overflow-checks = true

@@ -1,0 +1,125 @@
+import core
+import test
+import hlcc_core
+
+func word(_ bytes: borrowing core.Buffer<u8>, _ at: Int) -> u32 {
+    return u32(bytes[at]) | (u32(bytes[at + 1]) << 8) | (u32(bytes[at + 2]) << 16) | (u32(bytes[at + 3]) << 24)
+}
+@test func accra_osu_writes_an_arm64_macho_object() {
+    var symbols = hlcc_core.interner()
+    let module = test.expect_ok(hlcc_core.demonstration(hlcc_core.Target(platform: .macos_arm64), &symbols))
+    let backend = OsuBackend()
+    assert(backend.capabilities().objects && !backend.capabilities().llvm_ir && backend.capabilities().assembly)
+    let artifact = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions()))
+    assert(artifact.kind == .object && artifact.bytes.count() > 67)
+    assert(word(artifact.bytes, 0) == 0xfeed_facf && word(artifact.bytes, 4) == 0x0100_000c && word(artifact.bytes, 12) == 1)
+}
+@test func labadi_osu_refuses_what_it_cannot_compile_by_name() {
+    var symbols = hlcc_core.interner()
+    let module = test.expect_ok(hlcc_core.demonstration(hlcc_core.Target(platform: .macos_arm64), &symbols))
+    let backend = OsuBackend()
+    _ = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(optimization: 2)))
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions(kind: .llvm_ir))).code == .unsupported)
+    var instrumented = hlcc_core.CodeOptions()
+    instrumented.sanitize = hlcc_core.sanitize_hwaddress
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions(code: instrumented))).code == .unsupported)
+    var patched = hlcc_core.CodeOptions()
+    patched.patchable_entry = 2
+    patched.patchable_prefix = 3
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions(code: patched))).code == .unsupported)
+    patched.patchable_prefix = 1
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions(code: patched))).code == .unsupported)
+    let bare = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions())).bytes.count()
+    var guarded = hlcc_core.CodeOptions()
+    guarded.stack_protector = 3
+    assert(test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(code: guarded))).bytes.count() > bare)
+    guarded.guard_register = 1
+    guarded.guard_offset = 1272
+    assert(test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(code: guarded))).bytes.count() > bare)
+    guarded.guard_offset = 3
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions(code: guarded))).code == .unsupported)
+    var signed = hlcc_core.CodeOptions()
+    signed.sign_return = 1
+    signed.branch_targets = true
+    let with_signing = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(code: signed))).bytes.count()
+    signed.shadow_call_stack = true
+    signed.zero_call_used = 9
+    assert(with_signing > bare && test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(code: signed))).bytes.count() > with_signing)
+    var plain = hlcc_core.CodeOptions()
+    plain.no_tail_calls = true
+    plain.frame_pointers = .all
+    plain.reserved_platform_register = true
+    _ = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions(code: plain)))
+    let linux = test.expect_ok(hlcc_core.demonstration(hlcc_core.Target(platform: .linux_arm64), &symbols))
+    let elf = test.expect_ok(backend.emit(linux, symbols, hlcc_core.EmitOptions()))
+    assert(word(elf.bytes, 0) == 0x464c_457f && elf.bytes[4] == 2 && elf.bytes[5] == 1 && elf.bytes[16] == 1 && elf.bytes[18] == 183)
+    let spelled = test.expect_ok(backend.emit(linux, symbols, hlcc_core.EmitOptions(kind: .assembly)))
+    assert(spelled.kind == .assembly && spelled.bytes.count() > 67 && spelled.bytes[0] == 9 && spelled.bytes[1] == b'.' && spelled.bytes[2] == b's')
+}
+@test func plovdiv_osu_rejects_malformed_and_checked_mir() {
+    var symbols = hlcc_core.interner()
+    var module = hlcc_core.module(hlcc_core.Target(platform: .macos_arm64))
+    let backend = OsuBackend()
+    _ = test.expect_ok(backend.emit(module, symbols, hlcc_core.EmitOptions()))
+    let i32 = test.expect_ok(module.types.integer(32))
+    let none: [hlcc_core.TypeId; 0] = []
+    let signature = test.expect_ok(module.types.function(i32, none[0..<0]))
+    var body = hlcc_core.function(test.expect_ok(symbols.intern(core.string_bytes("main"))), signature, module.types)
+    let a = body.constant(i32, 60)
+    let b = body.constant(i32, 7)
+    body.ret(body.binary(.add, i32, a, b, overflow: .checked))
+    _ = module.add(consume body)
+    assert(!backend.capabilities().checked_arithmetic)
+    assert(test.expect_err(backend.emit(module, symbols, hlcc_core.EmitOptions())).code == .unsupported)
+    var nameless = hlcc_core.module(hlcc_core.Target(platform: .macos_arm64))
+    let empty = test.expect_ok(nameless.types.function(nameless.types.void(), none[0..<0]))
+    _ = nameless.add(hlcc_core.declaration(hlcc_core.SymbolId(), empty))
+    assert(test.expect_err(backend.emit(nameless, symbols, hlcc_core.EmitOptions())).code == .invalid_mir)
+}
+func read(_ text: StaticString, _ symbols: inout hlcc_core.Interner) -> hlcc_core.Module {
+    return test.expect_ok(hlcc_core.parse_module(core.string_bytes(text), hlcc_core.Target(platform: .macos_arm64), &symbols))
+}
+@test func tamale_code_options_are_honoured_or_refused() {
+    var symbols = hlcc_core.interner()
+    let backend = OsuBackend()
+    var general = hlcc_core.CodeOptions()
+    general.general_registers_only = true
+    let plain = test.expect_ok(hlcc_core.demonstration(hlcc_core.Target(platform: .macos_arm64), &symbols))
+    _ = test.expect_ok(backend.emit(plain, symbols, hlcc_core.EmitOptions(code: general)))
+    let floating = read("function tema fn(f64) -> f64 {\nb1(%1: f64):\n  %2 = float_add f64 %1, %1\n  return %2\n}\n", &symbols)
+    let refused = test.expect_err(backend.emit(floating, symbols, hlcc_core.EmitOptions(code: general)))
+    assert(refused.code == .unsupported && refused.subject == symbols.find(core.string_bytes("tema")))
+    let large = read("function main fn() -> i32 {\nb1():\n  %1 = slot 6700 align 8\n  %2 = constant i32 67\n  return %2\n}\n", &symbols)
+    var limited = hlcc_core.CodeOptions()
+    limited.frame_limit = 4096
+    let warned = test.expect_ok(backend.emit(large, symbols, hlcc_core.EmitOptions(code: limited)))
+    assert(warned.warnings.count() == 1 && warned.warnings[0].severity == .warning && warned.warnings[0].warning == hlcc_core.warning_frame_larger_than)
+    assert(warned.warnings[0].number > 6700 && warned.bytes.count() > 67)
+    limited.frame_limit_fatal = true
+    let over = test.expect_err(backend.emit(large, symbols, hlcc_core.EmitOptions(code: limited)))
+    assert(over.code == .backend_failure && over.number > 6700 && over.subject == symbols.find(core.string_bytes("main")))
+    limited.frame_limit = 67000
+    _ = test.expect_ok(backend.emit(large, symbols, hlcc_core.EmitOptions(code: limited)))
+    var aligned = hlcc_core.CodeOptions()
+    aligned.function_alignment = 64
+    _ = test.expect_ok(backend.emit(plain, symbols, hlcc_core.EmitOptions(code: aligned)))
+    aligned.function_alignment = 67
+    assert(test.expect_err(backend.emit(plain, symbols, hlcc_core.EmitOptions(code: aligned))).code == .unsupported)
+}
+@test func bolgatanga_calls_of_complaining_functions() {
+    var symbols = hlcc_core.interner()
+    let backend = OsuBackend()
+    let fatal = read("declare error \"do not call abena\" abena fn() -> void\ndeclare warning \"kwesi is old\" kwesi fn() -> void\nfunction main fn() -> i32 {\nb1():\n  %1 = constant i32 67\n  call abena()\n  return %1\n}\n", &symbols)
+    let said = test.expect_err(backend.emit(fatal, symbols, hlcc_core.EmitOptions()))
+    assert(said.code == .backend_failure && said.subject == symbols.find(core.string_bytes("do not call abena")))
+    let mild = read("declare error \"do not call abena\" abena fn() -> void\ndeclare warning \"kwesi is old\" kwesi fn() -> void\nfunction main fn() -> i32 {\nb1():\n  %1 = constant i32 67\n  call kwesi()\n  return %1\n}\n", &symbols)
+    var code = hlcc_core.CodeOptions()
+    code.attribute_warnings = 0
+    _ = test.expect_ok(backend.emit(mild, symbols, hlcc_core.EmitOptions(code: code)))
+    code.attribute_warnings = 2
+    assert(test.expect_err(backend.emit(mild, symbols, hlcc_core.EmitOptions(code: code))).code == .backend_failure)
+    code.attribute_warnings = 1
+    let told = test.expect_ok(backend.emit(mild, symbols, hlcc_core.EmitOptions(code: code)))
+    assert(told.warnings.count() == 1 && told.warnings[0].warning == hlcc_core.warning_attribute_warning)
+    assert(told.warnings[0].subject == symbols.find(core.string_bytes("kwesi is old")))
+}

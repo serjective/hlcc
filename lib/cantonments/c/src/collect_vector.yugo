@@ -1,0 +1,212 @@
+import core
+import hlcc_core
+
+extension Collect {
+    mutating func mask_type(_ ty: QualType, _ loc: u32) -> QualType {
+        let lane = self.types.lane(ty)
+        var signed = lane
+        if !self.types.is_signed(lane) || self.types.kind(lane) == .char || self.types.is_floating(lane) {
+            var bytes: u64 = 0
+            if case .ok(let layout) = self.types.layout(lane) { bytes = layout.size }
+            signed = self.types.int()
+            if bytes == 1 { signed = self.types.signed_char() }
+            else if bytes == 2 { signed = self.types.short() }
+            else if bytes == 8 {
+                signed = self.types.long()
+                if self.types.kind(lane) == .unsigned_long_long { signed = self.types.long_long() }
+            }
+        }
+        switch self.types.vector(signed, self.types.lanes(ty)) {
+        case .ok(let made): return made
+        case .err(let problem):
+            self.fail_with(problem, loc)
+            return ty
+        }
+    }
+
+    mutating func splatted(_ scalar: ExprId, _ ty: QualType, _ loc: u32) -> ExprId {
+        let fits = self.types.is_integer(self.type_of(scalar)) || (self.types.is_floating(self.types.lane(ty)) && self.types.is_arithmetic(self.type_of(scalar)))
+        if !fits {
+            self.fail("beside a vector an operand is a vector of the same type or a number its lanes can hold", loc)
+            return ExprId()
+        }
+        let lane = self.convert(scalar, self.types.lane(ty), loc, explicit: true)
+        if lane.index == 0 { return lane }
+        self.temporaries += 1
+        return self.conversion(.splat, lane, ty.unqualified(), loc)
+    }
+
+    mutating func vector_binary(_ kind: ExprKind, _ left: ExprId, _ right: ExprId, _ loc: u32) -> ExprId {
+        var first = left
+        var second = right
+        var ty = self.type_of(left).unqualified()
+        let both = self.types.is_vector(self.type_of(left)) && self.types.is_vector(self.type_of(right))
+        if both {
+            if ty != self.type_of(right).unqualified() {
+                self.fail("the vectors of an operator must have one type; cast one of them", loc)
+                return ExprId()
+            }
+        } else if self.types.is_vector(self.type_of(left)) { second = self.splatted(right, ty, loc) }
+        else {
+            ty = self.type_of(right).unqualified()
+            first = self.splatted(left, ty, loc)
+        }
+        if first.index == 0 || second.index == 0 { return ExprId() }
+        var result = ty
+        let floats = self.types.is_floating(self.types.lane(ty))
+        if floats && (kind == .bit_and || kind == .bit_or || kind == .bit_xor || kind == .shift_left || kind == .shift_right || kind == .remainder) {
+            self.fail("this operator does not take vectors of floats", loc)
+            return ExprId()
+        }
+        if floats && kind == .divide {
+            self.temporaries += 1
+            return self.node(kind, ty, loc, first.index, second.index)
+        }
+        switch kind {
+        case .add, .subtract, .multiply, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right: result = ty
+        case .less, .less_equal, .greater, .greater_equal, .equal, .not_equal: result = self.mask_type(ty, loc)
+        case .divide, .remainder:
+            self.unsupported("division of vectors of integers is not supported", loc)
+            return ExprId()
+        default:
+            self.fail("this operator does not take vectors", loc)
+            return ExprId()
+        }
+        self.temporaries += 1
+        return self.node(kind, result, loc, first.index, second.index)
+    }
+
+    mutating func vector_unary(_ kind: ExprKind, _ operand: ExprId, _ loc: u32) -> ExprId {
+        if kind != .negate && kind != .bit_not {
+            self.fail("this operator does not take a vector", loc)
+            return ExprId()
+        }
+        if kind == .bit_not && self.types.is_floating(self.types.lane(self.type_of(operand))) {
+            self.fail("this operator does not take a vector of floats", loc)
+            return ExprId()
+        }
+        self.temporaries += 1
+        return self.node(kind, self.type_of(operand).unqualified(), loc, operand.index)
+    }
+
+    public mutating func lane_of(_ vector: ExprId, _ index: ExprId, _ loc: u32) -> ExprId {
+        let ty = self.type_of(vector)
+        guard case .ok(let pointer) = self.types.pointer(self.types.lane(ty).with(ty.qualifiers())) else { return ExprId() }
+        let whole = self.address_of(vector, loc)
+        if whole.index == 0 { return whole }
+        let first = self.conversion(.pointer, whole, pointer, loc)
+        return self.dereference(self.binary(.add, first, index, loc), loc)
+    }
+
+    mutating func vector_cast(_ source: ExprId, _ ty: QualType, _ loc: u32) -> ExprId {
+        let from = self.type_of(source)
+        var same = false
+        if case .ok(let have) = self.types.layout(from) {
+            if case .ok(let want) = self.types.layout(ty) { same = have.size == want.size }
+        }
+        if !self.types.is_vector(from) || !same {
+            self.fail("a cast to a vector type takes a vector of the same size", loc)
+            return ExprId()
+        }
+        return self.conversion(.reinterpret, source, ty.unqualified(), loc)
+    }
+
+    mutating func lanes_to_float(_ arguments: ReadSpan<u32>, _ loc: u32) -> ExprId {
+        if arguments.count != 1 {
+            self.fail("wrong number of arguments to a builtin", loc)
+            return ExprId()
+        }
+        let given = self.value(ExprId(index: arguments[0]))
+        if given.index == 0 { return ExprId() }
+        let ty = self.type_of(given).unqualified()
+        var bytes: u64 = 0
+        if self.types.is_vector(ty) && self.types.is_integer(self.types.lane(ty)) { if case .ok(let lane) = self.types.layout(self.types.lane(ty)) { bytes = lane.size } }
+        if bytes != 4 && bytes != 8 {
+            self.fail("this builtin takes a vector of 32-bit or 64-bit integers", loc)
+            return ExprId()
+        }
+        var lane = self.types.float()
+        if bytes == 8 { lane = self.types.double() }
+        switch self.types.vector(lane, self.types.lanes(ty)) {
+        case .ok(let made):
+            self.temporaries += 1
+            return self.node(.lanes_to_float, made, loc, given.index)
+        case .err(let problem):
+            self.fail_with(problem, loc)
+            return ExprId()
+        }
+    }
+
+    mutating func lanes_fused(_ arguments: ReadSpan<u32>, _ loc: u32) -> ExprId {
+        if arguments.count != 3 {
+            self.fail("wrong number of arguments to a builtin", loc)
+            return ExprId()
+        }
+        let x = self.value(ExprId(index: arguments[0]))
+        let y = self.value(ExprId(index: arguments[1]))
+        let z = self.value(ExprId(index: arguments[2]))
+        if x.index == 0 || y.index == 0 || z.index == 0 { return ExprId() }
+        let ty = self.type_of(x).unqualified()
+        if !self.types.is_vector(ty) || !self.types.is_floating(self.types.lane(ty)) || self.type_of(y).unqualified() != ty || self.type_of(z).unqualified() != ty {
+            self.fail("this builtin takes three vectors of floats of one type", loc)
+            return ExprId()
+        }
+        let product = self.vector_binary(.multiply, x, y, loc)
+        if product.index == 0 { return product }
+        self.temporaries += 1
+        return self.node(.lanes_fused, ty, loc, product.index, z.index)
+    }
+
+    mutating func lanes_to_integer(_ arguments: ReadSpan<u32>, _ unsigned: Bool, _ loc: u32) -> ExprId {
+        if arguments.count != 1 {
+            self.fail("wrong number of arguments to a builtin", loc)
+            return ExprId()
+        }
+        let given = self.value(ExprId(index: arguments[0]))
+        if given.index == 0 { return ExprId() }
+        let ty = self.type_of(given).unqualified()
+        if !self.types.is_vector(ty) || !self.types.is_floating(self.types.lane(ty)) {
+            self.fail("this builtin takes a vector of floats", loc)
+            return ExprId()
+        }
+        var lane = self.types.int()
+        if unsigned { lane = self.types.unsigned_int() }
+        if self.types.kind(self.types.lane(ty)) == .double {
+            lane = self.types.long()
+            if unsigned { lane = self.types.unsigned_long() }
+        }
+        switch self.types.vector(lane, self.types.lanes(ty)) {
+        case .ok(let made):
+            self.temporaries += 1
+            var without: u32 = 0
+            if unsigned { without = 1 }
+            return self.node(.lanes_to_integer, made, loc, given.index, without)
+        case .err(let problem):
+            self.fail_with(problem, loc)
+            return ExprId()
+        }
+    }
+
+    mutating func vector_builtin(_ kind: ExprKind, _ arguments: ReadSpan<u32>, _ loc: u32) -> ExprId {
+        if arguments.count != 2 {
+            self.fail("wrong number of arguments to a builtin", loc)
+            return ExprId()
+        }
+        let first = self.value(ExprId(index: arguments[0]))
+        let second = self.value(ExprId(index: arguments[1]))
+        if first.index == 0 || second.index == 0 { return ExprId() }
+        let a = self.type_of(first).unqualified()
+        let b = self.type_of(second).unqualified()
+        var bytes = self.types.is_vector(a) && self.types.is_vector(b)
+        if bytes {
+            if case .ok(let lane) = self.types.layout(self.types.lane(a)) { bytes = lane.size == 1 }
+            if case .ok(let lane) = self.types.layout(self.types.lane(b)) { bytes = bytes && lane.size == 1 }
+        }
+        if !bytes || (kind == .table_lookup && self.types.lanes(a) != 16) || (kind == .polynomial_multiply && a != b) {
+            self.fail("this builtin takes vectors of bytes: a table of 16 and indexes, or two of one type to multiply", loc)
+            return ExprId()
+        }
+        self.temporaries += 1
+        return self.node(kind, b, loc, first.index, second.index)
+    }
+}

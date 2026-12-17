@@ -1,0 +1,144 @@
+import core
+import test
+
+func script_of(_ text: StaticString) -> Result<VersionScript, Problem> { return read_version_script(core.string_bytes(text)) }
+func says(_ script: borrowing VersionScript, _ name: StaticString) -> (Bool, Bool, u16) { return script.version_of(core.string_bytes(name)) }
+
+@test func ada_wildcards_match_like_the_shell() {
+    let cases: [(StaticString, StaticString, Bool); 12] = [("*", "kofi", true), ("ko*", "kofi", true), ("ko*", "ama", false), ("k?fi", "kofi", true),
+        ("k?fi", "kfi", false), ("*fi", "kofi", true), ("k*f*", "kente_fi", true), ("[a-k]ofi", "kofi", true), ("[!k]ofi", "kofi", false),
+        ("_*", "_kofi", true), ("_*", "kofi_", false), ("a*b*c", "aXbYbZc", true)]
+    for (pattern, name, wanted) in cases {
+        assert(glob_matches(core.string_bytes(pattern), core.string_bytes(name)) == wanted)
+    }
+}
+@test func akuse_version_nodes_give_versions_and_keep_the_rest_local() {
+    let script = test.expect_ok(script_of("""
+        # zlib-like
+        ZLIB_1.2.0 {
+          global:
+            compressBound; deflate*;
+          local:
+            deflate_copyright;
+            _*;
+        };
+        /* added later */
+        ZLIB_1.2.9 { inflateCodesUsed; "kofi ama"; } ZLIB_1.2.0;
+        """))
+    assert(script.nodes.count() == 2)
+    assert(core.bytes_equal(script.node_name(1), core.string_bytes("ZLIB_1.2.9")) && script.nodes[1].parent_length == 10)
+    assert(says(script, "compressBound") == (true, false, 2))
+    assert(says(script, "deflate_copyright") == (true, true, 2))
+    assert(says(script, "deflateInit_") == (true, false, 2))
+    assert(says(script, "_tr_init") == (true, true, 2))
+    assert(says(script, "inflateCodesUsed") == (true, false, 3))
+    assert(says(script, "kofi ama") == (true, false, 3))
+    assert(says(script, "crc32") == (false, false, 1))
+    let plain = test.expect_ok(script_of("{ global: kofi; ama*; local: *; };"))
+    assert(plain.nodes.count() == 0 && says(plain, "kofi") == (true, false, 1) && says(plain, "amanfo") == (true, false, 1))
+    assert(says(plain, "yaw") == (true, true, 1))
+}
+@test func tsito_malformed_version_scripts_are_refused() {
+    let wrong: [(StaticString, StaticString); 8] = [
+        ("V1 { global: kofi; ", "version script node is not closed"),
+        ("V1 { kofi } ama", "version script node is not followed by ';'"),
+        ("V1 { kofi ama; };", "version script name is not followed by ';'"),
+        ("V1 { open: kofi; };", "version script section is neither global: nor local:"),
+        ("V2 { kofi; } V1;", "version script names a parent version it does not define"),
+        ("V1 { extern \"Rust\" { kofi::*; }; };", "extern block for a language other than C and C++ in a version script"),
+        ("V1 { extern \"C++\" { extern \"C\" { kofi; }; }; };", "an extern block inside another in a version script"),
+        ("{ kofi; }; V1 { ama; };", "a version script node without a name must be the only one")]
+    for (text, message) in wrong {
+        let problem = test.expect_err(script_of(text))
+        assert(core.bytes_equal(core.string_bytes(problem.message), core.string_bytes(message)))
+    }
+}
+@test func asesewa_overlapping_wildcards_resolve_as_gnu_ld_resolves_them() {
+    let later = test.expect_ok(script_of("V1 { global: f*; local: *; }; V2 { global: fu*; };"))
+    assert(says(later, "fufu") == (true, false, 3) && says(later, "banku") == (true, true, 2))
+    let three = test.expect_ok(script_of("V1 { global: ba*; }; V2 { global: b*; }; V3 { global: bank*; };"))
+    assert(says(three, "banku") == (true, false, 4) && says(three, "fufu") == (false, false, 1))
+    let either = test.expect_ok(script_of("V1 { local: fu*; }; V2 { global: f*; };"))
+    assert(says(either, "fufu") == (true, false, 3))
+    let same = test.expect_ok(script_of("V1 { global: f*; local: fu*; };"))
+    assert(says(same, "fufu") == (true, false, 2))
+    let hidden = test.expect_ok(script_of("V1 { global: *; local: b*; };"))
+    assert(says(hidden, "fufu") == (true, false, 2) && says(hidden, "banku") == (true, true, 2))
+    let before = test.expect_ok(script_of("V1 { local: fu*; }; V2 { global: *; };"))
+    assert(says(before, "fufu") == (true, true, 2) && says(before, "banku") == (true, false, 3))
+    let stars = test.expect_ok(script_of("V1 { global: *; local: *; };"))
+    assert(says(stars, "fufu") == (true, false, 2))
+    let two = test.expect_ok(script_of("V1 { global: *; }; V2 { global: *; };"))
+    assert(says(two, "fufu") == (true, false, 3))
+    let weak = test.expect_ok(script_of("V1 { global: f*; }; V2 { global: *; };"))
+    assert(says(weak, "fufu") == (true, false, 2) && says(weak, "banku") == (true, false, 3))
+}
+@test func nkawkaw_a_backslash_makes_the_next_character_stand_for_itself() {
+    let script = test.expect_ok(script_of("V1 { global: fufu\\?; ban\\*; fu\\fu; };"))
+    assert(says(script, "fufu?") == (true, false, 2) && says(script, "fufus") == (false, false, 1))
+    assert(says(script, "ban*") == (true, false, 2) && says(script, "banku") == (false, false, 1))
+    assert(says(script, "fufu") == (true, false, 2))
+    assert(glob_matches(core.string_bytes("k[\\]o]fi"), core.string_bytes("k]fi")) && glob_matches(core.string_bytes("k[^\\]o]fi"), core.string_bytes("kafi")))
+    assert(!glob_matches(core.string_bytes("k[^\\]o]fi"), core.string_bytes("k]fi")) && !glob_matches(core.string_bytes("kofi\\"), core.string_bytes("kofi")))
+}
+@test func akwatia_cxx_names_read_as_their_declarations() {
+    let cases: [(StaticString, StaticString); 22] = [
+        ("_Z3fooii", "foo(int, int)"),
+        ("_ZN2ns7versionEv", "ns::version()"),
+        ("_ZN3FooC1ERKS_", "Foo::Foo(Foo const&)"),
+        ("_ZN3FooD0Ev", "Foo::~Foo()"),
+        ("_ZNK3Foo3barEPFivE", "Foo::bar(int (*)()) const"),
+        ("_ZN3fooIiE3barEv", "foo<int>::bar()"),
+        ("_Z3fooIiET_S0_", "int foo<int>(int)"),
+        ("_ZTV3Foo", "vtable for Foo"),
+        ("_ZTI3Foo", "typeinfo for Foo"),
+        ("_ZL3foov", "foo()"),
+        ("_ZnwmRKSt9nothrow_t", "operator new(unsigned long, std::nothrow_t const&)"),
+        ("_Z1fv.cold", "f() [clone .cold]"),
+        ("_ZGVZ3foovE1x", "guard variable for foo()::x"),
+        ("_ZGVNSt10moneypunctIcLb0EE2idE", "guard variable for std::moneypunct<char, false>::id"),
+        ("_ZNSt6vectorIiSaIiEE9push_backERKi", "std::vector<int, std::allocator<int> >::push_back(int const&)"),
+        ("_ZStlsIwSt11char_traitsIwEERSt13basic_ostreamIT_T0_ES6_PKS3_",
+            "std::basic_ostream<wchar_t, std::char_traits<wchar_t> >& std::operator<< <wchar_t, std::char_traits<wchar_t> >(std::basic_ostream<wchar_t, std::char_traits<wchar_t> >&, wchar_t const*)"),
+        ("_ZNSt8ios_base7failureB5cxx11D0Ev", "std::ios_base::failure[abi:cxx11]::~failure()"),
+        ("_ZN12_GLOBAL__N_14kofiEv", "(anonymous namespace)::kofi()"),
+        ("_ZN4llvm2cl3optIbLb0ENS0_6parserIbEEEC2IJA13_cNS0_4descENS0_11initializerIbEENS0_3catEEEEDpRKT_",
+            "llvm::cl::opt<bool, false, llvm::cl::parser<bool> >::opt<char [13], llvm::cl::desc, llvm::cl::initializer<bool>, llvm::cl::cat>(char const (&) [13], llvm::cl::desc const&, llvm::cl::initializer<bool> const&, llvm::cl::cat const&)"),
+        ("_ZZN5Lexer11read_numberEvENK3$_0clEm", "Lexer::read_number()::$_0::operator()(unsigned long) const"),
+        ("_ZN4llvm11PassManagerINS_6ModuleENS_15AnalysisManagerIS1_JEEEJEED2Ev",
+            "llvm::PassManager<llvm::Module, llvm::AnalysisManager<llvm::Module>>::~PassManager()"),
+        ("_ZN3ama4kofiIJidEEEvDpT_", "void ama::kofi<int, double>(int, double)")]
+    for (name, wanted) in cases {
+        let shown = test.expect_some(demangle_cxx(core.string_bytes(name)))
+        assert(core.bytes_equal(shown.span(), core.string_bytes(wanted)))
+    }
+    for name in ["kofi", "_Z", "_Z3fo", "_ZN3foo", "_Z3fooM3FooFivE", "_Z1fIXadL_Z1gvEEEvv", "_ZGTtN3foo3barEv", "_Z3fooDtfp_E", "_R3foo", "_Z3fooS9_"] {
+        if case .some(_) = demangle_cxx(core.string_bytes(name)) { assert(false) }
+    }
+    let rust = test.expect_some(demangled_name(core.string_bytes("_ZN4core3fmt9Formatter3pad17h0123456789abcdefE")))
+    assert(core.bytes_equal(rust.span(), core.string_bytes("core::fmt::Formatter::pad")))
+    let escaped = test.expect_some(demangled_name(core.string_bytes("_ZN49_$LT$kente..Cloth$u20$as$u20$core..fmt..Debug$GT$3fmt17h0123456789abcdefE")))
+    assert(core.bytes_equal(escaped.span(), core.string_bytes("<kente::Cloth as core::fmt::Debug>::fmt")))
+    var deep = core.buffer<u8>(capacity: 512)
+    for byte in core.string_bytes("_Z1f") { deep.append(byte) }
+    for _ in 0..<400 { deep.append(80) }
+    deep.append(105)
+    if case .some(_) = demangle_cxx(deep.span()) { assert(false) }
+}
+@test func kibi_extern_cxx_patterns_name_declarations() {
+    let script = test.expect_ok(script_of("""
+        V1 {
+          global:
+            extern "C++" { "ns::version()"; ama::*; kofi; };
+            extern "C" { yaw; }
+            plain*;
+          local: *;
+        };
+        """))
+    assert(script.has_cxx && script.patterns.count() == 6)
+    assert(says(script, "_ZN2ns7versionEv") == (true, false, 2))
+    assert(says(script, "_ZN3ama4kofiEi") == (true, false, 2) && says(script, "_ZN3ama5InnerC1Ev") == (true, false, 2))
+    assert(says(script, "kofi") == (true, false, 2) && says(script, "yaw") == (true, false, 2) && says(script, "plain_one") == (true, false, 2))
+    assert(says(script, "_ZN2ns7versionEi") == (true, true, 2) && says(script, "_ZN2ns5otherEv") == (true, true, 2))
+    assert(says(script, "_Z4kofiv") == (true, true, 2))
+}

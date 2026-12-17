@@ -1,0 +1,189 @@
+import core
+import io
+import raw
+import sync
+import system
+
+func mach_write(_ output: borrowing Mutex<system.File>, _ bytes: ReadSpan<u8>, _ begin: Int, _ end: Int) -> Bool {
+    let file = core.lock_mutex(output)
+    let sequential = begin == 0 && end == bytes.count
+    var pos = begin
+    while pos < end {
+        let part = bytes[pos..<core.min(pos + (8 << 20), end)]
+        let result = if sequential { file.pointee.write(part) } else { file.pointee.write_at(part, offset: pos) }
+        guard case .ok(let n) = result, n > 0 && n <= part.count else { return false }
+        pos += n
+    }
+    return true
+}
+
+extension MachLink {
+    mutating func emit(_ image: ImageBytes, _ edit: MachEdit, _ data: ReadSpan<u8>, _ symbols: borrowing MachNlist, _ pool: borrowing Pool,
+        _ fixes: borrowing core.Buffer<MachFix>, _ frames: inout core.Buffer<MachFrame>) -> Result<(), Problem> {
+        _ = self.commands(image, edit)
+        image.put_bytes(self.linkedit, data)
+        symbols.write(image, edit, pool)
+        for i in 0..<self.stubs.count() {
+            image.put32(edit.indirect + i * 4, u32(self.targets[self.stubs[i]].out_index))
+        }
+        for i in 0..<self.got.count() {
+            let t = self.targets[self.got[i]]
+            image.put32(edit.indirect + (self.stubs.count() + i) * 4, if t.file == -1 { u32(t.out_index) } else { 0x80000000 })
+        }
+        self.mark("emit symbol and string tables")
+        self.write_code(image, pool, fixes)?
+        self.write_unwind(image, &frames)?
+        self.mark("copy, relocate and unwind")
+        return .ok(())
+    }
+    mutating func write_file(_ output: borrowing Mutex<system.File>, _ edit: MachEdit, _ data: ReadSpan<u8>, _ symbols: borrowing MachNlist, _ pool: borrowing Pool,
+        _ fixes: borrowing core.Buffer<MachFix>, _ frames: inout core.Buffer<MachFrame>) -> Result<(), Problem> {
+        let bad = malformed("cannot write Mach-O output")
+        if edit.size >= 1048576 {
+            let file = core.lock_mutex(output)
+            if case .err(_) = file.pointee.resize(size: edit.size) { return .err(bad) }
+        }
+        self.mark("prepare output")
+        var bytes = core.buffer_zeroed<u8>(count: edit.size)
+        var view = ImageBytes(base: nil, count: edit.size)
+        unsafe { view = ImageBytes(base: &bytes[0], count: edit.size) }
+        self.emit(view, edit, data, symbols, pool, fixes, &frames)?
+        // The UUID is the final load command. Leave the header and the
+        // signature for after the page hashes and UUID are final.
+        let start = mach_up(self.header, 16384)
+        let end = edit.signature & ~0x3fff
+        if edit.size >= (16 << 20) && pool.width() > 1 && start < end {
+            self.sign(view, edit, pool, output, start, end)?
+            self.mark("sign and write body")
+            if !mach_write(output, bytes.span(), 0, start) || !mach_write(output, bytes.span(), end, edit.size) {
+                return .err(bad)
+            }
+        } else {
+            self.sign(view, edit, pool, output, 0, 0)?
+            self.mark("UUID and signature")
+            if !mach_write(output, bytes.span(), 0, edit.size) { return .err(bad) }
+        }
+        return .ok(())
+    }
+    mutating func publish(_ edit: MachEdit, _ data: ReadSpan<u8>, _ symbols: borrowing MachNlist, _ pool: borrowing Pool, _ fixes: borrowing core.Buffer<MachFix>,
+        _ frames: inout core.Buffer<MachFrame>) -> Result<(), Problem> uses system.Files {
+        let allocator = core.system_allocator()
+        let name = self.plan.output
+        var temp = mach_path(name.span(), ".hld-")
+        var stamp = 0
+        unsafe { stamp = sync.monotonic_nanoseconds() }
+        while stamp > 0 { temp.append(48 + u8(stamp % 10)); stamp /= 10 }
+        let mode = system.OpenOptions(access: .read_write, creation: .create_new, permissions: 493)
+        guard case .ok(let here) = system.Files.directory(core.string_bytes("."), allocator: allocator) else { return .err(malformed("cannot open current directory")) }
+        guard case .ok(let file) = system.Files.open_with(temp.span(), options: mode, allocator: allocator) else {
+            return .err(malformed("cannot create Mach-O output"))
+        }
+        let output = core.mutex(consume file)
+        let written = self.write_file(output, edit, data, symbols, pool, fixes, &frames)
+        self.mark("write image")
+        let held = core.lock_mutex(output)
+        let closed = held.pointee.close()
+        self.mark("close image")
+        if case .err(let e) = written { cli_remove(temp.span()); return .err(e) }
+        if case .err(_) = closed { cli_remove(temp.span()); return .err(malformed("cannot close Mach-O output")) }
+        if case .err(_) = here.rename(temp.span(), to: name.span(), allocator: allocator) {
+            cli_remove(temp.span()); return .err(malformed("cannot publish Mach-O output"))
+        }
+        return .ok(())
+    }
+    mutating func execute(_ files: inout CliFiles) -> Result<(), Problem> uses system.Files {
+        self.mark("start")
+        var archives = core.buffer<MachArchive>(capacity: 16)
+        var indexed = core.buffer<Bool>(capacity: 32)
+        var width = self.plan.threads
+        if width == 0 && self.plan.inputs.count() >= 128 { width = core.min(sync.available_parallelism(), 8) }
+        var workers = pool(threads: core.max(1, width))
+        self.load(&files, &archives, &indexed, workers)?
+        self.mark("map inputs and SDK")
+        if width == 0 {
+            width = core.min(sync.available_parallelism(), 8)
+            var size = 0
+            for f in 0..<self.files.count() { if self.files[f].live { size += self.files[f].bytes.count } }
+            if self.files.count() < 512 {
+                if size < 262144 { width = 1 }
+                else if size < 16777216 { width = core.min(width, 4) }
+            }
+        }
+        if width != workers.width() { workers = pool(threads: width) }
+        self.extract(workers, archives, indexed)?
+        self.mark("extract archives")
+        self.parse(workers)?
+        self.mark("parse and intern")
+        self.resolve(workers)?
+        self.mark("resolve")
+        self.coalesce(workers)
+        self.mark("coalesce weak bodies")
+        self.scan(workers)?
+        self.request_slots()?
+        self.collect_sections()?
+        self.layout(workers)?
+        self.mark("place sections")
+        self.islands(workers)?
+        self.mark("scan and layout")
+        var fixes = core.buffer<MachFix>(capacity: 256)
+        var frames = core.buffer_repeating<MachFrame>(MachFrame(), count: self.unwinds)
+        self.prepare(workers, &fixes, &frames)?
+        if self.plan.chains {
+            for fix in fixes.span() {
+                if fix.place & 3 != 0 || (fix.place & 0x3fff) > 0x3ff8 {
+                    self.plan.chains = false
+                    self.header += 16
+                    break
+                }
+            }
+        }
+        self.mark("compute targets")
+        var bytes = core.buffer<u8>(capacity: 4096)
+        var symbols = MachNlist(rows: core.buffer<MachNlistEntry>(capacity: self.targets.count()),
+            paths: core.buffer<core.Buffer<u8>>(capacity: 0))
+        let edit = self.link_edit(workers, files, &bytes, &fixes, &symbols)?
+        self.mark("fixups and link-edit")
+        self.publish(edit, bytes.span(), symbols, workers, fixes, &frames)?
+        self.mark("publish")
+        return .ok(())
+    }
+}
+func mach_run(_ args: borrowing core.Array<core.Array<u8>>, _ first: Int) -> Int uses system.Files {
+    var err = io.stderr()
+    if first == args.count() || option_is(args[first].span(), "--help") {
+        print("usage: hld --flavor=darwin -arch arm64 -platform_version macos MIN SDK -syslibroot PATH [-dylib] [-o FILE] [--threads=N] FILE... -lSystem")
+        if first == args.count() { return 2 }
+        return 0
+    }
+    if option_is(args[first].span(), "--version") || (args.count() == first + 1 && option_is(args[first].span(), "-v")) {
+        print("hld 0.1.0-dev — Labone (arm64 macOS Mach-O)")
+        return 0
+    }
+    var files = CliFiles(paths: core.buffer<core.Buffer<u8>>(capacity: 16), maps: core.buffer<system.FileMapping>(capacity: 16),
+        scripts: core.buffer<core.Buffer<u8>>(capacity: 0))
+    switch mach_options(args, first) {
+    case .err(let e):
+        cli_complain("H0302", args[Int(e.argument)].span(), e.message); return 2
+    case .ok(let plan):
+        var link = mach_link(consume plan)
+        switch link.execute(&files) {
+        case .err(let e):
+            _ = io.write_literal(&err, "hld: error["); _ = io.write_literal(&err, link_code_name(e.code)); _ = io.write_literal(&err, "]: ")
+            if e.input != 0 { cli_say(&err, link.plan.inputs[Int(e.input) - 1].name.span()); _ = io.write_literal(&err, ": ") }
+            _ = io.write_literal(&err, e.message)
+            if e.symbol != 0 { _ = io.write_literal(&err, ": "); cli_say(&err, link.name(Int(e.symbol))) }
+            if e.number != 0 { _ = io.write_literal(&err, " at "); cli_say_number(&err, e.number) }
+            _ = io.write_literal(&err, "\n")
+            return 1
+        case .ok(_):
+            if link.plan.timed {
+                for i in 1..<link.times.count() {
+                    _ = io.write_literal(&err, "hld: "); _ = io.write_literal(&err, link.times[i].name)
+                    _ = io.write_literal(&err, " "); cli_say_number(&err, i64((link.times[i].nanoseconds - link.times[i - 1].nanoseconds) / 1000))
+                    _ = io.write_literal(&err, " us\n")
+                }
+            }
+            return 0
+        }
+    }
+}

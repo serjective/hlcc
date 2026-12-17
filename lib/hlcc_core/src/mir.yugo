@@ -1,0 +1,829 @@
+import core
+
+// Block numbers reflect reservation order. Only the one-based instruction positions
+// (ValueIds) guarantee definitions precede uses.
+public struct BlockId: core.Equatable, core.Format { public let index: u32 = 0 }
+public enum Opcode: u8, core.Equatable, core.Format {
+    case parameter; case constant
+    case add; case subtract; case multiply; case divide; case remainder
+    case bit_and; case bit_or; case bit_xor; case shift_left; case shift_right
+    case compare; case extend; case truncate; case call
+    case slot; case load; case store; case offset; case copy
+    case fill
+    case global_address; case function_address; case pointer_to_integer; case integer_to_pointer
+    case float_add; case float_subtract; case float_multiply; case float_divide; case float_negate
+    case float_compare; case float_convert; case integer_to_float; case float_to_integer
+    case call_indirect; case multiway; case piece
+    case byte_swap; case leading_zeros; case trailing_zeros
+    case extract; case reduce_add
+    case part; case join
+    case select
+    // Truncate toward zero, clamp out-of-range values and map NaN to zero.
+    case float_saturate
+    case float_fused
+    case jump; case branch; case ret; case unreachable
+    case variable_arguments
+    case barrier
+    // Dynamic allocations live until return or a restore of an earlier stack token.
+    // stack_allocate takes a byte count in a and alignment in b. stack_restore takes the
+    // stack_save token in a.
+    case stack_allocate; case stack_save; case stack_restore
+    // Both return the old value at address a. For update, b indexes [operand, alignment,
+    // operation]. For replace, it indexes [expected, replacement, alignment, failure
+    // ordering].
+    case atomic_update; case atomic_replace
+    case frame_address; case return_address
+    // Vector comparisons return all-ones or zero lanes. Table indexes outside the 16-byte
+    // table return zero. Polynomial products retain the low byte over GF(2).
+    case splat; case reinterpret; case table_lookup; case polynomial_multiply
+    case register_read
+    case is_constant
+    case argument_record
+    // a indexes [template start, length, clobbers start, length, operand count,
+    // operands...]. Each operand stores kind, flags, ValueId, TypeId, name start and length.
+    // Outputs and memory inputs carry addresses. Clobber names are NUL-terminated.
+    case assembly
+    // b indexes [fallthrough block, label count, label blocks...]. Template label numbers
+    // start after the input operands.
+    case assembly_branch
+    case dispatch
+}
+public const assembly_register: u32 = 0
+public const assembly_float_register: u32 = 1
+public const assembly_memory: u32 = 2
+public const assembly_immediate: u32 = 3
+public const assembly_named: u32 = 4
+public const assembly_same: u32 = 5
+public const assembly_output: u32 = 0x01
+public const assembly_also_input: u32 = 0x02
+public const assembly_early: u32 = 0x04
+public struct AssemblyOperand {
+    public let kind: u32 = 0
+    public let flags: u32 = 0
+    public let value: ValueId
+    public let ty: TypeId
+    public let name_first: u32 = 0
+    public let name_count: u32 = 0
+}
+
+public enum Ordering: u8, core.Equatable, core.Format { case none; case relaxed; case acquire; case release; case acquire_release; case sequential }
+public const atomic_exchange: u32 = 0
+public const atomic_add: u32 = 1
+public const atomic_subtract: u32 = 2
+public const atomic_and: u32 = 3
+public const atomic_nand: u32 = 4
+public const atomic_or: u32 = 5
+public const atomic_xor: u32 = 6
+
+public func ordering_code(_ ordering: Ordering) -> u32 {
+    switch ordering {
+    case .none: return 0
+    case .relaxed: return 1
+    case .acquire: return 2
+    case .release: return 3
+    case .acquire_release: return 4
+    case .sequential: return 5
+    }
+}
+public func ordering_of(_ code: u32) -> Ordering {
+    switch code {
+    case 1: return .relaxed
+    case 2: return .acquire
+    case 3: return .release
+    case 4: return .acquire_release
+    case 5: return .sequential
+    default: return .none
+    }
+}
+
+public enum Overflow: u8, core.Equatable, core.Format { case undefined; case wrapping; case checked }
+public enum Predicate: u8, core.Equatable, core.Format {
+    case equal; case not_equal; case less; case less_equal; case greater; case greater_equal
+}
+public enum Linkage: u8, core.Equatable, core.Format { case external; case local }
+public enum Inlining: u8, core.Equatable, core.Format { case usual; case always; case never }
+
+public struct Alias {
+    public let name: SymbolId
+    public let function: FunctionId
+    public let weak: Bool = false
+    public let visibility: Visibility = .usual
+    public let global: GlobalId = GlobalId()
+}
+
+public struct Initializer {
+    public let function: FunctionId
+    public let priority: u32 = 65535
+    public let after: Bool = false
+}
+
+public enum Visibility: u8, core.Equatable, core.Format { case usual; case hidden; case protected }
+// Pool layouts for instructions with variable or indirect operands
+//   call, jump   b -> [count, values...]
+//   call_indirect b -> [signature, count, values...]
+//   branch       b -> [then block, count, values..., else block, count, values...]
+//   multiway     b -> [default block, count, (low word, high word, block)...]
+//   slot         a -> [size low, size high, alignment]
+//   store        b -> [value, alignment]
+//   copy         b -> [source, size, alignment]
+//   select       b -> [true value, false value]
+//   float_fused  b -> [y, z] for a * y + z
+// For a multi-register return, a holds the first value and b is one plus the
+// pool index of [count, remaining values...]. Corresponding piece instructions
+// must immediately follow the call in register order.
+public struct Instruction {
+    public let opcode: Opcode
+    public let overflow: Overflow = .undefined
+    public let predicate: Predicate = .equal
+    public let signed: Bool = true
+    public let volatile: Bool = false
+    public let atomic: Ordering = .none
+    public let ty: TypeId = TypeId()
+    public let a: u32 = 0
+    public let b: u32 = 0
+    public let span: Span = Span()
+    public func immediate() -> i64 {
+        return i64(truncating: u64(self.a) | (u64(self.b) << 32))
+    }
+}
+public func is_terminator(_ opcode: Opcode) -> Bool {
+    return opcode == .jump || opcode == .branch || opcode == .ret || opcode == .unreachable || opcode == .multiway || opcode == .dispatch || opcode == .assembly_branch
+}
+public struct Block {
+    public var first: u32 = 0
+    public var count: u32 = 0
+    public var begun: Bool = false
+    var types_first: u32 = 0
+    var types_count: u32 = 0
+}
+
+public struct Place: core.Equatable, core.Format {
+    public let file: SymbolId = SymbolId()
+    public let line: u32 = 0
+    public let column: u32 = 0
+    public let scope: u32 = 0
+}
+
+public struct DebugScope {
+    public let parent: u32 = 0
+    public var place: Place
+}
+
+public enum DebugKind: u8, core.Equatable, core.Format { case base; case pointer; case array; case record; case variant; case alias; case enumeration }
+public struct DebugType {
+    public let kind: DebugKind
+    public let name: SymbolId = SymbolId()
+    public let bits: u64 = 0
+    public let encoding: u8 = 0
+    public let inner: u32 = 0
+    public var count: u64 = 0
+    public var first: u32 = 0
+    public var place: Place = Place()
+    public var declaration_only: Bool = false
+}
+
+public struct DebugMember {
+    public let name: SymbolId
+    public let ty: u32
+    public let offset_bits: u64
+    public let bits: u64 = 0
+    public let unit_bits: u64 = 0
+}
+
+public struct DebugVariable {
+    public let name: SymbolId
+    public var ty: u32
+    public var place: Place
+    public let storage: ValueId
+    public let argument: u32 = 0
+    public let scope: u32 = 0
+}
+
+public struct DebugGlobal {
+    public let name: SymbolId
+    public let ty: u32
+    public var place: Place
+    public let global: GlobalId
+}
+public struct MirFunction {
+    public let name: SymbolId
+    public let signature: TypeId
+    public let linkage: Linkage = .external
+    public let visibility: Visibility = .usual
+    public var weak: Bool = false
+    public var section: SymbolId = SymbolId()
+    public var kept: Bool = false
+    public var inlining: Inlining = .usual
+    public var bare: Bool = false
+    public var patchable: Bool = false
+    public var patchable_entry: u32 = 0
+    public var patchable_prefix: u32 = 0
+    public var no_shadow_stack: Bool = false
+    public var zero_call_used: u8 = 0
+    public var complains: u8 = 0
+    public var complaint: SymbolId = SymbolId()
+    public var unsanitized: u8 = 0
+    public var instructions: core.Buffer<Instruction>
+    public var blocks: core.Buffer<Block>
+    public var pool: core.Buffer<u32>
+    public var places: core.Buffer<Place>
+    public var variables: core.Buffer<DebugVariable>
+    public var scopes: core.Buffer<DebugScope>
+    public var text: core.Buffer<u8>
+    public var traced: Bool = false
+    public var here: Place = Place()
+    public var origin: Place = Place()
+    var open: u32 = 0
+
+    public func current() -> BlockId { return BlockId(index: self.open) }
+
+    public func reaches(_ target: BlockId) -> Bool {
+        if target.index == 0 || Int(target.index) > self.blocks.count() { return false }
+        var seen = core.buffer_repeating<u8>(0, count: self.blocks.count() + 1)
+        var waiting = core.buffer<u32>(capacity: 16)
+        waiting.append(1)
+        seen[1] = 1
+        while waiting.count() != 0 {
+            let number = waiting[waiting.count() - 1]
+            _ = waiting.pop()
+            if number == target.index { return true }
+            let block = self.blocks[Int(number) - 1]
+            if block.count == 0 { continue }
+            let last = self.instructions[Int(block.first) + Int(block.count) - 1]
+            var next: [u32; 2] = [0; 2]
+            if last.opcode == .jump { next[0] = last.a }
+            else if last.opcode == .branch {
+                next[0] = self.pool[Int(last.b)]
+                next[1] = self.pool[Int(last.b) + 2 + Int(self.pool[Int(last.b) + 1])]
+            } else if last.opcode == .assembly_branch {
+                next[0] = self.pool[Int(last.b)]
+                for index in 0..<Int(self.pool[Int(last.b) + 1]) {
+                    let to = self.pool[Int(last.b) + 2 + index]
+                    if to != 0 && Int(to) <= self.blocks.count() && seen[Int(to)] == 0 { seen[Int(to)] = 1; waiting.append(to) }
+                }
+            } else if last.opcode == .multiway || last.opcode == .dispatch {
+                next[0] = self.pool[Int(last.b)]
+                for index in 0..<Int(self.pool[Int(last.b) + 1]) {
+                    let to = self.pool[Int(last.b) + 4 + index * 3]
+                    if to != 0 && Int(to) <= self.blocks.count() && seen[Int(to)] == 0 { seen[Int(to)] = 1; waiting.append(to) }
+                }
+            }
+            for to in next {
+                if to != 0 && Int(to) <= self.blocks.count() && seen[Int(to)] == 0 { seen[Int(to)] = 1; waiting.append(to) }
+            }
+        }
+        return false
+    }
+
+    public func is_declaration() -> Bool { return self.blocks.count() == 0 }
+
+    public func entry() -> BlockId { return BlockId(index: 1) }
+
+    public mutating func block() -> BlockId {
+        self.blocks.append(Block())
+        return BlockId(index: u32(self.blocks.count()))
+    }
+
+    public mutating func block_taking(_ parameters: ReadSpan<TypeId>) -> BlockId {
+        let first = u32(self.pool.count())
+        for ty in parameters { self.pool.append(ty.index) }
+        self.blocks.append(Block(types_first: first, types_count: u32(parameters.count)))
+        return BlockId(index: u32(self.blocks.count()))
+    }
+
+    public mutating func begin(_ block: BlockId) {
+        if block.index == 0 || Int(block.index) > self.blocks.count() { self.open = 0; return }
+        let slot = Int(block.index) - 1
+        self.open = block.index
+        if self.blocks[slot].begun { return }
+        self.blocks[slot].first = u32(self.instructions.count())
+        self.blocks[slot].begun = true
+        let first = Int(self.blocks[slot].types_first)
+        for index in 0..<Int(self.blocks[slot].types_count) {
+            _ = self.append(Instruction(opcode: .parameter, ty: TypeId(index: self.pool[first + index])))
+        }
+    }
+
+    public func parameter(_ block: BlockId, _ index: Int) -> ValueId {
+        if block.index == 0 || Int(block.index) > self.blocks.count() { return ValueId() }
+        let entry = self.blocks[Int(block.index) - 1]
+        if !entry.begun || index < 0 || index >= Int(entry.types_count) { return ValueId() }
+        return ValueId(index: entry.first + u32(index) + 1)
+    }
+    public mutating func append(_ instruction: Instruction) -> ValueId {
+        assert(self.instructions.count() < 0xffff_ffff)
+        self.instructions.append(instruction)
+        if self.traced { self.places.append(self.here) }
+        if self.open != 0 {
+            self.blocks[Int(self.open) - 1].count += 1
+            if is_terminator(instruction.opcode) { self.open = 0 }
+        }
+        return ValueId(index: u32(self.instructions.count()))
+    }
+    public mutating func constant(_ ty: TypeId, _ value: i64, span: Span = Span()) -> ValueId {
+        let bits = u64(truncating: value)
+        return self.append(Instruction(opcode: .constant, ty: ty,
+            a: u32(truncating: bits), b: u32(truncating: bits >> 32), span: span))
+    }
+    public mutating func binary(_ opcode: Opcode, _ ty: TypeId, _ a: ValueId, _ b: ValueId,
+        overflow: Overflow = .undefined, signed: Bool = true, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: opcode, overflow: overflow, signed: signed, ty: ty,
+            a: a.index, b: b.index, span: span))
+    }
+    public mutating func compare(_ predicate: Predicate, _ a: ValueId, _ b: ValueId,
+        signed: Bool = true, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .compare, predicate: predicate, signed: signed,
+            ty: mir_i1, a: a.index, b: b.index, span: span))
+    }
+    public mutating func extend(_ ty: TypeId, _ value: ValueId, signed: Bool, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .extend, signed: signed, ty: ty, a: value.index, span: span))
+    }
+    public mutating func truncate(_ ty: TypeId, _ value: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .truncate, ty: ty, a: value.index, span: span))
+    }
+    public mutating func slot(_ size: u64, _ alignment: u32, span: Span = Span()) -> ValueId {
+        let at = u32(self.pool.count())
+        self.pool.append(u32(truncating: size))
+        self.pool.append(u32(truncating: size >> 32))
+        self.pool.append(alignment)
+        return self.append(Instruction(opcode: .slot, ty: mir_pointer, a: at, span: span))
+    }
+    public mutating func load(_ ty: TypeId, _ address: ValueId, alignment: u32, volatile: Bool = false,
+        atomic: Ordering = .none, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .load, volatile: volatile, atomic: atomic, ty: ty, a: address.index, b: alignment, span: span))
+    }
+    public mutating func store(_ value: ValueId, _ address: ValueId, alignment: u32, volatile: Bool = false,
+        atomic: Ordering = .none, span: Span = Span()) {
+        let at = u32(self.pool.count())
+        self.pool.append(value.index)
+        self.pool.append(alignment)
+        _ = self.append(Instruction(opcode: .store, volatile: volatile, atomic: atomic, a: address.index, b: at, span: span))
+    }
+    public mutating func atomic_update(_ operation: u32, _ ty: TypeId, _ address: ValueId, _ operand: ValueId, alignment: u32,
+        ordering: Ordering = .sequential, volatile: Bool = false, span: Span = Span()) -> ValueId {
+        let at = u32(self.pool.count())
+        self.pool.append(operand.index)
+        self.pool.append(alignment)
+        self.pool.append(operation)
+        return self.append(Instruction(opcode: .atomic_update, volatile: volatile, atomic: ordering, ty: ty, a: address.index, b: at, span: span))
+    }
+    public mutating func atomic_replace(_ ty: TypeId, _ address: ValueId, _ expected: ValueId, _ replacement: ValueId, alignment: u32,
+        ordering: Ordering = .sequential, otherwise: Ordering = .sequential, volatile: Bool = false, span: Span = Span()) -> ValueId {
+        let at = u32(self.pool.count())
+        self.pool.append(expected.index)
+        self.pool.append(replacement.index)
+        self.pool.append(alignment)
+        self.pool.append(ordering_code(otherwise))
+        return self.append(Instruction(opcode: .atomic_replace, volatile: volatile, atomic: ordering, ty: ty, a: address.index, b: at, span: span))
+    }
+    public mutating func offset(_ address: ValueId, _ bytes: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .offset, ty: mir_pointer, a: address.index, b: bytes.index, span: span))
+    }
+    public mutating func copy(_ destination: ValueId, _ source: ValueId, _ size: ValueId, alignment: u32,
+        span: Span = Span()) {
+        let at = u32(self.pool.count())
+        self.pool.append(source.index)
+        self.pool.append(size.index)
+        self.pool.append(alignment)
+        _ = self.append(Instruction(opcode: .copy, a: destination.index, b: at, span: span))
+    }
+
+    public mutating func fill(_ destination: ValueId, _ value: ValueId, _ size: ValueId, alignment: u32,
+        span: Span = Span()) {
+        let at = u32(self.pool.count())
+        self.pool.append(value.index)
+        self.pool.append(size.index)
+        self.pool.append(alignment)
+        _ = self.append(Instruction(opcode: .fill, a: destination.index, b: at, span: span))
+    }
+    public mutating func stack_allocate(_ size: ValueId, alignment: u32, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .stack_allocate, ty: mir_pointer, a: size.index, b: alignment, span: span))
+    }
+    public mutating func stack_save(span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .stack_save, ty: mir_pointer, span: span))
+    }
+    public mutating func stack_restore(_ saved: ValueId, span: Span = Span()) {
+        _ = self.append(Instruction(opcode: .stack_restore, a: saved.index, span: span))
+    }
+
+    public mutating func keep_text(_ bytes: ReadSpan<u8>) -> u64 {
+        let first = u64(self.text.count())
+        for byte in bytes { self.text.append(byte) }
+        return first | (u64(bytes.count) << 32)
+    }
+    public mutating func assembly(_ template: u64, _ clobbers: u64, _ operands: ReadSpan<AssemblyOperand>, span: Span = Span()) {
+        let at = self.describe_assembly(template, clobbers, operands)
+        _ = self.append(Instruction(opcode: .assembly, a: at, span: span))
+    }
+    public mutating func assembly_branch(_ template: u64, _ clobbers: u64, _ operands: ReadSpan<AssemblyOperand>, next: BlockId,
+        labels: ReadSpan<BlockId>, span: Span = Span()) {
+        let at = self.describe_assembly(template, clobbers, operands)
+        let targets = u32(self.pool.count())
+        self.pool.append(next.index)
+        self.pool.append(u32(labels.count))
+        for label in labels { self.pool.append(label.index) }
+        _ = self.append(Instruction(opcode: .assembly_branch, a: at, b: targets, span: span))
+    }
+    mutating func describe_assembly(_ template: u64, _ clobbers: u64, _ operands: ReadSpan<AssemblyOperand>) -> u32 {
+        let at = u32(self.pool.count())
+        self.pool.append(u32(truncating: template))
+        self.pool.append(u32(truncating: template >> 32))
+        self.pool.append(u32(truncating: clobbers))
+        self.pool.append(u32(truncating: clobbers >> 32))
+        self.pool.append(u32(operands.count))
+        for operand in operands {
+            self.pool.append(operand.kind)
+            self.pool.append(operand.flags)
+            self.pool.append(operand.value.index)
+            self.pool.append(operand.ty.index)
+            self.pool.append(operand.name_first)
+            self.pool.append(operand.name_count)
+        }
+        return at
+    }
+    public mutating func argument_record(_ address: ValueId, span: Span = Span()) {
+        _ = self.append(Instruction(opcode: .argument_record, a: address.index, span: span))
+    }
+    public mutating func frame_address(level: u32 = 0, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .frame_address, ty: mir_pointer, b: level, span: span))
+    }
+    public mutating func return_address(level: u32 = 0, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .return_address, ty: mir_pointer, b: level, span: span))
+    }
+    public mutating func splat(_ ty: TypeId, _ value: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .splat, ty: ty, a: value.index, span: span))
+    }
+
+    public mutating func bits_of(_ opcode: Opcode, _ ty: TypeId, _ value: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: opcode, ty: ty, a: value.index, span: span))
+    }
+
+    public mutating func extract(_ ty: TypeId, _ vector: ValueId, _ lane: u32, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .extract, ty: ty, a: vector.index, b: lane, span: span))
+    }
+
+    public mutating func fused(_ ty: TypeId, _ x: ValueId, _ y: ValueId, _ z: ValueId, span: Span = Span()) -> ValueId {
+        let at = u32(self.pool.count())
+        self.pool.append(y.index)
+        self.pool.append(z.index)
+        return self.append(Instruction(opcode: .float_fused, ty: ty, a: x.index, b: at, span: span))
+    }
+
+    public mutating func select(_ ty: TypeId, _ condition: ValueId, _ first: ValueId, _ second: ValueId, span: Span = Span()) -> ValueId {
+        let at = u32(self.pool.count())
+        self.pool.append(first.index)
+        self.pool.append(second.index)
+        return self.append(Instruction(opcode: .select, ty: ty, a: condition.index, b: at, span: span))
+    }
+
+    public mutating func part(_ ty: TypeId, _ vector: ValueId, _ which: u32, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .part, ty: ty, a: vector.index, b: which, span: span))
+    }
+    public mutating func join(_ ty: TypeId, _ low: ValueId, _ high: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .join, ty: ty, a: low.index, b: high.index, span: span))
+    }
+
+    public mutating func reduce_add(_ ty: TypeId, _ vector: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .reduce_add, ty: ty, a: vector.index, span: span))
+    }
+    public mutating func reinterpret(_ ty: TypeId, _ value: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .reinterpret, ty: ty, a: value.index, span: span))
+    }
+    public mutating func table_lookup(_ ty: TypeId, _ table: ValueId, _ indexes: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .table_lookup, ty: ty, a: table.index, b: indexes.index, span: span))
+    }
+    public mutating func polynomial_multiply(_ ty: TypeId, _ a: ValueId, _ b: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .polynomial_multiply, ty: ty, a: a.index, b: b.index, span: span))
+    }
+
+    public mutating func compare_lanes(_ predicate: Predicate, _ ty: TypeId, _ a: ValueId, _ b: ValueId,
+        signed: Bool = true, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .compare, predicate: predicate, signed: signed, ty: ty, a: a.index, b: b.index, span: span))
+    }
+
+    public mutating func register_read(_ name: u64, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .register_read, ty: mir_i64, a: u32(truncating: name), b: u32(truncating: name >> 32), span: span))
+    }
+    public mutating func is_constant(_ value: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .is_constant, ty: mir_i1, a: value.index, span: span))
+    }
+    public mutating func barrier(span: Span = Span()) {
+        _ = self.append(Instruction(opcode: .barrier, span: span))
+    }
+    public mutating func variable_arguments(span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .variable_arguments, ty: mir_pointer, span: span))
+    }
+    public mutating func global_address(_ global: GlobalId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .global_address, ty: mir_pointer, a: global.index, span: span))
+    }
+    public mutating func function_address(_ function: FunctionId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .function_address, ty: mir_pointer, a: function.index, span: span))
+    }
+    public mutating func pointer_to_integer(_ value: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .pointer_to_integer, ty: mir_i64, a: value.index, span: span))
+    }
+    public mutating func integer_to_pointer(_ value: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .integer_to_pointer, ty: mir_pointer, a: value.index, span: span))
+    }
+    public mutating func float_binary(_ opcode: Opcode, _ ty: TypeId, _ a: ValueId, _ b: ValueId,
+        span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: opcode, ty: ty, a: a.index, b: b.index, span: span))
+    }
+    public mutating func float_negate(_ ty: TypeId, _ value: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .float_negate, ty: ty, a: value.index, span: span))
+    }
+    public mutating func float_compare(_ predicate: Predicate, _ a: ValueId, _ b: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .float_compare, predicate: predicate, ty: mir_i1,
+            a: a.index, b: b.index, span: span))
+    }
+
+    public mutating func float_compare_lanes(_ predicate: Predicate, _ ty: TypeId, _ a: ValueId, _ b: ValueId, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .float_compare, predicate: predicate, ty: ty, a: a.index, b: b.index, span: span))
+    }
+
+    public mutating func saturate(_ ty: TypeId, _ value: ValueId, signed: Bool = true, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .float_saturate, signed: signed, ty: ty, a: value.index, span: span))
+    }
+
+    public mutating func convert(_ opcode: Opcode, _ ty: TypeId, _ value: ValueId, signed: Bool = true,
+        span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: opcode, signed: signed, ty: ty, a: value.index, span: span))
+    }
+    public mutating func call_indirect(_ callee: ValueId, _ signature: TypeId, _ result: TypeId,
+        _ arguments: ReadSpan<ValueId>, span: Span = Span()) -> ValueId {
+        let at = u32(self.pool.count())
+        self.pool.append(signature.index)
+        self.pool_values(arguments)
+        return self.append(Instruction(opcode: .call_indirect, ty: result, a: callee.index, b: at, span: span))
+    }
+    public mutating func multiway(_ value: ValueId, _ otherwise: BlockId, _ arms: ReadSpan<Arm>, span: Span = Span()) {
+        let at = u32(self.pool.count())
+        self.pool.append(otherwise.index)
+        self.pool.append(u32(arms.count))
+        for arm in arms {
+            let bits = u64(truncating: arm.value)
+            self.pool.append(u32(truncating: bits))
+            self.pool.append(u32(truncating: bits >> 32))
+            self.pool.append(arm.target.index)
+        }
+        _ = self.append(Instruction(opcode: .multiway, a: value.index, b: at, span: span))
+    }
+
+    public mutating func dispatch(_ value: ValueId, _ otherwise: BlockId, _ arms: ReadSpan<Arm>, span: Span = Span()) {
+        self.multiway(value, otherwise, arms, span: span)
+        let last = self.instructions.count() - 1
+        let made = self.instructions[last]
+        self.instructions[last] = Instruction(opcode: .dispatch, a: made.a, b: made.b, span: made.span)
+    }
+
+    public func arm_count(_ at: Int) -> Optional<Int> {
+        if at < 0 || at > self.pool.count() - 2 { return .none }
+        let count = Int(self.pool[at + 1])
+        if count > (self.pool.count() - at - 2) / 3 { return .none }
+        return .some(count)
+    }
+
+    public func arm(_ at: Int, _ index: Int) -> Arm {
+        let base = at + 2 + index * 3
+        let bits = u64(self.pool[base]) | (u64(self.pool[base + 1]) << 32)
+        return Arm(value: i64(truncating: bits), target: BlockId(index: self.pool[base + 2]))
+    }
+
+    public func triple(_ at: Int) -> Optional<Triple> {
+        if at < 0 || at > self.pool.count() - 3 { return .none }
+        return .some(Triple(first: self.pool[at], second: self.pool[at + 1], third: self.pool[at + 2]))
+    }
+    public func pair(_ at: Int) -> Optional<Triple> {
+        if at < 0 || at > self.pool.count() - 2 { return .none }
+        return .some(Triple(first: self.pool[at], second: self.pool[at + 1], third: 0))
+    }
+    mutating func pool_values(_ values: ReadSpan<ValueId>) {
+        self.pool.append(u32(values.count))
+        for value in values { self.pool.append(value.index) }
+    }
+    public mutating func call(_ callee: FunctionId, _ result: TypeId, _ arguments: ReadSpan<ValueId>,
+        span: Span = Span()) -> ValueId {
+        let at = u32(self.pool.count())
+        self.pool_values(arguments)
+        return self.append(Instruction(opcode: .call, ty: result, a: callee.index, b: at, span: span))
+    }
+    public mutating func jump_with(_ target: BlockId, _ arguments: ReadSpan<ValueId>, span: Span = Span()) {
+        let at = u32(self.pool.count())
+        self.pool_values(arguments)
+        _ = self.append(Instruction(opcode: .jump, a: target.index, b: at, span: span))
+    }
+    public mutating func jump(_ target: BlockId, span: Span = Span()) {
+        let at = u32(self.pool.count())
+        self.pool.append(0)
+        _ = self.append(Instruction(opcode: .jump, a: target.index, b: at, span: span))
+    }
+    public mutating func branch_with(_ condition: ValueId, _ then: BlockId, _ then_arguments: ReadSpan<ValueId>,
+        _ otherwise: BlockId, _ otherwise_arguments: ReadSpan<ValueId>, span: Span = Span()) {
+        let at = u32(self.pool.count())
+        self.pool.append(then.index)
+        self.pool_values(then_arguments)
+        self.pool.append(otherwise.index)
+        self.pool_values(otherwise_arguments)
+        _ = self.append(Instruction(opcode: .branch, a: condition.index, b: at, span: span))
+    }
+    public mutating func branch(_ condition: ValueId, _ then: BlockId, _ otherwise: BlockId, span: Span = Span()) {
+        let at = u32(self.pool.count())
+        self.pool.append(then.index)
+        self.pool.append(0)
+        self.pool.append(otherwise.index)
+        self.pool.append(0)
+        _ = self.append(Instruction(opcode: .branch, a: condition.index, b: at, span: span))
+    }
+    public mutating func ret(_ value: ValueId = ValueId(), span: Span = Span()) {
+        _ = self.append(Instruction(opcode: .ret, a: value.index, span: span))
+    }
+
+    public mutating func ret_pieces(_ values: ReadSpan<ValueId>, span: Span = Span()) {
+        let at = u32(self.pool.count())
+        var first: u32 = 0
+        var rest: u32 = 0
+        for value in values {
+            if rest == 0 { first = value.index; self.pool.append(u32(values.count - 1)) } else { self.pool.append(value.index) }
+            rest += 1
+        }
+        _ = self.append(Instruction(opcode: .ret, a: first, b: at + 1, span: span))
+    }
+    public mutating func piece(_ ty: TypeId, _ call: ValueId, _ register: u32, span: Span = Span()) -> ValueId {
+        return self.append(Instruction(opcode: .piece, ty: ty, a: call.index, b: register, span: span))
+    }
+    public mutating func unreachable(span: Span = Span()) {
+        _ = self.append(Instruction(opcode: .unreachable, span: span))
+    }
+
+    public func edge(_ at: Int) -> Optional<Edge> {
+        if at < 0 || at + 1 >= self.pool.count() { return .none }
+        let count = Int(self.pool[at + 1])
+        if count > self.pool.count() - at - 2 { return .none }
+        return .some(Edge(target: self.pool[at], first: at + 2, count: count))
+    }
+
+    public func list(_ at: Int) -> Optional<Edge> {
+        if at < 0 || at >= self.pool.count() { return .none }
+        let count = Int(self.pool[at])
+        if count > self.pool.count() - at - 1 { return .none }
+        return .some(Edge(target: 0, first: at + 1, count: count))
+    }
+
+    public func parameter_count(_ block: Block) -> Int {
+        var count = 0
+        let end = Int(block.first) + Int(block.count)
+        var index = Int(block.first)
+        while index < end && index < self.instructions.count() && self.instructions[index].opcode == .parameter {
+            count += 1
+            index += 1
+        }
+        return count
+    }
+}
+public struct Edge {
+    public let target: u32
+    public let first: Int
+    public let count: Int
+}
+public struct Arm {
+    public let value: i64
+    public let target: BlockId
+}
+public struct Triple {
+    public let first: u32
+    public let second: u32
+    public let third: u32
+}
+
+public struct Global {
+    public var name: SymbolId
+    public let linkage: Linkage = .external
+    public let visibility: Visibility = .usual
+    public let size: u64
+    public let alignment: u32
+    public let constant: Bool = false
+    public let defined: Bool = true
+    public let data_first: u32 = 0
+    public let data_count: u32 = 0
+    public let thread_local: Bool = false
+    public var weak: Bool = false
+    public var section: SymbolId = SymbolId()
+    public var kept: Bool = false
+    public var margin: u64 = 0
+}
+
+public struct Relocation {
+    public let global: GlobalId
+    public let offset: u64
+    public let to_function: Bool = false
+    public let target: u32
+    public let addend: i64 = 0
+}
+public struct Module {
+    public let target: Target
+    public var types: Types
+    public var functions: core.Buffer<MirFunction>
+    public var globals: core.Buffer<Global>
+    public var data: core.Buffer<u8>
+    public var relocations: core.Buffer<Relocation>
+    public var debug_types: core.Buffer<DebugType>
+    public var debug_members: core.Buffer<DebugMember>
+    public var debug_globals: core.Buffer<DebugGlobal>
+    public var assembly: core.Buffer<u8>
+    public var aliases: core.Buffer<Alias>
+    public var initializers: core.Buffer<Initializer>
+    public var plain_names: core.Buffer<SymbolId>
+    public mutating func add_global(_ name: SymbolId, size: u64, alignment: u32, bytes: ReadSpan<u8>,
+        constant: Bool = false, linkage: Linkage = .external, thread_local: Bool = false, visibility: Visibility = .usual) -> GlobalId {
+        let first = u32(self.data.count())
+        for byte in bytes { self.data.append(byte) }
+        self.globals.append(Global(name: name, linkage: linkage, visibility: visibility, size: size, alignment: alignment,
+            constant: constant, data_first: first, data_count: u32(bytes.count), thread_local: thread_local))
+        return GlobalId(index: u32(self.globals.count()))
+    }
+    public mutating func declare_global(_ name: SymbolId, size: u64, alignment: u32, thread_local: Bool = false,
+        visibility: Visibility = .usual) -> GlobalId {
+        self.globals.append(Global(name: name, visibility: visibility, size: size, alignment: alignment, defined: false, thread_local: thread_local))
+        return GlobalId(index: u32(self.globals.count()))
+    }
+    public mutating func relocate(_ relocation: Relocation) { self.relocations.append(relocation) }
+
+    public mutating func guard_global(_ global: GlobalId, room: u64, alignment: u32) {
+        let old = self.globals[Int(global.index) - 1]
+        var made = Global(name: old.name, linkage: old.linkage, visibility: old.visibility, size: old.size, alignment: core.max(old.alignment, alignment),
+            constant: old.constant, defined: old.defined, data_first: old.data_first, data_count: old.data_count, thread_local: old.thread_local)
+        made.weak = old.weak
+        made.section = old.section
+        made.kept = old.kept
+        made.margin = room
+        self.globals[Int(global.index) - 1] = made
+    }
+    public mutating func add(_ function: MirFunction) -> FunctionId {
+        self.functions.append(consume function)
+        return FunctionId(index: u32(self.functions.count()))
+    }
+}
+
+public func declaration(_ name: SymbolId, _ signature: TypeId, linkage: Linkage = .external, visibility: Visibility = .usual) -> MirFunction {
+    return MirFunction(name: name, signature: signature, linkage: linkage, visibility: visibility,
+        instructions: core.buffer<Instruction>(capacity: 0), blocks: core.buffer<Block>(capacity: 0),
+        pool: core.buffer<u32>(capacity: 0), places: core.buffer<Place>(capacity: 0), variables: core.buffer<DebugVariable>(capacity: 0), scopes: core.buffer<DebugScope>(capacity: 0), text: core.buffer<u8>(capacity: 0))
+}
+
+public func shell_of(_ f: borrowing MirFunction) -> MirFunction {
+    var shell = MirFunction(name: f.name, signature: f.signature, linkage: f.linkage, visibility: f.visibility,
+        instructions: core.buffer<Instruction>(capacity: f.instructions.count()), blocks: core.buffer<Block>(capacity: f.blocks.count()),
+        pool: core.buffer<u32>(capacity: f.pool.count()), places: core.buffer<Place>(capacity: f.places.count()),
+        variables: core.buffer<DebugVariable>(capacity: f.variables.count()), scopes: core.buffer<DebugScope>(capacity: f.scopes.count()),
+        text: core.buffer<u8>(capacity: f.text.count()), traced: f.traced, here: f.here, origin: f.origin)
+    shell.weak = f.weak
+    shell.section = f.section
+    shell.kept = f.kept
+    shell.inlining = f.inlining
+    shell.bare = f.bare
+    shell.patchable = f.patchable
+    shell.patchable_entry = f.patchable_entry
+    shell.patchable_prefix = f.patchable_prefix
+    shell.no_shadow_stack = f.no_shadow_stack
+    shell.zero_call_used = f.zero_call_used
+    shell.complains = f.complains
+    shell.complaint = f.complaint
+    shell.unsanitized = f.unsanitized
+    for index in 0..<f.variables.count() { shell.variables.append(f.variables[index]) }
+    for index in 0..<f.scopes.count() { shell.scopes.append(f.scopes[index]) }
+    for byte in f.text.span() { shell.text.append(byte) }
+    return consume shell
+}
+
+public func function(_ name: SymbolId, _ signature: TypeId, _ types: borrowing Types,
+    linkage: Linkage = .external, traced: Bool = false, origin: Place = Place(), visibility: Visibility = .usual) -> MirFunction {
+    var body = MirFunction(name: name, signature: signature, linkage: linkage, visibility: visibility,
+        instructions: core.buffer<Instruction>(capacity: 256), blocks: core.buffer<Block>(capacity: 16),
+        pool: core.buffer<u32>(capacity: 64), places: core.buffer<Place>(capacity: 0), variables: core.buffer<DebugVariable>(capacity: 0), scopes: core.buffer<DebugScope>(capacity: 0), text: core.buffer<u8>(capacity: 0),
+        traced: traced, here: origin, origin: origin)
+    var parameters = core.buffer<TypeId>(capacity: types.parameter_count(signature))
+    for index in 0..<types.parameter_count(signature) { parameters.append(types.parameter(signature, index)) }
+    body.begin(body.block_taking(parameters.span()))
+    return consume body
+}
+public func module(_ target: Target) -> Module {
+    return Module(target: target, types: types(), functions: core.buffer<MirFunction>(capacity: 4),
+        globals: core.buffer<Global>(capacity: 4), data: core.buffer<u8>(capacity: 64),
+        relocations: core.buffer<Relocation>(capacity: 4), debug_types: core.buffer<DebugType>(capacity: 0),
+        debug_members: core.buffer<DebugMember>(capacity: 0), debug_globals: core.buffer<DebugGlobal>(capacity: 0),
+        assembly: core.buffer<u8>(capacity: 0), aliases: core.buffer<Alias>(capacity: 0), initializers: core.buffer<Initializer>(capacity: 0),
+        plain_names: core.buffer<SymbolId>(capacity: 0))
+}
+
+public func demonstration(_ target: Target, _ symbols: inout Interner) -> Result<Module, Diagnostic> {
+    var output = module(target)
+    let i32 = output.types.integer(32)?
+    let none: [TypeId; 0] = []
+    let signature = output.types.function(i32, none[0..<0])?
+    var body = function(symbols.intern(core.string_bytes("main"))?, signature, output.types)
+    let sarajevo = body.constant(i32, 60)
+    let ankara = body.constant(i32, 7)
+    body.ret(body.binary(.add, i32, sarajevo, ankara))
+    _ = output.add(consume body)
+    return .ok(consume output)
+}

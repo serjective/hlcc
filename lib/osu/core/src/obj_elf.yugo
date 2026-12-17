@@ -1,0 +1,221 @@
+import core
+import hlcc_core
+import hld
+
+struct ElfHeader {
+    let name: u32
+    let sort: u32
+    let flags: u64
+    let offset: u64
+    let size: u64
+    let link: u32 = 0
+    let info: u32 = 0
+    let alignment: u64 = 1
+    let entry: u64 = 0
+}
+const elf_flag_info_link: u64 = 0x40
+
+public func elf_section_name(_ kind: SectionKind) -> StaticString {
+    switch kind {
+    case .text: return ".text"
+    case .constants: return ".rodata"
+    case .relocated: return ".data.rel.ro"
+    case .data: return ".data"
+    case .zeroed: return ".bss"
+    case .starters: return ".init_array"
+    case .finishers: return ".fini_array"
+    case .thread_data: return ".tdata"
+    case .thread_zeroed: return ".tbss"
+    case .unwind: return ".eh_frame"
+    case .debug: return ".debug_info"
+    case .thread_variables: return ""
+    }
+}
+func elf_section_sort(_ kind: SectionKind) -> u32 {
+    switch kind {
+    case .zeroed, .thread_zeroed: return hld.section_nobits
+    case .starters: return hld.section_init_array
+    case .finishers: return hld.section_fini_array
+    default: return hld.section_progbits
+    }
+}
+func elf_section_flags(_ kind: SectionKind) -> u64 {
+    switch kind {
+    case .text: return hld.flag_alloc | hld.flag_exec
+    case .constants, .unwind: return hld.flag_alloc
+    case .relocated, .data, .zeroed, .starters, .finishers: return hld.flag_alloc | hld.flag_write
+    case .thread_data, .thread_zeroed: return hld.flag_alloc | hld.flag_write | hld.flag_tls
+    case .debug, .thread_variables: return 0
+    }
+}
+
+func elf_relocation(_ kind: RelocationKind) -> Optional<u32> {
+    switch kind {
+    case .absolute64: return .some(hld.aarch64_abs64)
+    case .absolute32: return .some(hld.aarch64_abs32)
+    case .relative32: return .some(hld.aarch64_prel32)
+    case .relative64: return .some(hld.aarch64_prel64)
+    case .near19: return .some(hld.aarch64_condbr19)
+    case .near14: return .some(hld.aarch64_tstbr14)
+    case .address21: return .some(hld.aarch64_adr_prel_lo21)
+    case .load19: return .some(hld.aarch64_ld_prel_lo19)
+    case .branch26: return .some(hld.aarch64_call26)
+    case .jump26: return .some(hld.aarch64_jump26)
+    case .page21: return .some(hld.aarch64_adr_prel_pg_hi21)
+    case .page_offset: return .some(hld.aarch64_add_abs_lo12_nc)
+    case .got_page21: return .some(hld.aarch64_adr_got_page)
+    case .got_page_offset: return .some(hld.aarch64_ld64_got_lo12_nc)
+    case .descriptor_page21: return .some(hld.aarch64_tlsdesc_adr_page21)
+    case .descriptor_load: return .some(hld.aarch64_tlsdesc_ld64_lo12)
+    case .descriptor_add: return .some(hld.aarch64_tlsdesc_add_lo12)
+    case .descriptor_call: return .some(hld.aarch64_tlsdesc_call)
+    case .offset_access1: return .some(hld.aarch64_ldst8_abs_lo12_nc)
+    case .offset_access2: return .some(hld.aarch64_ldst16_abs_lo12_nc)
+    case .offset_access4: return .some(hld.aarch64_ldst32_abs_lo12_nc)
+    case .offset_access8: return .some(hld.aarch64_ldst64_abs_lo12_nc)
+    case .offset_access16: return .some(hld.aarch64_ldst128_abs_lo12_nc)
+    case .thread_page21, .thread_page_offset: return .none
+    }
+}
+
+func put_elf_name(_ table: inout core.Buffer<u8>, _ name: ReadSpan<u8>) -> u32 {
+    let at = u32(table.count())
+    for byte in name { table.append(byte) }
+    table.append(0)
+    return at
+}
+func pad_to(_ out: inout core.Buffer<u8>, _ alignment: u64) {
+    while (u64(out.count()) & (alignment - 1)) != 0 { out.append(0) }
+}
+public func write_elf(_ object: borrowing Object) -> Result<core.Buffer<u8>, hlcc_core.Diagnostic> {
+    let section_count = object.sections.count()
+    if section_count > 0xfe00 { return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "the object has more sections than this ELF writer numbers")) }
+    var out = core.buffer<u8>(capacity: 4096)
+    let magic: [u8; 16] = [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for byte in magic { out.append(byte) }
+    put16(&out, hld.elf_type_relocatable)
+    put16(&out, hld.elf_machine_aarch64)
+    put32(&out, 1)
+    put64(&out, 0)
+    put64(&out, 0)
+    put64(&out, 0)
+    put32(&out, 0)
+    put16(&out, u16(hld.elf_header_size))
+    put16(&out, 0)
+    put16(&out, 0)
+    put16(&out, u16(hld.elf_section_size))
+    put16(&out, 0)
+    put16(&out, 0)
+    var names = core.buffer<u8>(capacity: 256)
+    names.append(0)
+    var headers = core.buffer<ElfHeader>(capacity: section_count * 2 + 6)
+    headers.append(ElfHeader(name: 0, sort: hld.section_null, flags: 0, offset: 0, size: 0, alignment: 0))
+    for index in 0..<section_count {
+        let kind = object.sections[index].kind
+        if kind == .thread_variables { return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "a section of the object is one ELF does not have")) }
+        var name: u32 = 0
+        if object.sections[index].name_count != 0 { name = put_elf_name(&names, object.section_name(index)) }
+        else { name = put_elf_name(&names, core.string_bytes(elf_section_name(kind))) }
+        let alignment = u64(core.max(object.sections[index].alignment, 1))
+        pad_to(&out, alignment)
+        let offset = u64(out.count())
+        if !takes_no_file_room(kind) { for byte in object.sections[index].bytes.span() { out.append(byte) } }
+        var entry: u64 = 0
+        if kind == .starters || kind == .finishers { entry = 8 }
+        headers.append(ElfHeader(name: name, sort: elf_section_sort(kind), flags: elf_section_flags(kind), offset: offset,
+            size: object.sections[index].size(), alignment: alignment, entry: entry))
+    }
+    var number_of = core.buffer_repeating<u32>(0, count: object.symbols.count() + 1)
+    var strings = core.buffer<u8>(capacity: object.names.count() + object.symbols.count() + 8)
+    strings.append(0)
+    var table = core.buffer<u8>(capacity: (object.symbols.count() + 1) * 24)
+    for _ in 0..<24 { table.append(0) }
+    var written: u32 = 1
+    var locals: u32 = 1
+    for pass in 0..<2 {
+        var index: u32 = 0
+        for symbol in object.symbols.span() {
+            index += 1
+            let local = symbol.section.index != 0 && !symbol.external
+            if local != (pass == 0) { continue }
+            number_of[Int(index)] = written
+            written += 1
+            put32(&table, put_elf_name(&strings, object.name(symbol)))
+            var binding: u8 = 1
+            if local { binding = 0 } else if symbol.weak { binding = 2 }
+            var sort: u8 = 0
+            if symbol.sort == .object { sort = 1 } else if symbol.sort == .function { sort = 2 } else if symbol.sort == .thread { sort = 6 }
+            table.append((binding << 4) | sort)
+            var visibility: u8 = 0
+            if symbol.hidden { visibility = 2 } else if symbol.protected { visibility = 3 }
+            table.append(visibility)
+            put16(&table, u16(symbol.section.index))
+            put64(&table, symbol.offset)
+            put64(&table, symbol.size)
+        }
+        if pass == 0 { locals = written }
+    }
+    let symbol_section = u32(section_count * 2 + 2)
+    // A relocation section for each section, after all of them so that the
+    // object's own numbers stay; one without relocations is left out below
+    // by being empty, so every section has its slot.
+    var relocation_headers = core.buffer<ElfHeader>(capacity: section_count)
+    for index in 0..<section_count {
+        pad_to(&out, 8)
+        let offset = u64(out.count())
+        for relocation in object.relocations.span() {
+            if Int(relocation.section.index) - 1 != index { continue }
+            guard case .some(let sort) = elf_relocation(relocation.kind) else {
+                return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "a relocation of the object is one ELF does not have"))
+            }
+            put64(&out, u64(relocation.offset))
+            put64(&out, (u64(number_of[Int(relocation.symbol.index)]) << 32) | u64(sort))
+            put64(&out, u64(truncating: relocation.addend))
+        }
+        var name = core.buffer<u8>(capacity: 48)
+        for byte in core.string_bytes(".rela") { name.append(byte) }
+        if object.sections[index].name_count != 0 { for byte in object.section_name(index) { name.append(byte) } }
+        else { for byte in core.string_bytes(elf_section_name(object.sections[index].kind)) { name.append(byte) } }
+        relocation_headers.append(ElfHeader(name: put_elf_name(&names, name.span()), sort: hld.section_rela, flags: elf_flag_info_link, offset: offset,
+            size: u64(out.count()) - offset, link: symbol_section, info: u32(index) + 1, alignment: 8, entry: u64(hld.elf_rela_size)))
+    }
+    for index in 0..<relocation_headers.count() { headers.append(relocation_headers[index]) }
+    headers.append(ElfHeader(name: put_elf_name(&names, core.string_bytes(".note.GNU-stack")), sort: hld.section_progbits, flags: 0,
+        offset: u64(out.count()), size: 0))
+    pad_to(&out, 8)
+    headers.append(ElfHeader(name: put_elf_name(&names, core.string_bytes(".symtab")), sort: hld.section_symtab, flags: 0, offset: u64(out.count()),
+        size: u64(table.count()), link: symbol_section + 1, info: locals, alignment: 8, entry: u64(hld.elf_symbol_size)))
+    for byte in table.span() { out.append(byte) }
+    headers.append(ElfHeader(name: put_elf_name(&names, core.string_bytes(".strtab")), sort: hld.section_strtab, flags: 0, offset: u64(out.count()),
+        size: u64(strings.count())))
+    for byte in strings.span() { out.append(byte) }
+    let names_name = put_elf_name(&names, core.string_bytes(".shstrtab"))
+    headers.append(ElfHeader(name: names_name, sort: hld.section_strtab, flags: 0, offset: u64(out.count()), size: u64(names.count())))
+    for byte in names.span() { out.append(byte) }
+    pad_to(&out, 8)
+    let table_at = u64(out.count())
+    for index in 0..<headers.count() {
+        let header = headers[index]
+        put32(&out, header.name)
+        put32(&out, header.sort)
+        put64(&out, header.flags)
+        put64(&out, 0)
+        put64(&out, header.offset)
+        put64(&out, header.size)
+        put32(&out, header.link)
+        put32(&out, header.info)
+        put64(&out, header.alignment)
+        put64(&out, header.entry)
+    }
+    var rest = table_at
+    for position in 0..<8 {
+        out[40 + position] = u8(truncating: rest)
+        rest = rest >> 8
+    }
+    let count = headers.count()
+    out[60] = u8(truncating: count)
+    out[61] = u8(truncating: count >> 8)
+    out[62] = u8(truncating: count - 1)
+    out[63] = u8(truncating: (count - 1) >> 8)
+    return .ok(consume out)
+}

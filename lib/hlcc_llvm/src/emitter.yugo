@@ -1,0 +1,1635 @@
+import core
+import raw
+import hlcc_core
+
+unsafe func literal(_ value: StaticString) -> *u8 {
+    let bytes = core.string_bytes(value)
+    return &bytes[0]
+}
+unsafe func copy_bytes(_ pointer: *u8, _ count: UInt) -> core.Buffer<u8> {
+    var result = core.buffer<u8>(capacity: Int(count))
+    var index: UInt = 0
+    while index < count { result.append(pointer[Int(index)]); index += 1 }
+    return consume result
+}
+func failure(_ message: StaticString) -> hlcc_core.Diagnostic {
+    return hlcc_core.Diagnostic(code: .backend_failure, message: message)
+}
+public struct LlvmBackend: hlcc_core.Backend {
+    public func capabilities() -> hlcc_core.BackendCapabilities {
+        return hlcc_core.BackendCapabilities(objects: true, assembly: true, llvm_ir: true,
+            checked_arithmetic: false, parallel_emission: false)
+    }
+    public func emit(_ input: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner,
+        _ options: hlcc_core.EmitOptions) -> Result<hlcc_core.Artifact, hlcc_core.Diagnostic> {
+        hlcc_core.verify(input, symbols)?
+        if options.optimization != 0 && options.optimization != 2 {
+            return .err(hlcc_core.Diagnostic(code: .unsupported, message: "backend currently supports O0 and O2"))
+        }
+        for global in input.globals.span() {
+            if global.margin != 0 { return .err(hlcc_core.Diagnostic(code: .unsupported, message: "the LLVM backend does not place a global with a margin after it ('{}')", subject: global.name)) }
+        }
+        for function in borrow input.functions {
+            for instruction in function.pointee.instructions.span() {
+                let arithmetic = instruction.opcode == .add || instruction.opcode == .subtract || instruction.opcode == .multiply
+                if arithmetic && instruction.overflow == .checked {
+                    return .err(hlcc_core.Diagnostic(code: .unsupported, message: "checked arithmetic lowering is not implemented", span: instruction.span))
+                }
+            }
+        }
+        unsafe { return emit_native(input, symbols, options) }
+    }
+}
+
+struct Session {
+    let context: Handle
+    let module: Handle
+    let builder: Handle
+    let debug: Handle
+    let unit: Handle
+    let optimized: i32
+    let arch: *u8
+    let arch_length: UInt
+}
+
+func terminated(_ symbols: borrowing hlcc_core.Interner, _ symbol: hlcc_core.SymbolId) -> core.Buffer<u8> {
+    var text = core.buffer<u8>(capacity: 64)
+    if symbol.index != 0 { for byte in symbols.bytes(symbol) { text.append(byte) } }
+    text.append(0)
+    return consume text
+}
+
+unsafe func debug_type(_ session: Session, _ input: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner, _ file: Handle,
+    _ number: u32, _ made: inout core.Buffer<Handle>) -> Handle {
+    if number == 0 || Int(number) > input.debug_types.count() { return nil }
+    if made[Int(number)] != nil { return made[Int(number)] }
+    let ty = input.debug_types[Int(number) - 1]
+    var name = terminated(symbols, ty.name)
+    var result: Handle = nil
+    switch ty.kind {
+    case .base: result = LLVMDIBuilderCreateBasicType(session.debug, raw.as_const<u8>(&name[0]), UInt(name.count() - 1), ty.bits, u32(ty.encoding), 0)
+    case .pointer:
+        result = LLVMDIBuilderCreatePointerType(session.debug, debug_type(session, input, symbols, file, ty.inner, &made), ty.bits, 0, 0, literal("\0"), 0)
+    case .array:
+        var range = LLVMDIBuilderGetOrCreateSubrange(session.debug, 0, i64(truncating: ty.count))
+        result = LLVMDIBuilderCreateArrayType(session.debug, ty.bits, 0, debug_type(session, input, symbols, file, ty.inner, &made), &range, 1)
+    case .alias:
+        result = LLVMDIBuilderCreateTypedef(session.debug, debug_type(session, input, symbols, file, ty.inner, &made), raw.as_const<u8>(&name[0]),
+            UInt(name.count() - 1), file, 0, nil, 0)
+    case .enumeration:
+        var constants = core.buffer<Handle>(capacity: Int(ty.count) + 1)
+        var unsigned: i32 = 0
+        if ty.encoding == 7 { unsigned = 1 }
+        for index in 0..<Int(ty.count) {
+            let constant = input.debug_members[Int(ty.first) + index]
+            var constant_name = terminated(symbols, constant.name)
+            constants.append(LLVMDIBuilderCreateEnumerator(session.debug, raw.as_const<u8>(&constant_name[0]), UInt(constant_name.count() - 1),
+                i64(truncating: constant.offset_bits), unsigned))
+        }
+        var first: *mut Handle = nil
+        if constants.count() != 0 { first = &constants[0] }
+        result = LLVMDIBuilderCreateEnumerationType(session.debug, nil, raw.as_const<u8>(&name[0]), UInt(name.count() - 1), file, 0, ty.bits, 0,
+            first, u32(constants.count()), debug_type(session, input, symbols, file, ty.inner, &made))
+    case .record, .variant:
+        // 19 and 23 are DW_TAG_structure_type and DW_TAG_union_type. A
+        // stand-in is known while the members, which may refer back, are made.
+        var tag: u32 = 19
+        if ty.kind == .variant { tag = 23 }
+        if ty.declaration_only {
+            result = LLVMDIBuilderCreateForwardDecl(session.debug, tag, raw.as_const<u8>(&name[0]), UInt(name.count() - 1), nil, file, 0, 0, 0, 0, literal("\0"), 0)
+            made[Int(number)] = result
+            return result
+        }
+        let stand_in = LLVMDIBuilderCreateReplaceableCompositeType(session.debug, tag, raw.as_const<u8>(&name[0]), UInt(name.count() - 1), nil, file, 0, 0,
+            ty.bits, 0, 0, literal("\0"), 0)
+        made[Int(number)] = stand_in
+        var members = core.buffer<Handle>(capacity: Int(ty.count) + 1)
+        for index in 0..<Int(ty.count) {
+            let member = input.debug_members[Int(ty.first) + index]
+            let described = debug_type(session, input, symbols, file, member.ty, &made)
+            if described == nil { continue }
+            var member_name = terminated(symbols, member.name)
+            if member.bits != 0 {
+                members.append(LLVMDIBuilderCreateBitFieldMemberType(session.debug, stand_in, raw.as_const<u8>(&member_name[0]), UInt(member_name.count() - 1),
+                    file, 0, member.bits, member.offset_bits, member.unit_bits, 0, described))
+            } else {
+                members.append(LLVMDIBuilderCreateMemberType(session.debug, stand_in, raw.as_const<u8>(&member_name[0]), UInt(member_name.count() - 1),
+                    file, 0, input.debug_types[Int(member.ty) - 1].bits, 0, member.offset_bits, 0, described))
+            }
+        }
+        var first: *mut Handle = nil
+        if members.count() != 0 { first = &members[0] }
+        if ty.kind == .variant {
+            result = LLVMDIBuilderCreateUnionType(session.debug, nil, raw.as_const<u8>(&name[0]), UInt(name.count() - 1), file, 0, ty.bits, 0, 0,
+                first, u32(members.count()), 0, literal("\0"), 0)
+        } else {
+            result = LLVMDIBuilderCreateStructType(session.debug, nil, raw.as_const<u8>(&name[0]), UInt(name.count() - 1), file, 0, ty.bits, 0, 0, nil,
+                first, u32(members.count()), 0, nil, literal("\0"), 0)
+        }
+        LLVMMetadataReplaceAllUsesWith(stand_in, result)
+    }
+    made[Int(number)] = result
+    return result
+}
+unsafe func debug_file(_ session: Session, _ symbols: borrowing hlcc_core.Interner, _ name: hlcc_core.SymbolId,
+    _ directory: hlcc_core.SymbolId) -> Handle {
+    var path = terminated(symbols, name)
+    var place = terminated(symbols, directory)
+    var place_length = UInt(place.count() - 1)
+    if path[0] == 47 { place_length = 0 }
+    return LLVMDIBuilderCreateFile(session.debug, raw.as_const<u8>(&path[0]), UInt(path.count() - 1), raw.as_const<u8>(&place[0]), place_length)
+}
+unsafe func llvm_type(_ session: Session, _ input: borrowing hlcc_core.Module, _ ty: hlcc_core.TypeId) -> Handle {
+    switch input.types.kind(ty) {
+    case .integer: return LLVMIntTypeInContext(session.context, input.types.bits(ty, input.target))
+    case .vector: return LLVMVectorType(llvm_type(session, input, input.types.element(ty)), input.types.lanes(ty))
+    case .pointer: return LLVMPointerTypeInContext(session.context, 0)
+    case .float:
+        if ty == hlcc_core.mir_f16 { return LLVMHalfTypeInContext(session.context) }
+        if input.types.bits(ty, input.target) == 32 { return LLVMFloatTypeInContext(session.context) }
+        if input.types.bits(ty, input.target) == 128 { return LLVMFP128TypeInContext(session.context) }
+        return LLVMDoubleTypeInContext(session.context)
+    case .void: return LLVMVoidTypeInContext(session.context)
+    case .function:
+        var parameters = core.buffer<Handle>(capacity: input.types.parameter_count(ty))
+        for index in 0..<input.types.parameter_count(ty) {
+            parameters.append(llvm_type(session, input, input.types.parameter(ty, index)))
+        }
+        var variadic: i32 = 0
+        if input.types.is_variadic(ty) { variadic = 1 }
+        var first: *mut Handle = nil
+        if parameters.count() != 0 { first = &parameters[0] }
+        var result = llvm_type(session, input, input.types.result(ty))
+        if input.types.result_pieces(ty) > 1 { result = LLVMArrayType2(result, u64(input.types.result_pieces(ty))) }
+        return LLVMFunctionType(result, first, u32(parameters.count()), variadic)
+    }
+}
+
+unsafe func layouts_agree(_ session: Session, _ input: borrowing hlcc_core.Module, _ layout: Handle)
+    -> Result<(), hlcc_core.Diagnostic> {
+    if LLVMPointerSize(layout) * 8 != input.target.pointer_bits() { return .err(failure("LLVM layout disagrees with hlcc target model")) }
+    let widths: [u32; 4] = [8, 16, 32, 64]
+    for bits in widths {
+        let expected = hlcc_core.integer_layout(bits)?
+        let ty = LLVMIntTypeInContext(session.context, bits)
+        if LLVMABISizeOfType(layout, ty) != expected.size || LLVMABIAlignmentOfType(layout, ty) != expected.alignment {
+            return .err(failure("LLVM layout disagrees with hlcc target model"))
+        }
+    }
+    return .ok(())
+}
+
+unsafe func mark_local(_ text: *u8, _ length: UInt, _ own_only: Bool) -> core.Buffer<u8> {
+    var result = core.buffer<u8>(capacity: Int(length) + 4096)
+    let count = Int(length)
+    var at = 0
+    while at < count {
+        var end = at
+        while end < count && text[end] != 10 { end += 1 }
+        var cursor = at
+        var applies = false
+        var defines = true
+        if end - at > 8 && text[at] == 100 && text[at + 1] == 101 && text[at + 2] == 102 && text[at + 6] == 32 { cursor = at + 7; applies = true }
+        else if end - at > 8 && text[at] == 100 && text[at + 1] == 101 && text[at + 2] == 99 && text[at + 7] == 32 { cursor = at + 8; applies = true; defines = false }
+        else if end > at && text[at] == 64 {
+            cursor = at
+            while cursor + 2 < end && !(text[cursor] == 32 && text[cursor + 1] == 61 && text[cursor + 2] == 32) { cursor += 1 }
+            if cursor + 2 < end { cursor += 3; applies = true }
+        }
+        if applies {
+            let words: [StaticString; 11] = ["private ", "internal ", "extern_weak ", "appending ", "external ", "available_externally ", "linkonce_odr ", "linkonce ", "weak_odr ", "weak ", "common "]
+            var which = -1
+            for index in 0..<11 {
+                let word = core.string_bytes(words[index])
+                if which >= 0 || cursor + word.count > end { continue }
+                var same = true
+                for offset in 0..<word.count { if text[cursor + offset] != word[offset] { same = false } }
+                if same { which = index; cursor += word.count }
+            }
+            if which >= 0 && which <= 3 { applies = false }
+            if which == 4 { defines = false }
+            if own_only && !defines { applies = false }
+            let stops: [StaticString; 3] = ["dso_", "thread_local", "hidden thread_local"]
+            for stop in stops {
+                let word = core.string_bytes(stop)
+                if cursor + word.count > end { continue }
+                var same = true
+                for offset in 0..<word.count { if text[cursor + offset] != word[offset] { same = false } }
+                if same { applies = false }
+            }
+        }
+        if applies {
+            for index in at..<cursor { result.append(text[index]) }
+            for byte in core.string_bytes("dso_local ") { result.append(byte) }
+            for index in cursor..<end { result.append(text[index]) }
+        } else { for index in at..<end { result.append(text[index]) } }
+        result.append(10)
+        at = end + 1
+    }
+    return consume result
+}
+
+func hear(_ information: Handle, _ heard: *mut u32) {
+    unsafe {
+        let severity = LLVMGetDiagInfoSeverity(information)
+        // 0 error, 1 warning, 2 remark, 3 note.
+        if severity == 2 { return }
+        let message = LLVMGetDiagInfoDescription(information)
+        let said = raw.as_const<u8>(message)
+        let length = strlen(said)
+        let left = literal(" marked \"dontcall-\0")
+        var at: UInt = 0
+        while at + 18 <= length {
+            if memcmp(&said[Int(at)], left, 18) == 0 {
+                if severity == 0 { heard[4] = heard[4] + 1 } else { heard[5] = heard[5] + 1 }
+                LLVMDisposeMessage(message)
+                return
+            }
+            at += 1
+        }
+        let frame = literal("stack frame size (\0")
+        at = 0
+        while severity == 1 && at + 18 <= length {
+            if memcmp(&said[Int(at)], frame, 18) == 0 {
+                heard[2] = heard[2] + 1
+                if heard[3] != 0 { _ = write(2, literal("error: \0"), 7) } else { _ = write(2, literal("warning: \0"), 9) }
+                _ = write(2, &said[Int(at)], length - at)
+                _ = write(2, literal(" [-Wframe-larger-than]\n\0"), 23)
+                LLVMDisposeMessage(message)
+                return
+            }
+            at += 1
+        }
+        LLVMDisposeMessage(message)
+        if severity == 0 { heard[0] = heard[0] + 1; _ = write(2, literal("error: \0"), 7) }
+        if severity == 1 { heard[1] = heard[1] + 1; _ = write(2, literal("warning: \0"), 9) }
+        let text = LLVMGetDiagInfoDescription(information)
+        _ = write(2, raw.as_const<u8>(text), strlen(raw.as_const<u8>(text)))
+        _ = write(2, literal("\n\0"), 1)
+        LLVMDisposeMessage(text)
+    }
+}
+
+unsafe func report_complaints(_ module: Handle, _ attribute_warnings: u8) -> u32 {
+    let everywhere: u32 = 0xffff_ffff
+    var printed: u32 = 0
+    var function = LLVMGetFirstFunction(module)
+    while function != nil {
+        var fatal = true
+        var attribute = LLVMGetStringAttributeAtIndex(function, everywhere, literal("dontcall-error\0"), 14)
+        if attribute == nil { fatal = false; attribute = LLVMGetStringAttributeAtIndex(function, everywhere, literal("dontcall-warn\0"), 13) }
+        var use: Handle = nil
+        if attribute != nil { use = LLVMGetFirstUse(function) }
+        while use != nil {
+            let user = LLVMGetUser(use)
+            use = LLVMGetNextUse(use)
+            if LLVMIsACallInst(user) == nil || LLVMGetCalledValue(user) != function { continue }
+            var text = core.buffer<u8>(capacity: 160)
+            var length: UInt = 0
+            let caller = LLVMGetValueName2(LLVMGetBasicBlockParent(LLVMGetInstructionParent(user)), &length)
+            for byte in core.string_bytes("In function '") { text.append(byte) }
+            for index in 0..<Int(length) { text.append(caller[index]) }
+            for byte in core.string_bytes("':\n") { text.append(byte) }
+            var file_length: u32 = 0
+            let file = LLVMGetDebugLocFilename(user, &file_length)
+            let line = LLVMGetDebugLocLine(user)
+            if line != 0 && file_length != 0 {
+                for index in 0..<Int(file_length) { text.append(file[index]) }
+                text.append(b':')
+                decimal(&text, u64(line))
+                text.append(b':')
+                decimal(&text, u64(LLVMGetDebugLocColumn(user)))
+                for byte in core.string_bytes(": ") { text.append(byte) }
+            }
+            if fatal || attribute_warnings == 2 { for byte in core.string_bytes("error: call to '") { text.append(byte) } }
+            else { for byte in core.string_bytes("warning: call to '") { text.append(byte) } }
+            let callee = LLVMGetValueName2(function, &length)
+            for index in 0..<Int(length) { text.append(callee[index]) }
+            if fatal { for byte in core.string_bytes("' declared with attribute error: ") { text.append(byte) } }
+            else { for byte in core.string_bytes("' declared with attribute warning: ") { text.append(byte) } }
+            var said_length: u32 = 0
+            let said = LLVMGetStringAttributeValue(attribute, &said_length)
+            for index in 0..<Int(said_length) { text.append(said[index]) }
+            if !fatal && attribute_warnings == 2 { for byte in core.string_bytes(" [-Werror=attribute-warning]") { text.append(byte) } }
+            else if !fatal { for byte in core.string_bytes(" [-Wattribute-warning]") { text.append(byte) } }
+            text.append(10)
+            _ = write(2, raw.as_const<u8>(&text[0]), UInt(text.count()))
+            printed += 1
+        }
+        function = LLVMGetNextFunction(function)
+    }
+    return printed
+}
+unsafe func emit_native(_ input: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner,
+    _ options: hlcc_core.EmitOptions) -> Result<hlcc_core.Artifact, hlcc_core.Diagnostic> {
+    LLVMInitializeAArch64TargetInfo()
+    LLVMInitializeAArch64Target()
+    LLVMInitializeAArch64TargetMC()
+    LLVMInitializeAArch64AsmPrinter()
+    LLVMInitializeAArch64AsmParser()
+    let context = LLVMContextCreate()
+    defer { LLVMContextDispose(context) }
+    var heard: [u32; 6] = [0, 0, 0, 0, 0, 0]
+    if options.code.frame_limit_fatal { heard[3] = 1 }
+    LLVMContextSetDiagnosticHandler(context, hear, &heard[0])
+    if options.kind != .llvm_ir { LLVMContextSetDiscardValueNames(context, 1) }
+    let module = LLVMModuleCreateWithNameInContext(literal("hlcc\0"), context)
+    defer { LLVMDisposeModule(module) }
+    let builder = LLVMCreateBuilderInContext(context)
+    defer { LLVMDisposeBuilder(builder) }
+    var debug: Handle = nil
+    var unit: Handle = nil
+    var optimized: i32 = 0
+    var arch_text = assembly_prefix(options.code, symbols)
+    arch_text.append(0)
+    let arch_line = raw.as_const<u8>(&arch_text[0])
+    if options.optimization != 0 { optimized = 1 }
+    if options.debug {
+        debug = LLVMCreateDIBuilder(module)
+        let naming = Session(context: context, module: module, builder: builder, debug: debug, unit: nil, optimized: optimized, arch: arch_line, arch_length: 0)
+        // 11 is DW_LANG_C99 in LLVM's numbering; 1 asks for full debug information.
+        unit = LLVMDIBuilderCreateCompileUnit(debug, 11, debug_file(naming, symbols, options.unit_name, options.directory), literal("hlcc\0"), 4,
+            optimized, literal("\0"), 0, 0, literal("\0"), 0, 1, 0, 0, 0, literal("\0"), 0, literal("\0"), 0)
+        let i32_type = LLVMIntTypeInContext(context, 32)
+        LLVMAddModuleFlag(module, 1, literal("Debug Info Version\0"), 18, LLVMValueAsMetadata(LLVMConstInt(i32_type, u64(LLVMDebugMetadataVersion()), 0)))
+        LLVMAddModuleFlag(module, 1, literal("Dwarf Version\0"), 13, LLVMValueAsMetadata(LLVMConstInt(i32_type, 4, 0)))
+    }
+    defer { if debug != nil { LLVMDisposeDIBuilder(debug) } }
+    let session = Session(context: context, module: module, builder: builder, debug: debug, unit: unit, optimized: optimized,
+        arch: arch_line, arch_length: UInt(arch_text.count() - 1))
+    var triple_text = core.buffer<u8>(capacity: 32)
+    for byte in core.string_bytes(target_triple(input.target)) { triple_text.append(byte) }
+    triple_text.append(0)
+    let triple = raw.as_const<u8>(&triple_text[0])
+    var target: Handle = nil
+    var error: *mut u8 = nil
+    defer { if error != nil { LLVMDisposeMessage(error) } }
+    if LLVMGetTargetFromTriple(triple, &target, &error) != 0 { return .err(failure("LLVM target lookup failed")) }
+    var relocation: i32 = 2
+    if options.code.position_independent == 0 && input.target.platform != .macos_arm64 { relocation = 0 }
+    if options.code.general_registers_only {
+        for body in borrow input.functions {
+            if input.types.is_float(input.types.result(body.pointee.signature)) { return .err(hlcc_core.Diagnostic(code: .unsupported, message: "function '{}' takes or returns floating-point values, which cannot be without floating-point registers", subject: body.pointee.name)) }
+            for parameter in 0..<input.types.parameter_count(body.pointee.signature) {
+                if input.types.is_float(input.types.parameter(body.pointee.signature, parameter)) { return .err(hlcc_core.Diagnostic(code: .unsupported, message: "function '{}' takes or returns floating-point values, which cannot be without floating-point registers", subject: body.pointee.name)) }
+            }
+            for instruction in body.pointee.instructions.span() {
+                if input.types.is_float(instruction.ty) || input.types.is_vector(instruction.ty) || instruction.opcode == .float_compare || instruction.opcode == .float_to_integer {
+                    return .err(hlcc_core.Diagnostic(code: .unsupported, message: "function '{}' uses floating-point values, which cannot be without floating-point registers", span: instruction.span, subject: body.pointee.name))
+                }
+            }
+        }
+    }
+    var wanted = target_features(options.code)
+    wanted.append(0)
+    let features = raw.as_const<u8>(&wanted[0])
+    // 0 is the target's usual code model, 2 LLVM's "tiny".
+    var model: i32 = 0
+    if options.code.tiny { model = 2 }
+    if relocation == 2 {
+        // 0 is the "error" behaviour: modules linked together must agree.
+        var level = u64(options.code.position_independent)
+        if level == 0 { level = 2 }
+        LLVMAddModuleFlag(module, 0, literal("PIC Level\0"), 9, LLVMValueAsMetadata(LLVMConstInt(LLVMIntTypeInContext(context, 32), level, 0)))
+        if options.code.executable_only {
+            LLVMAddModuleFlag(module, 0, literal("PIE Level\0"), 9, LLVMValueAsMetadata(LLVMConstInt(LLVMIntTypeInContext(context, 32), level, 0)))
+        }
+    }
+    // What branch protection the object has, for its GNU property note. Clang
+    // gives these the "min" behaviour, which the C interface cannot express;
+    // only linking modules together (LTO) would tell the difference.
+    if options.code.branch_targets { integer_flag(context, module, 0, "branch-target-enforcement", 1) }
+    if options.code.sign_return != 0 { integer_flag(context, module, 0, "sign-return-address", 1) }
+    if options.code.sign_return == 2 { integer_flag(context, module, 0, "sign-return-address-all", 1) }
+    if options.code.sign_return != 0 && options.code.sign_with_b_key { integer_flag(context, module, 0, "sign-return-address-with-bkey", 1) }
+    if options.code.guard_register != 0 {
+        let registers = hlcc_core.stack_guard_registers()
+        var register = core.buffer<u8>(capacity: 16)
+        for byte in core.string_bytes(registers[Int(options.code.guard_register) - 1]) { register.append(byte) }
+        LLVMAddModuleFlag(module, 0, literal("stack-protector-guard\0"), 21, LLVMMDStringInContext2(context, literal("sysreg\0"), 6))
+        LLVMAddModuleFlag(module, 0, literal("stack-protector-guard-reg\0"), 25,
+            LLVMMDStringInContext2(context, raw.as_const<u8>(&register[0]), UInt(register.count())))
+        integer_flag(context, module, 0, "stack-protector-guard-offset", options.code.guard_offset)
+    }
+    var cpu = core.buffer<u8>(capacity: 16)
+    for byte in core.string_bytes(options.code.cpu_name()) { cpu.append(byte) }
+    cpu.append(0)
+    let machine = LLVMCreateTargetMachine(target, triple, raw.as_const<u8>(&cpu[0]), features, i32(options.optimization), relocation, model)
+    if machine == nil { return .err(failure("LLVM target-machine creation failed")) }
+    defer { LLVMDisposeTargetMachine(machine) }
+    let layout = LLVMCreateTargetDataLayout(machine)
+    defer { LLVMDisposeTargetData(layout) }
+    layouts_agree(session, input, layout)?
+    let layout_text = LLVMCopyStringRepOfTargetData(layout)
+    defer { LLVMDisposeMessage(layout_text) }
+    LLVMSetDataLayout(module, raw.as_const<u8>(layout_text))
+    LLVMSetTarget(module, triple)
+    if input.assembly.count() != 0 {
+        var assembly = core.buffer<u8>(capacity: input.assembly.count() + 1)
+        for index in 0..<Int(session.arch_length) { assembly.append(session.arch[index]) }
+        for byte in input.assembly.span() { assembly.append(byte) }
+        assembly.append(0)
+        LLVMSetModuleInlineAsm2(module, raw.as_const<u8>(&assembly[0]), UInt(assembly.count() - 1))
+    }
+    var functions = core.buffer<Handle>(capacity: input.functions.count())
+    for body in borrow input.functions {
+        var name = core.buffer<u8>(capacity: 32)
+        for byte in symbols.bytes(body.pointee.name) { name.append(byte) }
+        name.append(0)
+        let function = LLVMAddFunction(module, raw.as_const<u8>(&name[0]), llvm_type(session, input, body.pointee.signature))
+        if body.pointee.linkage == .local { LLVMSetLinkage(function, 8) }
+        else if body.pointee.visibility == .hidden { LLVMSetVisibility(function, 1) }
+        else if body.pointee.visibility == .protected { LLVMSetVisibility(function, 2) }
+        // 5 is LLVM's weak linkage, 12 the one of a symbol that may be missing.
+        if body.pointee.weak && body.pointee.linkage != .local {
+            if body.pointee.is_declaration() { LLVMSetLinkage(function, 12) } else { LLVMSetLinkage(function, 5) }
+        }
+        if !body.pointee.is_declaration() {
+            var code = options.code
+            if body.pointee.patchable { code.patchable_entry = body.pointee.patchable_entry; code.patchable_prefix = body.pointee.patchable_prefix }
+            if body.pointee.no_shadow_stack { code.shadow_call_stack = false }
+            if body.pointee.zero_call_used != 0 { code.zero_call_used = body.pointee.zero_call_used }
+            if code.zero_call_used == 1 { code.zero_call_used = 0 }
+            code_attributes(session, function, code)
+            sanitizer_attributes(session, function, options.code.sanitize, body.pointee.unsanitized, body.pointee.bare)
+            if options.code.function_alignment != 0 { LLVMSetAlignment(function, options.code.function_alignment) }
+            for plain in input.plain_names.span() {
+                var attribute = core.buffer<u8>(capacity: 32)
+                for byte in core.string_bytes("no-builtin-") { attribute.append(byte) }
+                let plain_name = terminated(symbols, plain)
+                for byte in plain_name.span() { if byte != 0 { attribute.append(byte) } }
+                LLVMAddAttributeAtIndex(function, 0xffff_ffff, LLVMCreateStringAttribute(context, raw.as_const<u8>(&attribute[0]), u32(attribute.count()), literal("\0"), 0))
+            }
+            let everywhere: u32 = 0xffff_ffff
+            if body.pointee.inlining == .always { LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateEnumAttribute(context, LLVMGetEnumAttributeKindForName(literal("alwaysinline\0"), 12), 0)) }
+            if body.pointee.inlining == .never { LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateEnumAttribute(context, LLVMGetEnumAttributeKindForName(literal("noinline\0"), 8), 0)) }
+            if body.pointee.bare {
+                LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateEnumAttribute(context, LLVMGetEnumAttributeKindForName(literal("naked\0"), 5), 0))
+                LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateEnumAttribute(context, LLVMGetEnumAttributeKindForName(literal("noinline\0"), 8), 0))
+            }
+            if body.pointee.section.index != 0 {
+                var section = terminated(symbols, body.pointee.section)
+                LLVMSetSection(function, raw.as_const<u8>(&section[0]))
+            } else if options.code.function_sections && input.target.platform != .macos_arm64 {
+                var section = core.buffer<u8>(capacity: 48)
+                for byte in core.string_bytes(".text.") { section.append(byte) }
+                for byte in symbols.bytes(body.pointee.name) { section.append(byte) }
+                section.append(0)
+                LLVMSetSection(function, raw.as_const<u8>(&section[0]))
+            }
+        }
+        if body.pointee.complains == 1 || (body.pointee.complains == 2 && options.code.attribute_warnings != 0) {
+            var kind = literal("dontcall-error\0")
+            var kind_length: u32 = 14
+            if body.pointee.complains == 2 { kind = literal("dontcall-warn\0"); kind_length = 13 }
+            var message = terminated(symbols, body.pointee.complaint)
+            LLVMAddAttributeAtIndex(function, 0xffff_ffff, LLVMCreateStringAttribute(context, kind, kind_length, raw.as_const<u8>(&message[0]), u32(message.count() - 1)))
+        }
+        if input.types.has_indirect_result(body.pointee.signature) { LLVMAddAttributeAtIndex(function, 1, indirect_result(session)) }
+        functions.append(function)
+    }
+    var globals = core.buffer<Handle>(capacity: input.globals.count())
+    for number in 0..<input.globals.count() { globals.append(declare_global(session, input, symbols, number)) }
+    var relocated = core.buffer_repeating<u8>(0, count: input.globals.count() + 1)
+    for relocation in input.relocations.span() {
+        if Int(relocation.global.index) <= input.globals.count() { relocated[Int(relocation.global.index)] = 1 }
+    }
+    for number in 0..<input.globals.count() {
+        if input.globals[number].defined {
+            LLVMSetInitializer(globals[number], global_shape(session, input, number, true, functions, globals))
+            let global = input.globals[number]
+            if options.code.data_sections && input.target.platform != .macos_arm64 && global.section.index == 0 && !global.thread_local {
+                var section = core.buffer<u8>(capacity: 48)
+                var prefix: StaticString = ".data."
+                if global.constant && relocated[number + 1] != 0 { prefix = ".data.rel.ro." }
+                else if global.constant { prefix = ".rodata." }
+                else if global.data_count == 0 && relocated[number + 1] == 0 { prefix = ".bss." }
+                for byte in core.string_bytes(prefix) { section.append(byte) }
+                for byte in symbols.bytes(global.name) { section.append(byte) }
+                section.append(0)
+                LLVMSetSection(globals[number], raw.as_const<u8>(&section[0]))
+            }
+        }
+    }
+    var index = 0
+    var described = core.buffer<Handle>(capacity: input.debug_types.count() + 1)
+    for _ in 0..<(input.debug_types.count() + 1) { described.append(nil) }
+    if debug != nil {
+        let attachment = LLVMGetMDKindIDInContext(context, literal("dbg\0"), 3)
+        for named in input.debug_globals.span() {
+            if named.place.line == 0 || named.global.index == 0 || Int(named.global.index) > globals.count() { continue }
+            let file = debug_file(session, symbols, named.place.file, options.directory)
+            let ty = debug_type(session, input, symbols, file, named.ty, &described)
+            if ty == nil { continue }
+            var name = terminated(symbols, named.name)
+            var local: i32 = 0
+            if input.globals[Int(named.global.index) - 1].linkage == .local { local = 1 }
+            LLVMGlobalSetMetadata(globals[Int(named.global.index) - 1], attachment, LLVMDIBuilderCreateGlobalVariableExpression(debug, unit,
+                raw.as_const<u8>(&name[0]), UInt(name.count() - 1), literal("\0"), 0, file, named.place.line, ty, local,
+                LLVMDIBuilderCreateExpression(debug, nil, 0), nil, 0))
+        }
+    }
+    for body in borrow input.functions {
+        if !body.pointee.is_declaration() {
+            emit_body(session, input, symbols, options.directory, body.pointee, functions, globals, functions[index], &described)?
+        }
+        index += 1
+    }
+    let address = LLVMPointerTypeInContext(context, 0)
+    for alias in input.aliases.span() {
+        var name = terminated(symbols, alias.name)
+        var target: Handle = nil
+        var shape: Handle = nil
+        if alias.function.index != 0 {
+            target = functions[Int(alias.function.index) - 1]
+            shape = llvm_type(session, input, input.functions.at(Int(alias.function.index) - 1).pointee.signature)
+        } else {
+            target = globals[Int(alias.global.index) - 1]
+            shape = LLVMGlobalGetValueType(target)
+        }
+        let made = LLVMAddAlias2(module, shape, 0, target, raw.as_const<u8>(&name[0]))
+        if alias.weak { LLVMSetLinkage(made, 5) }
+        if alias.visibility == .hidden { LLVMSetVisibility(made, 1) }
+        if alias.visibility == .protected { LLVMSetVisibility(made, 2) }
+    }
+    var kept = core.buffer<Handle>(capacity: 8)
+    var position = 0
+    for body in borrow input.functions {
+        if body.pointee.kept && !body.pointee.is_declaration() { kept.append(functions[position]) }
+        position += 1
+    }
+    for number in 0..<input.globals.count() {
+        if input.globals[number].kept && input.globals[number].defined { kept.append(globals[number]) }
+    }
+    let macho = input.target.platform == .macos_arm64
+    var order = core.buffer<Int>(capacity: input.initializers.count())
+    for number in 0..<input.initializers.count() {
+        var at = order.count()
+        order.append(number)
+        while at > 0 && input.initializers[order[at - 1]].priority > input.initializers[number].priority {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = number
+    }
+    var late = core.buffer<Handle>(capacity: 2)
+    var fields: [Handle; 3] = [LLVMIntTypeInContext(context, 32), address, address]
+    let entry = LLVMStructTypeInContext(context, &fields[0], 3, 0)
+    for number in order.span() {
+        let initializer = input.initializers[number]
+        let function = functions[Int(initializer.function.index) - 1]
+        if initializer.after && macho {
+            var parts: [Handle; 3] = [LLVMConstInt(fields[0], u64(initializer.priority), 0), function, LLVMConstNull(address)]
+            late.append(LLVMConstStructInContext(context, &parts[0], 3, 0))
+            continue
+        }
+        var section = core.buffer<u8>(capacity: 48)
+        if macho { for byte in core.string_bytes("__DATA,__mod_init_func,mod_init_funcs") { section.append(byte) } }
+        else {
+            if initializer.after { for byte in core.string_bytes(".fini_array") { section.append(byte) } }
+            else { for byte in core.string_bytes(".init_array") { section.append(byte) } }
+            if initializer.priority != 65535 {
+                section.append(46)
+                var divisor: u32 = 10000
+                while divisor > 0 { section.append(u8(48 + initializer.priority / divisor % 10)); divisor /= 10 }
+            }
+        }
+        section.append(0)
+        let slot = LLVMAddGlobal(module, address, literal(".hlcc.start\0"))
+        LLVMSetInitializer(slot, function)
+        LLVMSetLinkage(slot, 8)
+        LLVMSetAlignment(slot, 8)
+        LLVMSetSection(slot, raw.as_const<u8>(&section[0]))
+        kept.append(slot)
+    }
+    if late.count() != 0 {
+        let list = LLVMAddGlobal(module, LLVMArrayType2(entry, u64(late.count())), literal("llvm.global_dtors\0"))
+        LLVMSetInitializer(list, LLVMConstArray2(entry, &late[0], u64(late.count())))
+        LLVMSetLinkage(list, 7)
+    }
+    if kept.count() != 0 {
+        // On ELF, llvm.used would force linker retention. C's used attribute only requires
+        // compiler retention.
+        var list_name = literal("llvm.used\0")
+        if input.target.platform != .macos_arm64 { list_name = literal("llvm.compiler.used\0") }
+        let list = LLVMAddGlobal(module, LLVMArrayType2(address, u64(kept.count())), list_name)
+        LLVMSetInitializer(list, LLVMConstArray2(address, &kept[0], u64(kept.count())))
+        LLVMSetLinkage(list, 7)
+        LLVMSetSection(list, literal("llvm.metadata\0"))
+    }
+    if debug != nil { LLVMDIBuilderFinalize(debug) }
+    if LLVMVerifyModule(module, 2, &error) != 0 {
+        if error != nil { _ = write(2, raw.as_const<u8>(error), strlen(raw.as_const<u8>(error))); _ = write(2, literal("\n\0"), 1) }
+        return .err(failure("LLVM verifier rejected lowered MIR"))
+    }
+    if error != nil { LLVMDisposeMessage(error); error = nil }
+    // LLVM's C API cannot set dso_local. Reparse the annotated IR so fixed-address ELF code
+    // and PIE references to local definitions can address symbols directly.
+    var emitted = module
+    var settled: Handle = nil
+    defer { if settled != nil { LLVMDisposeModule(settled) } }
+    if input.target.platform != .macos_arm64 && (options.code.position_independent == 0 || options.code.executable_only) {
+        let text = LLVMPrintModuleToString(module)
+        let bytes = raw.as_const<u8>(text)
+        let marked = mark_local(bytes, strlen(bytes), options.code.position_independent != 0)
+        LLVMDisposeMessage(text)
+        let buffer = LLVMCreateMemoryBufferWithMemoryRangeCopy(&marked[0], UInt(marked.count()), literal("hlcc\0"))
+        LLVMContextSetDiscardValueNames(context, 0)
+        if LLVMParseIRInContext(context, buffer, &settled, &error) != 0 {
+            if error != nil { _ = write(2, raw.as_const<u8>(error), strlen(raw.as_const<u8>(error))); _ = write(2, literal("\n\0"), 1) }
+            return .err(failure("LLVM could not read the module again"))
+        }
+        emitted = settled
+    }
+    var pipeline = core.buffer<u8>(capacity: 96)
+    if options.optimization == 2 { for byte in core.string_bytes("default<O2>") { pipeline.append(byte) } }
+    // Without optimization, what must always be inlined still is: such a
+    // function may mean its caller's frame by its own.
+    else { for byte in core.string_bytes("always-inline") { pipeline.append(byte) } }
+    sanitizer_passes(&pipeline, options.code.sanitize)
+    if pipeline.count() != 0 {
+        pipeline.append(0)
+        let passes = LLVMCreatePassBuilderOptions()
+        defer { LLVMDisposePassBuilderOptions(passes) }
+        let problem = LLVMRunPasses(emitted, raw.as_const<u8>(&pipeline[0]), machine, passes)
+        if problem != nil { LLVMConsumeError(problem); return .err(failure("LLVM optimization pipeline failed")) }
+    }
+    if options.kind == .llvm_ir {
+        let text = LLVMPrintModuleToString(emitted)
+        defer { LLVMDisposeMessage(text) }
+        let bytes = raw.as_const<u8>(text)
+        return .ok(hlcc_core.artifact(options.kind, copy_bytes(bytes, strlen(bytes))))
+    }
+    var output: Handle = nil
+    var kind: i32 = 1
+    if options.kind == .assembly { kind = 0 }
+    if LLVMTargetMachineEmitToMemoryBuffer(machine, emitted, kind, &error, &output) != 0 {
+        return .err(failure("LLVM artifact emission failed"))
+    }
+    if heard[4] + heard[5] != 0 && report_complaints(emitted, options.code.attribute_warnings) == 0 {
+        if heard[4] != 0 { _ = write(2, literal("error: \0"), 7) } else { _ = write(2, literal("warning: \0"), 9) }
+        _ = write(2, literal("LLVM reports a call left to a function declared with attribute error or warning, and hlcc cannot find it\n\0"), 105)
+    }
+    if heard[0] != 0 { LLVMDisposeMemoryBuffer(output); return .err(failure("the assembly text has errors")) }
+    if heard[4] != 0 { LLVMDisposeMemoryBuffer(output); return .err(failure("a call to a function declared with attribute error is left after optimization")) }
+    if heard[5] != 0 && options.code.attribute_warnings == 2 {
+        LLVMDisposeMemoryBuffer(output)
+        return .err(failure("a call to a function declared with attribute warning is left after optimization, and -Werror makes that an error"))
+    }
+    if heard[2] != 0 && heard[3] != 0 { LLVMDisposeMemoryBuffer(output); return .err(failure("a stack frame is larger than -Wframe-larger-than= allows, and that is an error")) }
+    if heard[1] != 0 && options.code.fatal_assembler_warnings { LLVMDisposeMemoryBuffer(output); return .err(failure("the assembler gave warnings, which -Wa,--fatal-warnings makes errors")) }
+    defer { LLVMDisposeMemoryBuffer(output) }
+    return .ok(hlcc_core.artifact(options.kind, copy_bytes(LLVMGetBufferStart(output), LLVMGetBufferSize(output))))
+}
+
+unsafe func code_attributes(_ session: Session, _ function: Handle, _ code: hlcc_core.CodeOptions) {
+    let everywhere: u32 = 0xffff_ffff
+    var kept = literal("non-leaf\0")
+    var length: u32 = 8
+    if code.frame_pointers == .all { kept = literal("all\0"); length = 3 }
+    if code.frame_pointers == .none { kept = literal("none\0"); length = 4 }
+    LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateStringAttribute(session.context, literal("frame-pointer\0"), 13, kept, length))
+    LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateEnumAttribute(session.context, LLVMGetEnumAttributeKindForName(literal("nounwind\0"), 8), 0))
+    if code.unwind_tables {
+        LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateEnumAttribute(session.context, LLVMGetEnumAttributeKindForName(literal("uwtable\0"), 7), 2))
+    }
+    if code.stack_protector == 1 { LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateEnumAttribute(session.context, LLVMGetEnumAttributeKindForName(literal("ssp\0"), 3), 0)) }
+    if code.stack_protector == 2 { LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateEnumAttribute(session.context, LLVMGetEnumAttributeKindForName(literal("sspstrong\0"), 9), 0)) }
+    if code.stack_protector == 3 { LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateEnumAttribute(session.context, LLVMGetEnumAttributeKindForName(literal("sspreq\0"), 6), 0)) }
+    if code.null_valid { LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateEnumAttribute(session.context, LLVMGetEnumAttributeKindForName(literal("null_pointer_is_valid\0"), 21), 0)) }
+    if code.no_tail_calls { LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateStringAttribute(session.context, literal("disable-tail-calls\0"), 18, literal("true\0"), 4)) }
+    if code.frame_limit != 0 {
+        var limit = core.buffer<u8>(capacity: 24)
+        decimal(&limit, code.frame_limit)
+        let length = limit.count()
+        limit.append(0)
+        LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateStringAttribute(session.context, literal("warn-stack-size\0"), 15,
+            raw.as_const<u8>(&limit[0]), u32(length)))
+    }
+    if code.no_builtins { LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateStringAttribute(session.context, literal("no-builtins\0"), 11, literal("\0"), 0)) }
+    if code.branch_targets { string_attribute(session, function, "branch-target-enforcement", "") }
+    if code.sign_return != 0 {
+        if code.sign_return == 2 { string_attribute(session, function, "sign-return-address", "all") }
+        else { string_attribute(session, function, "sign-return-address", "non-leaf") }
+        if code.sign_with_b_key { string_attribute(session, function, "sign-return-address-key", "b_key") }
+        else { string_attribute(session, function, "sign-return-address-key", "a_key") }
+    }
+    if code.patchable_entry != 0 {
+        var count = core.buffer<u8>(capacity: 4)
+        append_number(&count, Int(code.patchable_entry - code.patchable_prefix))
+        count.append(0)
+        LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateStringAttribute(session.context, literal("patchable-function-entry\0"), 24,
+            raw.as_const<u8>(&count[0]), u32(count.count() - 1)))
+        if code.patchable_prefix != 0 {
+            var before = core.buffer<u8>(capacity: 4)
+            append_number(&before, Int(code.patchable_prefix))
+            before.append(0)
+            LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateStringAttribute(session.context, literal("patchable-function-prefix\0"), 25,
+                raw.as_const<u8>(&before[0]), u32(before.count() - 1)))
+        }
+    }
+    if code.zero_call_used != 0 {
+        let kinds = hlcc_core.zero_call_used_kinds()
+        string_attribute(session, function, "zero-call-used-regs", kinds[Int(code.zero_call_used) - 1])
+    }
+    if code.shadow_call_stack { LLVMAddAttributeAtIndex(function, everywhere, LLVMCreateEnumAttribute(session.context, LLVMGetEnumAttributeKindForName(literal("shadowcallstack\0"), 15), 0)) }
+}
+
+unsafe func string_attribute(_ session: Session, _ function: Handle, _ key: StaticString, _ value: StaticString) {
+    var name = core.buffer<u8>(capacity: 32)
+    for byte in core.string_bytes(key) { name.append(byte) }
+    name.append(0)
+    var text = core.buffer<u8>(capacity: 16)
+    for byte in core.string_bytes(value) { text.append(byte) }
+    text.append(0)
+    LLVMAddAttributeAtIndex(function, 0xffff_ffff, LLVMCreateStringAttribute(session.context, raw.as_const<u8>(&name[0]), u32(name.count() - 1),
+        raw.as_const<u8>(&text[0]), u32(text.count() - 1)))
+}
+
+unsafe func integer_flag(_ context: Handle, _ module: Handle, _ behaviour: i32, _ key: StaticString, _ value: i64) {
+    var name = core.buffer<u8>(capacity: 32)
+    for byte in core.string_bytes(key) { name.append(byte) }
+    LLVMAddModuleFlag(module, behaviour, raw.as_const<u8>(&name[0]), UInt(name.count()),
+        LLVMValueAsMetadata(LLVMConstInt(LLVMIntTypeInContext(context, 32), u64(truncating: value), 1)))
+}
+
+unsafe func emit_body(_ session: Session, _ input: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner,
+    _ directory: hlcc_core.SymbolId, _ body: borrowing hlcc_core.MirFunction,
+    _ functions: borrowing core.Buffer<Handle>, _ globals: borrowing core.Buffer<Handle>, _ function: Handle,
+    _ described: inout core.Buffer<Handle>) -> Result<(), hlcc_core.Diagnostic> {
+    var file: Handle = nil
+    var variable = 0
+    var scope: Handle = nil
+    var shown = hlcc_core.Place()
+    LLVMSetCurrentDebugLocation2(session.builder, nil)
+    if session.debug != nil && body.traced && body.origin.line != 0 && body.places.count() == body.instructions.count() {
+        file = debug_file(session, symbols, body.origin.file, directory)
+        var name = terminated(symbols, body.name)
+        var local: i32 = 0
+        if body.linkage == .local { local = 1 }
+        scope = LLVMDIBuilderCreateFunction(session.debug, file, raw.as_const<u8>(&name[0]), UInt(name.count() - 1), raw.as_const<u8>(&name[0]),
+            UInt(name.count() - 1), file, body.origin.line, LLVMDIBuilderCreateSubroutineType(session.debug, file, nil, 0, 0), local, 1,
+            body.origin.line, 256, session.optimized)
+        LLVMSetSubprogram(function, scope)
+    }
+    var scopes = core.buffer<Handle>(capacity: body.scopes.count() + 1)
+    scopes.append(scope)
+    if scope != nil {
+        for inner in body.scopes.span() {
+            var parent = scope
+            if Int(inner.parent) < scopes.count() { parent = scopes[Int(inner.parent)] }
+            scopes.append(LLVMDIBuilderCreateLexicalBlock(session.debug, parent, file, inner.place.line, inner.place.column))
+        }
+    }
+    var blocks = core.buffer<Handle>(capacity: body.blocks.count())
+    var starts = core.buffer_repeating<u32>(0, count: body.instructions.count())
+    var number: u32 = 0
+    for block in body.blocks.span() {
+        number += 1
+        blocks.append(LLVMAppendBasicBlockInContext(session.context, function, literal("b\0")))
+        starts[Int(block.first)] = number
+    }
+    var values = core.buffer<Handle>(capacity: body.instructions.count())
+    var current: u32 = 0
+    var argument: u32 = 0
+    var pending = core.buffer<Incoming>(capacity: body.blocks.count())
+    var last_call: Handle = nil
+    for index in 0..<body.instructions.count() {
+        if starts[index] != 0 {
+            current = starts[index]
+            LLVMPositionBuilderAtEnd(session.builder, blocks[Int(current) - 1])
+        }
+        let instruction = body.instructions[index]
+        if scope != nil {
+            var place = body.places[index]
+            if place.line == 0 { place = body.origin }
+            if place != shown || index == 0 {
+                shown = place
+                var within = scope
+                if Int(place.scope) < scopes.count() { within = scopes[Int(place.scope)] }
+                LLVMSetCurrentDebugLocation2(session.builder, LLVMDIBuilderCreateDebugLocation(session.context, place.line, place.column, within, nil))
+            }
+        }
+        if instruction.opcode == .parameter {
+            if current == 1 { values.append(LLVMGetParam(function, argument)); argument += 1 }
+            else { values.append(LLVMBuildPhi(session.builder, llvm_type(session, input, instruction.ty), literal("p\0"))) }
+        } else if hlcc_core.is_terminator(instruction.opcode) {
+            emit_terminator(session, input, body, instruction, values, blocks, function, &pending)?
+            values.append(nil)
+        } else if instruction.opcode == .call {
+            last_call = emit_call(session, input, body, instruction, values, functions)?
+            values.append(first_register(session, input, input.functions.at(Int(instruction.a) - 1).pointee.signature, last_call))
+        } else if instruction.opcode == .piece {
+            values.append(LLVMBuildExtractValue(session.builder, last_call, instruction.b, literal("\0")))
+        } else if instruction.opcode == .call_indirect {
+            last_call = emit_indirect_call(session, input, body, instruction, values)?
+            values.append(first_register(session, input, hlcc_core.TypeId(index: body.pool[Int(instruction.b)]), last_call))
+        } else if is_float(instruction.opcode) {
+            values.append(emit_float(session, input, instruction, values)?)
+        } else if is_memory(instruction.opcode) {
+            values.append(emit_memory(session, input, body, instruction, values, functions, globals)?)
+        } else {
+            values.append(emit_value(session, input, body, instruction, values)?)
+        }
+        while scope != nil && variable < body.variables.count() && Int(body.variables[variable].storage.index) <= index + 1 {
+            let named = body.variables[variable]
+            variable += 1
+            if Int(named.storage.index) != index + 1 || instruction.opcode != .slot || named.place.line == 0 { continue }
+            let ty = debug_type(session, input, symbols, file, named.ty, &described)
+            if ty == nil { continue }
+            var name = terminated(symbols, named.name)
+            var info: Handle = nil
+            var within = scope
+            if Int(named.scope) < scopes.count() { within = scopes[Int(named.scope)] }
+            if named.argument != 0 {
+                info = LLVMDIBuilderCreateParameterVariable(session.debug, scope, raw.as_const<u8>(&name[0]), UInt(name.count() - 1), named.argument, file,
+                    named.place.line, ty, 1, 0)
+            } else {
+                info = LLVMDIBuilderCreateAutoVariable(session.debug, within, raw.as_const<u8>(&name[0]), UInt(name.count() - 1), file, named.place.line, ty, 1, 0, 0)
+            }
+            _ = LLVMDIBuilderInsertDeclareRecordAtEnd(session.debug, values[index], info, LLVMDIBuilderCreateExpression(session.debug, nil, 0),
+                LLVMDIBuilderCreateDebugLocation(session.context, named.place.line, named.place.column, within, nil), blocks[Int(current) - 1])
+        }
+    }
+    add_incoming(body, pending, values)
+    return .ok(())
+}
+unsafe func emit_call(_ session: Session, _ input: borrowing hlcc_core.Module, _ body: borrowing hlcc_core.MirFunction,
+    _ instruction: hlcc_core.Instruction, _ values: borrowing core.Buffer<Handle>,
+    _ functions: borrowing core.Buffer<Handle>) -> Result<Handle, hlcc_core.Diagnostic> {
+    guard case .some(let list) = body.list(Int(instruction.b)) else { return .err(failure("malformed call reached the backend")) }
+    var arguments = core.buffer<Handle>(capacity: list.count)
+    for item in 0..<list.count { arguments.append(values[Int(body.pool[list.first + item]) - 1]) }
+    var first: *mut Handle = nil
+    if arguments.count() != 0 { first = &arguments[0] }
+    let signature = input.functions.at(Int(instruction.a) - 1).pointee.signature
+    return .ok(LLVMBuildCall2(session.builder, llvm_type(session, input, signature), functions[Int(instruction.a) - 1],
+        first, u32(arguments.count()), literal("\0")))
+}
+
+struct Incoming {
+    let edge: hlcc_core.Edge
+    let target: u32
+    let from: Handle
+}
+unsafe func add_incoming(_ body: borrowing hlcc_core.MirFunction, _ pending: borrowing core.Buffer<Incoming>,
+    _ values: borrowing core.Buffer<Handle>) {
+    for entry in pending.span() {
+        let first = Int(body.blocks[Int(entry.target) - 1].first)
+        for item in 0..<entry.edge.count {
+            var value = values[Int(body.pool[entry.edge.first + item]) - 1]
+            var block = entry.from
+            LLVMAddIncoming(values[first + item], &value, &block, 1)
+        }
+    }
+}
+const dispatch_sparseness: u64 = 4
+
+unsafe func emit_dispatch(_ session: Session, _ input: borrowing hlcc_core.Module, _ body: borrowing hlcc_core.MirFunction,
+    _ instruction: hlcc_core.Instruction, _ count: Int, _ values: borrowing core.Buffer<Handle>,
+    _ blocks: borrowing core.Buffer<Handle>, _ function: Handle) -> Bool {
+    let otherwise = body.pool[Int(instruction.b)]
+    let other = body.blocks[Int(otherwise) - 1]
+    if count == 0 || other.count != 1 || body.instructions[Int(other.first)].opcode != .unreachable { return false }
+    var least = body.arm(Int(instruction.b), 0).value
+    var most = least
+    for item in 0..<count {
+        let value = body.arm(Int(instruction.b), item).value
+        if value < least { least = value }
+        if value > most { most = value }
+    }
+    let extent = u64(truncating: most) &- u64(truncating: least)
+    if extent >= u64(count) * dispatch_sparseness { return false }
+    let size = Int(extent) + 1
+    let nowhere = LLVMBlockAddress(function, blocks[Int(otherwise) - 1])
+    var entries = core.buffer<Handle>(capacity: size)
+    for _ in 0..<size { entries.append(nowhere) }
+    var reached = core.hash_set<u32>(capacity: count + 1)
+    var targets = core.buffer<u32>(capacity: count + 1)
+    for item in 0..<count {
+        let arm = body.arm(Int(instruction.b), item)
+        entries[Int(u64(truncating: arm.value) &- u64(truncating: least))] = LLVMBlockAddress(function, blocks[Int(arm.target.index) - 1])
+        if reached.insert(arm.target.index) { targets.append(arm.target.index) }
+    }
+    if size > count && reached.insert(otherwise) { targets.append(otherwise) }
+    let pointer = LLVMPointerTypeInContext(session.context, 0)
+    let table_type = LLVMArrayType2(pointer, u64(size))
+    let table = LLVMAddGlobal(session.module, table_type, literal(".hlcc.dispatch\0"))
+    LLVMSetInitializer(table, LLVMConstArray2(pointer, &entries[0], u64(size)))
+    LLVMSetLinkage(table, 9)
+    LLVMSetGlobalConstant(table, 1)
+    LLVMSetUnnamedAddress(table, 2)
+    let wide = LLVMIntTypeInContext(session.context, 64)
+    let selector = values[Int(instruction.a) - 1]
+    var index = LLVMBuildSub(session.builder, selector, LLVMConstInt(LLVMTypeOf(selector), u64(truncating: least), 0), literal("\0"))
+    if input.types.bits(body.instructions[Int(instruction.a) - 1].ty, input.target) < 64 {
+        index = LLVMBuildZExt(session.builder, index, wide, literal("\0"))
+    }
+    var place: [Handle; 2] = [LLVMConstInt(wide, 0, 0), index]
+    let entry = LLVMBuildGEP2(session.builder, table_type, table, &place[0], 2, literal("\0"))
+    let jump = LLVMBuildIndirectBr(session.builder, LLVMBuildLoad2(session.builder, pointer, entry, literal("\0")), u32(targets.count()))
+    for target in targets.span() { LLVMAddDestination(jump, blocks[Int(target) - 1]) }
+    return true
+}
+unsafe func emit_terminator(_ session: Session, _ input: borrowing hlcc_core.Module, _ body: borrowing hlcc_core.MirFunction,
+    _ instruction: hlcc_core.Instruction, _ values: borrowing core.Buffer<Handle>,
+    _ blocks: borrowing core.Buffer<Handle>, _ function: Handle, _ pending: inout core.Buffer<Incoming>)
+    -> Result<(), hlcc_core.Diagnostic> {
+    switch instruction.opcode {
+    case .assembly_branch: _ = emit_assembly(session, input, body, instruction, values, blocks)?
+    case .ret:
+        if instruction.a == 0 { _ = LLVMBuildRetVoid(session.builder) }
+        else if instruction.b == 0 { _ = LLVMBuildRet(session.builder, values[Int(instruction.a) - 1]) }
+        else {
+            guard case .some(let rest) = body.list(Int(instruction.b) - 1) else { return .err(failure("malformed return reached the backend")) }
+            let element = llvm_type(session, input, input.types.result(body.signature))
+            var whole = LLVMGetUndef(LLVMArrayType2(element, u64(rest.count + 1)))
+            whole = LLVMBuildInsertValue(session.builder, whole, values[Int(instruction.a) - 1], 0, literal("\0"))
+            for item in 0..<rest.count {
+                whole = LLVMBuildInsertValue(session.builder, whole, values[Int(body.pool[rest.first + item]) - 1], u32(item + 1), literal("\0"))
+            }
+            _ = LLVMBuildRet(session.builder, whole)
+        }
+    case .unreachable: _ = LLVMBuildUnreachable(session.builder)
+    case .jump:
+        guard case .some(let list) = body.list(Int(instruction.b)) else { return .err(failure("malformed jump reached the backend")) }
+        let from = LLVMGetInsertBlock(session.builder)
+        _ = LLVMBuildBr(session.builder, blocks[Int(instruction.a) - 1])
+        pending.append(Incoming(edge: list, target: instruction.a, from: from))
+    case .branch:
+        guard case .some(let first) = body.edge(Int(instruction.b)) else { return .err(failure("malformed branch reached the backend")) }
+        guard case .some(let second) = body.edge(first.first + first.count) else { return .err(failure("malformed branch reached the backend")) }
+        let from = LLVMGetInsertBlock(session.builder)
+        var otherwise = blocks[Int(second.target) - 1]
+        var second_from = from
+        if first.target == second.target && first.count != 0 {
+            otherwise = LLVMAppendBasicBlockInContext(session.context, function, literal("edge\0"))
+            second_from = otherwise
+        }
+        _ = LLVMBuildCondBr(session.builder, values[Int(instruction.a) - 1], blocks[Int(first.target) - 1], otherwise)
+        pending.append(Incoming(edge: first, target: first.target, from: from))
+        if second_from != from {
+            LLVMPositionBuilderAtEnd(session.builder, otherwise)
+            _ = LLVMBuildBr(session.builder, blocks[Int(second.target) - 1])
+        }
+        pending.append(Incoming(edge: second, target: second.target, from: second_from))
+    case .multiway, .dispatch:
+        guard case .some(let count) = body.arm_count(Int(instruction.b)) else { return .err(failure("malformed multiway branch reached the backend")) }
+        if instruction.opcode == .dispatch && emit_dispatch(session, input, body, instruction, count, values, blocks, function) { return .ok(()) }
+        let selector = values[Int(instruction.a) - 1]
+        let choice = LLVMBuildSwitch(session.builder, selector, blocks[Int(body.pool[Int(instruction.b)]) - 1], u32(count))
+        for item in 0..<count {
+            let arm = body.arm(Int(instruction.b), item)
+            LLVMAddCase(choice, LLVMConstInt(LLVMTypeOf(selector), u64(truncating: arm.value), 0), blocks[Int(arm.target.index) - 1])
+        }
+    default: return .err(failure("non-terminator reached terminator emission"))
+    }
+    return .ok(())
+}
+unsafe func emit_value(_ session: Session, _ input: borrowing hlcc_core.Module, _ body: borrowing hlcc_core.MirFunction,
+    _ instruction: hlcc_core.Instruction, _ values: borrowing core.Buffer<Handle>)
+    -> Result<Handle, hlcc_core.Diagnostic> {
+    let builder = session.builder
+    let ty = llvm_type(session, input, instruction.ty)
+    let name = literal("\0")
+    if instruction.opcode == .constant {
+        if input.types.kind(instruction.ty) == .pointer { return .ok(LLVMConstPointerNull(ty)) }
+        if input.types.kind(instruction.ty) == .float {
+            if input.types.bits(instruction.ty, input.target) == 128 { return .ok(LLVMConstReal(ty, core.f64_from_bits(u64(truncating: instruction.immediate())))) }
+            let bits = LLVMIntTypeInContext(session.context, input.types.bits(instruction.ty, input.target))
+            return .ok(LLVMConstBitCast(LLVMConstInt(bits, u64(truncating: instruction.immediate()), 0), ty))
+        }
+        if input.types.is_vector(instruction.ty) {
+            let element = input.types.element(instruction.ty)
+            var lane = LLVMConstInt(LLVMIntTypeInContext(session.context, input.types.bits(element, input.target)), u64(truncating: instruction.immediate()), 1)
+            if input.types.is_float(element) { lane = LLVMConstBitCast(lane, llvm_type(session, input, element)) }
+            var lanes = core.buffer<Handle>(capacity: 16)
+            for _ in 0..<Int(input.types.lanes(instruction.ty)) { lanes.append(lane) }
+            return .ok(LLVMConstVector(&lanes[0], u32(lanes.count())))
+        }
+        return .ok(LLVMConstInt(ty, u64(truncating: instruction.immediate()), 1))
+    }
+    let a = values[Int(instruction.a) - 1]
+    if instruction.opcode == .splat {
+        let i32_type = LLVMIntTypeInContext(session.context, 32)
+        let first = LLVMBuildInsertElement(builder, LLVMGetPoison(ty), a, LLVMConstInt(i32_type, 0, 0), name)
+        return .ok(LLVMBuildShuffleVector(builder, first, LLVMGetPoison(ty), LLVMConstNull(LLVMVectorType(i32_type, input.types.lanes(instruction.ty))), name))
+    }
+    if instruction.opcode == .reinterpret { return .ok(LLVMBuildBitCast(builder, a, ty, name)) }
+    if instruction.opcode == .extract {
+        return .ok(LLVMBuildExtractElement(builder, a, LLVMConstInt(LLVMIntTypeInContext(session.context, 32), u64(instruction.b), 0), name))
+    }
+    if instruction.opcode == .float_fused {
+        guard case .some(let others) = body.pair(Int(instruction.b)) else { return .err(failure("malformed fused multiply-add reached the backend")) }
+        var kind = ty
+        var operands: [Handle; 3] = [a, values[Int(others.first) - 1], values[Int(others.second) - 1]]
+        let id = LLVMLookupIntrinsicID(literal("llvm.fma"), 8)
+        return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &kind, 1),
+            LLVMGetIntrinsicDeclaration(session.module, id, &kind, 1), &operands[0], 3, name))
+    }
+    if instruction.opcode == .select {
+        guard case .some(let chosen) = body.pair(Int(instruction.b)) else { return .err(failure("malformed select reached the backend")) }
+        var condition = a
+        // Lanes of all ones or zero: a lane that is not zero holds. (33 is LLVM's "not equal".)
+        if input.types.is_vector(instruction.ty) { condition = LLVMBuildICmp(builder, 33, a, LLVMConstNull(LLVMTypeOf(a)), literal("\0")) }
+        return .ok(LLVMBuildSelect(builder, condition, values[Int(chosen.first) - 1], values[Int(chosen.second) - 1], name))
+    }
+    if instruction.opcode == .part || instruction.opcode == .join {
+        let i32_type = LLVMIntTypeInContext(session.context, 32)
+        let wanted = Int(input.types.lanes(instruction.ty))
+        var picks = core.buffer<Handle>(capacity: wanted)
+        var from = 0
+        if instruction.opcode == .part { from = Int(instruction.b) * wanted }
+        for lane in 0..<wanted { picks.append(LLVMConstInt(i32_type, u64(from + lane), 0)) }
+        var second = LLVMGetPoison(LLVMTypeOf(a))
+        if instruction.opcode == .join { second = values[Int(instruction.b) - 1] }
+        return .ok(LLVMBuildShuffleVector(builder, a, second, LLVMConstVector(&picks[0], u32(wanted)), name))
+    }
+    if instruction.opcode == .reduce_add {
+        var kind = LLVMTypeOf(a)
+        var operands: [Handle; 1] = [a]
+        let id = LLVMLookupIntrinsicID(literal("llvm.vector.reduce.add"), 22)
+        return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &kind, 1),
+            LLVMGetIntrinsicDeclaration(session.module, id, &kind, 1), &operands[0], 1, name))
+    }
+    if instruction.opcode == .extend {
+        if instruction.signed { return .ok(LLVMBuildSExt(builder, a, ty, name)) }
+        return .ok(LLVMBuildZExt(builder, a, ty, name))
+    }
+    if instruction.opcode == .truncate { return .ok(LLVMBuildTrunc(builder, a, ty, name)) }
+    if instruction.opcode == .byte_swap || instruction.opcode == .leading_zeros || instruction.opcode == .trailing_zeros {
+        var kind = ty
+        var operands: [Handle; 2] = [a, LLVMConstInt(LLVMIntTypeInContext(session.context, 1), 0, 0)]
+        var id = LLVMLookupIntrinsicID(literal("llvm.bswap"), 10)
+        var count: u32 = 1
+        if instruction.opcode == .leading_zeros { id = LLVMLookupIntrinsicID(literal("llvm.ctlz"), 9); count = 2 }
+        if instruction.opcode == .trailing_zeros { id = LLVMLookupIntrinsicID(literal("llvm.cttz"), 9); count = 2 }
+        return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &kind, 1),
+            LLVMGetIntrinsicDeclaration(session.module, id, &kind, 1), &operands[0], count, name))
+    }
+    let b = values[Int(instruction.b) - 1]
+    let wrap = instruction.overflow == .wrapping
+    switch instruction.opcode {
+    case .add:
+        if wrap { return .ok(LLVMBuildAdd(builder, a, b, name)) }
+        if instruction.signed { return .ok(LLVMBuildNSWAdd(builder, a, b, name)) }
+        return .ok(LLVMBuildNUWAdd(builder, a, b, name))
+    case .subtract:
+        if wrap { return .ok(LLVMBuildSub(builder, a, b, name)) }
+        if instruction.signed { return .ok(LLVMBuildNSWSub(builder, a, b, name)) }
+        return .ok(LLVMBuildNUWSub(builder, a, b, name))
+    case .multiply:
+        if wrap { return .ok(LLVMBuildMul(builder, a, b, name)) }
+        if instruction.signed { return .ok(LLVMBuildNSWMul(builder, a, b, name)) }
+        return .ok(LLVMBuildNUWMul(builder, a, b, name))
+    case .divide:
+        if instruction.signed { return .ok(LLVMBuildSDiv(builder, a, b, name)) }
+        return .ok(LLVMBuildUDiv(builder, a, b, name))
+    case .remainder:
+        if instruction.signed { return .ok(LLVMBuildSRem(builder, a, b, name)) }
+        return .ok(LLVMBuildURem(builder, a, b, name))
+    case .bit_and: return .ok(LLVMBuildAnd(builder, a, b, name))
+    case .bit_or: return .ok(LLVMBuildOr(builder, a, b, name))
+    case .bit_xor: return .ok(LLVMBuildXor(builder, a, b, name))
+    case .shift_left: return .ok(LLVMBuildShl(builder, a, b, name))
+    case .shift_right:
+        if instruction.signed { return .ok(LLVMBuildAShr(builder, a, b, name)) }
+        return .ok(LLVMBuildLShr(builder, a, b, name))
+    case .compare:
+        let holds = LLVMBuildICmp(builder, comparison(instruction), a, b, name)
+        if input.types.is_vector(instruction.ty) { return .ok(LLVMBuildSExt(builder, holds, ty, name)) }
+        return .ok(holds)
+    case .table_lookup, .polynomial_multiply:
+        var operands: [Handle; 2] = [a, b]
+        var kind = ty
+        var id = LLVMLookupIntrinsicID(literal("llvm.aarch64.neon.tbl1"), 22)
+        if instruction.opcode == .polynomial_multiply { id = LLVMLookupIntrinsicID(literal("llvm.aarch64.neon.pmul"), 22) }
+        return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &kind, 1),
+            LLVMGetIntrinsicDeclaration(session.module, id, &kind, 1), &operands[0], 2, name))
+    default: return .err(failure("instruction without a value reached value emission"))
+    }
+}
+
+func comparison(_ instruction: hlcc_core.Instruction) -> i32 {
+    switch instruction.predicate {
+    case .equal: return 32
+    case .not_equal: return 33
+    case .greater: if instruction.signed { return 38 } else { return 34 }
+    case .greater_equal: if instruction.signed { return 39 } else { return 35 }
+    case .less: if instruction.signed { return 40 } else { return 36 }
+    case .less_equal: if instruction.signed { return 41 } else { return 37 }
+    }
+}
+func is_memory(_ opcode: hlcc_core.Opcode) -> Bool {
+    switch opcode {
+    case .slot, .load, .store, .offset, .copy, .fill, .global_address, .function_address, .pointer_to_integer, .integer_to_pointer,
+        .variable_arguments, .barrier, .stack_allocate, .stack_save, .stack_restore, .atomic_update, .atomic_replace, .frame_address, .return_address, .argument_record, .assembly, .is_constant, .register_read:
+        return true
+    default: return false
+    }
+}
+func append_number(_ text: inout core.Buffer<u8>, _ number: Int) {
+    var digits: [u8; 20] = [0; 20]
+    var count = 0
+    var left = number
+    while left > 0 || count == 0 { digits[count] = u8(48 + left % 10); left /= 10; count += 1 }
+    while count > 0 { count -= 1; text.append(digits[count]) }
+}
+
+func put_register(_ constraints: inout core.Buffer<u8>, _ body: borrowing hlcc_core.MirFunction, _ start: Int, _ stop: Int) {
+    if stop - start == 3 && body.text[start] == 120 && body.text[start + 1] == 50 && body.text[start + 2] == 57 {
+        constraints.append(102)
+        constraints.append(112)
+        return
+    }
+    if stop - start == 3 && body.text[start] == 120 && body.text[start + 1] == 51 && body.text[start + 2] == 48 {
+        constraints.append(108)
+        constraints.append(114)
+        return
+    }
+    for position in start..<stop { constraints.append(body.text[position]) }
+}
+unsafe func emit_assembly(_ session: Session, _ input: borrowing hlcc_core.Module, _ body: borrowing hlcc_core.MirFunction,
+    _ instruction: hlcc_core.Instruction, _ values: borrowing core.Buffer<Handle>, _ blocks: borrowing core.Buffer<Handle>)
+    -> Result<Handle, hlcc_core.Diagnostic> {
+    let builder = session.builder
+    let at = Int(instruction.a)
+    if at < 0 || at > body.pool.count() - 5 { return .err(failure("malformed assembly reached the backend")) }
+    let count = Int(body.pool[at + 4])
+    var hidden = 0
+    for number in 0..<count {
+        let operand = at + 5 + number * 6
+        let flags = body.pool[operand + 1]
+        if flags & hlcc_core.assembly_output != 0 && flags & hlcc_core.assembly_also_input != 0 && body.pool[operand] != hlcc_core.assembly_memory { hidden += 1 }
+    }
+    var template = core.buffer<u8>(capacity: Int(body.pool[at + 1]) + 16)
+    for position in 0..<Int(session.arch_length) { template.append(session.arch[position]) }
+    var index = Int(body.pool[at])
+    let end = index + Int(body.pool[at + 1])
+    while index < end {
+        let byte = body.text[index]
+        index += 1
+        if byte == 36 { template.append(36); template.append(36); continue }
+        if byte != 37 || index >= end { template.append(byte); continue }
+        let next = body.text[index]
+        if next == 37 { template.append(37); index += 1; continue }
+        var modifier: u8 = 0
+        if next < 48 || next > 57 { modifier = next; index += 1 }
+        let digits = index
+        while index < end && body.text[index] >= 48 && body.text[index] <= 57 { index += 1 }
+        if index == digits { template.append(37); if modifier != 0 { template.append(modifier) }; continue }
+        template.append(36)
+        if modifier != 0 { template.append(123) }
+        var number = 0
+        for position in digits..<index { number = number * 10 + Int(body.text[position] - 48) }
+        if number >= count { number += hidden }
+        append_number(&template, number)
+        if modifier != 0 { template.append(58); template.append(modifier); template.append(125) }
+    }
+    var constraints = core.buffer<u8>(capacity: 64)
+    var results = core.buffer<Handle>(capacity: count + 1)
+    var places = core.buffer<Handle>(capacity: count + 1)
+    var arguments = core.buffer<Handle>(capacity: count * 2 + 1)
+    var types = core.buffer<Handle>(capacity: count * 2 + 1)
+    var pointed = core.buffer<Handle>(capacity: count * 2 + 1)
+    var tied = core.buffer<Handle>(capacity: count + 1)
+    var tied_to = core.buffer<Int>(capacity: count + 1)
+    for pass in 0..<2 {
+        for number in 0..<count {
+            let operand = at + 5 + number * 6
+            let kind = body.pool[operand]
+            let flags = body.pool[operand + 1]
+            let output = flags & hlcc_core.assembly_output != 0
+            if output != (pass == 0) { continue }
+            let given = values[Int(body.pool[operand + 2]) - 1]
+            let ty = llvm_type(session, input, hlcc_core.TypeId(index: body.pool[operand + 3]))
+            if constraints.count() != 0 { constraints.append(44) }
+            if output { constraints.append(61) }
+            if flags & hlcc_core.assembly_early != 0 { constraints.append(38) }
+            if kind == hlcc_core.assembly_memory {
+                constraints.append(42)
+                constraints.append(109)
+                arguments.append(given)
+                types.append(LLVMPointerTypeInContext(session.context, 0))
+                pointed.append(ty)
+                continue
+            }
+            if kind == hlcc_core.assembly_register { constraints.append(114) }
+            else if kind == hlcc_core.assembly_float_register { constraints.append(119) }
+            else if kind == hlcc_core.assembly_immediate { constraints.append(105) }
+            else if kind == hlcc_core.assembly_same { append_number(&constraints, Int(body.pool[operand + 4])) }
+            else {
+                constraints.append(123)
+                put_register(&constraints, body, Int(body.pool[operand + 4]), Int(body.pool[operand + 4]) + Int(body.pool[operand + 5]))
+                constraints.append(125)
+            }
+            if output {
+                results.append(ty)
+                places.append(given)
+                if flags & hlcc_core.assembly_also_input != 0 {
+                    let current = LLVMBuildLoad2(builder, ty, given, literal("\0"))
+                    LLVMSetAlignment(current, 1)
+                    tied.append(current)
+                    tied_to.append(number)
+                }
+            } else {
+                arguments.append(given)
+                types.append(ty)
+                pointed.append(nil)
+            }
+        }
+    }
+    for position in 0..<tied.count() {
+        constraints.append(44)
+        append_number(&constraints, tied_to[position])
+        arguments.append(tied[position])
+        types.append(LLVMTypeOf(tied[position]))
+        pointed.append(nil)
+    }
+    var labels = core.buffer<Handle>(capacity: 4)
+    if instruction.opcode == .assembly_branch {
+        for label in 0..<Int(body.pool[Int(instruction.b) + 1]) {
+            if constraints.count() != 0 { constraints.append(44) }
+            constraints.append(33)
+            constraints.append(105)
+            labels.append(blocks[Int(body.pool[Int(instruction.b) + 2 + label]) - 1])
+        }
+    }
+    var start = Int(body.pool[at + 2])
+    let last = start + Int(body.pool[at + 3])
+    while start < last {
+        var stop = start
+        while stop < last && body.text[stop] != 0 { stop += 1 }
+        if stop > start {
+            if constraints.count() != 0 { constraints.append(44) }
+            constraints.append(126)
+            constraints.append(123)
+            put_register(&constraints, body, start, stop)
+            constraints.append(125)
+        }
+        start = stop + 1
+    }
+    var result = LLVMVoidTypeInContext(session.context)
+    if results.count() == 1 { result = results[0] }
+    else if results.count() > 1 { result = LLVMStructTypeInContext(session.context, &results[0], u32(results.count()), 0) }
+    var first_type: *mut Handle = nil
+    var first_argument: *mut Handle = nil
+    if types.count() != 0 { first_type = &types[0]; first_argument = &arguments[0] }
+    let shape = LLVMFunctionType(result, first_type, u32(types.count()), 0)
+    template.append(0)
+    constraints.append(0)
+    let code = LLVMGetInlineAsm(shape, raw.as_const<u8>(&template[0]), UInt(template.count() - 1), raw.as_const<u8>(&constraints[0]), UInt(constraints.count() - 1), 1, 0, 0, 0)
+    var call: Handle = nil
+    var landings = core.buffer<Handle>(capacity: labels.count() + 1)
+    if instruction.opcode == .assembly_branch {
+        var next = blocks[Int(body.pool[Int(instruction.b)]) - 1]
+        if places.count() != 0 {
+            let function = LLVMGetBasicBlockParent(LLVMGetInsertBlock(builder))
+            landings.append(LLVMAppendBasicBlockInContext(session.context, function, literal("\0")))
+            for _ in 0..<labels.count() { landings.append(LLVMAppendBasicBlockInContext(session.context, function, literal("\0"))) }
+            next = landings[0]
+            for position in 0..<labels.count() { labels[position] = landings[position + 1] }
+        }
+        var first_label: *mut Handle = nil
+        if labels.count() != 0 { first_label = &labels[0] }
+        call = LLVMBuildCallBr(builder, shape, code, next, first_label, u32(labels.count()),
+            first_argument, u32(arguments.count()), nil, 0, literal("\0"))
+    } else { call = LLVMBuildCall2(builder, shape, code, first_argument, u32(arguments.count()), literal("\0")) }
+    let element = LLVMGetEnumAttributeKindForName(literal("elementtype\0"), 11)
+    for position in 0..<pointed.count() {
+        if pointed[position] != nil { LLVMAddCallSiteAttribute(call, u32(position + 1), LLVMCreateTypeAttribute(session.context, element, pointed[position])) }
+    }
+    if landings.count() == 0 {
+        for position in 0..<places.count() {
+            var value = call
+            if places.count() > 1 { value = LLVMBuildExtractValue(builder, call, u32(position), literal("\0")) }
+            LLVMSetAlignment(LLVMBuildStore(builder, value, places[position]), 1)
+        }
+        return .ok(nil)
+    }
+    for landing in 0..<landings.count() {
+        LLVMPositionBuilderAtEnd(builder, landings[landing])
+        for position in 0..<places.count() {
+            var value = call
+            if places.count() > 1 { value = LLVMBuildExtractValue(builder, call, u32(position), literal("\0")) }
+            LLVMSetAlignment(LLVMBuildStore(builder, value, places[position]), 1)
+        }
+        var target = body.pool[Int(instruction.b)]
+        if landing > 0 { target = body.pool[Int(instruction.b) + 1 + landing] }
+        _ = LLVMBuildBr(builder, blocks[Int(target) - 1])
+    }
+    return .ok(nil)
+}
+
+func llvm_ordering(_ ordering: hlcc_core.Ordering) -> i32 {
+    switch ordering {
+    case .none: return 0
+    case .relaxed: return 2
+    case .acquire: return 4
+    case .release: return 5
+    case .acquire_release: return 6
+    case .sequential: return 7
+    }
+}
+unsafe func byte_array(_ session: Session, _ count: u64) -> Handle {
+    return LLVMArrayType2(LLVMIntTypeInContext(session.context, 8), count)
+}
+unsafe func emit_memory(_ session: Session, _ input: borrowing hlcc_core.Module, _ body: borrowing hlcc_core.MirFunction,
+    _ instruction: hlcc_core.Instruction, _ values: borrowing core.Buffer<Handle>,
+    _ functions: borrowing core.Buffer<Handle>, _ globals: borrowing core.Buffer<Handle>)
+    -> Result<Handle, hlcc_core.Diagnostic> {
+    let builder = session.builder
+    let name = literal("\0")
+    var volatile: i32 = 0
+    if instruction.volatile { volatile = 1 }
+    switch instruction.opcode {
+    case .slot:
+        guard case .some(let words) = body.triple(Int(instruction.a)) else { return .err(failure("malformed slot reached the backend")) }
+        let slot = LLVMBuildAlloca(builder, byte_array(session, u64(words.first) | (u64(words.second) << 32)), name)
+        LLVMSetAlignment(slot, words.third)
+        return .ok(slot)
+    case .load:
+        let value = LLVMBuildLoad2(builder, llvm_type(session, input, instruction.ty), values[Int(instruction.a) - 1], name)
+        LLVMSetAlignment(value, instruction.b)
+        LLVMSetVolatile(value, volatile)
+        if instruction.atomic != .none { LLVMSetOrdering(value, llvm_ordering(instruction.atomic)) }
+        return .ok(value)
+    case .atomic_update:
+        guard case .some(let words) = body.triple(Int(instruction.b)) else { return .err(failure("malformed atomic update reached the backend")) }
+        // LLVM's numbers: 0 exchange, 1 add, 2 subtract, 3 and, 4 nand, 5 or, 6 xor.
+        var operation: i32 = 0
+        if words.third == hlcc_core.atomic_add { operation = 1 }
+        else if words.third == hlcc_core.atomic_subtract { operation = 2 }
+        else if words.third == hlcc_core.atomic_and { operation = 3 }
+        else if words.third == hlcc_core.atomic_nand { operation = 4 }
+        else if words.third == hlcc_core.atomic_or { operation = 5 }
+        else if words.third == hlcc_core.atomic_xor { operation = 6 }
+        let update = LLVMBuildAtomicRMW(builder, operation, values[Int(instruction.a) - 1], values[Int(words.first) - 1], llvm_ordering(instruction.atomic), 0)
+        LLVMSetAlignment(update, words.second)
+        LLVMSetVolatile(update, volatile)
+        return .ok(update)
+    case .atomic_replace:
+        if Int(instruction.b) > body.pool.count() - 4 { return .err(failure("malformed atomic replace reached the backend")) }
+        let at = Int(instruction.b)
+        let replace = LLVMBuildAtomicCmpXchg(builder, values[Int(instruction.a) - 1], values[Int(body.pool[at]) - 1], values[Int(body.pool[at + 1]) - 1],
+            llvm_ordering(instruction.atomic), llvm_ordering(hlcc_core.ordering_of(body.pool[at + 3])), 0)
+        LLVMSetAlignment(replace, body.pool[at + 2])
+        LLVMSetVolatile(replace, volatile)
+        return .ok(LLVMBuildExtractValue(builder, replace, 0, name))
+    case .store:
+        guard case .some(let words) = body.pair(Int(instruction.b)) else { return .err(failure("malformed store reached the backend")) }
+        let access = LLVMBuildStore(builder, values[Int(words.first) - 1], values[Int(instruction.a) - 1])
+        LLVMSetAlignment(access, words.second)
+        LLVMSetVolatile(access, volatile)
+        if instruction.atomic != .none { LLVMSetOrdering(access, llvm_ordering(instruction.atomic)) }
+        return .ok(nil)
+    case .offset:
+        var index = values[Int(instruction.b) - 1]
+        return .ok(LLVMBuildGEP2(builder, LLVMIntTypeInContext(session.context, 8), values[Int(instruction.a) - 1], &index, 1, name))
+    case .copy:
+        guard case .some(let words) = body.triple(Int(instruction.b)) else { return .err(failure("malformed copy reached the backend")) }
+        _ = LLVMBuildMemCpy(builder, values[Int(instruction.a) - 1], words.third, values[Int(words.first) - 1], words.third,
+            values[Int(words.second) - 1])
+        return .ok(nil)
+    case .fill:
+        guard case .some(let words) = body.triple(Int(instruction.b)) else { return .err(failure("malformed fill reached the backend")) }
+        _ = LLVMBuildMemSet(builder, values[Int(instruction.a) - 1], values[Int(words.first) - 1], values[Int(words.second) - 1], words.third)
+        return .ok(nil)
+    case .global_address:
+        var global = globals[Int(instruction.a) - 1]
+        if !input.globals[Int(instruction.a) - 1].thread_local { return .ok(global) }
+        var pointer = LLVMPointerTypeInContext(session.context, 0)
+        let id = LLVMLookupIntrinsicID(literal("llvm.threadlocal.address"), 24)
+        return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &pointer, 1),
+            LLVMGetIntrinsicDeclaration(session.module, id, &pointer, 1), &global, 1, name))
+    case .stack_allocate:
+        let made = LLVMBuildArrayAlloca(builder, LLVMIntTypeInContext(session.context, 8), values[Int(instruction.a) - 1], name)
+        LLVMSetAlignment(made, instruction.b)
+        return .ok(made)
+    case .stack_save, .stack_restore:
+        var pointer = LLVMPointerTypeInContext(session.context, 0)
+        if instruction.opcode == .stack_save {
+            let id = LLVMLookupIntrinsicID(literal("llvm.stacksave"), 14)
+            return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &pointer, 1),
+                LLVMGetIntrinsicDeclaration(session.module, id, &pointer, 1), &pointer, 0, name))
+        }
+        let id = LLVMLookupIntrinsicID(literal("llvm.stackrestore"), 17)
+        var saved = values[Int(instruction.a) - 1]
+        return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &pointer, 1),
+            LLVMGetIntrinsicDeclaration(session.module, id, &pointer, 1), &saved, 1, name))
+    case .assembly:
+        let none = core.buffer<Handle>(capacity: 0)
+        return emit_assembly(session, input, body, instruction, values, none)
+    case .argument_record:
+        var pointer = LLVMPointerTypeInContext(session.context, 0)
+        let id = LLVMLookupIntrinsicID(literal("llvm.va_start"), 13)
+        var record = values[Int(instruction.a) - 1]
+        _ = LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &pointer, 1), LLVMGetIntrinsicDeclaration(session.module, id, &pointer, 1),
+            &record, 1, name)
+        return .ok(nil)
+    case .register_read:
+        var register_name = core.buffer<u8>(capacity: 8)
+        for index in Int(instruction.a)..<Int(instruction.a) + Int(instruction.b) { register_name.append(body.text[index]) }
+        var text = LLVMMDStringInContext2(session.context, raw.as_const<u8>(&register_name[0]), UInt(register_name.count()))
+        var named = LLVMMetadataAsValue(session.context, LLVMMDNodeInContext2(session.context, &text, 1))
+        var wide = LLVMIntTypeInContext(session.context, 64)
+        let id = LLVMLookupIntrinsicID(literal("llvm.read_register"), 18)
+        return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &wide, 1),
+            LLVMGetIntrinsicDeclaration(session.module, id, &wide, 1), &named, 1, name))
+    case .is_constant:
+        var operand = values[Int(instruction.a) - 1]
+        var kind = LLVMTypeOf(operand)
+        let id = LLVMLookupIntrinsicID(literal("llvm.is.constant"), 16)
+        return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &kind, 1),
+            LLVMGetIntrinsicDeclaration(session.module, id, &kind, 1), &operand, 1, name))
+    case .frame_address, .return_address:
+        var level = LLVMConstInt(LLVMIntTypeInContext(session.context, 32), u64(instruction.b), 0)
+        if instruction.opcode == .frame_address {
+            var pointer = LLVMPointerTypeInContext(session.context, 0)
+            let id = LLVMLookupIntrinsicID(literal("llvm.frameaddress"), 17)
+            return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &pointer, 1),
+                LLVMGetIntrinsicDeclaration(session.module, id, &pointer, 1), &level, 1, name))
+        }
+        let id = LLVMLookupIntrinsicID(literal("llvm.returnaddress"), 18)
+        return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, nil, 0), LLVMGetIntrinsicDeclaration(session.module, id, nil, 0), &level, 1, name))
+    case .barrier: return .ok(LLVMBuildFence(builder, 7, 0, name))
+    case .variable_arguments:
+        if input.target.platform != .macos_arm64 {
+            return .err(hlcc_core.Diagnostic(code: .unsupported, message: "variable arguments are only lowered for macOS arm64"))
+        }
+        var pointer = LLVMPointerTypeInContext(session.context, 0)
+        let list = LLVMBuildAlloca(builder, pointer, name)
+        let id = LLVMLookupIntrinsicID(literal("llvm.va_start"), 13)
+        let start = LLVMGetIntrinsicDeclaration(session.module, id, &pointer, 1)
+        var argument = list
+        _ = LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &pointer, 1), start, &argument, 1, name)
+        return .ok(LLVMBuildLoad2(builder, pointer, list, name))
+    case .function_address: return .ok(functions[Int(instruction.a) - 1])
+    case .pointer_to_integer:
+        return .ok(LLVMBuildPtrToInt(builder, values[Int(instruction.a) - 1], LLVMIntTypeInContext(session.context, 64), name))
+    case .integer_to_pointer:
+        return .ok(LLVMBuildIntToPtr(builder, values[Int(instruction.a) - 1], LLVMPointerTypeInContext(session.context, 0), name))
+    default: return .err(failure("non-memory instruction reached memory emission"))
+    }
+}
+unsafe func declare_global(_ session: Session, _ input: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner,
+    _ number: Int) -> Handle {
+    let global = input.globals[number]
+    var name = core.buffer<u8>(capacity: 32)
+    for byte in symbols.bytes(global.name) { name.append(byte) }
+    name.append(0)
+    var ty = byte_array(session, global.size)
+    if global.defined {
+        let none = core.buffer<Handle>(capacity: 0)
+        ty = global_shape(session, input, number, false, none, none)
+    }
+    let handle = LLVMAddGlobal(session.module, ty, raw.as_const<u8>(&name[0]))
+    LLVMSetAlignment(handle, global.alignment)
+    if global.constant { LLVMSetGlobalConstant(handle, 1) }
+    if global.thread_local { LLVMSetThreadLocal(handle, 1) }
+    if global.linkage == .local { LLVMSetLinkage(handle, 8) }
+    else if global.visibility == .hidden { LLVMSetVisibility(handle, 1) }
+    else if global.visibility == .protected { LLVMSetVisibility(handle, 2) }
+    if global.weak && global.linkage != .local {
+        if global.defined { LLVMSetLinkage(handle, 5) } else { LLVMSetLinkage(handle, 12) }
+    }
+    if global.section.index != 0 && global.defined {
+        var section = terminated(symbols, global.section)
+        LLVMSetSection(handle, raw.as_const<u8>(&section[0]))
+    }
+    return handle
+}
+
+unsafe func global_shape(_ session: Session, _ input: borrowing hlcc_core.Module, _ number: Int, _ values: Bool,
+    _ functions: borrowing core.Buffer<Handle>, _ globals: borrowing core.Buffer<Handle>) -> Handle {
+    let global = input.globals[number]
+    var pieces = core.buffer<Handle>(capacity: 4)
+    var position: u64 = 0
+    for relocation in input.relocations.span() {
+        if Int(relocation.global.index) != number + 1 { continue }
+        byte_pieces(session, input, global, position, relocation.offset, values, &pieces)
+        if values {
+            var target = globals[0]
+            if relocation.to_function { target = functions[Int(relocation.target) - 1] }
+            else { target = globals[Int(relocation.target) - 1] }
+            if relocation.addend != 0 {
+                var index = LLVMConstInt(LLVMIntTypeInContext(session.context, 64), u64(truncating: relocation.addend), 1)
+                target = LLVMConstGEP2(LLVMIntTypeInContext(session.context, 8), target, &index, 1)
+            }
+            pieces.append(target)
+        } else { pieces.append(LLVMPointerTypeInContext(session.context, 0)) }
+        position = relocation.offset + 8
+    }
+    byte_pieces(session, input, global, position, global.size, values, &pieces)
+    if values { return LLVMConstStructInContext(session.context, &pieces[0], u32(pieces.count()), 1) }
+    return LLVMStructTypeInContext(session.context, &pieces[0], u32(pieces.count()), 1)
+}
+
+unsafe func byte_pieces(_ session: Session, _ input: borrowing hlcc_core.Module, _ global: hlcc_core.Global,
+    _ from: u64, _ to: u64, _ values: Bool, _ pieces: inout core.Buffer<Handle>) {
+    let data = u64(global.data_count)
+    let split = core.min(core.max(from, data), to)
+    if from < split {
+        let ty = byte_array(session, split - from)
+        if values {
+            var chunk = core.buffer<u8>(capacity: Int(split - from))
+            for index in Int(from)..<Int(split) { chunk.append(input.data[Int(global.data_first) + index]) }
+            pieces.append(LLVMConstStringInContext2(session.context, raw.as_const<u8>(&chunk[0]), UInt(split - from), 1))
+        } else { pieces.append(ty) }
+    }
+    if split < to {
+        let ty = byte_array(session, to - split)
+        if values { pieces.append(LLVMConstNull(ty)) } else { pieces.append(ty) }
+    }
+}
+func is_float(_ opcode: hlcc_core.Opcode) -> Bool {
+    switch opcode {
+    case .float_add, .float_subtract, .float_multiply, .float_divide, .float_negate, .float_compare,
+        .float_convert, .integer_to_float, .float_to_integer, .float_saturate:
+        return true
+    default: return false
+    }
+}
+
+unsafe func emit_float(_ session: Session, _ input: borrowing hlcc_core.Module, _ instruction: hlcc_core.Instruction,
+    _ values: borrowing core.Buffer<Handle>) -> Result<Handle, hlcc_core.Diagnostic> {
+    let builder = session.builder
+    let ty = llvm_type(session, input, instruction.ty)
+    let name = literal("\0")
+    let a = values[Int(instruction.a) - 1]
+    if instruction.opcode == .float_negate { return .ok(LLVMBuildFNeg(builder, a, name)) }
+    if instruction.opcode == .float_convert {
+        var from: u32 = 64
+        if LLVMTypeOf(a) == LLVMHalfTypeInContext(session.context) { from = 16 }
+        else if LLVMTypeOf(a) == LLVMFloatTypeInContext(session.context) { from = 32 }
+        else if LLVMTypeOf(a) == LLVMFP128TypeInContext(session.context) { from = 128 }
+        if input.types.bits(instruction.ty, input.target) > from { return .ok(LLVMBuildFPExt(builder, a, ty, name)) }
+        return .ok(LLVMBuildFPTrunc(builder, a, ty, name))
+    }
+    if instruction.opcode == .integer_to_float {
+        if instruction.signed { return .ok(LLVMBuildSIToFP(builder, a, ty, name)) }
+        return .ok(LLVMBuildUIToFP(builder, a, ty, name))
+    }
+    if instruction.opcode == .float_saturate {
+        var kinds: [Handle; 2] = [ty, LLVMTypeOf(a)]
+        var operands: [Handle; 1] = [a]
+        var id = LLVMLookupIntrinsicID(literal("llvm.fptoui.sat"), 15)
+        if instruction.signed { id = LLVMLookupIntrinsicID(literal("llvm.fptosi.sat"), 15) }
+        return .ok(LLVMBuildCall2(builder, LLVMIntrinsicGetType(session.context, id, &kinds[0], 2),
+            LLVMGetIntrinsicDeclaration(session.module, id, &kinds[0], 2), &operands[0], 1, name))
+    }
+    if instruction.opcode == .float_to_integer {
+        if instruction.signed { return .ok(LLVMBuildFPToSI(builder, a, ty, name)) }
+        return .ok(LLVMBuildFPToUI(builder, a, ty, name))
+    }
+    let b = values[Int(instruction.b) - 1]
+    switch instruction.opcode {
+    case .float_add: return .ok(LLVMBuildFAdd(builder, a, b, name))
+    case .float_subtract: return .ok(LLVMBuildFSub(builder, a, b, name))
+    case .float_multiply: return .ok(LLVMBuildFMul(builder, a, b, name))
+    case .float_divide: return .ok(LLVMBuildFDiv(builder, a, b, name))
+    case .float_compare:
+        if input.types.is_vector(instruction.ty) {
+            let holds = LLVMBuildFCmp(builder, float_comparison(instruction.predicate), a, b, literal("\0"))
+            return .ok(LLVMBuildSExt(builder, holds, llvm_type(session, input, instruction.ty), name))
+        }
+        return .ok(LLVMBuildFCmp(builder, float_comparison(instruction.predicate), a, b, name))
+    default: return .err(failure("non-float instruction reached float emission"))
+    }
+}
+
+func float_comparison(_ predicate: hlcc_core.Predicate) -> i32 {
+    switch predicate {
+    case .equal: return 1
+    case .greater: return 2
+    case .greater_equal: return 3
+    case .less: return 4
+    case .less_equal: return 5
+    case .not_equal: return 14
+    }
+}
+unsafe func emit_indirect_call(_ session: Session, _ input: borrowing hlcc_core.Module, _ body: borrowing hlcc_core.MirFunction,
+    _ instruction: hlcc_core.Instruction, _ values: borrowing core.Buffer<Handle>)
+    -> Result<Handle, hlcc_core.Diagnostic> {
+    guard case .some(let list) = body.list(Int(instruction.b) + 1) else { return .err(failure("malformed call reached the backend")) }
+    var arguments = core.buffer<Handle>(capacity: list.count)
+    for item in 0..<list.count { arguments.append(values[Int(body.pool[list.first + item]) - 1]) }
+    var first: *mut Handle = nil
+    if arguments.count() != 0 { first = &arguments[0] }
+    let signature = hlcc_core.TypeId(index: body.pool[Int(instruction.b)])
+    let call = LLVMBuildCall2(session.builder, llvm_type(session, input, signature), values[Int(instruction.a) - 1],
+        first, u32(arguments.count()), literal("\0"))
+    if input.types.has_indirect_result(signature) { LLVMAddCallSiteAttribute(call, 1, indirect_result(session)) }
+    return .ok(call)
+}
+
+unsafe func indirect_result(_ session: Session) -> Handle {
+    let kind = LLVMGetEnumAttributeKindForName(literal("sret\0"), 4)
+    return LLVMCreateTypeAttribute(session.context, kind, LLVMIntTypeInContext(session.context, 8))
+}
+
+unsafe func first_register(_ session: Session, _ input: borrowing hlcc_core.Module, _ signature: hlcc_core.TypeId,
+    _ call: Handle) -> Handle {
+    if input.types.result_pieces(signature) > 1 { return LLVMBuildExtractValue(session.builder, call, 0, literal("\0")) }
+    return call
+}

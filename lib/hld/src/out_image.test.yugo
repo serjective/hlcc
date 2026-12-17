@@ -1,0 +1,92 @@
+import core
+
+@test func tema_unaligned_fields_stay_inside_the_part() {
+    var bytes = core.buffer_zeroed<u8>(count: 16)
+    let image = x86_image(&bytes)
+    image.put(0, 67)
+    image.put(15, 0xee)
+    image.field16(1, 0xabcd_1234)
+    image.field32(3, 0xaaaa_5678_9abc)
+    image.field64(7, 0x0123_4567_89ab_cdef)
+    let input = handle(bytes)
+    let part = input.part(1, 14)
+    assert(le16(part.prefix(2).span(), 0) == 0x1234)
+    assert(le32(part.span(), 2) == 0x5678_9abc)
+    assert(le64(part.span(), 6) == 0x0123_4567_89ab_cdef)
+    assert(part.part(14, 0).span().count == 0)
+    assert(bytes[0] == 67 && bytes[15] == 0xee)
+    assert(bytes[1] == 0x34 && bytes[3] == 0xbc && bytes[7] == 0xef && bytes[14] == 1)
+}
+
+@test func volta_copies_only_the_selected_bytes() {
+    var source = core.buffer_zeroed<u8>(count: 6)
+    put32(&source, 1, 0x4567_89ab)
+    let input = handle(source)
+    var bytes = core.buffer_zeroed<u8>(count: 6)
+    let image = x86_image(&bytes)
+    image.put(0, 67)
+    image.put(5, 0xff)
+    copy_debug_bytes(image, input, 1, 1, 2, 4)
+    assert(image.get(1) == 0 && image.get(2) == 0)
+    copy_debug_bytes(image, input, 1, 1, 0, 2)
+    image.put_bytes(6, input.prefix(0).span())
+    assert(image.get(0) == 67 && image.get(5) == 0xff)
+    assert(le32(image.span(), 1) == 0x4567_89ab)
+}
+
+@test func osu_rela_uses_three_words_in_order() {
+    var bytes = core.buffer_zeroed<u8>(count: 26)
+    let image = x86_image(&bytes)
+    image.put(0, 67)
+    image.put(25, 0xab)
+    write_rela(image, 1, 0x40_0000, 0x2_0000_0101, 0xffff_ffff_ffff_fffc)
+    assert(le64(image.span(), 1) == 0x40_0000)
+    assert(le64(image.span(), 9) == 0x2_0000_0101)
+    assert(le64(image.span(), 17) == 0xffff_ffff_ffff_fffc)
+    assert(image.get(0) == 67 && image.get(25) == 0xab)
+}
+
+@test func accra_digest_jobs_write_only_their_pair() {
+    var words = core.buffer_zeroed<u64>(count: 6)
+    unsafe {
+        let cells = Cells(base: &words[0], count: 6)
+        cells.put_digest(2, 0x1234, 0x5678)
+        cells.put_digest(0, 0x9abc, 0xdef0)
+        assert(cells.get(2) == 0 && cells.get(3) == 0)
+        cells.put_digest(1, 67, 0xffff_ffff_ffff_ffff)
+    }
+    assert(words[0] == 0x9abc && words[1] == 0xdef0)
+    assert(words[2] == 67 && words[3] == 0xffff_ffff_ffff_ffff)
+    assert(words[4] == 0x1234 && words[5] == 0x5678)
+}
+
+@test func labone_fields_may_touch_but_never_wrap() {
+    let limit: u64 = 0xffff_ffff_ffff_ffff
+    assert(independent_field(elf_machine_x86_64, x86_64_64, limit - 8, limit))
+    assert(!independent_field(elf_machine_x86_64, x86_64_64, limit - 7, limit))
+    assert(!independent_field(elf_machine_aarch64, aarch64_abs32, limit, 3))
+    assert(!independent_field(elf_machine_x86_64, x86_64_32s, 0, 4))
+}
+
+@test func cape_coast_entry_patch_checks_the_signed_word() {
+    var fit: Fit = .unknown
+    let kind = x86_64_gottpoff
+    assert(x86_64_entry_patch(kind, old: 0, entry: 0, place: 0x8000_0001, addend: 1, fit: &fit) ==
+        0x8000_0000 && fit == .fits)
+    _ = x86_64_entry_patch(kind, old: 0, entry: 0, place: 0x8000_0001, addend: 0, fit: &fit)
+    assert(fit == .out_of_range)
+    assert(x86_64_entry_patch(x86_64_tlsdesc_call, old: 67, entry: 0, place: 0, addend: 0, fit: &fit) ==
+        67 && fit == .fits)
+}
+
+@test(traps: "part of an input lies outside it")
+func kumasi_rejects_a_byte_past_the_end() {
+    let bytes = core.buffer_zeroed<u8>(count: 1)
+    _ = handle(bytes).part(1, 1)
+}
+
+@test(traps: "write outside the output image")
+func tamale_rejects_a_short_field() {
+    var bytes = core.buffer_zeroed<u8>(count: 8)
+    x86_image(&bytes).put64(1, 67)
+}

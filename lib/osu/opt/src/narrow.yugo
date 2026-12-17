@@ -1,0 +1,134 @@
+import core
+import hlcc_core
+
+// For these operations only the low input bits affect the low result bits, so truncation can
+// move before the operation. A shift must still be in range at the narrower width.
+const narrow_depth: Int = 4
+
+func narrows(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ value: u32, _ ty: hlcc_core.TypeId,
+    _ readers: borrowing core.Buffer<u32>, _ depth: Int, _ top: Bool) -> Bool {
+    if value == 0 || Int(value) > f.instructions.count() { return false }
+    let made = f.instructions[Int(value) - 1]
+    if made.opcode == .constant { return module.types.is_integer(made.ty) }
+    if made.opcode == .extend { return made.a != 0 && Int(made.a) <= f.instructions.count() && f.instructions[Int(made.a) - 1].ty == ty }
+    if depth == 0 || made.overflow == .checked || !module.types.is_integer(made.ty) || readers[Int(value)] != 1 { return false }
+    switch made.opcode {
+    case .add, .subtract, .multiply, .bit_and, .bit_or, .bit_xor:
+        return narrows(f, module, made.a, ty, readers, depth - 1, false) && narrows(f, module, made.b, ty, readers, depth - 1, false)
+    case .select:
+        guard case .some(let arms) = f.pair(Int(made.b)) else { return false }
+        return narrows(f, module, arms.first, ty, readers, depth - 1, false) && narrows(f, module, arms.second, ty, readers, depth - 1, false)
+    case .shift_left:
+        if made.b == 0 || Int(made.b) > f.instructions.count() { return false }
+        let by = f.instructions[Int(made.b) - 1]
+        if by.opcode != .constant || by.immediate() < 0 || by.immediate() >= i64(module.types.bits(ty, module.target)) { return false }
+        return narrows(f, module, made.a, ty, readers, depth - 1, false)
+    default: return false
+    }
+}
+
+func put_narrow(_ out: inout hlcc_core.MirFunction, _ f: borrowing hlcc_core.MirFunction, _ value: u32, _ ty: hlcc_core.TypeId,
+    _ names: borrowing core.Buffer<u32>, _ place: hlcc_core.Place, _ bits: u32) -> u32 {
+    let made = f.instructions[Int(value) - 1]
+    if made.opcode == .constant {
+        var number = u64(truncating: made.immediate())
+        if bits < 64 {
+            number = number & ((u64(1) << u64(bits)) - 1)
+            if (number >> u64(bits - 1)) != 0 { number = number | ~((u64(1) << u64(bits)) - 1) }
+        }
+        return put_made(&out, hlcc_core.Instruction(opcode: .constant, ty: ty, a: u32(truncating: number), b: u32(truncating: number >> 32), span: made.span), place)
+    }
+    if made.opcode == .extend { return names[Int(made.a)] }
+    if made.opcode == .select {
+        guard case .some(let arms) = f.pair(Int(made.b)) else { return 0 }
+        let first = put_narrow(&out, f, arms.first, ty, names, place, bits)
+        let second = put_narrow(&out, f, arms.second, ty, names, place, bits)
+        let pair = u32(out.pool.count())
+        out.pool.append(first)
+        out.pool.append(second)
+        return put_made(&out, hlcc_core.Instruction(opcode: .select, ty: ty, a: names[Int(made.a)], b: pair, span: made.span), place)
+    }
+    let left = put_narrow(&out, f, made.a, ty, names, place, bits)
+    let right = put_narrow(&out, f, made.b, ty, names, place, bits)
+    return put_made(&out, hlcc_core.Instruction(opcode: made.opcode, overflow: .wrapping, signed: made.signed, ty: ty, a: left, b: right, span: made.span), place)
+}
+
+func narrowed(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Optional<hlcc_core.MirFunction> {
+    let count = f.instructions.count()
+    var readers = core.buffer_repeating<u32>(0, count: count + 1)
+    var read = core.buffer<u32>(capacity: 8)
+    var any_truncate = false
+    for index in 0..<count {
+        if f.instructions[index].opcode == .truncate { any_truncate = true }
+        operands(f, index, &read)
+        for position in 0..<read.count() { if read[position] != 0 && Int(read[position]) <= count { readers[Int(read[position])] += 1 } }
+    }
+    var chosen = core.buffer_repeating<Bool>(false, count: count)
+    var any = false
+    var compared = core.buffer_repeating<Bool>(false, count: count)
+    for index in 0..<count {
+        let made = f.instructions[index]
+        if made.opcode != .compare || made.a == 0 || made.b == 0 || Int(made.a) > count || Int(made.b) > count { continue }
+        let left = f.instructions[Int(made.a) - 1]
+        let right = f.instructions[Int(made.b) - 1]
+        if left.opcode != .extend || right.opcode != .extend || left.signed != right.signed || left.ty != right.ty { continue }
+        if left.a == 0 || right.a == 0 || Int(left.a) > count || Int(right.a) > count { continue }
+        let from = f.instructions[Int(left.a) - 1].ty
+        if from != f.instructions[Int(right.a) - 1].ty || !module.types.is_integer(from) || module.types.bits(from, module.target) < 8 { continue }
+        compared[index] = true
+        any = true
+    }
+    if !any_truncate && !any { return .none }
+    for index in 0..<count {
+        let made = f.instructions[index]
+        if made.opcode != .truncate || !module.types.is_integer(made.ty) || made.a == 0 || Int(made.a) > count { continue }
+        let from = f.instructions[Int(made.a) - 1]
+        if from.opcode == .constant || from.opcode == .extend { continue }
+        if narrows(f, module, made.a, made.ty, readers, narrow_depth, true) { chosen[index] = true; any = true }
+    }
+    if !any { return .none }
+    var out = hlcc_core.shell_of(f)
+    for word in f.pool.span() { out.pool.append(word) }
+    var types = core.buffer<hlcc_core.TypeId>(capacity: 8)
+    var blocks = core.buffer<u32>(capacity: f.blocks.count() + 1)
+    blocks.append(0)
+    for block in 0..<f.blocks.count() {
+        types.clear()
+        let old = f.blocks[block]
+        for at in Int(old.first)..<Int(old.first) + f.parameter_count(old) { types.append(f.instructions[at].ty) }
+        blocks.append(out.block_taking(types.span()).index)
+    }
+    var names = core.buffer_repeating<u32>(0, count: count + 1)
+    let order = standing_order(f)
+    for turn in 0..<order.count() {
+        let block = Int(order[turn])
+        let old = f.blocks[block]
+        let began = out.instructions.count()
+        for at in Int(old.first)..<Int(old.first) + Int(old.count) {
+            var place = hlcc_core.Place()
+            if f.traced && at < f.places.count() { place = f.places[at] }
+            if chosen[at] { names[at + 1] = put_narrow(&out, f, f.instructions[at].a, f.instructions[at].ty, names, place, module.types.bits(f.instructions[at].ty, module.target)); continue }
+            if compared[at] {
+                let made = f.instructions[at]
+                let left = f.instructions[Int(made.a) - 1]
+                let right = f.instructions[Int(made.b) - 1]
+                names[at + 1] = put_made(&out, hlcc_core.Instruction(opcode: .compare, predicate: made.predicate, signed: left.signed && made.signed, ty: made.ty,
+                    a: names[Int(left.a)], b: names[Int(right.a)], span: made.span), place)
+                continue
+            }
+            carry(&out, f, at, names, blocks, 0, place)
+            names[at + 1] = u32(out.instructions.count())
+        }
+        out.blocks[block].first = u32(began)
+        out.blocks[block].count = u32(out.instructions.count() - began)
+        out.blocks[block].begun = true
+    }
+    for position in 0..<out.variables.count() {
+        let variable = out.variables[position]
+        var storage = variable.storage.index
+        if storage != 0 && Int(storage) <= count { storage = names[Int(storage)] }
+        out.variables[position] = hlcc_core.DebugVariable(name: variable.name, ty: variable.ty, place: variable.place,
+            storage: hlcc_core.ValueId(index: storage), argument: variable.argument, scope: variable.scope)
+    }
+    return .some(consume out)
+}

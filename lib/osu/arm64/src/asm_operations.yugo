@@ -1,0 +1,44 @@
+import core
+
+// Generated from SYS instructions. The words keep op1, CRn, CRm and op2 in their instruction
+// bit positions.
+func operation_names_0() -> [StaticString; 40] {
+    return ["at s12e0r", "at s12e0w", "at s12e1r", "at s12e1w", "at s1e0r", "at s1e0w", "at s1e1r", "at s1e1rp", "at s1e1w", "at s1e1wp", "at s1e2r", "at s1e2w", "at s1e3r", "at s1e3w", "dc cgdsw", "dc cgdvac", "dc cgdvadp", "dc cgdvap", "dc cgsw", "dc cgvac", "dc cgvadp", "dc cgvap", "dc cigdsw", "dc cigdvac", "dc cigsw", "dc cigvac", "dc cisw", "dc civac", "dc csw", "dc cvac", "dc cvadp", "dc cvap", "dc cvau", "dc gva", "dc gzva", "dc igdsw", "dc igdvac", "dc igsw", "dc igvac", "dc isw"]
+}
+func operation_fields_0() -> [u32; 40] {
+    return [0x478c0, 0x478e0, 0x47880, 0x478a0, 0x07840, 0x07860, 0x07800, 0x07900, 0x07820, 0x07920, 0x47800, 0x47820, 0x67800, 0x67820, 0x07ac0, 0x37aa0, 0x37da0, 0x37ca0, 0x07a80, 0x37a60, 0x37d60, 0x37c60, 0x07ec0, 0x37ea0, 0x07e80, 0x37e60, 0x07e40, 0x37e20, 0x07a40, 0x37a20, 0x37d20, 0x37c20, 0x37b20, 0x37460, 0x37480, 0x076c0, 0x076a0, 0x07680, 0x07660, 0x07640]
+}
+func operation_names_1() -> [StaticString; 40] {
+    return ["dc ivac", "dc zva", "ic iallu", "ic ialluis", "ic ivau", "tlbi alle1", "tlbi alle1is", "tlbi alle1os", "tlbi alle2", "tlbi alle2is", "tlbi alle2os", "tlbi alle3", "tlbi alle3is", "tlbi alle3os", "tlbi aside1", "tlbi aside1is", "tlbi aside1os", "tlbi ipas2e1", "tlbi ipas2e1is", "tlbi ipas2e1os", "tlbi ipas2le1", "tlbi ipas2le1is", "tlbi ipas2le1os", "tlbi ripas2e1", "tlbi ripas2e1is", "tlbi ripas2e1os", "tlbi ripas2le1", "tlbi ripas2le1is", "tlbi ripas2le1os", "tlbi rvaae1", "tlbi rvaae1is", "tlbi rvaae1os", "tlbi rvaale1", "tlbi rvaale1is", "tlbi rvaale1os", "tlbi rvae1", "tlbi rvae1is", "tlbi rvae1os", "tlbi rvae2", "tlbi rvae2is"]
+}
+func operation_fields_1() -> [u32; 40] {
+    return [0x07620, 0x37420, 0x07500, 0x07100, 0x37520, 0x48780, 0x48380, 0x48180, 0x48700, 0x48300, 0x48100, 0x68700, 0x68300, 0x68100, 0x08740, 0x08340, 0x08140, 0x48420, 0x48020, 0x48400, 0x484a0, 0x480a0, 0x48480, 0x48440, 0x48040, 0x48460, 0x484c0, 0x480c0, 0x484e0, 0x08660, 0x08260, 0x08560, 0x086e0, 0x082e0, 0x085e0, 0x08620, 0x08220, 0x08520, 0x48620, 0x48220]
+}
+func operation_names_2() -> [StaticString; 40] {
+    return ["tlbi rvae2os", "tlbi rvae3", "tlbi rvae3is", "tlbi rvae3os", "tlbi rvale1", "tlbi rvale1is", "tlbi rvale1os", "tlbi rvale2", "tlbi rvale2is", "tlbi rvale2os", "tlbi rvale3", "tlbi rvale3is", "tlbi rvale3os", "tlbi vaae1", "tlbi vaae1is", "tlbi vaae1os", "tlbi vaale1", "tlbi vaale1is", "tlbi vaale1os", "tlbi vae1", "tlbi vae1is", "tlbi vae1os", "tlbi vae2", "tlbi vae2is", "tlbi vae2os", "tlbi vae3", "tlbi vae3is", "tlbi vae3os", "tlbi vale1", "tlbi vale1is", "tlbi vale1os", "tlbi vale2", "tlbi vale2is", "tlbi vale2os", "tlbi vale3", "tlbi vale3is", "tlbi vale3os", "tlbi vmalle1", "tlbi vmalle1is", "tlbi vmalle1os"]
+}
+func operation_fields_2() -> [u32; 40] {
+    return [0x48520, 0x68620, 0x68220, 0x68520, 0x086a0, 0x082a0, 0x085a0, 0x486a0, 0x482a0, 0x485a0, 0x686a0, 0x682a0, 0x685a0, 0x08760, 0x08360, 0x08160, 0x087e0, 0x083e0, 0x081e0, 0x08720, 0x08320, 0x08120, 0x48720, 0x48320, 0x48120, 0x68720, 0x68320, 0x68120, 0x087a0, 0x083a0, 0x081a0, 0x487a0, 0x483a0, 0x481a0, 0x687a0, 0x683a0, 0x681a0, 0x08700, 0x08300, 0x08100]
+}
+func operation_names_3() -> [StaticString; 3] {
+    return ["tlbi vmalls12e1", "tlbi vmalls12e1is", "tlbi vmalls12e1os"]
+}
+func operation_fields_3() -> [u32; 3] {
+    return [0x487c0, 0x483c0, 0x481c0]
+}
+
+func system_operation_named(_ name: ReadSpan<u8>) -> Optional<u32> {
+    let names_0 = operation_names_0()
+    let fields_0 = operation_fields_0()
+    for index in 0..<40 { if core.bytes_equal(name, core.string_bytes(names_0[index])) { return .some(fields_0[index]) } }
+    let names_1 = operation_names_1()
+    let fields_1 = operation_fields_1()
+    for index in 0..<40 { if core.bytes_equal(name, core.string_bytes(names_1[index])) { return .some(fields_1[index]) } }
+    let names_2 = operation_names_2()
+    let fields_2 = operation_fields_2()
+    for index in 0..<40 { if core.bytes_equal(name, core.string_bytes(names_2[index])) { return .some(fields_2[index]) } }
+    let names_3 = operation_names_3()
+    let fields_3 = operation_fields_3()
+    for index in 0..<3 { if core.bytes_equal(name, core.string_bytes(names_3[index])) { return .some(fields_3[index]) } }
+    return .none
+}

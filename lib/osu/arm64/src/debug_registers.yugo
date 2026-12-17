@@ -1,0 +1,205 @@
+import core
+import hlcc_core
+import osu_core
+
+func gather_operands(_ f: borrowing hlcc_core.MirFunction, _ index: Int, _ into: inout core.Buffer<u32>) {
+    into.clear()
+    let made = f.instructions[index]
+    switch made.opcode {
+    case .parameter, .constant, .slot, .global_address, .function_address, .stack_save, .frame_address, .return_address,
+         .variable_arguments, .barrier, .unreachable, .register_read:
+        return
+    case .assembly, .assembly_branch:
+        let at = Int(made.a)
+        if at < 0 || at + 5 > f.pool.count() { return }
+        for position in 0..<Int(f.pool[at + 4]) {
+            let entry = at + 5 + position * 6
+            if entry + 2 < f.pool.count() { into.append(f.pool[entry + 2]) }
+        }
+    case .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .compare,
+         .float_add, .float_subtract, .float_multiply, .float_divide, .float_compare, .offset, .table_lookup, .polynomial_multiply, .join:
+        into.append(made.a)
+        into.append(made.b)
+    case .extend, .truncate, .pointer_to_integer, .integer_to_pointer, .float_negate, .float_convert, .integer_to_float,
+         .float_to_integer, .float_saturate, .splat, .reinterpret, .is_constant, .stack_restore, .argument_record, .load, .stack_allocate, .piece, .byte_swap, .leading_zeros, .trailing_zeros, .extract, .reduce_add, .part,
+         .multiway, .dispatch:
+        into.append(made.a)
+    case .store, .atomic_update:
+        into.append(made.a)
+        if Int(made.b) < f.pool.count() { into.append(f.pool[Int(made.b)]) }
+    case .copy, .fill, .atomic_replace, .select, .float_fused:
+        into.append(made.a)
+        if Int(made.b) + 1 < f.pool.count() {
+            into.append(f.pool[Int(made.b)])
+            into.append(f.pool[Int(made.b) + 1])
+        }
+    case .call, .jump:
+        if case .some(let list) = f.list(Int(made.b)) {
+            for position in 0..<list.count { into.append(f.pool[list.first + position]) }
+        }
+    case .call_indirect:
+        into.append(made.a)
+        if case .some(let list) = f.list(Int(made.b) + 1) {
+            for position in 0..<list.count { into.append(f.pool[list.first + position]) }
+        }
+    case .branch:
+        into.append(made.a)
+        if case .some(let then) = f.edge(Int(made.b)) {
+            for position in 0..<then.count { into.append(f.pool[then.first + position]) }
+            if case .some(let otherwise) = f.edge(then.first + then.count) {
+                for position in 0..<otherwise.count { into.append(f.pool[otherwise.first + position]) }
+            }
+        }
+    case .ret:
+        if made.a != 0 { into.append(made.a) }
+        if made.b != 0 {
+            if case .some(let rest) = f.list(Int(made.b) - 1) {
+                for position in 0..<rest.count { into.append(f.pool[rest.first + position]) }
+            }
+        }
+    }
+}
+extension DebugCompiler {
+    mutating func release(_ value: u32) {
+        if self.fixed[Int(value)] != 0 { return }
+        let at = self.held_in[Int(value)]
+        if at != 0 { self.holds[Int(at) - 1] = 0 }
+        self.held_in[Int(value)] = 0
+        self.unsaved[Int(value)] = 0
+    }
+
+    mutating func evict(_ slot: u32) {
+        let value = self.holds[Int(slot)]
+        if value == 0 { return }
+        if self.unsaved[Int(value)] != 0 && self.remaining[Int(value)] != 0 {
+            if slot >= 32 { self.keep_float(value, slot - 32) } else { self.keep(value, slot) }
+        }
+        self.release(value)
+    }
+
+    mutating func take(_ float: Bool) -> u32 {
+        var first = general_first
+        var last = general_last
+        if float { first = 32 + float_first; last = 32 + float_last }
+        var chosen: u32 = 0
+        var found = false
+        for slot in first..<last + 1 {
+            if self.holds[Int(slot)] == 0 && (self.pinned & (u64(1) << u64(slot))) == 0 { chosen = slot; found = true; break }
+        }
+        if !found {
+            for slot in first..<last + 1 {
+                if (self.pinned & (u64(1) << u64(slot))) != 0 { continue }
+                let value = self.holds[Int(slot)]
+                if self.unsaved[Int(value)] == 0 || self.remaining[Int(value)] == 0 { chosen = slot; found = true; break }
+            }
+        }
+        let count = last - first + 1
+        var tried: u32 = 0
+        while !found && tried < count {
+            let slot = first + (self.turn + tried) % count
+            tried += 1
+            if (self.pinned & (u64(1) << u64(slot))) == 0 { chosen = slot; found = true; self.turn = (self.turn + tried) % 64 }
+        }
+        assert(found)
+        self.evict(chosen)
+        self.pinned = self.pinned | (u64(1) << u64(chosen))
+        return chosen
+    }
+
+    mutating func use(_ given: u32, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module,
+        _ symbols: borrowing hlcc_core.Interner) -> u32 {
+        let value = self.real(given)
+        let at = self.held_in[Int(value)]
+        if at != 0 {
+            self.pinned = self.pinned | (u64(1) << u64(at - 1))
+            return u32(at - 1) & 0x1f
+        }
+        let float = in_float_register(self.kinds[Int(value)])
+        let slot = self.take(float)
+        if float { self.fetch_float(value, slot - 32, f, module) } else { self.fetch(value, slot, f, module, symbols) }
+        self.holds[Int(slot)] = value
+        self.held_in[Int(value)] = u8(slot + 1)
+        self.unsaved[Int(value)] = 0
+        return slot & 0x1f
+    }
+
+    mutating func define(_ value: u32, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> u32 {
+        if self.fixed[Int(value)] != 0 { return (u32(self.fixed[Int(value)]) - 1) & 0x1f }
+        let slot = self.take(in_float_register(self.kinds[Int(value)]))
+        self.holds[Int(slot)] = value
+        self.held_in[Int(value)] = u8(slot + 1)
+        self.unsaved[Int(value)] = 1
+        return slot & 0x1f
+    }
+
+    mutating func read_into(_ given: u32, _ register: u32, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module,
+        _ symbols: borrowing hlcc_core.Interner) {
+        let value = self.real(given)
+        let float = in_float_register(self.kinds[Int(value)])
+        let at = self.held_in[Int(value)]
+        if at != 0 {
+            let from = u32(at - 1) & 0x1f
+            if float { if from != register { self.put(enc_vector_move(register, from)) } }
+            else if from != register { self.put(enc_mov(true, register, from)) }
+            return
+        }
+        if float { self.fetch_float(value, register, f, module) } else { self.fetch(value, register, f, module, symbols) }
+    }
+
+    mutating func peek(_ given: u32, _ temporary: u32, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module,
+        _ symbols: borrowing hlcc_core.Interner) -> u32 {
+        let value = self.real(given)
+        let at = self.held_in[Int(value)]
+        if at != 0 { return u32(at - 1) & 0x1f }
+        self.read_into(value, temporary, f, module, symbols)
+        return temporary
+    }
+
+    mutating func widened(_ value: u32, _ register: u32, _ temporary: u32, signed: Bool, _ f: borrowing hlcc_core.MirFunction,
+        _ module: borrowing hlcc_core.Module) -> u32 {
+        let bits = module.types.bits(f.instructions[Int(value) - 1].ty, module.target)
+        if bits >= 64 || bits == 0 { return register }
+        if Int(value) < self.clean.count() && (self.clean[Int(value)] == 2 || (self.clean[Int(value)] == 1 && !signed)) { return register }
+        self.put(enc_extend(temporary, register, bits, signed: signed))
+        return temporary
+    }
+
+    mutating func settle(_ index: Int, _ f: borrowing hlcc_core.MirFunction) {
+        if self.settled { return }
+        self.settled = true
+        self.read_by(f, index)
+        for position in 0..<self.operands.count() {
+            let value = self.operands[position]
+            if value == 0 || Int(value) > f.instructions.count() { continue }
+            if self.remaining[Int(value)] != 0 { self.remaining[Int(value)] -= 1 }
+            if self.remaining[Int(value)] == 0 { self.release(value) }
+        }
+    }
+
+    mutating func conclude(_ index: Int, _ f: borrowing hlcc_core.MirFunction) {
+        self.settle(index, f)
+        let value = u32(index) + 1
+        let at = self.held_in[Int(value)]
+        if at != 0 && self.unsaved[Int(value)] != 0 && self.escapes[Int(value)] != 0 {
+            if at > 32 { self.keep_float(value, u32(at) - 33) } else { self.keep(value, u32(at) - 1) }
+            self.unsaved[Int(value)] = 0
+        }
+        if at != 0 && self.remaining[Int(value)] == 0 { self.release(value) }
+        self.pinned = 0
+        self.settled = false
+    }
+
+    mutating func save_all() {
+        for slot in general_first..<general_last + 1 { self.evict(slot) }
+        for slot in 32 + float_first..<32 + float_last + 1 { self.evict(slot) }
+    }
+
+    mutating func forget_all() {
+        for slot in 0..<64 {
+            let value = self.holds[slot]
+            if value != 0 { self.held_in[Int(value)] = 0; self.unsaved[Int(value)] = 0 }
+            self.holds[slot] = 0
+        }
+        self.pinned = 0
+    }
+}

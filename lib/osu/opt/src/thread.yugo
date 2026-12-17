@@ -1,0 +1,219 @@
+import core
+import hlcc_core
+
+const thread_steps: Int = 8
+const known_nothing: u8 = 0
+const known_number: u8 = 1
+const known_name: u8 = 2
+struct Junction {
+    var known: core.Buffer<u8>
+    var number: core.Buffer<u64>
+    var name: core.Buffer<u32>
+    var handed: core.Buffer<u32>
+    var next: core.Buffer<u32>
+}
+
+func number_of(_ f: borrowing hlcc_core.MirFunction, _ edit: borrowing Edit, _ name: u32) -> Optional<u64> {
+    if name >= made_constant { return .some(u64(truncating: edit.constants[Int(name - made_constant)].immediate())) }
+    if name == 0 || name > edit.count || f.instructions[Int(name) - 1].opcode != .constant { return .none }
+    return .some(u64(truncating: f.instructions[Int(name) - 1].immediate()))
+}
+
+func read_junction(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: borrowing Edit, _ block: Int, _ junction: inout Junction) {
+    let first = Int(f.blocks[block].first)
+    let count = Int(f.blocks[block].count)
+    junction.known.clear()
+    junction.number.clear()
+    junction.name.clear()
+    for offset in 0..<count {
+        let made = f.instructions[first + offset]
+        var known = known_nothing
+        var number: u64 = 0
+        var name: u32 = 0
+        let bits = module.types.bits(made.ty, module.target)
+        if made.opcode == .parameter && offset < junction.handed.count() {
+            name = junction.handed[offset]
+            known = known_name
+            if case .some(let value) = number_of(f, edit, name) { known = known_number; number = masked(value, bits) }
+        } else if made.opcode == .constant && module.types.is_integer(made.ty) {
+            known = known_number
+            number = masked(u64(truncating: made.immediate()), bits)
+        } else if made.opcode == .compare || made.opcode == .add || made.opcode == .subtract || made.opcode == .bit_and || made.opcode == .bit_or ||
+            made.opcode == .bit_xor || made.opcode == .extend || made.opcode == .truncate {
+            var left: u64 = 0
+            var right: u64 = 0
+            var both = module.types.is_integer(made.ty)
+            let single = made.opcode == .extend || made.opcode == .truncate
+            for side in 0..<2 {
+                if side == 1 && single { break }
+                var operand = made.a
+                if side == 1 { operand = made.b }
+                var value: u64 = 0
+                var has = false
+                if Int(operand) > first && Int(operand) <= first + offset {
+                    if junction.known[Int(operand) - 1 - first] == known_number { value = junction.number[Int(operand) - 1 - first]; has = true }
+                } else if case .some(let outside) = number_of(f, edit, operand) { value = outside; has = true }
+                if !has { both = false }
+                if side == 0 { left = value } else { right = value }
+            }
+            let source_type = f.instructions[Int(made.a) - 1].ty
+            if both && module.types.is_integer(source_type) {
+                let source = module.types.bits(source_type, module.target)
+                if case .some(let value) = hlcc_core.fold(made, masked(left, source), masked(right, source), bits, source) { known = known_number; number = value }
+            }
+        }
+        junction.known.append(known)
+        junction.number.append(number)
+        junction.name.append(name)
+    }
+}
+
+func hand_on(_ f: borrowing hlcc_core.MirFunction, _ edit: inout Edit, _ block: Int, _ way: Way, _ junction: inout Junction) -> Bool {
+    let first = Int(f.blocks[block].first)
+    let count = Int(f.blocks[block].count)
+    junction.next.clear()
+    for place in 0..<way.count {
+        let value = f.pool[way.first + place]
+        if Int(value) <= first || Int(value) > first + count { junction.next.append(value); continue }
+        let offset = Int(value) - 1 - first
+        if junction.known[offset] == known_name { junction.next.append(junction.name[offset]); continue }
+        if junction.known[offset] != known_number { return false }
+        if junction.name[offset] != 0 { junction.next.append(junction.name[offset]); continue }
+        junction.next.append(edit.constant(f.instructions[first + offset].ty, junction.number[offset]))
+    }
+    return true
+}
+
+func zero_here(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: borrowing Edit, _ junction: borrowing Junction,
+    _ first: Int, _ end: Int, _ value: Int) -> Bool {
+    if value > first && value <= end { return junction.known[value - 1 - first] == known_number && junction.number[value - 1 - first] == 0 }
+    if case .some(let outside) = number_of(f, edit, u32(value)) { return masked(outside, module.types.bits(f.instructions[value - 1].ty, module.target)) == 0 }
+    return false
+}
+
+func send(_ edit: inout Edit, _ key: Int, _ block: u32, _ values: borrowing core.Buffer<u32>) {
+    if edit.toward_at.count() == 0 { edit.toward_at = core.buffer_repeating<u32>(0, count: Int(edit.count) * 2 + 2) }
+    edit.toward_block.append(block)
+    edit.toward_first.append(u32(edit.toward_values.count()))
+    edit.toward_count.append(u32(values.count()))
+    for index in 0..<values.count() { edit.toward_values.append(values[index]) }
+    edit.toward_at[key] = u32(edit.toward_block.count())
+    edit.changed = true
+}
+
+func thread(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: inout Edit) {
+    let blocks = f.blocks.count()
+    let count = f.instructions.count()
+    if blocks < 3 { return }
+    var home = core.buffer_repeating<u32>(0, count: count + 1)
+    for block in 0..<blocks {
+        for index in Int(f.blocks[block].first)..<Int(f.blocks[block].first) + Int(f.blocks[block].count) { home[index + 1] = u32(block) }
+    }
+    var escapes = core.buffer_repeating<Bool>(false, count: count + 1)
+    var read = core.buffer<u32>(capacity: 8)
+    for index in 0..<count {
+        operands(f, index, &read)
+        for position in 0..<read.count() {
+            let value = Int(read[position])
+            if value != 0 && value <= count && home[value] != home[index + 1] { escapes[value] = true }
+        }
+    }
+    for variable in f.variables.span() { if variable.storage.index != 0 && Int(variable.storage.index) <= count { escapes[Int(variable.storage.index)] = true } }
+    var junction_at = core.buffer_repeating<Bool>(false, count: blocks)
+    var any = false
+    for block in 1..<blocks {
+        let first = Int(f.blocks[block].first)
+        let size = Int(f.blocks[block].count)
+        if size == 0 { continue }
+        let end = f.instructions[first + size - 1]
+        if end.opcode != .jump && end.opcode != .branch { continue }
+        var plain = true
+        for index in first..<first + size - 1 {
+            let made = f.instructions[index]
+            if escapes[index + 1] || (made.opcode != .parameter && !removable(made)) { plain = false }
+        }
+        if plain { junction_at[block] = true; any = true }
+    }
+    if !any { return }
+    var junction = Junction(known: core.buffer<u8>(capacity: 16), number: core.buffer<u64>(capacity: 16), name: core.buffer<u32>(capacity: 16),
+        handed: core.buffer<u32>(capacity: 8), next: core.buffer<u32>(capacity: 8))
+    var out = core.buffer<Way>(capacity: 2)
+    var inner = core.buffer<Way>(capacity: 2)
+    var other = core.buffer<u32>(capacity: 8)
+    for block in 0..<blocks {
+        if f.blocks[block].count == 0 { continue }
+        let last = last_of(f.blocks[block])
+        let ending = f.instructions[last].opcode
+        if ending != .jump && ending != .branch { continue }
+        ways(f, last, &out)
+        for which in 0..<out.count() {
+            var at = Int(out[which].target) - 1
+            if !junction_at[at] { continue }
+            junction.handed.clear()
+            for place in 0..<out[which].count { junction.handed.append(f.pool[out[which].first + place]) }
+            var moved = false
+            var steps = 0
+            while steps < thread_steps && junction_at[at] {
+                steps += 1
+                read_junction(f, module, edit, at, &junction)
+                let end = last_of(f.blocks[at])
+                ways(f, end, &inner)
+                var taken = 0
+                if f.instructions[end].opcode == .branch {
+                    let condition = Int(f.instructions[end].a)
+                    let first = Int(f.blocks[at].first)
+                    var number: u64 = 0
+                    var has = false
+                    if condition > first && condition <= end {
+                        if junction.known[condition - 1 - first] == known_number { number = junction.number[condition - 1 - first]; has = true }
+                    } else if case .some(let outside) = number_of(f, edit, u32(condition)) { number = outside; has = true }
+                    if !has {
+                        if ending != .jump || condition <= first || condition > end { break }
+                        var tested = condition - 1 - first
+                        var sense = true
+                        let test = f.instructions[condition - 1]
+                        if test.opcode == .compare && (test.predicate == .equal || test.predicate == .not_equal) {
+                            var value = Int(test.a)
+                            if zero_here(f, module, edit, junction, first, end, Int(test.a)) { value = Int(test.b) }
+                            else if !zero_here(f, module, edit, junction, first, end, Int(test.b)) { break }
+                            if value <= first || value > end { break }
+                            tested = value - 1 - first
+                            sense = test.predicate == .not_equal
+                        }
+                        if junction.known[tested] != known_name { break }
+                        var truth = junction.name[tested]
+                        if truth == 0 || truth > edit.count { break }
+                        if f.instructions[Int(truth) - 1].opcode == .extend { truth = f.instructions[Int(truth) - 1].a }
+                        if truth == 0 || truth > edit.count { break }
+                        let truth_type = f.instructions[Int(truth) - 1].ty
+                        if !module.types.is_integer(truth_type) || module.types.bits(truth_type, module.target) != 1 { break }
+                        if !hand_on(f, &edit, at, inner[0], &junction) { break }
+                        other.clear()
+                        for index in 0..<junction.next.count() { other.append(junction.next[index]) }
+                        if !hand_on(f, &edit, at, inner[1], &junction) { break }
+                        var when_true = 0
+                        if !sense { when_true = 1 }
+                        if when_true == 0 {
+                            send(&edit, last * 2, inner[0].target, other)
+                            send(&edit, last * 2 + 1, inner[1].target, junction.next)
+                        } else {
+                            send(&edit, last * 2, inner[1].target, junction.next)
+                            send(&edit, last * 2 + 1, inner[0].target, other)
+                        }
+                        edit.fork[last] = truth
+                        moved = false
+                        break
+                    }
+                    let width = module.types.bits(f.instructions[condition - 1].ty, module.target)
+                    if masked(number, width) == 0 { taken = 1 }
+                }
+                if Int(inner[taken].target) - 1 == at || !hand_on(f, &edit, at, inner[taken], &junction) { break }
+                at = Int(inner[taken].target) - 1
+                junction.handed.clear()
+                for index in 0..<junction.next.count() { junction.handed.append(junction.next[index]) }
+                moved = true
+            }
+            if moved && edit.fork[last] == 0 { send(&edit, last * 2 + which, u32(at) + 1, junction.handed) }
+        }
+    }
+}

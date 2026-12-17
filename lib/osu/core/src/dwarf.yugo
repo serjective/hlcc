@@ -1,0 +1,412 @@
+import core
+import hlcc_core
+
+public struct LineRow {
+    public let offset: u32
+    public let file: hlcc_core.SymbolId
+    public let line: u32
+    public let column: u32
+}
+public struct DebugFunction {
+    public let function: u32
+    public let symbol: ObjectSymbolId
+    public let length: u32
+    public let rows_first: u32
+    public let rows_count: u32
+    public let locals_first: u32
+    public let scopes_first: u32
+}
+public const no_location: i64 = -0x8000_0000_0000_0000
+const dw_children: u8 = 1
+const dw_form_addr: u8 = 0x01
+const dw_form_data2: u8 = 0x05
+const dw_form_data4: u8 = 0x06
+const dw_form_string: u8 = 0x08
+const dw_form_data1: u8 = 0x0b
+const dw_form_flag: u8 = 0x0c
+const dw_form_sdata: u8 = 0x0d
+const dw_form_udata: u8 = 0x0f
+const dw_form_ref4: u8 = 0x13
+const dw_form_sec_offset: u8 = 0x17
+const dw_form_exprloc: u8 = 0x18
+const dw_form_flag_present: u8 = 0x19
+const abbreviation_unit: u8 = 1
+const abbreviation_function: u8 = 2
+const abbreviation_parameter: u8 = 3
+const abbreviation_local: u8 = 4
+const abbreviation_global: u8 = 5
+const abbreviation_base: u8 = 6
+const abbreviation_pointer: u8 = 7
+const abbreviation_pointer_to_nothing: u8 = 8
+const abbreviation_record: u8 = 9
+const abbreviation_variant: u8 = 10
+const abbreviation_record_named_only: u8 = 11
+const abbreviation_variant_named_only: u8 = 12
+const abbreviation_member: u8 = 13
+const abbreviation_bit_member: u8 = 14
+const abbreviation_array: u8 = 15
+const abbreviation_bound: u8 = 16
+const abbreviation_alias: u8 = 17
+const abbreviation_alias_of_nothing: u8 = 18
+const abbreviation_enumeration: u8 = 19
+const abbreviation_enumerator: u8 = 20
+const abbreviation_unknown: u8 = 21
+const abbreviation_block: u8 = 22
+func abbreviations() -> [u8; 245] {
+    return [
+        1, 0x11, 1, 0x25, 0x08, 0x13, 0x05, 0x03, 0x08, 0x10, 0x17, 0x1b, 0x08, 0, 0,
+        2, 0x2e, 1, 0x03, 0x08, 0x3a, 0x06, 0x3b, 0x06, 0x11, 0x01, 0x12, 0x06, 0x40, 0x18, 0x3f, 0x0c, 0x27, 0x19, 0, 0,
+        3, 0x05, 0, 0x03, 0x08, 0x3a, 0x06, 0x3b, 0x06, 0x49, 0x13, 0x02, 0x18, 0, 0,
+        4, 0x34, 0, 0x03, 0x08, 0x3a, 0x06, 0x3b, 0x06, 0x49, 0x13, 0x02, 0x18, 0, 0,
+        5, 0x34, 0, 0x03, 0x08, 0x3a, 0x06, 0x3b, 0x06, 0x49, 0x13, 0x3f, 0x0c, 0x02, 0x18, 0, 0,
+        6, 0x24, 0, 0x03, 0x08, 0x3e, 0x0b, 0x0b, 0x0b, 0, 0,
+        7, 0x0f, 0, 0x0b, 0x0b, 0x49, 0x13, 0, 0,
+        8, 0x0f, 0, 0x0b, 0x0b, 0, 0,
+        9, 0x13, 1, 0x03, 0x08, 0x0b, 0x06, 0x3a, 0x06, 0x3b, 0x06, 0, 0,
+        10, 0x17, 1, 0x03, 0x08, 0x0b, 0x06, 0x3a, 0x06, 0x3b, 0x06, 0, 0,
+        11, 0x13, 0, 0x03, 0x08, 0x3c, 0x19, 0, 0,
+        12, 0x17, 0, 0x03, 0x08, 0x3c, 0x19, 0, 0,
+        13, 0x0d, 0, 0x03, 0x08, 0x49, 0x13, 0x38, 0x06, 0, 0,
+        14, 0x0d, 0, 0x03, 0x08, 0x49, 0x13, 0x0d, 0x06, 0x6b, 0x06, 0, 0,
+        15, 0x01, 1, 0x49, 0x13, 0, 0,
+        16, 0x21, 0, 0x37, 0x0f, 0, 0,
+        17, 0x16, 0, 0x03, 0x08, 0x49, 0x13, 0, 0,
+        18, 0x16, 0, 0x03, 0x08, 0, 0,
+        19, 0x04, 1, 0x03, 0x08, 0x0b, 0x0b, 0x49, 0x13, 0, 0,
+        20, 0x28, 0, 0x03, 0x08, 0x1c, 0x0d, 0, 0,
+        21, 0x3b, 0, 0x03, 0x08, 0, 0,
+        22, 0x0b, 1, 0x11, 0x01, 0x12, 0x06, 0, 0,
+        0]
+}
+func put_unsigned(_ bytes: inout core.Buffer<u8>, _ value: u64) {
+    var rest = value
+    while true {
+        let low = u8(truncating: rest & 0x7f)
+        rest = rest >> 7
+        if rest == 0 { bytes.append(low); return }
+        bytes.append(low | 0x80)
+    }
+}
+func put_signed(_ bytes: inout core.Buffer<u8>, _ value: i64) {
+    var rest = value
+    while true {
+        let low = u8(truncating: u64(truncating: rest) & 0x7f)
+        rest = rest >> 7
+        let done = (rest == 0 && (low & 0x40) == 0) || (rest == -1 && (low & 0x40) != 0)
+        if done { bytes.append(low); return }
+        bytes.append(low | 0x80)
+    }
+}
+func put_string(_ bytes: inout core.Buffer<u8>, _ text: ReadSpan<u8>) {
+    for byte in text { if byte != 0 { bytes.append(byte) } }
+    bytes.append(0)
+}
+func patch32(_ bytes: inout core.Buffer<u8>, _ at: Int, _ value: u32) {
+    bytes[at] = u8(truncating: value)
+    bytes[at + 1] = u8(truncating: value >> 8)
+    bytes[at + 2] = u8(truncating: value >> 16)
+    bytes[at + 3] = u8(truncating: value >> 24)
+}
+
+struct DebugFiles {
+    var names: core.Buffer<u32>
+    mutating func number(_ file: hlcc_core.SymbolId) -> u32 {
+        if file.index == 0 { return 0 }
+        for index in 0..<self.names.count() { if self.names[index] == file.index { return u32(index) + 1 } }
+        self.names.append(file.index)
+        return u32(self.names.count())
+    }
+}
+
+struct DebugWriter {
+    var info: core.Buffer<u8>
+    var line: core.Buffer<u8>
+    var files: DebugFiles
+    var type_at: core.Buffer<u32>
+    var references: core.Buffer<u32>
+    var info_addresses: core.Buffer<u32>
+    var line_addresses: core.Buffer<u32>
+    mutating func reference(_ described: u32) {
+        self.references.append(u32(self.info.count()))
+        self.references.append(described)
+        put32(&self.info, 0)
+    }
+
+    mutating func address(_ symbol: ObjectSymbolId, ahead: u32 = 0) {
+        self.info_addresses.append(u32(self.info.count()))
+        self.info_addresses.append(symbol.index)
+        self.info_addresses.append(ahead)
+        put64(&self.info, 0)
+    }
+    mutating func place(_ here: hlcc_core.Place) {
+        var file = self.files.number(here.file)
+        if file == 0 { file = 1 }
+        put32(&self.info, file)
+        put32(&self.info, here.line)
+    }
+}
+extension DebugWriter {
+    mutating func describe_type(_ number: u32, _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner) {
+        let described = module.debug_types[Int(number) - 1]
+        self.type_at[Int(number)] = u32(self.info.count())
+        switch described.kind {
+        case .base:
+            self.info.append(abbreviation_base)
+            put_string(&self.info, symbols.bytes(described.name))
+            self.info.append(described.encoding)
+            self.info.append(u8(truncating: described.bits / 8))
+        case .pointer:
+            if described.inner == 0 {
+                self.info.append(abbreviation_pointer_to_nothing)
+                self.info.append(u8(truncating: described.bits / 8))
+            } else {
+                self.info.append(abbreviation_pointer)
+                self.info.append(u8(truncating: described.bits / 8))
+                self.reference(described.inner)
+            }
+        case .array:
+            self.info.append(abbreviation_array)
+            self.reference(described.inner)
+            self.info.append(abbreviation_bound)
+            put_unsigned(&self.info, described.count)
+            self.info.append(0)
+        case .alias:
+            if described.inner == 0 { self.info.append(abbreviation_alias_of_nothing); put_string(&self.info, symbols.bytes(described.name)) }
+            else {
+                self.info.append(abbreviation_alias)
+                put_string(&self.info, symbols.bytes(described.name))
+                self.reference(described.inner)
+            }
+        case .enumeration:
+            self.info.append(abbreviation_enumeration)
+            put_string(&self.info, symbols.bytes(described.name))
+            self.info.append(u8(truncating: described.bits / 8))
+            self.reference(described.inner)
+            for index in 0..<Int(described.count) {
+                if Int(described.first) + index >= module.debug_members.count() { break }
+                let constant = module.debug_members[Int(described.first) + index]
+                self.info.append(abbreviation_enumerator)
+                put_string(&self.info, symbols.bytes(constant.name))
+                put_signed(&self.info, i64(truncating: constant.offset_bits))
+            }
+            self.info.append(0)
+        case .record, .variant:
+            if described.declaration_only {
+                if described.kind == .variant { self.info.append(abbreviation_variant_named_only) } else { self.info.append(abbreviation_record_named_only) }
+                put_string(&self.info, symbols.bytes(described.name))
+                return
+            }
+            if described.kind == .variant { self.info.append(abbreviation_variant) } else { self.info.append(abbreviation_record) }
+            put_string(&self.info, symbols.bytes(described.name))
+            put32(&self.info, u32(truncating: described.bits / 8))
+            self.place(described.place)
+            for index in 0..<Int(described.count) {
+                if Int(described.first) + index >= module.debug_members.count() { break }
+                let member = module.debug_members[Int(described.first) + index]
+                if member.ty == 0 { continue }
+                if member.bits != 0 {
+                    self.info.append(abbreviation_bit_member)
+                    put_string(&self.info, symbols.bytes(member.name))
+                    self.reference(member.ty)
+                    put32(&self.info, u32(truncating: member.bits))
+                    put32(&self.info, u32(truncating: member.offset_bits))
+                } else {
+                    self.info.append(abbreviation_member)
+                    put_string(&self.info, symbols.bytes(member.name))
+                    self.reference(member.ty)
+                    put32(&self.info, u32(truncating: member.offset_bits / 8))
+                }
+            }
+            self.info.append(0)
+        }
+    }
+
+    mutating func describe_function(_ made: DebugFunction, _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner,
+        _ locals: borrowing core.Buffer<i64>, _ scopes: borrowing core.Buffer<u32>, _ frame_register: u32) {
+        let index = Int(made.function) - 1
+        self.info.append(abbreviation_function)
+        put_string(&self.info, symbols.bytes(module.functions[index].name))
+        self.place(module.functions[index].origin)
+        self.address(made.symbol)
+        put32(&self.info, made.length)
+        self.info.append(1)
+        self.info.append(u8(0x50 + frame_register))
+        if module.functions[index].linkage == .external { self.info.append(1) } else { self.info.append(0) }
+        var runs = core.buffer<u32>(capacity: 8)
+        self.describe_scope(0, made, module, symbols, locals, scopes, within: 0, end: 0xffff_ffff, beside: &runs)
+        self.info.append(0)
+    }
+
+    mutating func describe_scope(_ scope: u32, _ made: DebugFunction, _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner,
+        _ locals: borrowing core.Buffer<i64>, _ scopes: borrowing core.Buffer<u32>, within: u32, end: u32,
+        beside runs: inout core.Buffer<u32>) {
+        let index = Int(made.function) - 1
+        for position in 0..<module.functions[index].variables.count() {
+            let variable = module.functions[index].variables[position]
+            if variable.scope != scope { continue }
+            if variable.argument != 0 { self.info.append(abbreviation_parameter) } else { self.info.append(abbreviation_local) }
+            put_string(&self.info, symbols.bytes(variable.name))
+            self.place(variable.place)
+            self.reference(variable.ty)
+            var location = core.buffer<u8>(capacity: 12)
+            if locals[Int(made.locals_first) + position] != no_location {
+                location.append(0x91)
+                put_signed(&location, locals[Int(made.locals_first) + position])
+            }
+            put_unsigned(&self.info, u64(location.count()))
+            for byte in location.span() { self.info.append(byte) }
+        }
+        for inner in 0..<module.functions[index].scopes.count() {
+            if module.functions[index].scopes[inner].parent != scope { continue }
+            let low = scopes[Int(made.scopes_first) + inner * 2]
+            let high = scopes[Int(made.scopes_first) + inner * 2 + 1]
+            var run = high > low && low >= within && high <= end
+            for other in 0..<runs.count() / 2 { if low < runs[other * 2 + 1] && runs[other * 2] < high { run = false } }
+            if run {
+                runs.append(low)
+                runs.append(high)
+                self.info.append(abbreviation_block)
+                self.address(made.symbol, ahead: low)
+                put32(&self.info, high - low)
+                var inside = core.buffer<u32>(capacity: 4)
+                self.describe_scope(u32(inner) + 1, made, module, symbols, locals, scopes, within: low, end: high, beside: &inside)
+                self.info.append(0)
+            } else { self.describe_scope(u32(inner) + 1, made, module, symbols, locals, scopes, within: within, end: end, beside: &runs) }
+        }
+    }
+
+    mutating func describe_lines(_ made: DebugFunction, _ rows: borrowing core.Buffer<LineRow>) {
+        self.line.append(0)
+        self.line.append(9)
+        self.line.append(2)
+        self.line_addresses.append(u32(self.line.count()))
+        self.line_addresses.append(made.symbol.index)
+        put64(&self.line, 0)
+        var at: u32 = 0
+        var line: i64 = 1
+        var file: u32 = 1
+        var column: u32 = 0
+        for position in 0..<Int(made.rows_count) {
+            let row = rows[Int(made.rows_first) + position]
+            let wanted = self.files.number(row.file)
+            if wanted != file && wanted != 0 { self.line.append(4); put_unsigned(&self.line, u64(wanted)); file = wanted }
+            if row.column != column { self.line.append(5); put_unsigned(&self.line, u64(row.column)); column = row.column }
+            if position == 1 { self.line.append(10) }
+            if row.offset != at { self.line.append(2); put_unsigned(&self.line, u64(row.offset - at)); at = row.offset }
+            if i64(row.line) != line { self.line.append(3); put_signed(&self.line, i64(row.line) - line); line = i64(row.line) }
+            self.line.append(1)
+        }
+        if made.length != at { self.line.append(2); put_unsigned(&self.line, u64(made.length - at)) }
+        self.line.append(0)
+        self.line.append(1)
+        self.line.append(1)
+    }
+}
+
+public func write_dwarf(_ object: inout Object, _ module: borrowing hlcc_core.Module, _ symbols: borrowing hlcc_core.Interner,
+    _ options: hlcc_core.EmitOptions, _ functions: borrowing core.Buffer<DebugFunction>, _ rows: borrowing core.Buffer<LineRow>,
+    _ locals: borrowing core.Buffer<i64>, _ scopes: borrowing core.Buffer<u32>, _ globals: borrowing core.Buffer<ObjectSymbolId>, _ frame_register: u32) {
+    var writer = DebugWriter(info: core.buffer<u8>(capacity: 4096), line: core.buffer<u8>(capacity: 4096),
+        files: DebugFiles(names: core.buffer<u32>(capacity: 8)), type_at: core.buffer_repeating<u32>(0, count: module.debug_types.count() + 1),
+        references: core.buffer<u32>(capacity: 256), info_addresses: core.buffer<u32>(capacity: 64), line_addresses: core.buffer<u32>(capacity: 64))
+    _ = writer.files.number(options.unit_name)
+    put32(&writer.info, 0)
+    put16(&writer.info, 4)
+    put32(&writer.info, 0)
+    writer.info.append(8)
+    writer.info.append(abbreviation_unit)
+    put_string(&writer.info, core.string_bytes("hlcc (Osu)"))
+    put16(&writer.info, 0x000c)
+    put_string(&writer.info, symbols.bytes(options.unit_name))
+    let lines_at = u32(writer.info.count())
+    put32(&writer.info, 0)
+    put_string(&writer.info, symbols.bytes(options.directory))
+    let unknown = u32(writer.info.count())
+    writer.info.append(abbreviation_unknown)
+    put_string(&writer.info, core.string_bytes("void"))
+    for number in 0..<module.debug_types.count() { writer.describe_type(u32(number) + 1, module, symbols) }
+    for global in module.debug_globals.span() {
+        if global.global.index == 0 || Int(global.global.index) > globals.count() || globals[Int(global.global.index) - 1].index == 0 || !module.globals[Int(global.global.index) - 1].defined { continue }
+        writer.info.append(abbreviation_global)
+        put_string(&writer.info, symbols.bytes(global.name))
+        writer.place(global.place)
+        writer.reference(global.ty)
+        if module.globals[Int(global.global.index) - 1].linkage == .external { writer.info.append(1) } else { writer.info.append(0) }
+        writer.info.append(9)
+        writer.info.append(0x03)
+        writer.address(globals[Int(global.global.index) - 1])
+    }
+    for index in 0..<functions.count() { writer.describe_function(functions[index], module, symbols, locals, scopes, frame_register) }
+    writer.info.append(0)
+    let whole = u32(writer.info.count()) - 4
+    patch32(&writer.info, 0, whole)
+    var index = 0
+    while index + 1 < writer.references.count() {
+        let wanted = writer.references[index + 1]
+        var target = unknown
+        if wanted != 0 && Int(wanted) < writer.type_at.count() { target = writer.type_at[Int(wanted)] }
+        patch32(&writer.info, Int(writer.references[index]), target)
+        index += 2
+    }
+    for index in 0..<functions.count() { writer.describe_lines(functions[index], rows) }
+    var header = core.buffer<u8>(capacity: 256)
+    put16(&header, 4)
+    put32(&header, 0)
+    let counted = header.count()
+    header.append(1)
+    header.append(1)
+    header.append(1)
+    header.append(0xfb)
+    header.append(14)
+    header.append(13)
+    let lengths: [u8; 12] = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
+    for length in lengths { header.append(length) }
+    header.append(0)
+    for position in 0..<writer.files.names.count() {
+        put_string(&header, symbols.bytes(hlcc_core.SymbolId(index: writer.files.names[position])))
+        header.append(0)
+        header.append(0)
+        header.append(0)
+    }
+    header.append(0)
+    let after = u32(header.count() - counted)
+    patch32(&header, 2, after)
+    let elf = object.target.object_format() == .elf
+    var line_name: StaticString = "__DWARF,__debug_line"
+    var abbreviation_name: StaticString = "__DWARF,__debug_abbrev"
+    var information_name: StaticString = "__DWARF,__debug_info"
+    if elf {
+        line_name = ".debug_line"
+        abbreviation_name = ".debug_abbrev"
+        information_name = ".debug_info"
+    }
+    let lines = object.named_section(.debug, core.string_bytes(line_name))
+    let shift = u32(header.count()) + 4
+    put32(&object.sections[Int(lines.index) - 1].bytes, u32(header.count() + writer.line.count()))
+    for byte in header.span() { object.sections[Int(lines.index) - 1].bytes.append(byte) }
+    for byte in writer.line.span() { object.sections[Int(lines.index) - 1].bytes.append(byte) }
+    index = 0
+    while index + 1 < writer.line_addresses.count() {
+        object.relocate(lines, writer.line_addresses[index] + shift, ObjectSymbolId(index: writer.line_addresses[index + 1]), .absolute64)
+        index += 2
+    }
+    let abbreviated = object.named_section(.debug, core.string_bytes(abbreviation_name))
+    for byte in abbreviations() { object.sections[Int(abbreviated.index) - 1].bytes.append(byte) }
+    let information = object.named_section(.debug, core.string_bytes(information_name))
+    for byte in writer.info.span() { object.sections[Int(information.index) - 1].bytes.append(byte) }
+    if elf {
+        let none: [u8; 0] = []
+        let lines_start = object.symbol(core.string_bytes(".Lhlcc.debug_line"), prefix: none[0..<0], external: false)
+        object.define(lines_start, lines, 0)
+        let abbreviations_start = object.symbol(core.string_bytes(".Lhlcc.debug_abbrev"), prefix: none[0..<0], external: false)
+        object.define(abbreviations_start, abbreviated, 0)
+        object.relocate(information, 6, abbreviations_start, .absolute32)
+        object.relocate(information, lines_at, lines_start, .absolute32)
+    }
+    index = 0
+    while index + 2 < writer.info_addresses.count() {
+        object.relocate(information, writer.info_addresses[index], ObjectSymbolId(index: writer.info_addresses[index + 1]), .absolute64,
+            addend: i64(writer.info_addresses[index + 2]))
+        index += 3
+    }
+}

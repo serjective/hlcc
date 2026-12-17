@@ -1,0 +1,33 @@
+function mix_singles fn(ptr, ptr, ptr) -> void {
+b1(%1: ptr, %2: ptr, %3: ptr):
+  %4 = load f32x4 %1 align 4
+  %5 = load f32x4 %2 align 4
+  %6 = float_add f32x4 %4, %5
+  %7 = float_subtract f32x4 %4, %5
+  %8 = float_multiply f32x4 %6, %7
+  %9 = constant f32x4 1073741824
+  %10 = float_divide f32x4 %8, %9
+  %11 = float_negate f32x4 %10
+  store %11, %3 align 4
+  return
+}
+function mix_doubles fn(ptr, f64, ptr) -> void {
+b1(%1: ptr, %2: f64, %3: ptr):
+  %4 = load f64x2 %1 align 8
+  %5 = splat f64x2 %2
+  %6 = float_multiply f64x2 %4, %5
+  %7 = float_add f64x2 %6, %4
+  %8 = float_negate f64x2 %7
+  %9 = float_subtract f64x2 %8, %5
+  store %9, %3 align 8
+  return
+}
+function pair_of_singles fn(ptr, f32, ptr) -> void {
+b1(%1: ptr, %2: f32, %3: ptr):
+  %4 = load f32x2 %1 align 4
+  %5 = splat f32x2 %2
+  %6 = float_divide f32x2 %4, %5
+  %7 = float_add f32x2 %6, %5
+  store %7, %3 align 4
+  return
+}

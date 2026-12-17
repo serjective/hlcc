@@ -1,0 +1,471 @@
+import core
+import hlcc_core
+
+enum Builtin: u8, core.Equatable { case none; case file; case line; case counter; case has_include; case pragma_operator }
+struct Macro {
+    let name: u32
+    let function_like: Bool = false
+    let variadic: Bool = false
+    let builtin: Builtin = .none
+    let parameters: u32 = 0
+    let parameters_first: u32 = 0
+    let body_first: u32 = 0
+    let body_count: u32 = 0
+    let loc: u32 = 0
+    var disabled: Bool = false
+}
+enum ContextKind: u8, core.Equatable { case file; case tokens }
+struct Context {
+    let kind: ContextKind
+    let file: u32 = 0
+    let first: u32 = 0
+    let end: u32 = 0
+    var cursor: u32 = 0
+    let macro: u32 = 0
+}
+struct FileState {
+    let file: hlcc_core.FileId
+    let base: u32
+    var lexer: Lexer
+    var has_peek: Bool = false
+    var peek: Token = Token(kind: .end_of_file, flags: 0, loc: 0, payload: 0)
+    let conditional_base: u32 = 0
+    // Include-guard detection: 0 nothing seen yet, 1 inside "#ifndef NAME" that
+    // was the file's first directive, 2 that conditional has closed and nothing
+    // followed, 3 the file is not guarded.
+    var guard_state: u8 = 0
+    var guard_symbol: u32 = 0
+    var guard_level: u32 = 0
+    var line_shift: i64 = 0
+    var line_name_first: u32 = 0
+    var line_name_count: u32 = 0
+}
+
+struct DirectiveWords {
+    // The feature-test operators of #if: 1 feature, 2 extension, 3 attribute,
+    // 4 C attribute, 5 builtin.
+    var has_feature: u32 = 0
+    var has_extension: u32 = 0
+    var has_attribute: u32 = 0
+    var has_c_attribute: u32 = 0
+    var has_builtin: u32 = 0
+    var define: u32 = 0
+    var undef: u32 = 0
+    var include: u32 = 0
+    var include_next: u32 = 0
+    var condition: u32 = 0
+    var ifdef: u32 = 0
+    var ifndef: u32 = 0
+    var elif: u32 = 0
+    var elifdef: u32 = 0
+    var elifndef: u32 = 0
+    var otherwise: u32 = 0
+    var endif: u32 = 0
+    var error: u32 = 0
+    var warning: u32 = 0
+    var pragma: u32 = 0
+    var line: u32 = 0
+}
+
+struct Conditional {
+    var taken: Bool
+    var seen_else: Bool = false
+    let loc: u32
+}
+
+struct Pulled {
+    let token: Token = Token(kind: .end_of_file, flags: 0, loc: 0, payload: 0)
+    let from_file: Bool = false
+    let valid: Bool = false
+}
+public enum PreprocessorStatus: u8, core.Equatable, core.Format { case finished; case include }
+public struct Preprocessor {
+    public let dialect: Dialect
+    public var locations: Locations
+    public var scratch: core.Buffer<u8>
+    var system_files: core.Buffer<u8>
+    public var probe_answers: core.Buffer<u32>
+    var resource: EmbedRequest = EmbedRequest()
+    var embedded_bytes: Int = 0
+    var expanding_condition: Bool = false
+    var pending_probe: u8 = 0
+    var pending_name: Token = Token(kind: .end_of_file, flags: 0, loc: 0, payload: 0)
+    var probe_symbol: u32 = 0
+    var pack: u32 = 0
+    var pack_stack: core.Buffer<u32>
+    var visibility: u32 = 0
+    var visibility_stack: core.Buffer<u32>
+    var macro_stack: core.Buffer<u32>
+    var line_names: core.Buffer<u8>
+    var prefix_text: core.Buffer<u8>
+    var prefix_spans: core.Buffer<u32>
+    public var output: core.Columns<Token>
+    var macros: core.Buffer<Macro>
+    var by_symbol: core.Buffer<u32>
+    var bodies: core.Buffer<Token>
+    var parameter_symbols: core.Buffer<u32>
+    var contexts: core.Buffer<Context>
+    var files: core.Buffer<FileState>
+    var stream: core.Buffer<Token>
+    var line: core.Buffer<Token>
+    var arguments: core.Buffer<Token>
+    var argument_starts: core.Buffer<u32>
+    var collected: core.Buffer<Token>
+    var collecting: u32 = 0
+    var carried: u8 = 0
+    var counter: u32 = 0
+    var clock_names: [u32; 2] = [0; 2]
+    var conditionals: core.Buffer<Conditional>
+    var pieces: core.Buffer<Token>
+    var pasted: core.Buffer<Token>
+    var spelled: core.Buffer<u32>
+    var words: DirectiveWords = DirectiveWords()
+    var work: core.Buffer<Token>
+    var work_at: Int = 0
+    var work_failed: Bool = false
+    var include_text: core.Buffer<u8>
+    var include_angled: Bool = false
+    var include_after: Bool = false
+    var include_site: Token = Token(kind: .end_of_file, flags: 0, loc: 0, payload: 0)
+    var include_from: hlcc_core.FileId = hlcc_core.FileId()
+    var once: core.Buffer<u8>
+    var guards: core.Buffer<u32>
+
+    @inline(.always)
+    func macro_of(_ symbol: u32) -> u32 {
+        if Int(symbol) >= self.by_symbol.count() { return 0 }
+        return self.by_symbol[Int(symbol)]
+    }
+    public func is_defined(_ symbol: hlcc_core.SymbolId) -> Bool { return self.macro_of(symbol.index) != 0 }
+    mutating func bind(_ symbol: u32, _ macro: u32) {
+        while self.by_symbol.count() <= Int(symbol) { self.by_symbol.append(0) }
+        self.by_symbol[Int(symbol)] = macro
+    }
+    func span_of(_ token: Token) -> hlcc_core.Span {
+        var length = token.payload
+        if token.kind == .identifier { length = 1 }
+        return self.locations.span(SourceLocation(position: token.loc), length: length)
+    }
+    func problem(_ message: StaticString, _ token: Token, subject: hlcc_core.SymbolId = hlcc_core.SymbolId()) -> hlcc_core.Diagnostic {
+        return hlcc_core.Diagnostic(code: .invalid_token, message: message, span: self.span_of(token), subject: subject)
+    }
+
+    func append_text(_ token: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: borrowing hlcc_core.Interner, _ output: inout core.Buffer<u8>) {
+        var hint = -1
+        self.append_text_near(token, sources, symbols, &output, &hint)
+    }
+
+    func append_text_near(_ token: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: borrowing hlcc_core.Interner, _ output: inout core.Buffer<u8>, _ hint: inout Int) {
+        if token.kind == .pragma_pack || token.kind == .pragma_visibility { return }
+        if token.kind == .identifier {
+            for byte in symbols.bytes(hlcc_core.SymbolId(index: token.payload)) { output.append(byte) }
+            return
+        }
+        if token.kind == .placemarker || token.kind == .end_of_file { return }
+        let usual = core.string_bytes(punctuator_text(token.kind))
+        if usual.count != 0 && usual.count == Int(token.payload) && token.flags & flag_needs_cleaning == 0 {
+            for byte in usual { output.append(byte) }
+            return
+        }
+        guard case .some(let place) = self.locations.resolve_near(SourceLocation(position: token.loc), &hint) else { return }
+        let start = Int(place.offset)
+        if place.scratch {
+            let bytes = self.scratch.span()
+            append_without_splices(bytes, start, core.min(start + Int(token.payload), bytes.count), &output)
+            return
+        }
+        if place.file.index == 0 || Int(place.file.index) > sources.count() { return }
+        let bytes = sources.at(Int(place.file.index) - 1).pointee.bytes.span()
+        let end = core.min(start + Int(token.payload), bytes.count)
+        if token.flags & flag_needs_cleaning != 0 { append_without_splices(bytes, start, end, &output); return }
+        for index in start..<end { output.append(bytes[index]) }
+    }
+
+    mutating func scratch_token(_ kind: TokenKind, _ text: ReadSpan<u8>, _ flags: u8) -> Token {
+        let offset = self.scratch.count()
+        for byte in text { self.scratch.append(byte) }
+        // A newline after each piece keeps a later lexer from running on.
+        self.scratch.append(10)
+        var base: u32 = 0
+        if case .ok(let entered) = self.locations.enter_scratch(offset: offset, length: text.count) { base = entered }
+        return Token(kind: kind, flags: flags, loc: base, payload: u32(text.count))
+    }
+
+    public mutating func enter(_ file: hlcc_core.FileId, base: u32, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>) {
+        let bytes = sources.at(Int(file.index) - 1).pointee.bytes.span()
+        self.files.append(FileState(file: file, base: base, lexer: lexer(file, base: base, self.dialect, bytes),
+            conditional_base: u32(self.conditionals.count())))
+        self.contexts.append(Context(kind: .file, file: u32(self.files.count() - 1)))
+    }
+    mutating func peek_file(_ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) -> Token {
+        let top = self.files.count() - 1
+        if !self.files[top].has_peek {
+            let bytes = sources.at(Int(self.files[top].file.index) - 1).pointee.bytes.span()
+            self.files[top].peek = self.files[top].lexer.next(bytes, &symbols, &diagnostics)
+            self.files[top].has_peek = true
+        }
+        return self.files[top].peek
+    }
+    @inline(.always)
+    mutating func file_token(_ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) -> Token {
+        let top = self.files.count() - 1
+        if self.files[top].has_peek {
+            let token = self.files[top].peek
+            if token.kind != .end_of_file { self.files[top].has_peek = false }
+            return token
+        }
+        let bytes = sources.at(Int(self.files[top].file.index) - 1).pointee.bytes.span()
+        let token = self.files[top].lexer.next(bytes, &symbols, &diagnostics)
+        if token.kind == .end_of_file {
+            self.files[top].peek = token
+            self.files[top].has_peek = true
+        }
+        return token
+    }
+
+    @inline(.always)
+    mutating func pull(_ floor: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Pulled {
+        while self.contexts.count() > floor {
+            let top = self.contexts.count() - 1
+            let context = self.contexts[top]
+            if context.kind == .file {
+                return Pulled(token: self.file_token(sources, &symbols, &diagnostics), from_file: true, valid: true)
+            }
+            if context.cursor < context.end {
+                self.contexts[top].cursor += 1
+                return Pulled(token: self.stream[Int(context.cursor)], valid: true)
+            }
+            if context.macro != 0 { self.macros[Int(context.macro) - 1].disabled = false }
+            if Int(context.end) == self.stream.count() { self.stream.truncate(count: Int(context.first)) }
+            _ = self.contexts.pop()
+        }
+        return Pulled()
+    }
+
+    mutating func next_is_parenthesis(_ floor: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        var level = self.contexts.count()
+        while level > floor {
+            let context = self.contexts[level - 1]
+            if context.kind == .file { return self.peek_file(sources, &symbols, &diagnostics).kind == .l_paren }
+            if context.cursor < context.end { return self.stream[Int(context.cursor)].kind == .l_paren }
+            level -= 1
+        }
+        return false
+    }
+    @inline(.always)
+    mutating func emit(_ token: Token) {
+        var passed = token
+        passed.flags = passed.flags | self.carried
+        self.carried = 0
+        if self.collecting != 0 { self.collected.append(passed) } else { self.output.append(passed) }
+    }
+
+    mutating func process(_ token: Token, _ floor: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) {
+        if token.kind != .identifier || token.flags & flag_no_expand != 0 { self.emit(token); return }
+        let number = self.macro_of(token.payload)
+        if number == 0 { self.emit(token); return }
+        let macro = self.macros[Int(number) - 1]
+        if macro.disabled {
+            var painted = token
+            painted.flags = painted.flags | flag_no_expand
+            self.emit(painted)
+            return
+        }
+        if macro.builtin == .pragma_operator { self.pragma_operator(token, floor, sources, &symbols, &diagnostics); return }
+        if self.expanding_condition && macro.builtin == .has_include { self.emit(token); return }
+        if macro.builtin != .none { self.emit(self.builtin_value(macro.builtin, token, sources)); return }
+        if macro.function_like && !self.next_is_parenthesis(floor, sources, &symbols, &diagnostics) { self.emit(token); return }
+        self.expand(number, token, floor, sources, &symbols, &diagnostics)
+    }
+
+    public mutating func run(_ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) -> PreprocessorStatus {
+        while true {
+            if self.pending_probe != 0 && !self.resume_probe(sources, &symbols, &diagnostics) { return .include }
+            let pulled = self.pull(0, sources, &symbols, &diagnostics)
+            if !pulled.valid { return .finished }
+            if pulled.from_file {
+                if pulled.token.kind == .end_of_file {
+                    self.leave_file(pulled.token, &diagnostics)
+                    continue
+                }
+                if pulled.token.kind == .hash && pulled.token.flags & flag_start_of_line != 0 {
+                    if self.directive(pulled.token, sources, &symbols, &diagnostics) { return .include }
+                    continue
+                }
+                let top = self.files.count() - 1
+                if self.files[top].guard_state != 1 { self.files[top].guard_state = 3 }
+            }
+            self.process(pulled.token, 0, sources, &symbols, &diagnostics)
+        }
+    }
+
+    mutating func leave_file(_ end: Token, _ diagnostics: inout hlcc_core.Diagnostics) {
+        let state = self.files[self.files.count() - 1]
+        while self.conditionals.count() > Int(state.conditional_base) {
+            let open = self.conditionals[self.conditionals.count() - 1]
+            diagnostics.report(hlcc_core.Diagnostic(code: .invalid_token, message: "conditional directive is never closed with #endif",
+                span: self.locations.span(SourceLocation(position: open.loc), length: 1)))
+            _ = self.conditionals.pop()
+        }
+        if state.guard_state == 2 { self.set_guard(state.file, state.guard_symbol) }
+        _ = self.files.pop()
+        _ = self.contexts.pop()
+        if self.contexts.count() == 0 { self.output.append(end) }
+    }
+    mutating func set_guard(_ file: hlcc_core.FileId, _ symbol: u32) {
+        while self.guards.count() <= Int(file.index) { self.guards.append(0) }
+        self.guards[Int(file.index)] = symbol
+    }
+
+    public func skips_reinclusion(_ file: hlcc_core.FileId) -> Bool {
+        if Int(file.index) < self.once.count() && self.once[Int(file.index)] != 0 { return true }
+        if Int(file.index) >= self.guards.count() || self.guards[Int(file.index)] == 0 { return false }
+        return self.macro_of(self.guards[Int(file.index)]) != 0
+    }
+
+    public func include_name() -> ReadSpan<u8> from self { return self.include_text.span() }
+    public func include_is_angled() -> Bool { return self.include_angled }
+    public func include_is_next() -> Bool { return self.include_after }
+    public func includer() -> hlcc_core.FileId { return self.include_from }
+
+    public func probing() -> Bool { return self.pending_probe != 0 }
+
+    public mutating func answer_probe(_ found: Bool) {
+        self.probe_answers.append(self.probe_symbol)
+        if found { self.probe_answers.append(1) } else { self.probe_answers.append(0) }
+    }
+    public func include_location() -> SourceLocation { return SourceLocation(position: self.include_site.loc) }
+
+    public mutating func include_failed(_ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) {
+        if self.pending_probe != 0 {
+            self.answer_probe(false)
+            return
+        }
+        var subject = hlcc_core.SymbolId()
+        if case .ok(let name) = symbols.intern(self.include_text.span()) { subject = name }
+        diagnostics.report(self.problem("cannot find include file '{}'", self.include_site, subject: subject))
+    }
+    public func include_depth() -> Int { return self.files.count() }
+
+    mutating func read_line(_ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) {
+        self.line.clear()
+        while true {
+            let next = self.peek_file(sources, &symbols, &diagnostics)
+            if next.kind == .end_of_file || next.flags & flag_start_of_line != 0 { return }
+            self.line.append(self.file_token(sources, &symbols, &diagnostics))
+        }
+    }
+}
+public func preprocessor(_ dialect: Dialect) -> Preprocessor {
+    return Preprocessor(dialect: dialect, locations: locations(), scratch: core.buffer<u8>(capacity: 256),
+        system_files: core.buffer<u8>(capacity: 64), probe_answers: core.buffer<u32>(capacity: 8), pack_stack: core.buffer<u32>(capacity: 4), visibility_stack: core.buffer<u32>(capacity: 4),
+        macro_stack: core.buffer<u32>(capacity: 4), line_names: core.buffer<u8>(capacity: 16), prefix_text: core.buffer<u8>(capacity: 0), prefix_spans: core.buffer<u32>(capacity: 0),
+        output: core.columns<Token>(capacity: 1024), macros: core.buffer<Macro>(capacity: 64),
+        by_symbol: core.buffer<u32>(capacity: 256), bodies: core.buffer<Token>(capacity: 256),
+        parameter_symbols: core.buffer<u32>(capacity: 64), contexts: core.buffer<Context>(capacity: 16),
+        files: core.buffer<FileState>(capacity: 8), stream: core.buffer<Token>(capacity: 256),
+        line: core.buffer<Token>(capacity: 32), arguments: core.buffer<Token>(capacity: 64),
+        argument_starts: core.buffer<u32>(capacity: 16), collected: core.buffer<Token>(capacity: 64),
+        conditionals: core.buffer<Conditional>(capacity: 16), pieces: core.buffer<Token>(capacity: 256),
+        pasted: core.buffer<Token>(capacity: 256), spelled: core.buffer<u32>(capacity: 256), work: core.buffer<Token>(capacity: 32),
+        include_text: core.buffer<u8>(capacity: 64), once: core.buffer<u8>(capacity: 16), guards: core.buffer<u32>(capacity: 16))
+}
+func is_word_byte(_ byte: u8) -> Bool {
+    return (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57) || byte == 95 || byte >= 128
+}
+
+func would_merge(_ last: u8, _ last_is_number: Bool, _ next: u8) -> Bool {
+    if is_word_byte(last) && (is_word_byte(next) || next == 34 || next == 39) { return true }
+    if last_is_number && (next == 46 || next == 43 || next == 45) { return true }
+    switch last {
+    case 46: return next == 46 || (next >= 48 && next <= 57)
+    case 43: return next == 43 || next == 61
+    case 45: return next == 45 || next == 61 || next == 62
+    case 38: return next == 38 || next == 61
+    case 124: return next == 124 || next == 61
+    case 60: return next == 60 || next == 61 || next == 58 || next == 37
+    case 62: return next == 62 || next == 61
+    case 61, 33, 94, 42: return next == 61
+    case 47: return next == 61 || next == 47 || next == 42
+    case 37: return next == 61 || next == 62 || next == 58
+    case 58: return next == 58 || next == 62
+    case 35: return next == 35
+    default: return false
+    }
+}
+
+public func render_output(_ preprocessor: borrowing Preprocessor, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+    _ symbols: borrowing hlcc_core.Interner, _ output: inout core.Buffer<u8>) {
+    var first = true
+    var last_is_number = false
+    var follows: u32 = 0
+    var follows_length: u32 = 0
+    var hint = -1
+    for token in borrow preprocessor.output {
+        if token.kind == .end_of_file { break }
+        if token.kind == .pragma_pack {
+            if !first { output.append(10) }
+            for byte in core.string_bytes("#pragma pack(") { output.append(byte) }
+            if token.payload != 0 { append_decimal(&output, Int(token.payload)) }
+            output.append(41)
+            output.append(10)
+            first = true
+            continue
+        }
+        if token.kind == .pragma_visibility {
+            if !first { output.append(10) }
+            var words: StaticString = "#pragma GCC visibility push(default)"
+            if token.payload == 1 { words = "#pragma GCC visibility push(hidden)" }
+            if token.payload == 2 { words = "#pragma GCC visibility push(protected)" }
+            if token.payload >= 256 { words = "#pragma GCC visibility pop" }
+            for byte in core.string_bytes(words) { output.append(byte) }
+            output.append(10)
+            first = true
+            continue
+        }
+        let start = output.count()
+        preprocessor.append_text_near(Token(kind: token.kind, flags: token.flags, loc: token.loc, payload: token.payload),
+            sources, symbols, &output, &hint)
+        if output.count() == start { continue }
+        let length = u32(output.count() - start)
+        if !first {
+            var separator: u8 = 0
+            // Preserve adjacency from the original source. In assembly and linker scripts an
+            // inserted space can change the meaning.
+            if token.flags & flag_start_of_line != 0 { separator = 10 }
+            else if token.flags & flag_leading_space != 0 { separator = 32 }
+            else if would_merge(output[start - 1], last_is_number, output[start]) {
+                separator = 32
+                var other = -1
+                if case .some(let before) = preprocessor.locations.resolve_near(SourceLocation(position: follows), &other) {
+                    if case .some(let here) = preprocessor.locations.resolve_near(SourceLocation(position: token.loc), &other) {
+                        if before.file == here.file && before.scratch == here.scratch && before.offset + follows_length == here.offset { separator = 0 }
+                    }
+                }
+            }
+            if separator != 0 {
+                output.append(0)
+                var index = output.count() - 1
+                while index > start {
+                    output[index] = output[index - 1]
+                    index -= 1
+                }
+                output[start] = separator
+            }
+        }
+        first = false
+        last_is_number = token.kind == .number
+        follows = token.loc
+        follows_length = length
+    }
+    if !first { output.append(10) }
+}

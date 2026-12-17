@@ -1,0 +1,918 @@
+import core
+
+struct MirText {
+    var bytes: core.Buffer<u8>
+    var at: Int = 0
+    func more() -> Bool { return self.at < self.bytes.count() }
+    func peek() -> u8 {
+        if self.at < self.bytes.count() { return self.bytes[self.at] }
+        return 0
+    }
+    func peek_at(_ ahead: Int) -> u8 {
+        if self.at + ahead < self.bytes.count() { return self.bytes[self.at + ahead] }
+        return 0
+    }
+
+    func fail(_ message: StaticString) -> Diagnostic {
+        var line: i64 = 1
+        for index in 0..<core.min(self.at, self.bytes.count()) { if self.bytes[index] == 10 { line += 1 } }
+        return Diagnostic(code: .invalid_mir, message: message, number: line)
+    }
+    mutating func spaces() { while self.peek() == 32 { self.at += 1 } }
+
+    mutating func take(_ literal: StaticString) -> Bool {
+        let wanted = core.string_bytes(literal)
+        if self.at + wanted.count > self.bytes.count() { return false }
+        for index in 0..<wanted.count { if self.bytes[self.at + index] != wanted[index] { return false } }
+        self.at += wanted.count
+        return true
+    }
+
+    mutating func take_word(_ literal: StaticString) -> Bool {
+        let before = self.at
+        self.spaces()
+        if self.take(literal) {
+            let next = self.peek()
+            if next == 32 || next == 10 || next == 0 || next == b',' || next == b'(' || next == b')' || next == b':' { return true }
+        }
+        self.at = before
+        return false
+    }
+    mutating func expect(_ literal: StaticString, _ message: StaticString) -> Result<(), Diagnostic> {
+        self.spaces()
+        if self.take(literal) { return .ok(()) }
+        return .err(self.fail(message))
+    }
+
+    mutating func end_line() -> Result<(), Diagnostic> {
+        self.spaces()
+        if !self.more() { return .ok(()) }
+        if self.peek() != 10 { return .err(self.fail("MIR text, line {#}: more on the line than was expected")) }
+        self.at += 1
+        return .ok(())
+    }
+    mutating func number() -> Result<u64, Diagnostic> {
+        self.spaces()
+        var value: u64 = 0
+        var digits = 0
+        while self.peek() >= 48 && self.peek() <= 57 {
+            let digit = u64(self.peek() - 48)
+            if value > (0xffff_ffff_ffff_ffff - digit) / 10 { return .err(self.fail("MIR text, line {#}: a number is too large")) }
+            value = value * 10 + digit
+            digits += 1
+            self.at += 1
+        }
+        if digits == 0 { return .err(self.fail("MIR text, line {#}: a number was expected")) }
+        return .ok(value)
+    }
+    mutating func small(_ limit: u64) -> Result<u32, Diagnostic> {
+        let value = self.number()?
+        if value > limit { return .err(self.fail("MIR text, line {#}: a number is too large")) }
+        return .ok(u32(value))
+    }
+    mutating func signed() -> Result<i64, Diagnostic> {
+        self.spaces()
+        let negative = self.take("-")
+        let value = self.number()?
+        if negative { return .ok(i64(truncating: 0 &- value)) }
+        return .ok(i64(truncating: value))
+    }
+
+    mutating func name(_ symbols: inout Interner) -> Result<SymbolId, Diagnostic> {
+        self.spaces()
+        let first = self.at
+        while self.more() && self.peek() != 32 && self.peek() != 10 && self.peek() != b'(' { self.at += 1 }
+        if self.at == first { return .err(self.fail("MIR text, line {#}: a name was expected")) }
+        let all = self.bytes.span()
+        return symbols.intern(all[first..<self.at])
+    }
+
+    mutating func value_number() -> Result<u32, Diagnostic> {
+        self.spaces()
+        if !self.take("%") { return .err(self.fail("MIR text, line {#}: a value (%N) was expected")) }
+        return self.small(0x3fff_ffff)
+    }
+    mutating func block_number() -> Result<u32, Diagnostic> {
+        self.spaces()
+        if !self.take("b") { return .err(self.fail("MIR text, line {#}: a block (bN) was expected")) }
+        return self.small(0x3fff_ffff)
+    }
+    mutating func signedness() -> Result<Bool, Diagnostic> {
+        if self.take_word("signed") { return .ok(true) }
+        if self.take_word("unsigned") { return .ok(false) }
+        return .err(self.fail("MIR text, line {#}: 'signed' or 'unsigned' was expected"))
+    }
+    mutating func predicate() -> Result<Predicate, Diagnostic> {
+        if self.take_word("equal") { return .ok(.equal) }
+        if self.take_word("not_equal") { return .ok(.not_equal) }
+        if self.take_word("less_equal") { return .ok(.less_equal) }
+        if self.take_word("less") { return .ok(.less) }
+        if self.take_word("greater_equal") { return .ok(.greater_equal) }
+        if self.take_word("greater") { return .ok(.greater) }
+        return .err(self.fail("MIR text, line {#}: a comparison was expected"))
+    }
+    mutating func ordering() -> Ordering {
+        if self.take_word("relaxed") { return .relaxed }
+        if self.take_word("acquire_release") { return .acquire_release }
+        if self.take_word("acquire") { return .acquire }
+        if self.take_word("release") { return .release }
+        if self.take_word("sequential") { return .sequential }
+        return .none
+    }
+
+    mutating func read_type(_ module: inout Module) -> Result<TypeId, Diagnostic> {
+        self.spaces()
+        if self.take("fn(") {
+            var parameters = core.buffer<TypeId>(capacity: 8)
+            var variadic = false
+            var indirect = false
+            while true {
+                self.spaces()
+                if self.take(")") { break }
+                if self.take(",") { continue }
+                if self.take("...") { variadic = true; continue }
+                if self.take_word("result") { indirect = true }
+                parameters.append(self.read_type(&module)?)
+            }
+            self.expect("->", "MIR text, line {#}: '->' was expected in a function type")?
+            let result = self.read_type(&module)?
+            var pieces: u32 = 1
+            if self.take_word("x") { pieces = self.small(4)? }
+            return self.known(module.types.function(result, parameters.span(), variadic: variadic, indirect_result: indirect, result_pieces: pieces))
+        }
+        var scalar = TypeId()
+        if self.take("void") { scalar = module.types.void() }
+        else if self.take("ptr") { scalar = module.types.pointer() }
+        else if self.take("i") {
+            let bits = self.small(0xffff)?
+            scalar = self.known(module.types.integer(bits))?
+        } else if self.take("f") {
+            let bits = self.small(0xffff)?
+            scalar = self.known(module.types.float(bits))?
+        }
+        else { return .err(self.fail("MIR text, line {#}: a type was expected")) }
+        if self.peek() == b'x' && self.peek_at(1) >= 48 && self.peek_at(1) <= 57 {
+            self.at += 1
+            let lanes = self.small(0xffff)?
+            return self.known(module.types.vector(scalar, lanes))
+        }
+        return .ok(scalar)
+    }
+    func known(_ made: Result<TypeId, Diagnostic>) -> Result<TypeId, Diagnostic> {
+        switch made {
+        case .ok(let ty): return .ok(ty)
+        case .err(_): return .err(self.fail("MIR text, line {#}: a type is not one MIR has"))
+        }
+    }
+
+    mutating func rest_of_line(_ into: inout core.Buffer<u8>) {
+        while self.more() && self.peek() != 10 { into.append(self.peek()); self.at += 1 }
+    }
+    mutating func skip_line() {
+        while self.more() && self.peek() != 10 { self.at += 1 }
+        if self.more() { self.at += 1 }
+    }
+}
+
+func remember(_ table: inout core.Buffer<u32>, _ name: SymbolId, _ number: u32) {
+    while table.count() <= Int(name.index) { table.append(0) }
+    table[Int(name.index)] = number
+}
+struct MirReading {
+    var text: MirText
+    var function_of: core.Buffer<u32>
+    var global_of: core.Buffer<u32>
+    var values: core.Buffer<u32>
+    var signatures: core.Buffer<u32>
+    func function_named(_ name: SymbolId) -> u32 {
+        if Int(name.index) < self.function_of.count() { return self.function_of[Int(name.index)] }
+        return 0
+    }
+    func global_named(_ name: SymbolId) -> u32 {
+        if Int(name.index) < self.global_of.count() { return self.global_of[Int(name.index)] }
+        return 0
+    }
+
+    mutating func operand() -> Result<ValueId, Diagnostic> {
+        let number = self.text.value_number()?
+        if Int(number) >= self.values.count() || self.values[Int(number)] == 0 {
+            return .err(self.text.fail("MIR text, line {#}: a value is used that no earlier instruction makes"))
+        }
+        return .ok(ValueId(index: self.values[Int(number)]))
+    }
+    mutating func bind(_ number: u32, _ value: ValueId) {
+        while self.values.count() <= Int(number) { self.values.append(0) }
+        self.values[Int(number)] = value.index
+    }
+
+    mutating func operands(_ into: inout core.Buffer<ValueId>) -> Result<(), Diagnostic> {
+        into.clear()
+        self.text.expect("(", "MIR text, line {#}: '(' was expected")?
+        while true {
+            self.text.spaces()
+            if self.text.take(")") { return .ok(()) }
+            if self.text.take(",") { continue }
+            into.append(self.operand()?)
+        }
+    }
+    mutating func comma() -> Result<(), Diagnostic> { return self.text.expect(",", "MIR text, line {#}: ',' was expected") }
+
+    mutating func alignment() -> Result<u32, Diagnostic> {
+        if !self.text.take_word("align") { return .err(self.text.fail("MIR text, line {#}: 'align' was expected")) }
+        return self.text.small(0xffff_ffff)
+    }
+}
+
+extension MirReading {
+    mutating func binary_operands(_ module: inout Module) -> Result<Triple, Diagnostic> {
+        let ty = self.text.read_type(&module)?
+        let a = self.operand()?
+        self.comma()?
+        let b = self.operand()?
+        return .ok(Triple(first: ty.index, second: a.index, third: b.index))
+    }
+    mutating func arithmetic(_ opcode: Opcode, _ body: inout MirFunction, _ module: inout Module) -> Result<ValueId, Diagnostic> {
+        var overflow = Overflow.undefined
+        var signed = true
+        if opcode == .add || opcode == .subtract || opcode == .multiply {
+            if self.text.take_word("wrapping") { overflow = .wrapping }
+            else {
+                if self.text.take_word("checked") { overflow = .checked }
+                else if !self.text.take_word("undefined") { return .err(self.text.fail("MIR text, line {#}: an overflow rule was expected")) }
+                signed = self.text.signedness()?
+            }
+        } else if opcode == .divide || opcode == .remainder || opcode == .shift_right { signed = self.text.signedness()? }
+        let parts = self.binary_operands(&module)?
+        return .ok(body.binary(opcode, TypeId(index: parts.first), ValueId(index: parts.second), ValueId(index: parts.third), overflow: overflow, signed: signed))
+    }
+    mutating func memory(_ opcode: Opcode, _ body: inout MirFunction, _ module: inout Module) -> Result<ValueId, Diagnostic> {
+        if opcode == .slot {
+            let size = self.text.number()?
+            return .ok(body.slot(size, self.alignment()?))
+        }
+        if opcode == .load {
+            let ty = self.text.read_type(&module)?
+            let address = self.operand()?
+            let alignment = self.alignment()?
+            let volatile = self.text.take_word("volatile")
+            return .ok(body.load(ty, address, alignment: alignment, volatile: volatile, atomic: self.text.ordering()))
+        }
+        if opcode == .store {
+            let value = self.operand()?
+            self.comma()?
+            let address = self.operand()?
+            let alignment = self.alignment()?
+            let volatile = self.text.take_word("volatile")
+            body.store(value, address, alignment: alignment, volatile: volatile, atomic: self.text.ordering())
+            return .ok(ValueId())
+        }
+        if opcode == .offset {
+            let address = self.operand()?
+            self.comma()?
+            return .ok(body.offset(address, self.operand()?))
+        }
+        if opcode == .copy || opcode == .fill {
+            let destination = self.operand()?
+            self.comma()?
+            let second = self.operand()?
+            self.comma()?
+            let size = self.operand()?
+            let alignment = self.alignment()?
+            if opcode == .copy { body.copy(destination, second, size, alignment: alignment) } else { body.fill(destination, second, size, alignment: alignment) }
+            return .ok(ValueId())
+        }
+        if opcode == .atomic_update {
+            let names: [StaticString; 7] = ["exchange", "add", "subtract", "and", "nand", "or", "xor"]
+            var operation: u32 = 7
+            for index in 0..<7 { if operation == 7 && self.text.take_word(names[index]) { operation = u32(index) } }
+            if operation == 7 { return .err(self.text.fail("MIR text, line {#}: an atomic operation was expected")) }
+            let ty = self.text.read_type(&module)?
+            let address = self.operand()?
+            self.comma()?
+            let operand = self.operand()?
+            let alignment = self.alignment()?
+            let volatile = self.text.take_word("volatile")
+            return .ok(body.atomic_update(operation, ty, address, operand, alignment: alignment, ordering: self.text.ordering(), volatile: volatile))
+        }
+        let ty = self.text.read_type(&module)?
+        let address = self.operand()?
+        self.comma()?
+        let expected = self.operand()?
+        self.comma()?
+        let replacement = self.operand()?
+        let alignment = self.alignment()?
+        let volatile = self.text.take_word("volatile")
+        let ordering = self.text.ordering()
+        var otherwise = Ordering.sequential
+        if self.text.take_word("failing") { otherwise = self.text.ordering() }
+        return .ok(body.atomic_replace(ty, address, expected, replacement, alignment: alignment, ordering: ordering, otherwise: otherwise, volatile: volatile))
+    }
+    mutating func control(_ opcode: Opcode, _ body: inout MirFunction, _ module: inout Module, _ blocks: u32) -> Result<ValueId, Diagnostic> {
+        var arguments = core.buffer<ValueId>(capacity: 8)
+        if opcode == .jump {
+            let target = self.text.block_number()?
+            self.operands(&arguments)?
+            body.jump_with(BlockId(index: target), arguments.span())
+            return .ok(ValueId())
+        }
+        if opcode == .branch {
+            let condition = self.operand()?
+            self.comma()?
+            let then = self.text.block_number()?
+            self.operands(&arguments)?
+            self.comma()?
+            let otherwise = self.text.block_number()?
+            var others = core.buffer<ValueId>(capacity: 8)
+            self.operands(&others)?
+            body.branch_with(condition, BlockId(index: then), arguments.span(), BlockId(index: otherwise), others.span())
+            return .ok(ValueId())
+        }
+        if opcode == .ret {
+            self.text.spaces()
+            if self.text.peek() != b'%' { body.ret(); return .ok(ValueId()) }
+            arguments.append(self.operand()?)
+            while true {
+                self.text.spaces()
+                if !self.text.take(",") { break }
+                arguments.append(self.operand()?)
+            }
+            if arguments.count() == 1 { body.ret(arguments[0]) } else { body.ret_pieces(arguments.span()) }
+            return .ok(ValueId())
+        }
+        let selector = self.operand()?
+        var arms = core.buffer<Arm>(capacity: 8)
+        var otherwise: u32 = 0
+        while true {
+            self.comma()?
+            if self.text.take_word("otherwise") { otherwise = self.text.block_number()?; break }
+            let value = self.text.signed()?
+            self.text.expect("->", "MIR text, line {#}: '->' was expected in a multiway branch")?
+            arms.append(Arm(value: value, target: BlockId(index: self.text.block_number()?)))
+        }
+        if opcode == .dispatch { body.dispatch(selector, BlockId(index: otherwise), arms.span()) }
+        else { body.multiway(selector, BlockId(index: otherwise), arms.span()) }
+        return .ok(ValueId())
+    }
+    mutating func calling(_ opcode: Opcode, _ body: inout MirFunction, _ module: inout Module, _ symbols: inout Interner) -> Result<ValueId, Diagnostic> {
+        var arguments = core.buffer<ValueId>(capacity: 8)
+        if opcode == .call {
+            let called = self.text.name(&symbols)?
+            let callee = self.function_named(called)
+            if callee == 0 { return .err(self.text.fail("MIR text, line {#}: a function is called that the text does not have")) }
+            self.operands(&arguments)?
+            return .ok(body.call(FunctionId(index: callee), module.types.result(TypeId(index: self.signatures[Int(callee) - 1])), arguments.span()))
+        }
+        if opcode == .call_indirect {
+            let callee = self.operand()?
+            let signature = self.text.read_type(&module)?
+            self.operands(&arguments)?
+            return .ok(body.call_indirect(callee, signature, module.types.result(signature), arguments.span()))
+        }
+        let call = self.operand()?
+        self.comma()?
+        let register = self.text.small(3)?
+        return .ok(body.piece(body.instructions[Int(call.index) - 1].ty, call, register))
+    }
+    mutating func converting(_ opcode: Opcode, _ body: inout MirFunction, _ module: inout Module) -> Result<ValueId, Diagnostic> {
+        var signed = true
+        if opcode == .extend || opcode == .integer_to_float || opcode == .float_to_integer || opcode == .float_saturate { signed = self.text.signedness()? }
+        let ty = self.text.read_type(&module)?
+        let value = self.operand()?
+        switch opcode {
+        case .extend: return .ok(body.extend(ty, value, signed: signed))
+        case .truncate: return .ok(body.truncate(ty, value))
+        case .float_negate: return .ok(body.float_negate(ty, value))
+        case .byte_swap, .leading_zeros, .trailing_zeros: return .ok(body.bits_of(opcode, ty, value))
+        case .splat: return .ok(body.splat(ty, value))
+        case .reinterpret: return .ok(body.reinterpret(ty, value))
+        case .float_saturate: return .ok(body.saturate(ty, value, signed: signed))
+        default: return .ok(body.convert(opcode, ty, value, signed: signed))
+        }
+    }
+    mutating func comparing(_ opcode: Opcode, _ body: inout MirFunction, _ module: inout Module) -> Result<ValueId, Diagnostic> {
+        let predicate = self.text.predicate()?
+        var signed = true
+        if opcode == .compare { signed = self.text.signedness()? }
+        let a = self.operand()?
+        self.comma()?
+        let b = self.operand()?
+        if opcode == .float_compare {
+            let compared = body.instructions[Int(a.index) - 1].ty
+            if module.types.is_vector(compared) {
+                let lane = module.types.integer(module.types.bits(module.types.element(compared), module.target))?
+                let masks = module.types.vector(lane, module.types.lanes(compared))?
+                return .ok(body.float_compare_lanes(predicate, masks, a, b))
+            }
+            return .ok(body.float_compare(predicate, a, b))
+        }
+        let ty = body.instructions[Int(a.index) - 1].ty
+        if module.types.is_vector(ty) { return .ok(body.compare_lanes(predicate, ty, a, b, signed: signed)) }
+        return .ok(body.compare(predicate, a, b, signed: signed))
+    }
+    mutating func plain(_ opcode: Opcode, _ body: inout MirFunction, _ module: inout Module, _ symbols: inout Interner) -> Result<ValueId, Diagnostic> {
+        switch opcode {
+        case .unreachable: body.unreachable(); return .ok(ValueId())
+        case .barrier: body.barrier(); return .ok(ValueId())
+        case .variable_arguments: return .ok(body.variable_arguments())
+        case .stack_save: return .ok(body.stack_save())
+        case .stack_restore: body.stack_restore(self.operand()?); return .ok(ValueId())
+        case .argument_record: body.argument_record(self.operand()?); return .ok(ValueId())
+        case .is_constant: return .ok(body.is_constant(self.operand()?))
+        case .pointer_to_integer: return .ok(body.pointer_to_integer(self.operand()?))
+        case .integer_to_pointer: return .ok(body.integer_to_pointer(self.operand()?))
+        case .stack_allocate:
+            let size = self.operand()?
+            return .ok(body.stack_allocate(size, alignment: self.alignment()?))
+        case .frame_address, .return_address:
+            self.text.spaces()
+            var level: u32 = 0
+            if self.text.peek() >= 48 && self.text.peek() <= 57 { level = self.text.small(0xffff)? }
+            if opcode == .frame_address { return .ok(body.frame_address(level: level)) }
+            return .ok(body.return_address(level: level))
+        case .global_address:
+            let named = self.text.name(&symbols)?
+            let global = self.global_named(named)
+            if global == 0 { return .err(self.text.fail("MIR text, line {#}: a global is named that the text does not have")) }
+            return .ok(body.global_address(GlobalId(index: global)))
+        case .function_address:
+            let named = self.text.name(&symbols)?
+            let function = self.function_named(named)
+            if function == 0 { return .err(self.text.fail("MIR text, line {#}: a function is named that the text does not have")) }
+            return .ok(body.function_address(FunctionId(index: function)))
+        case .register_read:
+            self.text.spaces()
+            var name = core.buffer<u8>(capacity: 16)
+            self.text.rest_of_line(&name)
+            return .ok(body.register_read(body.keep_text(name.span())))
+        case .constant:
+            let ty = self.text.read_type(&module)?
+            if self.text.take_word("bits") { return .ok(body.constant(ty, i64(truncating: self.text.number()?))) }
+            return .ok(body.constant(ty, self.text.signed()?))
+        default: return .err(self.text.fail("MIR text, line {#}: this instruction cannot be read back from text"))
+        }
+    }
+
+    mutating func instruction(_ opcode: Opcode, _ body: inout MirFunction, _ module: inout Module, _ symbols: inout Interner,
+        _ blocks: u32) -> Result<ValueId, Diagnostic> {
+        switch opcode {
+        case .add, .subtract, .multiply, .divide, .remainder, .shift_right, .bit_and, .bit_or, .bit_xor, .shift_left:
+            return self.arithmetic(opcode, &body, &module)
+        case .float_add, .float_subtract, .float_multiply, .float_divide:
+            let parts = self.binary_operands(&module)?
+            return .ok(body.float_binary(opcode, TypeId(index: parts.first), ValueId(index: parts.second), ValueId(index: parts.third)))
+        case .select, .float_fused:
+            let chosen = self.text.read_type(&module)?
+            let condition = self.operand()?
+            self.comma()?
+            let first = self.operand()?
+            self.comma()?
+            let second = self.operand()?
+            if opcode == .float_fused { return .ok(body.fused(chosen, condition, first, second)) }
+            return .ok(body.select(chosen, condition, first, second))
+        case .part:
+            let ty = self.text.read_type(&module)?
+            let vector = self.operand()?
+            self.comma()?
+            let which = self.text.small(31)?
+            return .ok(body.part(ty, vector, which))
+        case .join:
+            let joined = self.binary_operands(&module)?
+            return .ok(body.join(TypeId(index: joined.first), ValueId(index: joined.second), ValueId(index: joined.third)))
+        case .table_lookup, .polynomial_multiply:
+            let parts = self.binary_operands(&module)?
+            if opcode == .table_lookup { return .ok(body.table_lookup(TypeId(index: parts.first), ValueId(index: parts.second), ValueId(index: parts.third))) }
+            return .ok(body.polynomial_multiply(TypeId(index: parts.first), ValueId(index: parts.second), ValueId(index: parts.third)))
+        case .slot, .load, .store, .offset, .copy, .fill, .atomic_update, .atomic_replace: return self.memory(opcode, &body, &module)
+        case .jump, .branch, .ret, .multiway, .dispatch: return self.control(opcode, &body, &module, blocks)
+        case .call, .call_indirect, .piece: return self.calling(opcode, &body, &module, &symbols)
+        case .extract, .reduce_add:
+            let vector = self.operand()?
+            if vector.index == 0 || Int(vector.index) > body.instructions.count() { return .err(self.text.fail("MIR text, line {#}: no such vector")) }
+            let lanes = module.types.element(body.instructions[Int(vector.index) - 1].ty)
+            if opcode == .reduce_add { return .ok(body.reduce_add(lanes, vector)) }
+            self.comma()?
+            let lane = self.text.small(63)?
+            return .ok(body.extract(lanes, vector, lane))
+        case .extend, .truncate, .float_negate, .float_convert, .integer_to_float, .float_to_integer, .float_saturate, .splat, .reinterpret,
+            .byte_swap, .leading_zeros, .trailing_zeros:
+            return self.converting(opcode, &body, &module)
+        case .compare, .float_compare: return self.comparing(opcode, &body, &module)
+        case .assembly, .assembly_branch, .parameter:
+            return .err(self.text.fail("MIR text, line {#}: assembly instructions cannot be read back from text"))
+        default: return self.plain(opcode, &body, &module, &symbols)
+        }
+    }
+}
+
+func opcode_named(_ name: ReadSpan<u8>) -> Optional<Opcode> {
+    let all: [Opcode; 69] = [.constant, .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left,
+        .shift_right, .compare, .extend, .truncate, .call, .jump, .branch, .ret, .unreachable, .barrier, .is_constant, .register_read,
+        .splat, .reinterpret, .table_lookup, .polynomial_multiply, .argument_record, .assembly, .assembly_branch, .frame_address,
+        .return_address, .atomic_update, .atomic_replace, .stack_allocate, .stack_save, .stack_restore, .slot, .load, .store, .offset,
+        .copy, .fill, .global_address, .variable_arguments, .function_address, .pointer_to_integer, .integer_to_pointer, .float_add,
+        .float_subtract, .float_multiply, .float_divide, .float_negate, .float_compare, .float_convert, .integer_to_float,
+        .float_to_integer, .call_indirect, .multiway, .dispatch, .byte_swap, .leading_zeros, .trailing_zeros, .extract, .reduce_add, .part, .join, .select, .float_saturate, .float_fused]
+    for opcode in all {
+        if core.bytes_equal(name, core.string_bytes(opcode_name(opcode))) { return .some(opcode) }
+    }
+    if core.bytes_equal(name, core.string_bytes("piece")) { return .some(.piece) }
+    return .none
+}
+
+struct ReadBlock {
+    let header: Int
+    var count: u64 = 0
+    var placed: Bool = false
+    var first: u64 = 0
+    var reads: u64 = 0
+}
+
+func place_blocks(_ blocks: inout core.Buffer<ReadBlock>, _ order: inout core.Buffer<u64>) {
+    order.clear()
+    for index in 0..<blocks.count() {
+        if blocks[index].placed { order.append((blocks[index].first << 31) | u64(index)) }
+    }
+    sort_block_keys(&order)
+    let named = order.count()
+    var cursor: u64 = 0
+    for turn in 0..<named + 1 {
+        var limit: u64 = 0xffff_ffff
+        var next = 0
+        if turn < named {
+            next = Int(order[turn] & 0x7fff_ffff)
+            limit = blocks[next].first
+        }
+        while cursor < limit {
+            var chosen = -1
+            for index in 0..<blocks.count() {
+                if chosen < 0 && !blocks[index].placed && blocks[index].reads <= cursor && (turn == named || blocks[index].count <= limit - cursor) { chosen = index }
+            }
+            if chosen < 0 { break }
+            blocks[chosen].placed = true
+            blocks[chosen].first = cursor
+            order.append((cursor << 31) | u64(chosen))
+            cursor += core.max(blocks[chosen].count, 1)
+        }
+        if turn < named { cursor = core.max(cursor, limit + blocks[next].count) }
+    }
+    for index in 0..<blocks.count() {
+        if !blocks[index].placed { order.append((u64(0x7fff_ffff) << 31) | u64(index)) }
+    }
+    sort_block_keys(&order)
+}
+extension MirReading {
+    mutating func body(_ body: inout MirFunction, _ module: inout Module, _ symbols: inout Interner) -> Result<(), Diagnostic> {
+        var blocks = core.buffer<ReadBlock>(capacity: 16)
+        while self.text.more() && self.text.peek() != b'}' {
+            let header = self.text.peek() == b'b'
+            if header { blocks.append(ReadBlock(header: self.text.at)) }
+            if blocks.count() == 0 { return .err(self.text.fail("MIR text, line {#}: a function body begins with a block")) }
+            let last = blocks.count() - 1
+            while self.text.more() && self.text.peek() != 10 {
+                if self.text.peek() != b'%' || self.text.peek_at(1) < 48 || self.text.peek_at(1) > 57 { self.text.at += 1; continue }
+                let number = u64(self.text.value_number()?)
+                self.text.spaces()
+                let parameter = self.text.peek() == b':'
+                let made = parameter || (self.text.peek() == b'=' && self.text.peek_at(1) == 32)
+                if !made { if number > blocks[last].reads { blocks[last].reads = number }; continue }
+                if number == 0 || number <= blocks[last].count { return .err(self.text.fail("MIR text, line {#}: a value's number is less than its place in its block")) }
+                if !blocks[last].placed { blocks[last].placed = true; blocks[last].first = number - 1 - blocks[last].count }
+                if parameter { blocks[last].count += 1 }
+            }
+            if !header { blocks[last].count += 1 }
+            if self.text.more() { self.text.at += 1 }
+        }
+        if blocks.count() == 0 { return .err(self.text.fail("MIR text, line {#}: a function body has no block")) }
+        blocks[0].placed = true
+        blocks[0].first = 0
+        let end = self.text.at
+        self.values.clear()
+        var types = core.buffer<TypeId>(capacity: 8)
+        var numbers = core.buffer<u32>(capacity: 8)
+        for index in 0..<blocks.count() {
+            self.text.at = blocks[index].header
+            let stated = self.text.block_number()?
+            if Int(stated) != index + 1 { return .err(self.text.fail("MIR text, line {#}: blocks are numbered from 1 in order")) }
+            self.text.expect("(", "MIR text, line {#}: '(' was expected after a block's number")?
+            types.clear()
+            numbers.clear()
+            while true {
+                self.text.spaces()
+                if self.text.take(")") { break }
+                if self.text.take(",") { continue }
+                numbers.append(self.text.value_number()?)
+                self.text.expect(":", "MIR text, line {#}: ':' was expected after a parameter")?
+                types.append(self.text.read_type(&module)?)
+            }
+            var block = body.entry()
+            if index != 0 { block = body.block_taking(types.span()) }
+            else if types.count() != module.types.parameter_count(body.signature) {
+                return .err(self.text.fail("MIR text, line {#}: the first block's parameters are not the function's"))
+            }
+            if index == 0 { for position in 0..<numbers.count() { self.bind(numbers[position], body.parameter(block, position)) } }
+        }
+        var order = core.buffer<u64>(capacity: blocks.count())
+        place_blocks(&blocks, &order)
+        for turn in 0..<blocks.count() {
+            let index = Int(order[turn] & 0x7fff_ffff)
+            if turn == 0 && index != 0 { return .err(self.text.fail("MIR text, line {#}: a block's values are numbered before the first block's")) }
+            self.text.at = blocks[index].header
+            if index != 0 {
+                let block = BlockId(index: u32(index) + 1)
+                body.begin(block)
+                _ = self.text.block_number()?
+                _ = self.text.take("(")
+                var position = 0
+                while true {
+                    self.text.spaces()
+                    if self.text.take(")") { break }
+                    if self.text.take(",") { continue }
+                    self.bind(self.text.value_number()?, body.parameter(block, position))
+                    position += 1
+                    _ = self.text.take(":")
+                    _ = self.text.read_type(&module)?
+                }
+            }
+            self.text.skip_line()
+            while self.text.more() && self.text.peek() == 32 {
+                self.text.spaces()
+                var made: u32 = 0
+                var names = false
+                if self.text.peek() == b'%' {
+                    made = self.text.value_number()?
+                    self.text.expect("=", "MIR text, line {#}: '=' was expected after a value")?
+                    names = true
+                }
+                self.text.spaces()
+                let first = self.text.at
+                while self.text.more() && self.text.peek() != 32 && self.text.peek() != 10 { self.text.at += 1 }
+                let all = self.text.bytes.span()
+                guard case .some(let opcode) = opcode_named(all[first..<self.text.at]) else {
+                    return .err(self.text.fail("MIR text, line {#}: an instruction is not known"))
+                }
+                let value = self.instruction(opcode, &body, &module, &symbols, u32(blocks.count()))?
+                if names {
+                    if value.index == 0 { return .err(self.text.fail("MIR text, line {#}: the instruction makes no value to name")) }
+                    self.bind(made, value)
+                }
+                self.text.end_line()?
+            }
+        }
+        self.text.at = end
+        self.text.expect("}", "MIR text, line {#}: '}' was expected at the end of a function")?
+        return self.text.end_line()
+    }
+}
+func sort_block_keys(_ keys: inout core.Buffer<u64>) {
+    var gap = keys.count() / 2
+    while gap > 0 {
+        for index in gap..<keys.count() {
+            let moved = keys[index]
+            var at = index
+            while at >= gap && keys[at - gap] > moved {
+                keys[at] = keys[at - gap]
+                at -= gap
+            }
+            keys[at] = moved
+        }
+        gap /= 2
+    }
+}
+
+struct ReadHeader {
+    var declared: Bool = false
+    var local: Bool = false
+    var defines_function: Bool = false
+    var is_global: Bool = false
+    var visibility: Visibility = .usual
+    var weak: Bool = false
+    var kept: Bool = false
+    var thread_local: Bool = false
+    var constant: Bool = false
+    var bare: Bool = false
+    var inlining: Inlining = .usual
+    var complains: u8 = 0
+    var complaint: SymbolId = SymbolId()
+    var section: SymbolId = SymbolId()
+    var name: SymbolId = SymbolId()
+}
+func hex_digit(_ byte: u8) -> Optional<u8> {
+    if byte >= 48 && byte <= 57 { return .some(byte - 48) }
+    if byte >= 97 && byte <= 102 { return .some(byte - 87) }
+    return .none
+}
+extension MirReading {
+    mutating func quoted(_ symbols: inout Interner) -> Result<SymbolId, Diagnostic> {
+        self.text.expect("\"", "MIR text, line {#}: a quoted text was expected")?
+        var bytes = core.buffer<u8>(capacity: 32)
+        while self.text.more() && self.text.peek() != 34 && self.text.peek() != 10 {
+            var byte = self.text.peek()
+            self.text.at += 1
+            if byte == 92 {
+                let next = self.text.peek()
+                if next == 34 || next == 92 { byte = next; self.text.at += 1 }
+                else {
+                    guard case .some(let high) = hex_digit(next) else { return .err(self.text.fail("MIR text, line {#}: an escape in a quoted text is not known")) }
+                    guard case .some(let low) = hex_digit(self.text.peek_at(1)) else { return .err(self.text.fail("MIR text, line {#}: an escape in a quoted text is not known")) }
+                    byte = high * 16 + low
+                    self.text.at += 2
+                }
+            }
+            bytes.append(byte)
+        }
+        self.text.expect("\"", "MIR text, line {#}: a quoted text does not end")?
+        return symbols.intern(bytes.span())
+    }
+
+    mutating func flag(_ word: StaticString) -> Bool {
+        let before = self.text.at
+        if !self.text.take_word(word) { return false }
+        self.text.spaces()
+        if self.text.peek() == b'f' && self.text.peek_at(1) == b'n' && self.text.peek_at(2) == b'(' { self.text.at = before; return false }
+        return true
+    }
+    mutating func header(_ symbols: inout Interner) -> Result<ReadHeader, Diagnostic> {
+        var read = ReadHeader()
+        if self.flag("declare") { read.declared = true }
+        if self.flag("local") { read.local = true }
+        if self.flag("function") { read.defines_function = true }
+        while true {
+            if self.flag("hidden") { read.visibility = .hidden }
+            else if self.flag("protected") { read.visibility = .protected }
+            else if self.flag("weak") { read.weak = true }
+            else if self.flag("kept") { read.kept = true }
+            else if self.flag("thread_local") { read.thread_local = true }
+            else if self.flag("constant") { read.constant = true }
+            else if self.flag("bare") { read.bare = true }
+            else if self.flag("inline") { read.inlining = .always }
+            else if self.flag("outline") { read.inlining = .never }
+            else if self.flag("error") { read.complains = 1; read.complaint = self.quoted(&symbols)? }
+            else if self.flag("warning") { read.complains = 2; read.complaint = self.quoted(&symbols)? }
+            else if self.flag("section") { read.section = self.quoted(&symbols)? }
+            else { break }
+        }
+        if !read.defines_function && self.flag("global") { read.is_global = true }
+        else if !read.defines_function && !read.declared { return .err(self.text.fail("MIR text, line {#}: a global or a function was expected")) }
+        read.name = self.text.name(&symbols)?
+        return .ok(read)
+    }
+
+    mutating func skip_body() {
+        while self.text.more() && self.text.peek() != b'}' { self.text.skip_line() }
+        self.text.skip_line()
+    }
+
+    func other_line() -> Bool {
+        let first = self.text.peek()
+        return first == b'a' || first == 32
+    }
+
+    mutating func names(_ module: inout Module, _ symbols: inout Interner, _ signatures: inout core.Buffer<u32>) -> Result<(), Diagnostic> {
+        var functions: u32 = 0
+        var globals: u32 = 0
+        while self.text.more() {
+            if self.text.peek() == 10 || self.other_line() { self.text.skip_line(); continue }
+            let read = self.header(&symbols)?
+            if read.is_global {
+                globals += 1
+                remember(&self.global_of, read.name, globals)
+                self.text.skip_line()
+                continue
+            }
+            functions += 1
+            remember(&self.function_of, read.name, functions)
+            signatures.append(self.text.read_type(&module)?.index)
+            self.text.spaces()
+            if self.text.take("{") { self.text.skip_line(); self.skip_body() } else { self.text.skip_line() }
+        }
+        self.text.at = 0
+        return .ok(())
+    }
+    mutating func global(_ read: ReadHeader, _ module: inout Module, _ symbols: inout Interner) -> Result<(), Diagnostic> {
+        if !self.text.take_word("size") { return .err(self.text.fail("MIR text, line {#}: 'size' was expected")) }
+        let size = self.text.number()?
+        let alignment = self.alignment()?
+        var margin: u64 = 0
+        self.text.spaces()
+        if self.text.take_word("margin") { margin = self.text.number()? }
+        var bytes = core.buffer<u8>(capacity: 64)
+        self.text.spaces()
+        if self.text.take("=") {
+            self.text.spaces()
+            while true {
+                guard case .some(let high) = hex_digit(self.text.peek()) else { break }
+                guard case .some(let low) = hex_digit(self.text.peek_at(1)) else { return .err(self.text.fail("MIR text, line {#}: a global's bytes are pairs of hexadecimal digits")) }
+                bytes.append(high * 16 + low)
+                self.text.at += 2
+            }
+        }
+        self.text.end_line()?
+        var linkage = Linkage.external
+        if read.local { linkage = .local }
+        var made = GlobalId()
+        if read.declared { made = module.declare_global(read.name, size: size, alignment: alignment, thread_local: read.thread_local, visibility: read.visibility) }
+        else {
+            made = module.add_global(read.name, size: size, alignment: alignment, bytes: bytes.span(), constant: read.constant, linkage: linkage,
+                thread_local: read.thread_local, visibility: read.visibility)
+        }
+        module.globals[Int(made.index) - 1].weak = read.weak
+        module.globals[Int(made.index) - 1].kept = read.kept
+        module.globals[Int(made.index) - 1].margin = margin
+        module.globals[Int(made.index) - 1].section = read.section
+        while self.text.take("  relocate +") {
+            let offset = self.text.number()?
+            self.text.expect("->", "MIR text, line {#}: '->' was expected in a relocation")?
+            let name = self.text.name(&symbols)?
+            var addend: i64 = 0
+            self.text.spaces()
+            if self.text.take("+") { addend = self.text.signed()? }
+            self.text.end_line()?
+            let function = self.function_named(name)
+            let global = self.global_named(name)
+            if function == 0 && global == 0 { return .err(self.text.fail("MIR text, line {#}: a relocation names what the text does not have")) }
+            if function != 0 { module.relocate(Relocation(global: made, offset: offset, to_function: true, target: function, addend: addend)) }
+            else { module.relocate(Relocation(global: made, offset: offset, target: global, addend: addend)) }
+        }
+        return .ok(())
+    }
+    mutating func function(_ read: ReadHeader, _ module: inout Module, _ symbols: inout Interner) -> Result<(), Diagnostic> {
+        let signature = self.text.read_type(&module)?
+        var linkage = Linkage.external
+        if read.local { linkage = .local }
+        self.text.spaces()
+        if !self.text.take("{") {
+            self.text.end_line()?
+            var declared = declaration(read.name, signature, linkage: linkage, visibility: read.visibility)
+            declared.weak = read.weak
+            declared.complains = read.complains
+            declared.complaint = read.complaint
+            _ = module.add(consume declared)
+            return .ok(())
+        }
+        self.text.end_line()?
+        var made = function(read.name, signature, module.types, linkage: linkage, visibility: read.visibility)
+        made.weak = read.weak
+        made.kept = read.kept
+        made.bare = read.bare
+        made.inlining = read.inlining
+        made.complains = read.complains
+        made.complaint = read.complaint
+        made.section = read.section
+        self.body(&made, &module, &symbols)?
+        _ = module.add(consume made)
+        return .ok(())
+    }
+
+    mutating func closing_line(_ module: inout Module, _ symbols: inout Interner) -> Result<(), Diagnostic> {
+        if self.text.take("alias ") {
+            let name = self.text.name(&symbols)?
+            self.text.expect("=", "MIR text, line {#}: '=' was expected in an alias")?
+            let of_global = self.text.take_word("global")
+            let target = self.text.name(&symbols)?
+            var function: u32 = 0
+            var global: u32 = 0
+            if of_global { global = self.global_named(target) } else { function = self.function_named(target) }
+            if function == 0 && global == 0 { return .err(self.text.fail("MIR text, line {#}: an alias names what the text does not have")) }
+            let weak = self.text.take_word("weak")
+            var visibility = Visibility.usual
+            if self.text.take_word("hidden") { visibility = .hidden } else if self.text.take_word("protected") { visibility = .protected }
+            module.aliases.append(Alias(name: name, function: FunctionId(index: function), weak: weak, visibility: visibility, global: GlobalId(index: global)))
+            return self.text.end_line()
+        }
+        if self.text.take("at ") {
+            var after = false
+            if self.text.take_word("exit") { after = true }
+            else if !self.text.take_word("start") { return .err(self.text.fail("MIR text, line {#}: 'start' or 'exit' was expected")) }
+            let named = self.text.name(&symbols)?
+            let function = self.function_named(named)
+            if function == 0 { return .err(self.text.fail("MIR text, line {#}: a starter names a function the text does not have")) }
+            if !self.text.take_word("priority") { return .err(self.text.fail("MIR text, line {#}: 'priority' was expected")) }
+            module.initializers.append(Initializer(function: FunctionId(index: function), priority: self.text.small(0xffff)?, after: after))
+            return self.text.end_line()
+        }
+        if self.text.take("assembly | ") {
+            self.text.rest_of_line(&module.assembly)
+            module.assembly.append(10)
+            return self.text.end_line()
+        }
+        return .err(self.text.fail("MIR text, line {#}: a global, a function, an alias or a starter was expected"))
+    }
+}
+
+public func parse_module(_ text: ReadSpan<u8>, _ target: Target, _ symbols: inout Interner) -> Result<Module, Diagnostic> {
+    var bytes = core.buffer<u8>(capacity: text.count)
+    for byte in text { bytes.append(byte) }
+    var reading = MirReading(text: MirText(bytes: consume bytes), function_of: core.buffer<u32>(capacity: 64),
+        global_of: core.buffer<u32>(capacity: 64), values: core.buffer<u32>(capacity: 256), signatures: core.buffer<u32>(capacity: 64))
+    var output = module(target)
+    var signatures = core.buffer<u32>(capacity: 64)
+    reading.names(&output, &symbols, &signatures)?
+    reading.signatures = consume signatures
+    while reading.text.more() {
+        if reading.text.peek() == 10 { reading.text.at += 1; continue }
+        if reading.other_line() { reading.closing_line(&output, &symbols)?; continue }
+        let read = reading.header(&symbols)?
+        if read.is_global { reading.global(read, &output, &symbols)? } else { reading.function(read, &output, &symbols)? }
+    }
+    return .ok(consume output)
+}

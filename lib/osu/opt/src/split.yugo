@@ -1,0 +1,512 @@
+import core
+import hlcc_core
+
+const split_size: u64 = 128
+const split_parts: Int = 16
+
+struct Part {
+    let slot: u32
+    let offset: u32
+    let size: u32
+    var ty: hlcc_core.TypeId
+    var kinds: u8 = 0
+    var nested: Bool = false
+    var made: u32 = 0
+}
+const part_integer: u8 = 1
+const part_address: u8 = 2
+const part_float: u8 = 4
+struct Splitting {
+    var slot_of: core.Buffer<u32>
+    var distance: core.Buffer<u64>
+    var state: core.Buffer<u8>
+    var parts: core.Buffer<Part>
+    var first: core.Buffer<u32>
+    var count: core.Buffer<u32>
+    var copied: core.Buffer<Bool>
+}
+const split_unseen: u8 = 0
+const split_can: u8 = 1
+const split_cannot: u8 = 2
+
+func constant_number(_ f: borrowing hlcc_core.MirFunction, _ value: u32) -> Optional<u64> {
+    if value == 0 || Int(value) > f.instructions.count() { return .none }
+    let made = f.instructions[Int(value) - 1]
+    if made.opcode == .constant { return .some(u64(truncating: made.immediate())) }
+    if (made.opcode != .extend && made.opcode != .truncate) || made.a == 0 || Int(made.a) > f.instructions.count() { return .none }
+    let inner = f.instructions[Int(made.a) - 1]
+    if inner.opcode != .constant || inner.immediate() < 0 || inner.immediate() >= 128 { return .none }
+    return .some(u64(truncating: inner.immediate()))
+}
+extension Splitting {
+    func part_at(_ slot: u32, _ offset: u64) -> Int {
+        let begin = Int(self.first[Int(slot)])
+        for index in begin..<begin + Int(self.count[Int(slot)]) { if u64(self.parts[index].offset) == offset { return index } }
+        return -1
+    }
+
+    func part_holding(_ slot: u32, _ offset: u64) -> Int {
+        let begin = Int(self.first[Int(slot)])
+        for index in begin..<begin + Int(self.count[Int(slot)]) {
+            if u64(self.parts[index].offset) <= offset && offset < u64(self.parts[index].offset) + u64(self.parts[index].size) { return index }
+        }
+        return -1
+    }
+
+    func covered(_ slot: u32, _ offset: u64, _ size: u64) -> Optional<u64> {
+        var sum: u64 = 0
+        let begin = Int(self.first[Int(slot)])
+        for index in begin..<begin + Int(self.count[Int(slot)]) {
+            let from = u64(self.parts[index].offset)
+            let to = from + u64(self.parts[index].size)
+            if to <= offset || from >= offset + size { continue }
+            if from < offset || to > offset + size { return .none }
+            sum += u64(self.parts[index].size)
+        }
+        return .some(sum)
+    }
+}
+
+func note_part(_ split: inout Splitting, _ pending: inout core.Buffer<Part>, _ address: u32, _ size: u64, _ ty: hlcc_core.TypeId, _ kind: u8) {
+    let slot = split.slot_of[Int(address)]
+    if slot == 0 || split.state[Int(slot)] == split_cannot { return }
+    let offset = split.distance[Int(address)]
+    if size != 1 && size != 2 && size != 4 && size != 8 { split.state[Int(slot)] = split_cannot; return }
+    var parts = 0
+    var inner: u8 = 0
+    var swallows = false
+    for index in 0..<pending.count() {
+        if pending[index].slot != slot { continue }
+        parts += 1
+        let from = u64(pending[index].offset)
+        let to = from + u64(pending[index].size)
+        if from == offset && to == offset + size { pending[index].kinds = pending[index].kinds | kind; return }
+        if to <= offset || from >= offset + size { continue }
+        if from <= offset && offset + size <= to { pending[index].kinds = pending[index].kinds | kind; pending[index].nested = true; return }
+        if offset <= from && to <= offset + size { inner = inner | pending[index].kinds; swallows = true; continue }
+        split.state[Int(slot)] = split_cannot
+        return
+    }
+    if swallows {
+        for index in 0..<pending.count() {
+            if pending[index].slot != slot { continue }
+            let from = u64(pending[index].offset)
+            if from >= offset && from + u64(pending[index].size) <= offset + size {
+                pending[index] = Part(slot: 0, offset: pending[index].offset, size: pending[index].size, ty: pending[index].ty)
+            }
+        }
+    } else if parts >= split_parts { split.state[Int(slot)] = split_cannot; return }
+    pending.append(Part(slot: slot, offset: u32(truncating: offset), size: u32(truncating: size), ty: ty, kinds: kind | inner, nested: swallows))
+}
+
+func fill_gaps(_ split: inout Splitting, _ pending: inout core.Buffer<Part>, _ address: u32, _ size: u64, _ module: borrowing hlcc_core.Module) {
+    let slot = split.slot_of[Int(address)]
+    if slot == 0 || split.state[Int(slot)] != split_can || size > split_size { return }
+    let end = split.distance[Int(address)] + size
+    var at = split.distance[Int(address)]
+    while at < end {
+        var inside: u64 = 0
+        var next = end
+        var parts = 0
+        for index in 0..<pending.count() {
+            if pending[index].slot != slot { continue }
+            parts += 1
+            let from = u64(pending[index].offset)
+            let to = from + u64(pending[index].size)
+            if from <= at && at < to { inside = to }
+            if from > at && from < next { next = from }
+        }
+        if inside != 0 { at = inside; continue }
+        var bytes: u64 = 8
+        while bytes > 1 && ((at % bytes) != 0 || at + bytes > next) { bytes = bytes / 2 }
+        guard case .ok(let ty) = module.types.integer(u32(bytes) * 8) else { split.state[Int(slot)] = split_cannot; return }
+        if parts >= split_parts { split.state[Int(slot)] = split_cannot; return }
+        pending.append(Part(slot: slot, offset: u32(truncating: at), size: u32(bytes), ty: ty, kinds: part_integer))
+        at += bytes
+    }
+}
+
+func splittable(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Splitting {
+    let count = f.instructions.count()
+    var split = Splitting(slot_of: core.buffer_repeating<u32>(0, count: count + 1), distance: core.buffer_repeating<u64>(0, count: count + 1),
+        state: core.buffer_repeating<u8>(split_unseen, count: count + 1), parts: core.buffer<Part>(capacity: 16),
+        first: core.buffer_repeating<u32>(0, count: count + 1), count: core.buffer_repeating<u32>(0, count: count + 1),
+        copied: core.buffer_repeating<Bool>(false, count: count + 1))
+    var pending = core.buffer<Part>(capacity: 16)
+    var read = core.buffer<u32>(capacity: 8)
+    for index in 0..<count {
+        let made = f.instructions[index]
+        let value = index + 1
+        if made.opcode == .slot {
+            if case .some(let shape) = f.triple(Int(made.a)) {
+                let size = u64(shape.first) | (u64(shape.second) << 32)
+                split.slot_of[value] = u32(value)
+                split.state[value] = split_can
+                if size > split_size || size < 2 { split.state[value] = split_cannot }
+            }
+            continue
+        }
+        if made.opcode == .offset && made.a != 0 && Int(made.a) <= count && split.slot_of[Int(made.a)] != 0 {
+            let slot = split.slot_of[Int(made.a)]
+            if made.b != 0 && Int(made.b) <= count && split.slot_of[Int(made.b)] != 0 { split.state[Int(split.slot_of[Int(made.b)])] = split_cannot }
+            if case .some(let by) = constant_number(f, made.b) {
+                if by < split_size { split.slot_of[value] = slot; split.distance[value] = split.distance[Int(made.a)] + by; continue }
+            }
+            split.state[Int(slot)] = split_cannot
+            continue
+        }
+        operands(f, index, &read)
+        for position in 0..<read.count() {
+            let operand = Int(read[position])
+            if operand == 0 || operand > count || split.slot_of[operand] == 0 { continue }
+            let slot = Int(split.slot_of[operand])
+            var fine = false
+            if (made.opcode == .load || made.opcode == .store) && operand == Int(made.a) && position == 0 && !made.volatile && made.atomic == .none {
+                var ty = made.ty
+                var stores_address = false
+                if made.opcode == .store {
+                    if case .some(let what) = f.pair(Int(made.b)) {
+                        if what.first != 0 && Int(what.first) <= count { ty = f.instructions[Int(what.first) - 1].ty; stores_address = split.slot_of[Int(what.first)] != 0 }
+                    }
+                }
+                if !stores_address || operand != Int(made.a) {
+                    let bits = module.types.bits(ty, module.target)
+                    if bits != 0 && (bits & 7) == 0 && (module.types.is_integer(ty) || ty == module.types.pointer() || module.types.is_float(ty)) {
+                        var kind = part_integer
+                        if ty == module.types.pointer() { kind = part_address } else if module.types.is_float(ty) { kind = part_float }
+                        note_part(&split, &pending, u32(operand), u64(bits) / 8, ty, kind)
+                        fine = true
+                    }
+                }
+            }
+            if (made.opcode == .copy || made.opcode == .fill) && !made.volatile {
+                if case .some(let what) = f.triple(Int(made.b)) {
+                    let as_target = operand == Int(made.a) && position == 0
+                    let as_source = made.opcode == .copy && operand == Int(what.first) && Int(what.second) != operand
+                    var known = true
+                    if made.opcode == .fill { if case .none = constant_number(f, what.first) { known = false } }
+                    if case .some(_) = constant_number(f, what.second) { if known && (as_target || as_source) { fine = true; split.copied[slot] = true } }
+                }
+            }
+            if !fine { split.state[slot] = split_cannot }
+        }
+        if made.opcode == .store {
+            if case .some(let what) = f.pair(Int(made.b)) {
+                if what.first != 0 && Int(what.first) <= count && split.slot_of[Int(what.first)] != 0 { split.state[Int(split.slot_of[Int(what.first)])] = split_cannot }
+            }
+        }
+    }
+    for index in 0..<count {
+        let made = f.instructions[index]
+        if (made.opcode != .copy && made.opcode != .fill) || made.a == 0 || Int(made.a) > count { continue }
+        guard case .some(let what) = f.triple(Int(made.b)) else { continue }
+        guard case .some(let size) = constant_number(f, what.second) else { continue }
+        fill_gaps(&split, &pending, made.a, size, module)
+        if made.opcode == .copy && what.first != 0 && Int(what.first) <= count { fill_gaps(&split, &pending, what.first, size, module) }
+    }
+    var spreading = true
+    var spread_rounds = 0
+    while spreading && spread_rounds < 8 {
+        spreading = false
+        spread_rounds += 1
+        for index in 0..<count {
+            let made = f.instructions[index]
+            if made.opcode != .copy || made.a == 0 || Int(made.a) > count { continue }
+            guard case .some(let what) = f.triple(Int(made.b)) else { continue }
+            guard case .some(let size) = constant_number(f, what.second) else { continue }
+            if what.first == 0 || Int(what.first) > count { continue }
+            let to = split.slot_of[Int(made.a)]
+            let from = split.slot_of[Int(what.first)]
+            if to == 0 || from == 0 || to == from { continue }
+            let to_base = split.distance[Int(made.a)]
+            let from_base = split.distance[Int(what.first)]
+            for one in 0..<pending.count() {
+                if pending[one].slot != to || u64(pending[one].offset) < to_base || u64(pending[one].offset) >= to_base + size { continue }
+                let wanted = from_base + (u64(pending[one].offset) - to_base)
+                for other in 0..<pending.count() {
+                    if pending[other].slot != from || u64(pending[other].offset) != wanted || pending[other].size != pending[one].size { continue }
+                    let kinds = pending[one].kinds | pending[other].kinds
+                    if kinds != pending[one].kinds || kinds != pending[other].kinds { pending[one].kinds = kinds; pending[other].kinds = kinds; spreading = true }
+                }
+            }
+        }
+    }
+    // A part that is an integer here and an address there, or is used in pieces, is the integer.
+    // A float cannot be made from an integer's bits without memory: such a variable stays whole.
+    for index in 0..<pending.count() {
+        if pending[index].slot == 0 { continue }
+        if pending[index].nested && (pending[index].kinds & part_float) != 0 { split.state[Int(pending[index].slot)] = split_cannot; continue }
+        if pending[index].kinds != (part_integer | part_address) && !pending[index].nested { continue }
+        if case .ok(let ty) = module.types.integer(pending[index].size * 8) { pending[index].ty = ty } else { split.state[Int(pending[index].slot)] = split_cannot }
+    }
+    for value in 1..<count + 1 {
+        if f.instructions[value - 1].opcode != .slot || split.state[value] != split_can { continue }
+        split.first[value] = u32(split.parts.count())
+        var last: i64 = -1
+        while true {
+            var best = -1
+            for index in 0..<pending.count() {
+                if pending[index].slot != u32(value) || i64(pending[index].offset) <= last { continue }
+                if best < 0 || pending[index].offset < pending[best].offset { best = index }
+            }
+            if best < 0 { break }
+            split.parts.append(pending[best])
+            last = i64(pending[best].offset)
+        }
+        split.count[value] = u32(split.parts.count()) - split.first[value]
+        if split.count[value] == 0 { split.state[value] = split_cannot }
+    }
+    // Rejecting one slot can invalidate its copy partners. Repeat until every remaining copy
+    // covers matching whole parts.
+    var changed = true
+    var rounds = 0
+    while changed && rounds < 8 {
+        changed = false
+        rounds += 1
+        for index in 0..<count {
+            let made = f.instructions[index]
+            if (made.opcode != .copy && made.opcode != .fill) || made.a == 0 || Int(made.a) > count { continue }
+            guard case .some(let what) = f.triple(Int(made.b)) else { continue }
+            guard case .some(let size) = constant_number(f, what.second) else { continue }
+            var to: u32 = 0
+            if split.slot_of[Int(made.a)] != 0 && split.state[Int(split.slot_of[Int(made.a)])] == split_can { to = split.slot_of[Int(made.a)] }
+            var from: u32 = 0
+            if made.opcode == .copy && what.first != 0 && Int(what.first) <= count && split.slot_of[Int(what.first)] != 0 &&
+                split.state[Int(split.slot_of[Int(what.first)])] == split_can { from = split.slot_of[Int(what.first)] }
+            if to == 0 && from == 0 { continue }
+            var to_fine = true
+            var from_fine = true
+            if to != 0 {
+                if case .some(let bytes) = split.covered(to, split.distance[Int(made.a)], size) {
+                    if made.opcode == .copy && from == 0 && bytes != size { to_fine = false }
+                } else { to_fine = false }
+            }
+            if from != 0 {
+                if case .some(let bytes) = split.covered(from, split.distance[Int(what.first)], size) {
+                    if to == 0 && bytes != size { from_fine = false }
+                } else { from_fine = false }
+            }
+            if to != 0 && from != 0 && to_fine && from_fine {
+                if to == from { to_fine = false; from_fine = false }
+                let to_base = split.distance[Int(made.a)]
+                let from_base = split.distance[Int(what.first)]
+                var matched = 0
+                let begin = Int(split.first[Int(to)])
+                for part in begin..<begin + Int(split.count[Int(to)]) {
+                    let offset = u64(split.parts[part].offset)
+                    if offset < to_base || offset >= to_base + size { continue }
+                    let other = split.part_at(from, from_base + (offset - to_base))
+                    if other < 0 || split.parts[other].size != split.parts[part].size { to_fine = false; from_fine = false } else { matched += 1 }
+                }
+                var there = 0
+                let other_begin = Int(split.first[Int(from)])
+                for part in other_begin..<other_begin + Int(split.count[Int(from)]) {
+                    let offset = u64(split.parts[part].offset)
+                    if offset >= from_base && offset < from_base + size { there += 1 }
+                }
+                if there != matched { to_fine = false; from_fine = false }
+            }
+            if to != 0 && !to_fine { split.state[Int(to)] = split_cannot; changed = true }
+            if from != 0 && !from_fine { split.state[Int(from)] = split_cannot; changed = true }
+        }
+    }
+    return consume split
+}
+
+func put_made(_ out: inout hlcc_core.MirFunction, _ made: hlcc_core.Instruction, _ place: hlcc_core.Place) -> u32 {
+    out.instructions.append(made)
+    if out.traced { out.places.append(place) }
+    return u32(out.instructions.count())
+}
+
+func put_address(_ out: inout hlcc_core.MirFunction, _ base: u32, _ distance: u64, _ wide: hlcc_core.TypeId, _ pointer: hlcc_core.TypeId,
+    _ place: hlcc_core.Place, _ span: hlcc_core.Span) -> u32 {
+    if distance == 0 { return base }
+    let by = put_made(&out, hlcc_core.Instruction(opcode: .constant, ty: wide, a: u32(truncating: distance), b: u32(truncating: distance >> 32), span: span), place)
+    return put_made(&out, hlcc_core.Instruction(opcode: .offset, ty: pointer, a: base, b: by, span: span), place)
+}
+func put_store(_ out: inout hlcc_core.MirFunction, _ value: u32, _ address: u32, _ place: hlcc_core.Place, _ span: hlcc_core.Span) {
+    let at = u32(out.pool.count())
+    out.pool.append(value)
+    out.pool.append(1)
+    _ = put_made(&out, hlcc_core.Instruction(opcode: .store, a: address, b: at, span: span), place)
+}
+
+func put_access(_ out: inout hlcc_core.MirFunction, _ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module,
+    _ split: borrowing Splitting, _ made: hlcc_core.Instruction, _ value: Int, _ names: inout core.Buffer<u32>, _ place: hlcc_core.Place) -> Bool {
+    let offset = split.distance[Int(made.a)]
+    let part = split.part_holding(split.slot_of[Int(made.a)], offset)
+    if part < 0 { return false }
+    let whole = split.parts[part].ty
+    let home = split.parts[part].made
+    let pointer = module.types.pointer()
+    var ty = made.ty
+    var stored: u32 = 0
+    if made.opcode == .store {
+        guard case .some(let what) = f.pair(Int(made.b)) else { return false }
+        ty = f.instructions[Int(what.first) - 1].ty
+        stored = names[Int(what.first)]
+    }
+    let bits = module.types.bits(ty, module.target)
+    if bits == split.parts[part].size * 8 {
+        let converts = ty == pointer && whole != pointer && module.types.is_integer(whole)
+        if made.opcode == .load {
+            if converts {
+                let number = put_made(&out, hlcc_core.Instruction(opcode: .load, ty: whole, a: home, b: 1, span: made.span), place)
+                names[value] = put_made(&out, hlcc_core.Instruction(opcode: .integer_to_pointer, ty: pointer, a: number, span: made.span), place)
+            } else { names[value] = put_made(&out, hlcc_core.Instruction(opcode: .load, ty: ty, a: home, b: 1, span: made.span), place) }
+            return true
+        }
+        if converts { stored = put_made(&out, hlcc_core.Instruction(opcode: .pointer_to_integer, ty: whole, a: stored, span: made.span), place) }
+        put_store(&out, stored, home, place, made.span)
+        names[value] = u32(out.instructions.count())
+        return true
+    }
+    if !module.types.is_integer(whole) || !module.types.is_integer(ty) || bits == 0 || bits >= 64 { return false }
+    let shift = (offset - u64(split.parts[part].offset)) * 8
+    let all = put_made(&out, hlcc_core.Instruction(opcode: .load, ty: whole, a: home, b: 1, span: made.span), place)
+    var by: u32 = 0
+    if shift != 0 { by = put_made(&out, hlcc_core.Instruction(opcode: .constant, ty: whole, a: u32(truncating: shift), span: made.span), place) }
+    if made.opcode == .load {
+        var moved = all
+        if shift != 0 { moved = put_made(&out, hlcc_core.Instruction(opcode: .shift_right, overflow: .wrapping, signed: false, ty: whole, a: all, b: by, span: made.span), place) }
+        names[value] = put_made(&out, hlcc_core.Instruction(opcode: .truncate, ty: ty, a: moved, span: made.span), place)
+        return true
+    }
+    var kept_bits: u64 = ~(((u64(1) << u64(bits)) - 1) << shift)
+    if split.parts[part].size < 8 { kept_bits = kept_bits & ((u64(1) << u64(split.parts[part].size * 8)) - 1) }
+    let mask = put_made(&out, hlcc_core.Instruction(opcode: .constant, ty: whole, a: u32(truncating: kept_bits), b: u32(truncating: kept_bits >> 32), span: made.span), place)
+    let kept = put_made(&out, hlcc_core.Instruction(opcode: .bit_and, overflow: .wrapping, ty: whole, a: all, b: mask, span: made.span), place)
+    var wide = put_made(&out, hlcc_core.Instruction(opcode: .extend, signed: false, ty: whole, a: stored, span: made.span), place)
+    if shift != 0 { wide = put_made(&out, hlcc_core.Instruction(opcode: .shift_left, overflow: .wrapping, ty: whole, a: wide, b: by, span: made.span), place) }
+    let joined = put_made(&out, hlcc_core.Instruction(opcode: .bit_or, overflow: .wrapping, ty: whole, a: kept, b: wide, span: made.span), place)
+    put_store(&out, joined, home, place, made.span)
+    names[value] = u32(out.instructions.count())
+    return true
+}
+
+func split_slots(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module) -> Result<Optional<hlcc_core.MirFunction>, hlcc_core.Diagnostic> {
+    let count = f.instructions.count()
+    var split = splittable(f, module)
+    var any = false
+    for value in 1..<count + 1 {
+        if f.instructions[value - 1].opcode != .slot || split.state[value] != split_can { continue }
+        guard case .some(let shape) = f.triple(Int(f.instructions[value - 1].a)) else { split.state[value] = split_cannot; continue }
+        let size = u64(shape.first) | (u64(shape.second) << 32)
+        let single = split.parts[Int(split.first[value])]
+        if split.count[value] == 1 && u64(single.size) == size && !split.copied[value] && single.kinds != (part_integer | part_address) && !single.nested { split.state[value] = split_cannot; continue }
+        any = true
+    }
+    if !any { return .ok(.none) }
+    let wide = module.types.integer(64)?
+    let pointer = module.types.pointer()
+    var out = hlcc_core.shell_of(f)
+    for word in f.pool.span() { out.pool.append(word) }
+    var types = core.buffer<hlcc_core.TypeId>(capacity: 8)
+    var blocks = core.buffer<u32>(capacity: f.blocks.count() + 1)
+    blocks.append(0)
+    for block in 0..<f.blocks.count() {
+        types.clear()
+        let old = f.blocks[block]
+        for at in Int(old.first)..<Int(old.first) + f.parameter_count(old) { types.append(f.instructions[at].ty) }
+        blocks.append(out.block_taking(types.span()).index)
+    }
+    var names = core.buffer_repeating<u32>(0, count: count + 1)
+    let order = standing_order(f)
+    for turn in 0..<order.count() {
+        let block = Int(order[turn])
+        let old = f.blocks[block]
+        let began = out.instructions.count()
+        for at in Int(old.first)..<Int(old.first) + Int(old.count) {
+            let made = f.instructions[at]
+            let value = at + 1
+            var place = hlcc_core.Place()
+            if f.traced && at < f.places.count() { place = f.places[at] }
+            if made.opcode == .slot && split.state[value] == split_can {
+                let begin = Int(split.first[value])
+                for part in begin..<begin + Int(split.count[value]) {
+                    let shape = u32(out.pool.count())
+                    out.pool.append(split.parts[part].size)
+                    out.pool.append(0)
+                    out.pool.append(split.parts[part].size)
+                    split.parts[part].made = put_made(&out, hlcc_core.Instruction(opcode: .slot, ty: pointer, a: shape, span: made.span), place)
+                }
+                continue
+            }
+            if made.opcode == .offset && split.slot_of[value] != 0 && split.state[Int(split.slot_of[value])] == split_can { continue }
+            let address_slot = made.a != 0 && Int(made.a) <= count && split.slot_of[Int(made.a)] != 0 && split.state[Int(split.slot_of[Int(made.a)])] == split_can
+            if (made.opcode == .load || made.opcode == .store) && address_slot {
+                if !put_access(&out, f, module, split, made, value, &names, place) {
+                    return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's splitting lost a part of a variable, in function '{}'", subject: f.name))
+                }
+                continue
+            }
+            if made.opcode == .copy || made.opcode == .fill {
+                if case .some(let what) = f.triple(Int(made.b)) {
+                    var from_slot: u32 = 0
+                    if made.opcode == .copy && what.first != 0 && Int(what.first) <= count && split.slot_of[Int(what.first)] != 0 &&
+                        split.state[Int(split.slot_of[Int(what.first)])] == split_can { from_slot = split.slot_of[Int(what.first)] }
+                    var to_slot: u32 = 0
+                    if address_slot { to_slot = split.slot_of[Int(made.a)] }
+                    if to_slot != 0 || from_slot != 0 {
+                        guard case .some(let size) = constant_number(f, what.second) else {
+                            return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's splitting met a copy of unknown size, in function '{}'", subject: f.name))
+                        }
+                        var guide = to_slot
+                        var guide_base: u64 = 0
+                        if to_slot != 0 { guide_base = split.distance[Int(made.a)] } else { guide = from_slot; guide_base = split.distance[Int(what.first)] }
+                        let begin = Int(split.first[Int(guide)])
+                        for part in begin..<begin + Int(split.count[Int(guide)]) {
+                            let offset = u64(split.parts[part].offset)
+                            if offset < guide_base || offset >= guide_base + size { continue }
+                            let within = offset - guide_base
+                            let ty = split.parts[part].ty
+                            var carried: u32 = 0
+                            if made.opcode == .fill {
+                                var byte: u64 = 0
+                                if case .some(let number) = constant_number(f, what.first) { byte = number & 0xff }
+                                else { return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's splitting met a fill with an unknown byte, in function '{}'", subject: f.name)) }
+                                var bits: u64 = 0
+                                for step in 0..<Int(split.parts[part].size) { bits = bits | (byte << u64(step * 8)) }
+                                var constant_type = ty
+                                if !(module.types.is_integer(ty) || (ty == pointer && byte == 0)) { constant_type = module.types.integer(split.parts[part].size * 8)? }
+                                carried = put_made(&out, hlcc_core.Instruction(opcode: .constant, ty: constant_type, a: u32(truncating: bits), b: u32(truncating: bits >> 32), span: made.span), place)
+                            } else {
+                                var source: u32 = 0
+                                if from_slot != 0 {
+                                    let other = split.part_at(from_slot, split.distance[Int(what.first)] + within)
+                                    if other < 0 { return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's splitting lost a part of a copy, in function '{}'", subject: f.name)) }
+                                    source = split.parts[other].made
+                                } else { source = put_address(&out, names[Int(what.first)], within, wide, pointer, place, made.span) }
+                                carried = put_made(&out, hlcc_core.Instruction(opcode: .load, ty: ty, a: source, b: 1, span: made.span), place)
+                            }
+                            var target: u32 = 0
+                            if to_slot != 0 {
+                                let other = split.part_at(to_slot, split.distance[Int(made.a)] + within)
+                                if other < 0 { return .err(hlcc_core.Diagnostic(code: .backend_failure, message: "Osu's splitting lost a part of a copy, in function '{}'", subject: f.name)) }
+                                target = split.parts[other].made
+                            } else { target = put_address(&out, names[Int(made.a)], within, wide, pointer, place, made.span) }
+                            put_store(&out, carried, target, place, made.span)
+                        }
+                        names[value] = u32(out.instructions.count())
+                        continue
+                    }
+                }
+            }
+            carry(&out, f, at, names, blocks, 0, place)
+            names[value] = u32(out.instructions.count())
+        }
+        out.blocks[block].first = u32(began)
+        out.blocks[block].count = u32(out.instructions.count() - began)
+        out.blocks[block].begun = true
+    }
+    for position in 0..<out.variables.count() {
+        let variable = out.variables[position]
+        var storage = variable.storage.index
+        if storage != 0 && Int(storage) <= count && split.state[Int(storage)] == split_can && f.instructions[Int(storage) - 1].opcode == .slot { storage = 0 }
+        else if storage != 0 && Int(storage) <= count { storage = names[Int(storage)] }
+        out.variables[position] = hlcc_core.DebugVariable(name: variable.name, ty: variable.ty, place: variable.place,
+            storage: hlcc_core.ValueId(index: storage), argument: variable.argument, scope: variable.scope)
+    }
+    return .ok(.some(consume out))
+}

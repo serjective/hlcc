@@ -1,0 +1,183 @@
+import core
+
+// DYLD_CHAINED_PTR_64_OFFSET. Chain links count 4-byte strides and never
+// cross a 16 KiB page. The import table follows the segment start records.
+extension MachLink {
+    func chains(_ bytes: inout core.Buffer<u8>, _ fixes: inout core.Buffer<MachFix>) -> Result<(), Problem> {
+        var earlier = { [] (a: borrowing MachFix, b: borrowing MachFix) -> Bool in return a.place < b.place }
+        core.sort(fixes.mutable_span(), &earlier)
+        let count = self.segment_index(4) + 1
+        _ = mach_space(&bytes, 32 + 4 * (count + 1))
+        put32(&bytes, 4, 32); put32(&bytes, 32, u64(count))
+        var imports = core.buffer<u8>(capacity: 512)
+        var names = core.buffer<u8>(capacity: 2048)
+        var indices = core.buffer_repeating<Int>(-1, count: self.names.count() + 1)
+        var i = 0
+        for seg in 2..<4 {
+            if self.segment_count(seg) == 0 { continue }
+            let start = self.boundaries[seg]
+            // A chain page describes file bytes. Including BSS pages
+            // here can make dyld map the next segment over zero-fill
+            // after a post-link tool compacts the file.
+            let limit = self.file_ends[seg]
+            if i == fixes.count() || fixes[i].place >= limit { continue }
+            let pages = (limit - start) / 16384
+            if pages >= 65536 { return .err(unsupported("too many chained fixup pages")) }
+            mach_pad(&bytes, 8)
+            let pos = mach_space(&bytes, 22 + pages * 2)
+            put32(&bytes, 36 + self.segment_index(seg) * 4, u64(pos - 32))
+            put32(&bytes, pos, u64(22 + pages * 2))
+            put16(&bytes, pos + 4, 16384); put16(&bytes, pos + 6, 6)
+            put64(&bytes, pos + 8, u64(start)); put16(&bytes, pos + 20, u64(pages))
+            for page in 0..<pages { put16(&bytes, pos + 22 + page * 2, 0xffff) }
+            var last = -1
+            while i < fixes.count() && fixes[i].place < limit {
+                let fix = fixes[i]
+                if fix.place < start || fix.place + 8 > limit || fix.place & 3 != 0 || (i > 0 && fixes[i - 1].place + 8 > fix.place) {
+                    return .err(mach_range(fix.place))
+                }
+                let page = (fix.place - start) / 16384
+                if page != last {
+                    put16(&bytes, pos + 22 + page * 2, u64(fix.place & 0x3fff))
+                    last = page
+                }
+                var next = 0
+                if i + 1 < fixes.count() && fixes[i + 1].place / 16384 == fix.place / 16384 {
+                    next = (fixes[i + 1].place - fix.place) / 4
+                }
+                var word = u64(next) << 51
+                if fix.id == 0 {
+                    let offset = u64(truncating: fix.value &- self.pagezero)
+                    if offset & 0x00fffff000000000 != 0 { return .err(mach_range(fix.place)) }
+                    word = word | (offset & 0xfffffffff) | ((offset >> 56) << 36)
+                } else {
+                    let t = self.targets[fix.id]
+                    var index = indices[fix.id]
+                    if index < 0 || fix.add != 0 {
+                        index = imports.count() / 16
+                        if index >= 0x1000000 { return .err(unsupported("too many chained imports")) }
+                        if fix.add == 0 { indices[fix.id] = index }
+                        let ordinal = if t.library == 0 { 0xfffe } else { t.library }
+                        let weak = t.weak || (t.library != 0 && self.libs[t.library - 1].weak)
+                        mach_u32(&imports, ordinal | (if weak { 0x1_0000 } else { 0 }))
+                        mach_u32(&imports, names.count())
+                        let at = mach_space(&imports, 8)
+                        put64(&imports, at, u64(truncating: fix.add))
+                        mach_add(&names, self.name(fix.id)); names.append(0)
+                    }
+                    word = word | (u64(1) << 63) | u64(index)
+                }
+                fixes[i].value = Int(truncating: word)
+                i += 1
+            }
+        }
+        if i != fixes.count() { return .err(malformed("fixups outside data segments")) }
+        mach_pad(&bytes, 8)
+        let table = bytes.count()
+        put32(&bytes, 8, u64(table)); put32(&bytes, 12, u64(table + imports.count()))
+        put32(&bytes, 16, u64(imports.count() / 16)); put32(&bytes, 20, 3)
+        mach_add(&bytes, imports.span()); mach_add(&bytes, names.span()); mach_pad(&bytes, 8)
+        return .ok(())
+    }
+}
+struct MachExport {
+    let name: InputBytes
+    let address: Int
+    let flags: Int
+}
+func mach_before(_ a: InputBytes, _ b: InputBytes) -> Bool {
+    return core.compare_bytes(a.span(), b.span()) < 0
+}
+// Write a compressed radix tree. Child offsets are fixed-width, padded
+// ULEBs, so no iteration over addresses of siblings is needed.
+func mach_node(_ out: inout core.Buffer<u8>, _ base: Int, _ rows: ReadSpan<MachExport>, _ start: Int, _ end: Int,
+    _ prefix: Int, _ depth: Int) -> Result<(), Problem> {
+    if depth > 256 { return .err(Problem(code: .input_limit, message: "export trie too deep")) }
+    let term = out.count()
+    out.append(0)
+    var i = start
+    if rows[i].name.count == prefix {
+        mach_var(&out, rows[i].flags); mach_var(&out, rows[i].address)
+        out[term] = u8(out.count() - term - 1)
+        i += 1
+    }
+    let children = out.count()
+    out.append(0)
+    let begin = i
+    while i < end {
+        let b = rows[i].name.span()
+        if b.count <= prefix { return .err(malformed("duplicate export trie entry")) }
+        var j = i + 1
+        while j < end && rows[j].name.count > prefix && rows[j].name.span()[prefix] == b[prefix] { j += 1 }
+        let last = rows[j - 1].name.span()
+        var k = if j == i + 1 { b.count } else { prefix + 1 }
+        while k < b.count && k < last.count && b[k] == last[k] { k += 1 }
+        mach_add(&out, b[prefix..<k]); out.append(0); _ = mach_space(&out, 5)
+        if out[children] == 255 { return .err(malformed("too many trie children")) }
+        out[children] += 1; i = j
+    }
+    var p = children + 1
+    i = begin
+    while i < end {
+        let c = out[p]
+        let edge = p
+        p = zero_byte_at(out.span(), p, out.count())
+        let length = p - edge
+        p += 1
+        var j = i + 1
+        while j < end && rows[j].name.count > prefix && rows[j].name.span()[prefix] == c { j += 1 }
+        var offset = out.count() - base
+        for k in 0..<5 { out[p + k] = u8(offset & 0x7f) | (if k == 4 { 0 } else { 0x80 }); offset = offset >> 7 }
+        p += 5
+        mach_node(&out, base, rows, i, j, prefix + length, depth + 1)?
+        i = j
+    }
+    return .ok(())
+}
+
+func mach_signed(_ b: inout core.Buffer<u8>, _ value: Int) {
+    var v = value
+    while true {
+        let c = u8(v & 0x7f)
+        v = v >> 7
+        if (v == 0 && c & 0x40 == 0) || (v == -1 && c & 0x40 != 0) { b.append(c); return }
+        b.append(c | 0x80)
+    }
+}
+extension MachLink {
+    // Classic streams handle packed pointers at offsets with no 4-byte
+    // representation in a chain. Emit an explicit position for every pointer.
+    func opcodes(_ bytes: inout core.Buffer<u8>, _ fixes: inout core.Buffer<MachFix>) -> Result<Int, Problem> {
+        var earlier = { [] (a: borrowing MachFix, b: borrowing MachFix) -> Bool in return a.place < b.place }
+        core.sort(fixes.mutable_span(), &earlier)
+        var bind = core.buffer<u8>(capacity: 256)
+        bytes.append(0x11)
+        var last = -8
+        for i in 0..<fixes.count() {
+            let r = fixes[i]
+            let seg = if r.place < self.boundaries[3] { 2 } else { 3 }
+            if r.place < self.boundaries[seg] || r.place + 8 > self.file_ends[seg] || r.place < last + 8 {
+                return .err(mach_range(r.place))
+            }
+            last = r.place
+            let n = u8(self.segment_index(seg))
+            if r.id == 0 {
+                bytes.append(0x20 | n); mach_var(&bytes, r.place - self.boundaries[seg]); bytes.append(0x51)
+            } else {
+                let t = self.targets[r.id]
+                if t.library == 0 { bind.append(0x3e) }
+                else { bind.append(0x20); mach_var(&bind, t.library) }
+                let weak = t.weak || (t.library > 0 && self.libs[t.library - 1].weak)
+                bind.append(if weak { 0x41 } else { 0x40 })
+                mach_add(&bind, self.name(r.id)); bind.append(0)
+                bind.append(0x51); bind.append(0x60); mach_signed(&bind, r.add)
+                bind.append(0x70 | n); mach_var(&bind, r.place - self.boundaries[seg]); bind.append(0x90)
+                fixes[i].value = 0
+            }
+        }
+        bytes.append(0); mach_pad(&bytes, 8)
+        let pos = bytes.count()
+        bind.append(0); mach_add(&bytes, bind.span()); mach_pad(&bytes, 8)
+        return .ok(pos)
+    }
+}

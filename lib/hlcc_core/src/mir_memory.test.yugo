@@ -1,0 +1,521 @@
+import core
+import test
+
+func squares() -> Kit {
+    var output = kit()
+    let i64 = output.i64
+    var body = function(named(&output, "bursa_squares"), signature(&output, 64, 1), output.program.types)
+    let fill_types: [TypeId; 1] = [i64]
+    let fill = body.block_taking(fill_types[0..<1])
+    let write = body.block()
+    let between = body.block()
+    let read_types: [TypeId; 2] = [i64, i64]
+    let read = body.block_taking(read_types[0..<2])
+    let add = body.block()
+    let exit_types: [TypeId; 1] = [i64]
+    let exit = body.block_taking(exit_types[0..<1])
+    let n = body.parameter(body.entry(), 0)
+    let table = body.slot(80, 8)
+    let zero: [ValueId; 1] = [body.constant(i64, 0)]
+    body.jump_with(fill, zero[0..<1])
+    body.begin(fill)
+    let i = body.parameter(fill, 0)
+    body.branch(body.compare(.less, i, n), write, between)
+    body.begin(write)
+    let eight = body.constant(i64, 8)
+    let place = body.offset(table, body.binary(.multiply, i64, i, eight))
+    body.store(body.binary(.multiply, i64, i, i), place, alignment: 8)
+    let next: [ValueId; 1] = [body.binary(.add, i64, i, body.constant(i64, 1))]
+    body.jump_with(fill, next[0..<1])
+    body.begin(between)
+    let start: [ValueId; 2] = [body.constant(i64, 0), body.constant(i64, 0)]
+    body.jump_with(read, start[0..<2])
+    body.begin(read)
+    let j = body.parameter(read, 0)
+    let total = body.parameter(read, 1)
+    let none: [ValueId; 0] = []
+    let done: [ValueId; 1] = [total]
+    body.branch_with(body.compare(.less, j, n), add, none[0..<0], exit, done[0..<1])
+    body.begin(add)
+    let width = body.constant(i64, 8)
+    let item = body.load(i64, body.offset(table, body.binary(.multiply, i64, j, width)), alignment: 8)
+    let again: [ValueId; 2] = [body.binary(.add, i64, j, body.constant(i64, 1)), body.binary(.add, i64, total, item)]
+    body.jump_with(read, again[0..<2])
+    body.begin(exit)
+    body.ret(body.parameter(exit, 0))
+    _ = output.program.add(consume body)
+    return consume output
+}
+@test func bursa_slots_hold_what_was_stored() {
+    let program = squares()
+    test.expect_ok(check(program))
+    assert(test.expect_ok(run_with(program, 10)) == 285)
+    assert(test.expect_ok(run_with(program, 0)) == 0)
+    assert(test.expect_err(run_with(program, 11)).code == .undefined_behavior)
+}
+func word(_ value: u32) -> [u8; 4] {
+    return [u8(truncating: value), u8(truncating: value >> 8), u8(truncating: value >> 16), u8(truncating: value >> 24)]
+}
+
+func statics() -> Kit {
+    var output = kit()
+    let i32 = output.i32
+    let pointer = output.program.types.pointer()
+    var table = core.buffer<u8>(capacity: 8)
+    for byte in word(67) { table.append(byte) }
+    for byte in word(68) { table.append(byte) }
+    let numbers = output.program.add_global(named(&output, "konya_table"), size: 8, alignment: 4, bytes: table.span(), constant: true)
+    let empty: [u8; 0] = []
+    let counter = output.program.add_global(named(&output, "tamale_counter"), size: 4, alignment: 4, bytes: empty[0..<0])
+    let name = output.program.add_global(named(&output, "varna_name"), size: 5, alignment: 1,
+        bytes: core.string_bytes("Kofi\0"), constant: true, linkage: .local)
+    let second = output.program.add_global(named(&output, "accra_second"), size: 8, alignment: 8, bytes: empty[0..<0], constant: true)
+    let handler = output.program.add_global(named(&output, "izmit_handler"), size: 16, alignment: 8, bytes: empty[0..<0], constant: true)
+    output.program.relocate(Relocation(global: second, offset: 0, target: name.index, addend: 1))
+    output.program.relocate(Relocation(global: handler, offset: 8, to_function: true, target: 1))
+    var body = function(named(&output, "main"), signature(&output, 32, 0), output.program.types)
+    let four = body.constant(output.i64, 4)
+    let item = body.load(i32, body.offset(body.global_address(numbers), four), alignment: 4)
+    let place = body.global_address(counter)
+    let bumped = body.binary(.add, i32, body.load(i32, place, alignment: 4), body.constant(i32, 1))
+    body.store(bumped, place, alignment: 4)
+    body.ret(body.binary(.add, i32, item, bumped))
+    _ = output.program.add(consume body)
+    var letter = function(named(&output, "tema_letter"), signature(&output, 32, 0), output.program.types)
+    let target = letter.load(pointer, letter.global_address(second), alignment: 8)
+    letter.ret(letter.extend(i32, letter.load(output.i8, target, alignment: 1), signed: false))
+    _ = output.program.add(consume letter)
+    var same = function(named(&output, "izmit_same"), signature(&output, 32, 0), output.program.types)
+    let eight = same.constant(output.i64, 8)
+    let stored = same.load(pointer, same.offset(same.global_address(handler), eight), alignment: 8)
+    let equal = same.compare(.equal, same.pointer_to_integer(stored), same.pointer_to_integer(same.function_address(FunctionId(index: 1))))
+    same.ret(same.extend(i32, equal, signed: false))
+    _ = output.program.add(consume same)
+    var spoil = function(named(&output, "konya_spoil"), signature(&output, 32, 0), output.program.types)
+    let value = spoil.constant(i32, 1)
+    spoil.store(value, spoil.global_address(numbers), alignment: 4)
+    spoil.ret(value)
+    _ = output.program.add(consume spoil)
+    return consume output
+}
+@test func konya_globals_and_relocations() {
+    let program = statics()
+    test.expect_ok(check(program))
+    assert(test.expect_ok(run(program, 1)) == 69)
+    assert(test.expect_ok(run(program, 1)) == 69)
+    assert(test.expect_ok(run(program, 2)) == 111)
+    assert(test.expect_ok(run(program, 3)) == 1)
+    assert(test.expect_err(run(program, 4)).code == .undefined_behavior)
+    var text = core.buffer<u8>(capacity: 512)
+    print_module(program.program, program.symbols, &text)
+    let head = "constant global konya_table size 8 align 4 = 4300000044000000\nglobal tamale_counter size 4 align 4\nlocal constant global varna_name size 5 align 1 = 4b6f666900\nconstant global accra_second size 8 align 8\n  relocate +0 -> varna_name + 1\nconstant global izmit_handler size 16 align 8\n  relocate +8 -> main\nfunction main fn() -> i32 {\nb1():\n  %1 = constant i64 4\n  %2 = global_address konya_table\n  %3 = offset %2, %1\n  %4 = load i32 %3 align 4\n  %5 = global_address tamale_counter\n  %6 = load i32 %5 align 4\n  %7 = constant i32 1\n  %8 = add undefined signed i32 %6, %7\n  store %8, %5 align 4\n  %10 = add undefined signed i32 %4, %8\n  return %10\n}\n"
+    let expected = core.string_bytes(head)
+    let printed = text.span()
+    assert(text.count() > expected.count && core.bytes_equal(printed[0..<expected.count], expected))
+}
+
+func faulty(_ variant: Int) -> Kit {
+    var output = kit()
+    let i32 = output.i32
+    let i64 = output.i64
+    let pointer = output.program.types.pointer()
+    var escape = function(named(&output, "nis_escape"), test.expect_ok(output.program.types.function(pointer, core.buffer<TypeId>(capacity: 0).span())), output.program.types)
+    escape.ret(escape.slot(8, 8))
+    _ = output.program.add(consume escape)
+    var body = function(named(&output, "main"), signature(&output, 32, 0), output.program.types)
+    let first = body.slot(16, 8)
+    let second = body.slot(16, 8)
+    let one = body.constant(i64, 1)
+    let eight = body.constant(i64, 8)
+    let sixteen = body.constant(i64, 16)
+    let value = body.constant(i32, 67)
+    let none: [ValueId; 0] = []
+    var result = value
+    if variant == 0 {
+        body.store(value, body.offset(first, eight), alignment: 4)
+        body.store(value, first, alignment: 4)
+        body.copy(second, first, sixteen, alignment: 8)
+        result = body.load(i32, body.offset(second, eight), alignment: 4)
+    } else if variant == 1 { result = body.load(i32, body.offset(first, one), alignment: 4) }
+    else if variant == 2 { result = body.load(i32, body.constant(pointer, 0), alignment: 4) }
+    else if variant == 3 { result = body.load(i32, body.call(FunctionId(index: 1), pointer, none[0..<0]), alignment: 4) }
+    else if variant == 4 { body.copy(body.offset(first, eight), first, sixteen, alignment: 8) }
+    else if variant == 5 { body.copy(body.offset(first, one), first, eight, alignment: 1) }
+    else if variant == 6 { result = body.extend(i32, body.load(output.i8, first, alignment: 1), signed: true) }
+    else if variant == 7 { result = body.load(i32, body.integer_to_pointer(body.pointer_to_integer(first)), alignment: 4, volatile: true) }
+    else { result = body.load(i32, body.function_address(FunctionId(index: 1)), alignment: 4) }
+    body.ret(result)
+    _ = output.program.add(consume body)
+    return consume output
+}
+@test func nis_memory_rules_are_enforced() {
+    for variant in 0..<9 { test.expect_ok(check(faulty(variant))) }
+    assert(test.expect_ok(run(faulty(0), 2)) == 67)
+    assert(test.expect_err(run(faulty(1), 2)).code == .undefined_behavior)
+    assert(test.expect_err(run(faulty(2), 2)).code == .undefined_behavior)
+    assert(test.expect_err(run(faulty(3), 2)).code == .undefined_behavior)
+    assert(test.expect_err(run(faulty(4), 2)).code == .undefined_behavior)
+    assert(test.expect_err(run(faulty(5), 2)).code == .undefined_behavior)
+    assert(test.expect_err(run(faulty(8), 2)).code == .undefined_behavior)
+    assert(test.expect_ok(run(faulty(6), 2)) == -86)
+    assert(test.expect_ok(run(faulty(7), 2)) == -1431655766)
+    let large = faulty(0)
+    assert(test.expect_err(interpret_entry(large.program, large.symbols, entry: FunctionId(index: 2),
+        limits: Limits(memory_bytes: 24))).code == .memory_limit)
+}
+@test func tirana_declared_globals_cannot_be_read_by_the_interpreter() {
+    var output = kit()
+    let outside = output.program.declare_global(named(&output, "errno_cell"), size: 4, alignment: 4)
+    var body = function(named(&output, "main"), signature(&output, 32, 0), output.program.types)
+    body.ret(body.load(output.i32, body.global_address(outside), alignment: 4))
+    _ = output.program.add(consume body)
+    test.expect_ok(check(output))
+    assert(test.expect_err(run(output)).code == .unsupported)
+    var data = kit()
+    _ = data.program.add_global(named(&data, "ohrid"), size: 1, alignment: 1, bytes: core.string_bytes("o"))
+    test.expect_ok(check(data))
+}
+@test func edirne_thread_local_globals() {
+    var output = kit()
+    let shared = output.program.add_global(named(&output, "edirne_shared"), size: 4, alignment: 4, bytes: core.string_bytes("\u{3c}\u{0}\u{0}\u{0}"))
+    let seven: [u8; 4] = [7, 0, 0, 0]
+    let mine = output.program.add_global(named(&output, "edirne_mine"), size: 16, alignment: 8, bytes: seven[0..<4], linkage: .local, thread_local: true)
+    _ = output.program.declare_global(named(&output, "edirne_elsewhere"), size: 4, alignment: 4, thread_local: true)
+    output.program.relocate(Relocation(global: mine, offset: 8, target: shared.index))
+    var body = function(named(&output, "main"), signature(&output, 32, 0), output.program.types)
+    let place = body.global_address(mine)
+    let eight = body.constant(output.i64, 8)
+    let cell = body.offset(place, eight)
+    let far = body.load(output.program.types.pointer(), cell, alignment: 8)
+    let own = body.load(output.i32, place, alignment: 4)
+    let other = body.load(output.i32, far, alignment: 4)
+    body.ret(body.binary(.add, output.i32, own, other))
+    _ = output.program.add(consume body)
+    test.expect_ok(check(output))
+    assert(test.expect_ok(run(output)) == 67)
+    var text = core.buffer<u8>(capacity: 512)
+    print_module(output.program, output.symbols, &text)
+    let expected = core.string_bytes("global edirne_shared size 4 align 4 = 3c000000\nlocal thread_local global edirne_mine size 16 align 8 = 07000000\n  relocate +8 -> edirne_shared\ndeclare thread_local global edirne_elsewhere size 4 align 4\n")
+    let printed = text.span()
+    assert(text.count() > expected.count && core.bytes_equal(printed[0..<expected.count], expected))
+}
+@test func prizren_malformed_memory_and_globals() {
+    for defect in 0..<9 {
+        var output = kit()
+        let pointer = output.program.types.pointer()
+        var body = opened(&output)
+        let later = body.block()
+        let slot = body.slot(8, 8)
+        let value = body.constant(output.i32, 67)
+        var expected: ErrorCode = .invalid_operand
+        if defect == 0 { _ = body.slot(0, 8); expected = .invalid_type }
+        else if defect == 1 { _ = body.slot(8, 3); expected = .invalid_type }
+        else if defect == 2 { _ = body.load(output.i1, slot, alignment: 1); expected = .invalid_type }
+        else if defect == 3 { _ = body.load(output.i32, slot, alignment: 0); expected = .invalid_type }
+        else if defect == 4 { body.store(value, value, alignment: 4) }
+        else if defect == 5 { _ = body.offset(slot, value) }
+        else if defect == 6 { body.copy(slot, slot, value, alignment: 4) }
+        else if defect == 7 { _ = body.global_address(GlobalId(index: 67)) }
+        else { _ = body.append(Instruction(opcode: .store, a: slot.index, b: 67000)); expected = .invalid_mir }
+        body.jump(later)
+        body.begin(later)
+        if defect == 8 { _ = body.constant(pointer, 0) }
+        body.ret(value)
+        _ = output.program.add(consume body)
+        assert(rejected(output) == expected)
+    }
+    var late = kit()
+    var body = opened(&late)
+    let next = body.block()
+    body.jump(next)
+    body.begin(next)
+    _ = body.slot(8, 8)
+    body.ret(body.constant(late.i32, 67))
+    _ = late.program.add(consume body)
+    assert(rejected(late) == .invalid_mir)
+    let none: [u8; 0] = []
+    let four: [u8; 4] = [1, 2, 3, 4]
+    for defect in 0..<4 {
+        var output = kit()
+        var body = opened(&output)
+        body.ret(body.constant(output.i32, 67))
+        _ = output.program.add(consume body)
+        if defect == 0 { _ = output.program.add_global(named(&output, "kofi"), size: 0, alignment: 1, bytes: none[0..<0]) }
+        else if defect == 1 { _ = output.program.add_global(named(&output, "kofi"), size: 4, alignment: 6, bytes: none[0..<0]) }
+        else if defect == 2 { _ = output.program.add_global(named(&output, "kofi"), size: 3, alignment: 1, bytes: four[0..<4]) }
+        else { _ = output.program.add_global(named(&output, "main"), size: 4, alignment: 4, bytes: none[0..<0]) }
+        assert(rejected(output) == .invalid_mir)
+    }
+    for defect in 0..<6 {
+        var output = kit()
+        let first = output.program.add_global(named(&output, "ama"), size: 16, alignment: 8, bytes: none[0..<0])
+        let second = output.program.add_global(named(&output, "yaa"), size: 16, alignment: 8, bytes: none[0..<0])
+        let outside = output.program.declare_global(named(&output, "esi"), size: 16, alignment: 8)
+        var expected: ErrorCode = .invalid_mir
+        if defect == 0 { output.program.relocate(Relocation(global: first, offset: 9, target: 2)) }
+        else if defect == 1 {
+            output.program.relocate(Relocation(global: first, offset: 0, target: 2))
+            output.program.relocate(Relocation(global: first, offset: 4, target: 2))
+        } else if defect == 2 {
+            output.program.relocate(Relocation(global: second, offset: 0, target: 1))
+            output.program.relocate(Relocation(global: first, offset: 0, target: 2))
+        } else if defect == 3 { output.program.relocate(Relocation(global: outside, offset: 0, target: 1)) }
+        else if defect == 4 {
+            let each = output.program.add_global(named(&output, "efua"), size: 8, alignment: 8, bytes: none[0..<0], thread_local: true)
+            output.program.relocate(Relocation(global: first, offset: 0, target: each.index))
+        } else { output.program.relocate(Relocation(global: first, offset: 0, to_function: true, target: 1)); expected = .invalid_operand }
+        assert(rejected(output) == expected)
+    }
+}
+
+func atomic_program(_ output: inout Kit, alignment: u32 = 4, ordering: Ordering = .sequential, otherwise: Ordering = .sequential,
+    reading: Ordering = .acquire, update: u32 = atomic_add) -> ValueId {
+    var body = function(named(&output, "main"), signature(&output, 32, 0), output.program.types)
+    let slot = body.slot(4, 4)
+    body.store(body.constant(output.i32, 60), slot, alignment: 4, atomic: .sequential)
+    let old = body.atomic_update(update, output.i32, slot, body.constant(output.i32, 7), alignment: alignment, ordering: ordering)
+    let seen = body.atomic_replace(output.i32, slot, body.constant(output.i32, 67), body.constant(output.i32, 1), alignment: 4, otherwise: otherwise)
+    let missed = body.atomic_replace(output.i32, slot, body.constant(output.i32, 5), body.constant(output.i32, 9), alignment: 4)
+    let swapped = body.atomic_update(atomic_exchange, output.i32, slot, body.constant(output.i32, 12), alignment: 4)
+    let nand = body.atomic_update(atomic_nand, output.i32, slot, body.constant(output.i32, 4), alignment: 4)
+    let now = body.load(output.i32, slot, alignment: 4, atomic: reading)
+    var total = body.binary(.add, output.i32, old, seen)
+    total = body.binary(.add, output.i32, total, missed)
+    total = body.binary(.add, output.i32, total, swapped)
+    total = body.binary(.add, output.i32, total, nand)
+    total = body.binary(.add, output.i32, total, now, overflow: .wrapping)
+    body.ret(total)
+    _ = output.program.add(consume body)
+    return old
+}
+@test func kpando_atomic_updates_and_replacements() {
+    var output = kit()
+    _ = atomic_program(&output)
+    test.expect_ok(check(output))
+    assert(test.expect_ok(run(output)) == 136)
+    var text = core.buffer<u8>(capacity: 1024)
+    print_module(output.program, output.symbols, &text)
+    let wanted: [StaticString; 4] = ["store %2, %1 align 4 sequential", "= atomic_update add i32 %1, %4 align 4 sequential",
+        "= atomic_replace i32 %1, %6, %7 align 4 sequential", "= load i32 %1 align 4 acquire"]
+    for line in wanted {
+        let needle = core.string_bytes(line)
+        var found = false
+        let all = text.span()
+        if needle.count <= all.count {
+            for start in 0..<(all.count - needle.count + 1) {
+                if core.bytes_equal(all[start..<start + needle.count], needle) { found = true; break }
+            }
+        }
+        assert(found)
+    }
+    var narrow = kit()
+    _ = atomic_program(&narrow, alignment: 2)
+    assert(test.expect_err(check(narrow)).code == .invalid_operand)
+    var unordered = kit()
+    _ = atomic_program(&unordered, ordering: .none)
+    assert(test.expect_err(check(unordered)).code == .invalid_mir)
+    var releasing = kit()
+    _ = atomic_program(&releasing, reading: .release)
+    assert(test.expect_err(check(releasing)).code == .invalid_mir)
+    var failing = kit()
+    _ = atomic_program(&failing, otherwise: .acquire_release)
+    assert(test.expect_err(check(failing)).code == .invalid_mir)
+    var unknown = kit()
+    _ = atomic_program(&unknown, update: 9)
+    assert(test.expect_err(check(unknown)).code == .invalid_mir)
+    var framed = kit()
+    var body = function(named(&framed, "main"), signature(&framed, 32, 0), framed.program.types)
+    _ = body.frame_address()
+    _ = body.return_address()
+    body.ret(body.constant(framed.i32, 67))
+    _ = framed.program.add(consume body)
+    test.expect_ok(check(framed))
+    assert(test.expect_err(run(framed)).code == .unsupported)
+}
+
+func assembly_program(_ output: inout Kit, kind: u32 = assembly_immediate, flags: u32 = assembly_output, shared: u32 = 0) {
+    var body = function(named(&output, "main"), signature(&output, 32, 0), output.program.types)
+    let slot = body.slot(4, 4)
+    let template = body.keep_text(core.string_bytes("add %w0, %w1, %2"))
+    let clobbers = body.keep_text(core.string_bytes("cc\u{0}memory\u{0}"))
+    let operands: [AssemblyOperand; 3] = [AssemblyOperand(flags: flags, value: slot, ty: output.i32),
+        AssemblyOperand(value: body.constant(output.i32, 60), ty: output.i32),
+        AssemblyOperand(kind: kind, value: body.constant(output.i32, 7), ty: output.i32, name_first: shared)]
+    body.assembly(template, clobbers, operands[0..<3])
+    body.ret(body.load(output.i32, slot, alignment: 4))
+    _ = output.program.add(consume body)
+}
+@test func tarkwa_assembly_instructions() {
+    var output = kit()
+    assembly_program(&output)
+    test.expect_ok(check(output))
+    assert(test.expect_err(run(output)).code == .unsupported)
+    var text = core.buffer<u8>(capacity: 512)
+    print_module(output.program, output.symbols, &text)
+    let all = text.span()
+    let needle = core.string_bytes("assembly \"add %w0, %w1, %2\", out register %1, in register %2, in immediate %3")
+    var found = false
+    if needle.count <= all.count {
+        for start in 0..<(all.count - needle.count + 1) {
+            if core.bytes_equal(all[start..<start + needle.count], needle) { found = true; break }
+        }
+    }
+    assert(found)
+    var sharing = kit()
+    assembly_program(&sharing, kind: assembly_same, shared: 0)
+    test.expect_ok(check(sharing))
+    var wrong = kit()
+    assembly_program(&wrong, kind: assembly_same, shared: 1)
+    assert(test.expect_err(check(wrong)).code == .invalid_mir)
+    var unknown = kit()
+    assembly_program(&unknown, kind: 9)
+    assert(test.expect_err(check(unknown)).code == .invalid_mir)
+    var nameless = kit()
+    assembly_program(&nameless, kind: assembly_named)
+    assert(test.expect_err(check(nameless)).code == .invalid_mir)
+    var flagged = kit()
+    assembly_program(&flagged, flags: assembly_early)
+    assert(test.expect_err(check(flagged)).code == .invalid_mir)
+}
+@test func prestea_assembly_that_jumps_aliases_and_initializers() {
+    var output = kit()
+    var body = function(named(&output, "main"), signature(&output, 32, 0), output.program.types)
+    let on = body.block()
+    let away = body.block()
+    let template = body.keep_text(core.string_bytes("cbz %w0, %l1"))
+    let nothing = body.keep_text(core.string_bytes(""))
+    let operands: [AssemblyOperand; 1] = [AssemblyOperand(value: body.constant(output.i32, 0), ty: output.i32)]
+    let labels: [BlockId; 1] = [away]
+    body.assembly_branch(template, nothing, operands[0..<1], next: on, labels: labels[0..<1])
+    body.begin(on)
+    body.ret(body.constant(output.i32, 1))
+    body.begin(away)
+    body.ret(body.constant(output.i32, 67))
+    let main = output.program.add(consume body)
+    output.program.aliases.append(Alias(name: named(&output, "abena"), function: main))
+    output.program.initializers.append(Initializer(function: main, priority: 101))
+    test.expect_ok(check(output))
+    var text = core.buffer<u8>(capacity: 512)
+    print_module(output.program, output.symbols, &text)
+    let all = text.span()
+    let wanted: [StaticString; 3] = ["assembly_branch \"cbz %w0, %l1\", in register %1 then b2, or b3", "alias abena = main", "at start main priority 101"]
+    for line in wanted {
+        let needle = core.string_bytes(line)
+        var found = false
+        if needle.count <= all.count {
+            for start in 0..<(all.count - needle.count + 1) {
+                if core.bytes_equal(all[start..<start + needle.count], needle) { found = true; break }
+            }
+        }
+        assert(found)
+    }
+    var dangling = kit()
+    dangling.program.aliases.append(Alias(name: named(&dangling, "abena"), function: FunctionId(index: 3)))
+    assert(test.expect_err(check(dangling)).code == .invalid_mir)
+    var misnamed = kit()
+    misnamed.program.aliases.append(Alias(name: named(&misnamed, "abena"), function: FunctionId(), global: GlobalId(index: 67)))
+    assert(test.expect_err(check(misnamed)).code == .invalid_mir)
+    var undefined = kit()
+    let elsewhere = undefined.program.add(declaration(named(&undefined, "elsewhere"), signature(&undefined, 32, 0)))
+    undefined.program.initializers.append(Initializer(function: elsewhere))
+    assert(test.expect_err(check(undefined)).code == .invalid_mir)
+    var wrong = kit()
+    var other = function(named(&wrong, "main"), signature(&wrong, 32, 0), wrong.program.types)
+    let slot = other.slot(4, 4)
+    let next = other.block()
+    let code = other.keep_text(core.string_bytes("nop"))
+    let outputs: [AssemblyOperand; 1] = [AssemblyOperand(flags: assembly_output, value: slot, ty: wrong.i32)]
+    let none: [BlockId; 0] = []
+    other.assembly_branch(code, code, outputs[0..<1], next: next, labels: none[0..<0])
+    other.begin(next)
+    other.ret(other.constant(wrong.i32, 1))
+    _ = wrong.program.add(consume other)
+    test.expect_ok(check(wrong))
+}
+func mentions(_ text: borrowing core.Buffer<u8>, _ wanted: StaticString) -> Bool {
+    let all = text.span()
+    let needle = core.string_bytes(wanted)
+    if needle.count > all.count { return false }
+    for start in 0..<(all.count - needle.count + 1) {
+        if core.bytes_equal(all[start..<start + needle.count], needle) { return true }
+    }
+    return false
+}
+
+func elmina_program(_ output: inout Kit, variant: Int) {
+    let bytes = test.expect_ok(output.program.types.vector(output.i8, 16))
+    let words = test.expect_ok(output.program.types.vector(output.i64, 2))
+    let halves = test.expect_ok(output.program.types.vector(output.i32, 2))
+    var body = function(named(&output, "elmina"), signature(&output, 32, 0), output.program.types)
+    let place = body.slot(16, 16)
+    var lane = body.constant(output.i8, 7)
+    if variant == 1 { lane = body.constant(output.i32, 7) }
+    let seven = body.splat(bytes, lane)
+    let mixed = body.binary(.bit_xor, bytes, seven, body.constant(bytes, 67))
+    var shifted = body.binary(.shift_right, bytes, mixed, body.constant(bytes, 1), signed: false)
+    if variant == 2 { shifted = body.binary(.divide, bytes, mixed, seven) }
+    var equal = body.compare_lanes(.equal, bytes, shifted, seven)
+    if variant == 3 { equal = body.compare(.equal, shifted, seven) }
+    let looked = body.table_lookup(bytes, equal, shifted)
+    let product = body.polynomial_multiply(bytes, looked, seven)
+    var seen = body.reinterpret(words, product)
+    if variant == 4 { seen = body.reinterpret(halves, product) }
+    if variant == 5 { seen = body.table_lookup(words, body.constant(words, 1), body.constant(words, 2)) }
+    body.store(seen, place, alignment: 16)
+    _ = body.load(bytes, place, alignment: 16)
+    body.ret(body.constant(output.i32, 67))
+    _ = output.program.add(consume body)
+}
+@test func elmina_vectors_of_integer_lanes() {
+    var output = kit()
+    let bytes = test.expect_ok(output.program.types.vector(output.i8, 16))
+    let words = test.expect_ok(output.program.types.vector(output.i64, 2))
+    assert(test.expect_ok(output.program.types.vector(output.i8, 16)) == bytes && bytes != words)
+    assert(output.program.types.lanes(bytes) == 16 && output.program.types.element(words) == output.i64)
+    assert(output.program.types.bits(bytes, output.program.target) == 128 && output.program.types.is_value(words) && !output.program.types.is_integer(words))
+    assert(test.expect_err(output.program.types.vector(output.i8, 3)).code == .unsupported)
+    assert(test.expect_err(output.program.types.vector(output.i1, 64)).code == .unsupported)
+    let wide = test.expect_ok(output.program.types.vector(output.i64, 4))
+    let f32 = test.expect_ok(output.program.types.float(32))
+    let floats = test.expect_ok(output.program.types.vector(f32, 16))
+    assert(output.program.types.bits(wide, output.program.target) == 256 && output.program.types.bits(floats, output.program.target) == 512)
+    assert(output.program.types.has_integer_lanes(wide) && output.program.types.has_float_lanes(floats) && !output.program.types.has_float_lanes(wide))
+    assert(test.expect_err(output.program.types.vector(output.i64, 16)).code == .unsupported)
+    assert(test.expect_err(output.program.types.vector(test.expect_ok(output.program.types.float(128)), 2)).code == .unsupported)
+    let taking: [TypeId; 1] = [bytes]
+    assert(test.expect_err(output.program.types.function(output.i32, taking[0..<1])).code == .invalid_type)
+    elmina_program(&output, variant: 0)
+    test.expect_ok(check(output))
+    assert(test.expect_err(run(output)).code == .unsupported)
+    var text = core.buffer<u8>(capacity: 512)
+    print_module(output.program, output.symbols, &text)
+    assert(mentions(text, "splat i8x16 %") && mentions(text, "table_lookup i8x16 %") && mentions(text, "polynomial_multiply i8x16 %") && mentions(text, "reinterpret i64x2 %"))
+    for variant in 1..<6 {
+        var wrong = kit()
+        elmina_program(&wrong, variant: variant)
+        _ = test.expect_err(check(wrong))
+    }
+}
+
+func filled(_ value_bits: u32) -> Kit {
+    var output = kit()
+    let i64 = output.i64
+    var body = function(named(&output, "kumasi_filled"), signature(&output, 64, 1), output.program.types)
+    let n = body.parameter(body.entry(), 0)
+    let place = body.slot(8, 8)
+    body.store(body.constant(i64, 0), place, alignment: 8)
+    let byte_type = test.expect_ok(output.program.types.integer(value_bits))
+    body.fill(place, body.constant(byte_type, 0x43), n, alignment: 1)
+    body.ret(body.load(i64, place, alignment: 8))
+    _ = output.program.add(consume body)
+    return consume output
+}
+@test func kumasi_fill_sets_bytes() {
+    let program = filled(8)
+    test.expect_ok(check(program))
+    assert(test.expect_ok(run_with(program, 8)) == 0x4343434343434343)
+    assert(test.expect_ok(run_with(program, 3)) == 0x434343)
+    assert(test.expect_ok(run_with(program, 0)) == 0)
+    assert(test.expect_err(run_with(program, 9)).code == .undefined_behavior)
+    assert(test.expect_err(check(filled(32))).code == .invalid_operand)
+}

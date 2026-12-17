@@ -1,0 +1,1092 @@
+import core
+
+public const register_frame: u32 = 29
+public const register_link: u32 = 30
+public const register_stack: u32 = 31
+public const register_zero: u32 = 31
+
+public const condition_equal: u32 = 0x0
+public const condition_not_equal: u32 = 0x1
+public const condition_higher_same: u32 = 0x2
+public const condition_lower: u32 = 0x3
+public const condition_minus: u32 = 0x4
+public const condition_higher: u32 = 0x8
+public const condition_lower_same: u32 = 0x9
+public const condition_greater_equal: u32 = 0xa
+public const condition_less: u32 = 0xb
+public const condition_greater: u32 = 0xc
+public const condition_less_equal: u32 = 0xd
+
+@verify
+public func condition_inverse(_ condition: u32) -> u32
+    ensures result == condition ^ 0x1
+{ return condition ^ 0x1 }
+
+@verify
+func width_bit(_ wide: Bool) -> u32
+    ensures wide ==> result == 0x8000_0000
+    ensures !wide ==> result == 0
+{
+    if wide { return 0x8000_0000 }
+    return 0
+}
+
+@verify
+public func enc_movz(_ wide: Bool, _ rd: u32, _ value: u32, _ piece: u32) -> u32
+    requires rd < 32 && value < 0x1_0000 && piece < 4
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0xffff == value
+    ensures (result >> 21) & 0x3 == piece
+    ensures wide == ((result >> 31) == 1)
+{
+    return width_bit(wide) | 0x5280_0000 | ((piece & 0x3) << 21) | ((value & 0xffff) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_movn(_ wide: Bool, _ rd: u32, _ value: u32, _ piece: u32) -> u32
+    requires rd < 32 && value < 0x1_0000 && piece < 4
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0xffff == value
+    ensures (result >> 21) & 0x3 == piece
+    ensures wide == ((result >> 31) == 1)
+{
+    return width_bit(wide) | 0x1280_0000 | ((piece & 0x3) << 21) | ((value & 0xffff) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_movk(_ wide: Bool, _ rd: u32, _ value: u32, _ piece: u32) -> u32
+    requires rd < 32 && value < 0x1_0000 && piece < 4
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0xffff == value
+    ensures (result >> 21) & 0x3 == piece
+    ensures wide == ((result >> 31) == 1)
+{
+    return width_bit(wide) | 0x7280_0000 | ((piece & 0x3) << 21) | ((value & 0xffff) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_add_immediate(_ wide: Bool, _ rd: u32, _ rn: u32, _ value: u32, shifted: Bool = false) -> u32
+    requires rd < 32 && rn < 32 && value < 0x1000
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 10) & 0xfff == value
+    ensures shifted == (((result >> 22) & 0x1) == 1)
+    ensures wide == ((result >> 31) == 1)
+{
+    var shift: u32 = 0
+    if shifted { shift = 0x0040_0000 }
+    return width_bit(wide) | 0x1100_0000 | shift | ((value & 0xfff) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_sub_immediate(_ wide: Bool, _ rd: u32, _ rn: u32, _ value: u32, shifted: Bool = false) -> u32
+    requires rd < 32 && rn < 32 && value < 0x1000
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 10) & 0xfff == value
+    ensures shifted == (((result >> 22) & 0x1) == 1)
+    ensures wide == ((result >> 31) == 1)
+{
+    return enc_add_immediate(wide, rd, rn, value, shifted: shifted) | 0x4000_0000
+}
+
+@verify
+public func enc_add(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32, flags: Bool = false) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures flags == (((result >> 29) & 0x1) == 1)
+    ensures wide == ((result >> 31) == 1)
+{
+    var set: u32 = 0
+    if flags { set = 0x2000_0000 }
+    return width_bit(wide) | 0x0b00_0000 | set | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_sub(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32, flags: Bool = false) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures flags == (((result >> 29) & 0x1) == 1)
+    ensures wide == ((result >> 31) == 1)
+{
+    return enc_add(wide, rd, rn, rm, flags: flags) | 0x4000_0000
+}
+
+@verify
+public func enc_add_stack(_ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return 0x8b20_6000 | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_sub_stack(_ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return 0xcb20_6000 | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_and(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return width_bit(wide) | 0x0a00_0000 | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_orr(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return width_bit(wide) | 0x2a00_0000 | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_eor(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return width_bit(wide) | 0x4a00_0000 | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_mov(_ wide: Bool, _ rd: u32, _ rm: u32) -> u32
+    requires rd < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 16) & 0x1f == rm
+    ensures (result >> 5) & 0x1f == 31
+{ return enc_orr(wide, rd, register_zero, rm) }
+
+@verify
+public func enc_madd(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32, _ ra: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32 && ra < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures (result >> 10) & 0x1f == ra
+{
+    return width_bit(wide) | 0x1b00_0000 | ((rm & 0x1f) << 16) | ((ra & 0x1f) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_msub(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32, _ ra: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32 && ra < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures (result >> 10) & 0x1f == ra
+{
+    return enc_madd(wide, rd, rn, rm, ra) | 0x0000_8000
+}
+@verify
+public func enc_mul(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures (result >> 10) & 0x1f == 31
+{ return enc_madd(wide, rd, rn, rm, register_zero) }
+@verify
+public func enc_udiv(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return width_bit(wide) | 0x1ac0_0800 | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+// The operation field encodes rbit (0), rev16 (1), rev32 (2), rev64 (3) and clz (4).
+@verify
+public func enc_bits(_ wide: Bool, _ kind: u32, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32 && kind < 5
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 10) & 0x3f == kind
+{
+    return width_bit(wide) | 0x5ac0_0000 | ((kind & 0x3f) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_sdiv(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{ return enc_udiv(wide, rd, rn, rm) | 0x0000_0400 }
+
+@verify
+public func enc_lslv(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return width_bit(wide) | 0x1ac0_2000 | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_lsrv(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{ return enc_lslv(wide, rd, rn, rm) | 0x0000_0400 }
+@verify
+public func enc_asrv(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{ return enc_lslv(wide, rd, rn, rm) | 0x0000_0800 }
+
+@verify
+public func enc_sbfm(_ wide: Bool, _ rd: u32, _ rn: u32, _ rotate: u32, _ last: u32) -> u32
+    requires rd < 32 && rn < 32 && rotate < 64 && last < 64
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x3f == rotate
+    ensures (result >> 10) & 0x3f == last
+    ensures wide == ((result >> 31) == 1)
+{
+    var form: u32 = 0x1300_0000
+    if wide { form = 0x9340_0000 }
+    return form | ((rotate & 0x3f) << 16) | ((last & 0x3f) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_ubfm(_ wide: Bool, _ rd: u32, _ rn: u32, _ rotate: u32, _ last: u32) -> u32
+    requires rd < 32 && rn < 32 && rotate < 64 && last < 64
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x3f == rotate
+    ensures (result >> 10) & 0x3f == last
+    ensures wide == ((result >> 31) == 1)
+{
+    return enc_sbfm(wide, rd, rn, rotate, last) | 0x4000_0000
+}
+
+@verify
+public func enc_extend(_ rd: u32, _ rn: u32, _ bits: u32, signed: Bool) -> u32
+    requires rd < 32 && rn < 32 && bits >= 1 && bits <= 64
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x3f == 0
+    ensures (result >> 10) & 0x3f == bits - 1
+{
+    if signed { return enc_sbfm(true, rd, rn, 0, bits - 1) }
+    return enc_ubfm(true, rd, rn, 0, bits - 1)
+}
+
+@verify
+public func enc_csinc(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32, _ condition: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32 && condition < 16
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures (result >> 12) & 0xf == condition
+{
+    return width_bit(wide) | 0x1a80_0400 | ((rm & 0x1f) << 16) | ((condition & 0xf) << 12) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_cset(_ rd: u32, _ condition: u32) -> u32
+    requires rd < 32 && condition < 16
+    ensures result & 0x1f == rd
+    ensures (result >> 12) & 0xf == condition ^ 0x1
+    ensures (result >> 5) & 0x1f == 31
+    ensures (result >> 16) & 0x1f == 31
+{
+    return enc_csinc(false, rd, register_zero, register_zero, condition_inverse(condition))
+}
+@verify
+public func enc_csel(_ wide: Bool, _ rd: u32, _ rn: u32, _ rm: u32, _ condition: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32 && condition < 16
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures (result >> 12) & 0xf == condition
+{
+    return width_bit(wide) | 0x1a80_0000 | ((rm & 0x1f) << 16) | ((condition & 0xf) << 12) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_fused(_ double: Bool, _ rd: u32, _ rn: u32, _ rm: u32, _ ra: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32 && ra < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures (result >> 10) & 0x1f == ra
+{
+    return 0x1f00_0000 | float_kind(double) | ((rm & 0x1f) << 16) | ((ra & 0x1f) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_float_select(_ double: Bool, _ rd: u32, _ rn: u32, _ rm: u32, _ condition: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32 && condition < 16
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures (result >> 12) & 0xf == condition
+{
+    return 0x1e20_0c00 | float_kind(double) | ((rm & 0x1f) << 16) | ((condition & 0xf) << 12) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_vector_select(_ full: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    var whole: u32 = 0
+    if full { whole = 0x4000_0000 }
+    return 0x2e60_1c00 | whole | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+public func fits_branch26(_ words: i64) -> Bool { return words >= -0x0200_0000 && words < 0x0200_0000 }
+public func fits_branch19(_ words: i64) -> Bool { return words >= -0x0004_0000 && words < 0x0004_0000 }
+
+public func fits_branch14(_ words: i64) -> Bool { return words >= -0x2000 && words < 0x2000 }
+@verify
+public func enc_b(_ words: i64) -> u32
+    ensures result & 0xfc00_0000 == 0x1400_0000
+{ return 0x1400_0000 | (u32(truncating: u64(truncating: words)) & 0x03ff_ffff) }
+@verify
+public func enc_bl(_ words: i64) -> u32
+    ensures result & 0xfc00_0000 == 0x9400_0000
+{ return 0x9400_0000 | (u32(truncating: u64(truncating: words)) & 0x03ff_ffff) }
+@verify
+public func enc_b_condition(_ condition: u32, _ words: i64) -> u32
+    requires condition < 16
+    ensures result & 0xf == condition
+    ensures result & 0xff00_0010 == 0x5400_0000
+{
+    return 0x5400_0000 | ((u32(truncating: u64(truncating: words)) & 0x0007_ffff) << 5) | (condition & 0xf)
+}
+@verify
+public func enc_cbz(_ wide: Bool, _ rt: u32, _ words: i64) -> u32
+    requires rt < 32
+    ensures result & 0x1f == rt
+    ensures result & 0x7f00_0000 == 0x3400_0000
+    ensures wide == ((result >> 31) == 1)
+{
+    return width_bit(wide) | 0x3400_0000 | ((u32(truncating: u64(truncating: words)) & 0x0007_ffff) << 5) | (rt & 0x1f)
+}
+@verify
+public func enc_cbnz(_ wide: Bool, _ rt: u32, _ words: i64) -> u32
+    requires rt < 32
+    ensures result & 0x1f == rt
+    ensures result & 0x7f00_0000 == 0x3500_0000
+    ensures wide == ((result >> 31) == 1)
+{ return enc_cbz(wide, rt, words) | 0x0100_0000 }
+
+@verify
+public func enc_tbz(_ rt: u32, _ bit: u32, _ words: i64) -> u32
+    requires rt < 32 && bit < 64
+    ensures result & 0x1f == rt
+    ensures ((result >> 19) & 0x1f) | ((result >> 26) & 0x20) == bit
+    ensures result & 0x7f00_0000 == 0x3600_0000
+{
+    return 0x3600_0000 | ((bit & 0x20) << 26) | ((bit & 0x1f) << 19) | ((u32(truncating: u64(truncating: words)) & 0x3fff) << 5) | (rt & 0x1f)
+}
+@verify
+public func enc_tbnz(_ rt: u32, _ bit: u32, _ words: i64) -> u32
+    requires rt < 32 && bit < 64
+    ensures result & 0x1f == rt
+    ensures ((result >> 19) & 0x1f) | ((result >> 26) & 0x20) == bit
+    ensures result & 0x7f00_0000 == 0x3700_0000
+{ return enc_tbz(rt, bit, words) | 0x0100_0000 }
+@verify
+public func enc_br(_ rn: u32) -> u32
+    requires rn < 32
+    ensures (result >> 5) & 0x1f == rn
+{ return 0xd61f_0000 | ((rn & 0x1f) << 5) }
+@verify
+public func enc_blr(_ rn: u32) -> u32
+    requires rn < 32
+    ensures (result >> 5) & 0x1f == rn
+{ return 0xd63f_0000 | ((rn & 0x1f) << 5) }
+public func enc_ret() -> u32 { return 0xd65f_03c0 }
+@verify
+public func enc_brk(_ value: u32) -> u32
+    requires value < 0x1_0000
+    ensures (result >> 5) & 0xffff == value
+{ return 0xd420_0000 | ((value & 0xffff) << 5) }
+public func enc_nop() -> u32 { return 0xd503_201f }
+
+@verify
+public func enc_adrp(_ rd: u32, _ pages: i64) -> u32
+    requires rd < 32
+    ensures result & 0x1f == rd
+    ensures result & 0x9f00_0000 == 0x9000_0000
+{
+    let bits = u32(truncating: u64(truncating: pages))
+    return 0x9000_0000 | ((bits & 0x3) << 29) | (((bits >> 2) & 0x0007_ffff) << 5) | (rd & 0x1f)
+}
+// size is log2(bytes), including 4 for a 128-bit vector.
+@verify
+func memory_form(_ size: u32, _ store: Bool, _ float: Bool, _ signed: Bool) -> u32
+    requires size <= 4
+    ensures result & 0x003f_ffff == 0
+{
+    var word: u32 = (size & 0x3) << 30
+    if float {
+        word = word | 0x0400_0000
+        if size == 4 { word = 0x0480_0000 | 0x0400_0000 }
+        if !store { word = word | 0x0040_0000 }
+        return word
+    }
+    if store { return word }
+    if signed && size < 3 { return word | 0x0080_0000 }
+    return word | 0x0040_0000
+}
+
+public func fits_scaled(_ offset: u64, _ size: u32) -> Bool {
+    let unit = u64(1) << u64(size)
+    return (offset & (unit - 1)) == 0 && (offset >> u64(size)) < 4096
+}
+@verify
+public func enc_load(_ size: u32, _ rt: u32, _ rn: u32, _ units: u32, float: Bool = false, signed: Bool = false) -> u32
+    requires rt < 32 && rn < 32 && units < 0x1000 && size <= 4
+    ensures result & 0x1f == rt
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 10) & 0xfff == units
+{
+    return 0x3900_0000 | memory_form(size, false, float, signed) | ((units & 0xfff) << 10) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+@verify
+public func enc_store(_ size: u32, _ rt: u32, _ rn: u32, _ units: u32, float: Bool = false) -> u32
+    requires rt < 32 && rn < 32 && units < 0x1000 && size <= 4
+    ensures result & 0x1f == rt
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 10) & 0xfff == units
+{
+    return 0x3900_0000 | memory_form(size, true, float, false) | ((units & 0xfff) << 10) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+
+@verify
+public func enc_load_indexed(_ size: u32, _ rt: u32, _ rn: u32, _ rm: u32, float: Bool = false, signed: Bool = false) -> u32
+    requires rt < 32 && rn < 32 && rm < 32 && size <= 4
+    ensures result & 0x1f == rt
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return 0x3820_6800 | memory_form(size, false, float, signed) | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+@verify
+public func enc_store_indexed(_ size: u32, _ rt: u32, _ rn: u32, _ rm: u32, float: Bool = false) -> u32
+    requires rt < 32 && rn < 32 && rm < 32 && size <= 4
+    ensures result & 0x1f == rt
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return 0x3820_6800 | memory_form(size, true, float, false) | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+
+@verify
+public func enc_store_pair(_ rt: u32, _ rt2: u32, _ rn: u32, _ units: i64) -> u32
+    requires rt < 32 && rt2 < 32 && rn < 32
+    ensures result & 0x1f == rt
+    ensures (result >> 10) & 0x1f == rt2
+    ensures (result >> 5) & 0x1f == rn
+    ensures result & 0xffc0_0000 == 0xa900_0000
+{
+    return 0xa900_0000 | ((u32(truncating: u64(truncating: units)) & 0x7f) << 15) | ((rt2 & 0x1f) << 10) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+@verify
+public func enc_load_pair(_ rt: u32, _ rt2: u32, _ rn: u32, _ units: i64) -> u32
+    requires rt < 32 && rt2 < 32 && rn < 32
+    ensures result & 0x1f == rt
+    ensures (result >> 10) & 0x1f == rt2
+    ensures (result >> 5) & 0x1f == rn
+    ensures result & 0xffc0_0000 == 0xa940_0000
+{ return enc_store_pair(rt, rt2, rn, units) | 0x0040_0000 }
+
+@verify
+func float_kind(_ double: Bool) -> u32
+    ensures double ==> result == 0x0040_0000
+    ensures !double ==> result == 0
+{
+    if double { return 0x0040_0000 }
+    return 0
+}
+@verify
+public func enc_fmov(_ double: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{ return 0x1e20_4000 | float_kind(double) | ((rn & 0x1f) << 5) | (rd & 0x1f) }
+
+@verify
+public func enc_fmov_from_general(_ double: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    if double { return 0x9e67_0000 | ((rn & 0x1f) << 5) | (rd & 0x1f) }
+    return 0x1e27_0000 | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_fmov_to_general(_ double: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    if double { return 0x9e66_0000 | ((rn & 0x1f) << 5) | (rd & 0x1f) }
+    return 0x1e26_0000 | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_fadd(_ double: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return 0x1e20_2800 | float_kind(double) | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_fsub(_ double: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return 0x1e20_3800 | float_kind(double) | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_fmul(_ double: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return 0x1e20_0800 | float_kind(double) | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_fdiv(_ double: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return 0x1e20_1800 | float_kind(double) | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_fneg(_ double: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{ return 0x1e21_4000 | float_kind(double) | ((rn & 0x1f) << 5) | (rd & 0x1f) }
+@verify
+public func enc_fcmp(_ double: Bool, _ rn: u32, _ rm: u32) -> u32
+    requires rn < 32 && rm < 32
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures result & 0x1f == 0
+{ return 0x1e20_2000 | float_kind(double) | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) }
+
+@verify
+public func enc_fcvt(_ to_double: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    if to_double { return 0x1e22_c000 | ((rn & 0x1f) << 5) | (rd & 0x1f) }
+    return 0x1e62_4000 | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_half_convert(_ to_half: Bool, _ double: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var word: u32 = 0x1ee2_4000
+    if to_half { word = 0x1e23_c000 | float_kind(double) }
+    else if double { word = 0x1ee2_c000 }
+    return word | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_integer_to_float(_ double: Bool, _ wide: Bool, _ signed: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var word: u32 = 0x1e22_0000
+    if !signed { word = 0x1e23_0000 }
+    return width_bit(wide) | word | float_kind(double) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_float_to_integer(_ double: Bool, _ wide: Bool, _ signed: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var word: u32 = 0x1e38_0000
+    if !signed { word = 0x1e39_0000 }
+    return width_bit(wide) | word | float_kind(double) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_load_exclusive(_ size: u32, _ rt: u32, _ rn: u32) -> u32
+    requires rt < 32 && rn < 32 && size < 4
+    ensures result & 0x1f == rt
+    ensures (result >> 5) & 0x1f == rn
+    ensures result >> 30 == size
+{
+    return 0x085f_fc00 | ((size & 0x3) << 30) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+@verify
+public func enc_store_exclusive(_ size: u32, _ status: u32, _ rt: u32, _ rn: u32) -> u32
+    requires status < 32 && rt < 32 && rn < 32 && size < 4
+    ensures (result >> 16) & 0x1f == status
+    ensures result & 0x1f == rt
+    ensures (result >> 5) & 0x1f == rn
+    ensures result >> 30 == size
+{
+    return 0x0800_fc00 | ((size & 0x3) << 30) | ((status & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+
+@verify
+public func enc_load_acquire(_ size: u32, _ rt: u32, _ rn: u32) -> u32
+    requires rt < 32 && rn < 32 && size < 4
+    ensures result & 0x1f == rt
+    ensures (result >> 5) & 0x1f == rn
+    ensures result >> 30 == size
+{
+    return 0x08df_fc00 | ((size & 0x3) << 30) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+@verify
+public func enc_store_release(_ size: u32, _ rt: u32, _ rn: u32) -> u32
+    requires rt < 32 && rn < 32 && size < 4
+    ensures result & 0x1f == rt
+    ensures (result >> 5) & 0x1f == rn
+    ensures result >> 30 == size
+{
+    return 0x089f_fc00 | ((size & 0x3) << 30) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+
+public func enc_clear_exclusive() -> u32 { return 0xd503_3f5f }
+
+public func enc_barrier() -> u32 { return 0xd503_3bbf }
+
+@verify
+public func enc_mvn(_ wide: Bool, _ rd: u32, _ rm: u32) -> u32
+    requires rd < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 16) & 0x1f == rm
+    ensures (result >> 5) & 0x1f == 31
+{
+    return width_bit(wide) | 0x2a20_03e0 | ((rm & 0x1f) << 16) | (rd & 0x1f)
+}
+
+@verify
+public func enc_adr(_ rd: u32, _ bytes: i64) -> u32
+    requires rd < 32
+    ensures result & 0x1f == rd
+    ensures result & 0x9f00_0000 == 0x1000_0000
+{
+    let bits = u32(truncating: u64(truncating: bytes))
+    return 0x1000_0000 | ((bits & 0x3) << 29) | (((bits >> 2) & 0x0007_ffff) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_load_entry(_ rt: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rt < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rt
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    return 0xb8a0_7800 | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+
+@verify
+public func enc_adc(_ rd: u32, _ rn: u32, _ rm: u32, flags: Bool = false) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures flags == (((result >> 29) & 0x1) == 1)
+{
+    var set: u32 = 0
+    if flags { set = 0x2000_0000 }
+    return 0x9a00_0000 | set | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_sbc(_ rd: u32, _ rn: u32, _ rm: u32, flags: Bool = false) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures flags == (((result >> 29) & 0x1) == 1)
+{ return enc_adc(rd, rn, rm, flags: flags) | 0x4000_0000 }
+
+@verify
+public func enc_umulh(_ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{ return 0x9bc0_7c00 | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f) }
+public const vector_add: u32 = 0x0000_8400
+public const vector_subtract: u32 = 0x2000_8400
+public const vector_multiply: u32 = 0x0000_9c00
+public const vector_polynomial_multiply: u32 = 0x2000_9c00
+public const vector_equal: u32 = 0x2000_8c00
+public const vector_greater: u32 = 0x0000_3400
+public const vector_greater_equal: u32 = 0x0000_3c00
+public const vector_higher: u32 = 0x2000_3400
+public const vector_higher_same: u32 = 0x2000_3c00
+public const vector_shift_signed: u32 = 0x0000_4400
+public const vector_shift_unsigned: u32 = 0x2000_4400
+@verify
+public func enc_vector(_ operation: u32, _ full: Bool, _ lane: u32, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32 && lane < 4 && operation & 0xdfff_03ff == 0
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures (result >> 22) & 0x3 == lane
+    ensures full == (((result >> 30) & 0x1) == 1)
+{
+    var whole: u32 = 0
+    if full { whole = 0x4000_0000 }
+    return 0x0e20_0000 | whole | operation | ((lane & 0x3) << 22) | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_vector_bits(_ which: u32, _ full: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32 && which < 3
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures full == (((result >> 30) & 0x1) == 1)
+{
+    var whole: u32 = 0
+    if full { whole = 0x4000_0000 }
+    var form: u32 = 0x0e20_1c00
+    if which == 1 { form = 0x0ea0_1c00 }
+    if which == 2 { form = 0x2e20_1c00 }
+    return form | whole | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+public func enc_vector_move(_ rd: u32, _ rn: u32) -> u32 { return enc_vector_bits(1, true, rd, rn, rn) }
+
+@verify
+public func enc_vector_not(_ full: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var whole: u32 = 0
+    if full { whole = 0x4000_0000 }
+    return 0x2e20_5800 | whole | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_vector_negate(_ full: Bool, _ lane: u32, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32 && lane < 4
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 22) & 0x3 == lane
+{
+    var whole: u32 = 0
+    if full { whole = 0x4000_0000 }
+    return 0x2e20_b800 | whole | ((lane & 0x3) << 22) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_table_lookup(_ full: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+{
+    var whole: u32 = 0
+    if full { whole = 0x4000_0000 }
+    return 0x0e00_0000 | whole | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_duplicate(_ full: Bool, _ lane: u32, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32 && lane < 4
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var whole: u32 = 0
+    if full { whole = 0x4000_0000 }
+    var pick: u32 = 0x0001_0000
+    if lane == 1 { pick = 0x0002_0000 }
+    if lane == 2 { pick = 0x0004_0000 }
+    if lane == 3 { pick = 0x0008_0000 }
+    return 0x0e00_0c00 | whole | pick | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_half_to_general(_ high: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var pick: u32 = 0x0008_0000
+    if high { pick = 0x0018_0000 }
+    return 0x4e00_3c00 | pick | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_half_from_general(_ high: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var pick: u32 = 0x0008_0000
+    if high { pick = 0x0018_0000 }
+    return 0x4e00_1c00 | pick | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_push_pair(_ rt: u32, _ rt2: u32, _ rn: u32, _ units: i64) -> u32
+    requires rt < 32 && rt2 < 32 && rn < 32
+    ensures result & 0x1f == rt
+    ensures (result >> 10) & 0x1f == rt2
+    ensures (result >> 5) & 0x1f == rn
+    ensures result & 0xffc0_0000 == 0xa980_0000
+{
+    return 0xa980_0000 | ((u32(truncating: u64(truncating: units)) & 0x7f) << 15) | ((rt2 & 0x1f) << 10) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+@verify
+public func enc_pop_pair(_ rt: u32, _ rt2: u32, _ rn: u32, _ units: i64) -> u32
+    requires rt < 32 && rt2 < 32 && rn < 32
+    ensures result & 0x1f == rt
+    ensures (result >> 10) & 0x1f == rt2
+    ensures (result >> 5) & 0x1f == rn
+    ensures result & 0xffc0_0000 == 0xa8c0_0000
+{
+    return 0xa8c0_0000 | ((u32(truncating: u64(truncating: units)) & 0x7f) << 15) | ((rt2 & 0x1f) << 10) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+
+@verify
+public func enc_orr_shifted(_ rd: u32, _ rn: u32, _ rm: u32, _ shift: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32 && shift < 64
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures (result >> 10) & 0x3f == shift
+{
+    return 0xaa00_0000 | ((rm & 0x1f) << 16) | ((shift & 0x3f) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+public const vector_float_add: u32 = 0x0000_d400
+public const vector_float_subtract: u32 = 0x0080_d400
+public const vector_float_multiply: u32 = 0x2000_dc00
+public const vector_float_divide: u32 = 0x2000_fc00
+public const vector_float_fused: u32 = 0x0000_cc00
+
+@verify
+public func enc_lanes_to_float(_ signed: Bool, _ full: Bool, _ double: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var word: u32 = 0x0e21_d800
+    if !signed { word = 0x2e21_d800 }
+    if full { word = word | 0x4000_0000 }
+    if double { word = word | 0x0040_0000 }
+    return word | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_lanes_to_integer(_ signed: Bool, _ full: Bool, _ double: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var word: u32 = 0x0ea1_b800
+    if !signed { word = 0x2ea1_b800 }
+    if full { word = word | 0x4000_0000 }
+    if double { word = word | 0x0040_0000 }
+    return word | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+public const vector_float_equal: u32 = 0x0000_e400
+public const vector_float_greater_equal: u32 = 0x2000_e400
+public const vector_float_greater: u32 = 0x2080_e400
+@verify
+public func enc_vector_float(_ operation: u32, _ full: Bool, _ double: Bool, _ rd: u32, _ rn: u32, _ rm: u32) -> u32
+    requires rd < 32 && rn < 32 && rm < 32 && operation & 0xdf7f_03ff == 0
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 16) & 0x1f == rm
+    ensures double == (((result >> 22) & 0x1) == 1)
+    ensures full == (((result >> 30) & 0x1) == 1)
+{
+    var whole: u32 = 0
+    if full { whole = 0x4000_0000 }
+    var lanes: u32 = 0
+    if double { lanes = 0x0040_0000 }
+    return 0x0e20_0000 | whole | operation | lanes | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+@verify
+public func enc_vector_float_negate(_ full: Bool, _ double: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var whole: u32 = 0
+    if full { whole = 0x4000_0000 }
+    var lanes: u32 = 0
+    if double { lanes = 0x0040_0000 }
+    return 0x2ea0_f800 | whole | lanes | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_lane_to_general(_ lane: u32, _ index: u32, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32 && lane < 4 && index < 16 && (index << (lane + 1)) < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var whole: u32 = 0
+    if lane == 3 { whole = 0x4000_0000 }
+    let pick = ((index << (lane + 1)) | (u32(1) << lane)) & 0x1f
+    return 0x0e00_3c00 | whole | (pick << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_lane_to_float(_ double: Bool, _ index: u32, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32 && index < 4 && (!double || index < 2)
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var pick: u32 = ((index << 3) | 4) & 0x1f
+    if double { pick = ((index << 4) | 8) & 0x1f }
+    return 0x5e00_0400 | (pick << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_lengthen(_ signed: Bool, _ lane: u32, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32 && lane < 3
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var kind: u32 = 0x2000_0000
+    if signed { kind = 0 }
+    return 0x0f00_a400 | kind | ((u32(8) << lane) << 16) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_shorten(_ lane: u32, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32 && lane < 3
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{ return 0x0e21_2800 | ((lane & 0x3) << 22) | ((rn & 0x1f) << 5) | (rd & 0x1f) }
+
+@verify
+public func enc_insert_high(_ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{ return 0x6e18_0400 | ((rn & 0x1f) << 5) | (rd & 0x1f) }
+
+@verify
+public func enc_sum_lanes(_ full: Bool, _ lane: u32, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32 && lane < 3
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var whole: u32 = 0
+    if full { whole = 0x4000_0000 }
+    return 0x0e31_b800 | whole | ((lane & 0x3) << 22) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_sum_pair(_ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{ return 0x5ef1_b800 | ((rn & 0x1f) << 5) | (rd & 0x1f) }
+public const vector_add_pairs: u32 = 0x0000_bc00
+
+@verify
+public func enc_duplicate_lane(_ full: Bool, _ double: Bool, _ rd: u32, _ rn: u32) -> u32
+    requires rd < 32 && rn < 32
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+{
+    var whole: u32 = 0
+    if full { whole = 0x4000_0000 }
+    var pick: u32 = 0x0004_0000
+    if double { pick = 0x0008_0000 }
+    return 0x0e00_0400 | whole | pick | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_read_thread_pointer(_ rt: u32) -> u32
+    requires rt < 32
+    ensures result & 0x1f == rt
+    ensures result & 0xffff_ffe0 == 0xd53b_d040
+{ return 0xd53b_d040 | (rt & 0x1f) }
+
+@verify
+public func enc_push_pair_float(_ rt: u32, _ rt2: u32, _ rn: u32, _ units: i64) -> u32
+    requires rt < 32 && rt2 < 32 && rn < 32
+    ensures result & 0x1f == rt
+    ensures (result >> 10) & 0x1f == rt2
+    ensures (result >> 5) & 0x1f == rn
+    ensures result & 0xffc0_0000 == 0x6d80_0000
+{
+    return 0x6d80_0000 | ((u32(truncating: u64(truncating: units)) & 0x7f) << 15) | ((rt2 & 0x1f) << 10) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+@verify
+public func enc_load_pair_float(_ rt: u32, _ rt2: u32, _ rn: u32, _ units: i64) -> u32
+    requires rt < 32 && rt2 < 32 && rn < 32
+    ensures result & 0x1f == rt
+    ensures (result >> 10) & 0x1f == rt2
+    ensures (result >> 5) & 0x1f == rn
+    ensures result & 0xffc0_0000 == 0x6d40_0000
+{
+    return 0x6d40_0000 | ((u32(truncating: u64(truncating: units)) & 0x7f) << 15) | ((rt2 & 0x1f) << 10) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+
+@verify
+public func enc_test_low_bit(_ rn: u32) -> u32
+    requires rn < 32
+    ensures (result >> 5) & 0x1f == rn
+    ensures result & 0xffff_fc1f == 0x7200_001f
+{ return 0x7200_001f | ((rn & 0x1f) << 5) }
+
+@verify
+public func enc_access_unscaled(_ size: u32, _ store: Bool, _ rt: u32, _ rn: u32, _ offset: i64, float: Bool = false) -> u32
+    requires size < 4 && rt < 32 && rn < 32
+    ensures result & 0x1f == rt
+    ensures (result >> 5) & 0x1f == rn
+    ensures result >> 30 == size
+    ensures result & 0x3b20_0c00 == 0x3800_0000
+{
+    var form: u32 = 0x3840_0000
+    if store { form = 0x3800_0000 }
+    if float { form = form | 0x0400_0000 }
+    return (size << 30) | form | ((u32(truncating: u64(truncating: offset)) & 0x1ff) << 12) | ((rn & 0x1f) << 5) | (rt & 0x1f)
+}
+
+@verify
+public func enc_logical_immediate(_ which: u32, _ rd: u32, _ rn: u32, _ fields: u32) -> u32
+    requires which < 3 && rd < 32 && rn < 32 && fields < 0x2000
+    ensures result & 0x1f == rd
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 10) & 0x1fff == fields
+    ensures result & 0x9f80_0000 == 0x9200_0000
+{
+    var form: u32 = 0x9200_0000
+    if which == 1 { form = 0xb200_0000 }
+    if which == 2 { form = 0xd200_0000 }
+    return form | ((fields & 0x1fff) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+}
+
+@verify
+public func enc_test_pattern(_ wide: Bool, _ rn: u32, _ fields: u32) -> u32
+    requires rn < 32 && fields < 0x2000
+    ensures (result >> 5) & 0x1f == rn
+    ensures (result >> 10) & 0x1fff == fields
+    ensures result & 0x7f80_001f == 0x7200_001f
+    ensures wide == ((result >> 31) == 1)
+{ return width_bit(wide) | 0x7200_001f | ((fields & 0x1fff) << 10) | ((rn & 0x1f) << 5) }

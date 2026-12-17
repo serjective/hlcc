@@ -1,0 +1,48 @@
+import core
+import hlcc_core
+
+public func target_triple(_ target: hlcc_core.Target) -> StaticString {
+    if target.platform == .macos_arm64 { return "arm64-apple-macosx14.0.0" }
+    return target.triple()
+}
+
+public func target_features(_ code: hlcc_core.CodeOptions) -> core.Buffer<u8> {
+    var wanted = core.buffer<u8>(capacity: 48)
+    for byte in core.string_bytes("+v8a") { wanted.append(byte) }
+    if code.explicit_neon { for byte in core.string_bytes(",+neon") { wanted.append(byte) } }
+    if code.general_registers_only { for byte in core.string_bytes(",-fp-armv8,-neon") { wanted.append(byte) } }
+    if code.strict_alignment { for byte in core.string_bytes(",+strict-align") { wanted.append(byte) } }
+    if code.reserved_platform_register { for byte in core.string_bytes(",+reserve-x18") { wanted.append(byte) } }
+    return consume wanted
+}
+
+public func assembly_prefix(_ code: hlcc_core.CodeOptions, _ symbols: borrowing hlcc_core.Interner) -> core.Buffer<u8> {
+    var line = core.buffer<u8>(capacity: 32)
+    if code.assembler_arch.index != 0 {
+        for byte in core.string_bytes(".arch ") { line.append(byte) }
+        for byte in symbols.bytes(code.assembler_arch) { line.append(byte) }
+        line.append(10)
+    }
+    return consume line
+}
+
+// Use the tools from the same LLVM installation as the loaded backend.
+public func assembler_path() -> core.Buffer<u8> {
+    var path = core.buffer<u8>(capacity: 128)
+    unsafe {
+        var info: [*u8; 4] = [nil, nil, nil, nil]
+        if dladdr(LLVMContextCreate, &info[0]) == 0 || info[0] == nil { return consume path }
+        let name = info[0]
+        let length = Int(strlen(name))
+        if length == 0 || name[0] != b'/' { return consume path }
+        var end = length
+        for _ in 0..<2 {
+            while end > 0 && name[end - 1] != b'/' { end -= 1 }
+            if end <= 1 { return consume path }
+            end -= 1
+        }
+        for index in 0..<end { path.append(name[index]) }
+    }
+    for byte in core.string_bytes("/bin/llvm-mc") { path.append(byte) }
+    return consume path
+}

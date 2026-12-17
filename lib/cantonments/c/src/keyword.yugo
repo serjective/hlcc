@@ -1,0 +1,173 @@
+import core
+import hlcc_core
+
+struct KeywordEntry {
+    let spelling: StaticString
+    let kind: TokenKind
+    let first: u8
+    let last: u8 = 4
+}
+func keyword_entries() -> [KeywordEntry; 94] {
+    return [
+        KeywordEntry(spelling: "auto", kind: .kw_auto, first: 0), KeywordEntry(spelling: "break", kind: .kw_break, first: 0),
+        KeywordEntry(spelling: "case", kind: .kw_case, first: 0), KeywordEntry(spelling: "char", kind: .kw_char, first: 0),
+        KeywordEntry(spelling: "const", kind: .kw_const, first: 0), KeywordEntry(spelling: "continue", kind: .kw_continue, first: 0),
+        KeywordEntry(spelling: "default", kind: .kw_default, first: 0), KeywordEntry(spelling: "do", kind: .kw_do, first: 0),
+        KeywordEntry(spelling: "double", kind: .kw_double, first: 0), KeywordEntry(spelling: "else", kind: .kw_else, first: 0),
+        KeywordEntry(spelling: "enum", kind: .kw_enum, first: 0), KeywordEntry(spelling: "extern", kind: .kw_extern, first: 0),
+        KeywordEntry(spelling: "float", kind: .kw_float, first: 0), KeywordEntry(spelling: "for", kind: .kw_for, first: 0),
+        KeywordEntry(spelling: "goto", kind: .kw_goto, first: 0), KeywordEntry(spelling: "if", kind: .kw_if, first: 0),
+        KeywordEntry(spelling: "int", kind: .kw_int, first: 0), KeywordEntry(spelling: "long", kind: .kw_long, first: 0),
+        KeywordEntry(spelling: "register", kind: .kw_register, first: 0), KeywordEntry(spelling: "return", kind: .kw_return, first: 0),
+        KeywordEntry(spelling: "short", kind: .kw_short, first: 0), KeywordEntry(spelling: "signed", kind: .kw_signed, first: 0),
+        KeywordEntry(spelling: "sizeof", kind: .kw_sizeof, first: 0), KeywordEntry(spelling: "static", kind: .kw_static, first: 0),
+        KeywordEntry(spelling: "struct", kind: .kw_struct, first: 0), KeywordEntry(spelling: "switch", kind: .kw_switch, first: 0),
+        KeywordEntry(spelling: "typedef", kind: .kw_typedef, first: 0), KeywordEntry(spelling: "union", kind: .kw_union, first: 0),
+        KeywordEntry(spelling: "unsigned", kind: .kw_unsigned, first: 0), KeywordEntry(spelling: "void", kind: .kw_void, first: 0),
+        KeywordEntry(spelling: "volatile", kind: .kw_volatile, first: 0), KeywordEntry(spelling: "while", kind: .kw_while, first: 0),
+        KeywordEntry(spelling: "inline", kind: .kw_inline, first: 1), KeywordEntry(spelling: "restrict", kind: .kw_restrict, first: 1),
+        KeywordEntry(spelling: "_Bool", kind: .kw_Bool, first: 1), KeywordEntry(spelling: "_Complex", kind: .kw_Complex, first: 1),
+        KeywordEntry(spelling: "_Imaginary", kind: .kw_Imaginary, first: 1),
+        KeywordEntry(spelling: "_Alignas", kind: .kw_Alignas, first: 2), KeywordEntry(spelling: "_Alignof", kind: .kw_Alignof, first: 2),
+        KeywordEntry(spelling: "_Atomic", kind: .kw_Atomic, first: 2), KeywordEntry(spelling: "_Generic", kind: .kw_Generic, first: 2),
+        KeywordEntry(spelling: "_Noreturn", kind: .kw_Noreturn, first: 2),
+        KeywordEntry(spelling: "_Static_assert", kind: .kw_Static_assert, first: 2),
+        KeywordEntry(spelling: "_Thread_local", kind: .kw_Thread_local, first: 2),
+        KeywordEntry(spelling: "alignas", kind: .kw_alignas, first: 4), KeywordEntry(spelling: "alignof", kind: .kw_alignof, first: 4),
+        KeywordEntry(spelling: "bool", kind: .kw_bool, first: 4), KeywordEntry(spelling: "constexpr", kind: .kw_constexpr, first: 4),
+        KeywordEntry(spelling: "false", kind: .kw_false, first: 4), KeywordEntry(spelling: "nullptr", kind: .kw_nullptr, first: 4),
+        KeywordEntry(spelling: "static_assert", kind: .kw_static_assert, first: 4),
+        KeywordEntry(spelling: "thread_local", kind: .kw_thread_local, first: 4),
+        KeywordEntry(spelling: "true", kind: .kw_true, first: 4), KeywordEntry(spelling: "typeof", kind: .kw_typeof, first: 4),
+        KeywordEntry(spelling: "typeof_unqual", kind: .kw_typeof_unqual, first: 4),
+        KeywordEntry(spelling: "_BitInt", kind: .kw_BitInt, first: 4), KeywordEntry(spelling: "_Decimal32", kind: .kw_Decimal32, first: 4),
+        KeywordEntry(spelling: "_Decimal64", kind: .kw_Decimal64, first: 4),
+        KeywordEntry(spelling: "_Decimal128", kind: .kw_Decimal128, first: 4),
+        KeywordEntry(spelling: "__builtin_va_list", kind: .kw_builtin_va_list, first: 0),
+        KeywordEntry(spelling: "__builtin_va_start", kind: .kw_builtin_va_start, first: 0),
+        KeywordEntry(spelling: "__builtin_va_arg", kind: .kw_builtin_va_arg, first: 0),
+        KeywordEntry(spelling: "__builtin_va_end", kind: .kw_builtin_va_end, first: 0),
+        KeywordEntry(spelling: "__builtin_va_copy", kind: .kw_builtin_va_copy, first: 0),
+        KeywordEntry(spelling: "__inline", kind: .kw_inline, first: 0), KeywordEntry(spelling: "__inline__", kind: .kw_inline, first: 0),
+        KeywordEntry(spelling: "__restrict", kind: .kw_restrict, first: 0), KeywordEntry(spelling: "__restrict__", kind: .kw_restrict, first: 0),
+        KeywordEntry(spelling: "__const", kind: .kw_const, first: 0), KeywordEntry(spelling: "__const__", kind: .kw_const, first: 0),
+        KeywordEntry(spelling: "__signed", kind: .kw_signed, first: 0), KeywordEntry(spelling: "__signed__", kind: .kw_signed, first: 0),
+        KeywordEntry(spelling: "__volatile", kind: .kw_volatile, first: 0), KeywordEntry(spelling: "__volatile__", kind: .kw_volatile, first: 0),
+        KeywordEntry(spelling: "__attribute__", kind: .kw_attribute, first: 0), KeywordEntry(spelling: "__attribute", kind: .kw_attribute, first: 0),
+        KeywordEntry(spelling: "__extension__", kind: .kw_extension, first: 0),
+        KeywordEntry(spelling: "__thread", kind: .kw_Thread_local, first: 0),
+        KeywordEntry(spelling: "asm", kind: .kw_asm, first: 9),
+        KeywordEntry(spelling: "__asm", kind: .kw_asm, first: 0), KeywordEntry(spelling: "__asm__", kind: .kw_asm, first: 0),
+        KeywordEntry(spelling: "__alignof", kind: .kw_Alignof, first: 0), KeywordEntry(spelling: "__alignof__", kind: .kw_Alignof, first: 0),
+        KeywordEntry(spelling: "__typeof", kind: .kw_typeof, first: 0), KeywordEntry(spelling: "__typeof__", kind: .kw_typeof, first: 0),
+        KeywordEntry(spelling: "_Float16", kind: .kw_Float16, first: 0),
+        KeywordEntry(spelling: "__uint128_t", kind: .kw_uint128, first: 0), KeywordEntry(spelling: "__int128", kind: .kw_wide, first: 0),
+        KeywordEntry(spelling: "__auto_type", kind: .kw_auto_type, first: 0), KeywordEntry(spelling: "__label__", kind: .kw_local_label, first: 0), KeywordEntry(spelling: "__int128_t", kind: .kw_int128, first: 0),
+        KeywordEntry(spelling: "__func__", kind: .kw_func, first: 0), KeywordEntry(spelling: "__FUNCTION__", kind: .kw_func, first: 0),
+        KeywordEntry(spelling: "__PRETTY_FUNCTION__", kind: .kw_func, first: 0)]
+}
+
+public struct Keywords {
+    // Indexed by symbol number; zero is "not a keyword", otherwise one more than
+    // the entry's position.
+    var by_symbol: core.Buffer<u8>
+    public var harmless_attributes: core.Buffer<u8>
+    public var builtins: Builtins
+    let entries: [KeywordEntry; 94]
+    public func classify(_ symbol: hlcc_core.SymbolId, _ dialect: Dialect) -> TokenKind {
+        if Int(symbol.index) >= self.by_symbol.count() { return .identifier }
+        let slot = self.by_symbol[Int(symbol.index)]
+        if slot == 0 { return .identifier }
+        let entry = self.entries[Int(slot) - 1]
+        if dialect.gnu && (entry.first == 9 || entry.kind == .kw_typeof) { return entry.kind }
+        if dialect.reach() < u32(entry.first) || dialect.rank() > u32(entry.last) { return .identifier }
+        return entry.kind
+    }
+}
+
+func harmless_attribute_names() -> [StaticString; 79] {
+    return ["format", "format_arg", "deprecated", "unavailable", "availability", "noreturn", "nonnull",
+        "unused", "pure", "malloc", "warn_unused_result", "always_inline", "noinline", "cold", "hot", "nothrow", "returns_twice",
+        "sentinel", "alloc_size", "alloc_align", "nodebug", "artificial", "leaf", "access", "returns_nonnull", "noescape",
+        "disable_tail_calls", "not_tail_called", "enum_extensibility", "flag_enum", "swift_name", "swift_private", "diagnose_if",
+        "warning", "fallthrough", "no_sanitize", "no_sanitize_address", "used", "visibility", "swift_attr", "swift_async",
+        "unsafe_buffer_usage", "enable_if", "overloadable", "may_alias", "cdecl", "stdcall", "fastcall", "regparm", "optimize", "weak", "section", "alias", "constructor", "destructor", "naked", "cleanup",
+        "no_instrument_function", "no_profile_instrument_function", "noclone", "assume_aligned", "const", "designated_init", "nonstring",
+        "counted_by", "externally_visible", "no_sanitize_thread", "no_sanitize_undefined", "no_sanitize_coverage", "no_address_safety_analysis",
+        "no_split_stack", "noipa", "no_icf", "transparent_union", "flatten",
+        "patchable_function_entry", "zero_call_used_regs", "disable_sanitizer_instrumentation", "error"]
+}
+
+func unchecked_by(_ name: ReadSpan<u8>) -> u16 {
+    if core.bytes_equal(name, core.string_bytes("undefined")) { return hlcc_core.check_all }
+    return hlcc_core.check_named(name)
+}
+
+func unsanitized_by(_ name: ReadSpan<u8>) -> u8 {
+    if core.bytes_equal(name, core.string_bytes("address")) || core.bytes_equal(name, core.string_bytes("kernel-address")) { return hlcc_core.sanitize_address }
+    if core.bytes_equal(name, core.string_bytes("hwaddress")) || core.bytes_equal(name, core.string_bytes("kernel-hwaddress")) { return hlcc_core.sanitize_hwaddress }
+    if core.bytes_equal(name, core.string_bytes("thread")) { return hlcc_core.sanitize_thread }
+    if core.bytes_equal(name, core.string_bytes("coverage")) { return hlcc_core.sanitize_coverage | hlcc_core.sanitize_comparisons }
+    return 0
+}
+
+public func attribute_known(_ name: ReadSpan<u8>) -> Bool {
+    var bare = name
+    if bare.count > 4 && bare[0] == 95 && bare[1] == 95 && bare[bare.count - 1] == 95 && bare[bare.count - 2] == 95 {
+        bare = bare[2..<bare.count - 2]
+    }
+    let honoured: [StaticString; 5] = ["aligned", "packed", "gnu_inline", "mode", "vector_size"]
+    for known in honoured {
+        if core.bytes_equal(bare, core.string_bytes(known)) { return true }
+    }
+    for known in harmless_attribute_names() {
+        if core.bytes_equal(bare, core.string_bytes(known)) { return true }
+    }
+    return false
+}
+
+public func builtin_known(_ name: ReadSpan<u8>) -> Bool {
+    for entry in builtin_entries() {
+        if core.bytes_equal(name, core.string_bytes(entry.spelling)) { return true }
+    }
+    let variable: [StaticString; 5] = ["__builtin_va_start", "__builtin_va_arg", "__builtin_va_end", "__builtin_va_copy", "__builtin_va_list"]
+    for known in variable {
+        if core.bytes_equal(name, core.string_bytes(known)) { return true }
+    }
+    return false
+}
+public func keywords(_ symbols: inout hlcc_core.Interner) -> Result<Keywords, hlcc_core.Diagnostic> {
+    let entries = keyword_entries()
+    var by_symbol = core.buffer<u8>(capacity: 128)
+    var position: u8 = 0
+    for entry in entries {
+        position += 1
+        let symbol = symbols.intern(core.string_bytes(entry.spelling))?
+        while by_symbol.count() <= Int(symbol.index) { by_symbol.append(0) }
+        by_symbol[Int(symbol.index)] = position
+    }
+    let names = harmless_attribute_names()
+    var harmless = core.buffer<u8>(capacity: 256)
+    var spelled = core.buffer<u8>(capacity: 32)
+    for name in names {
+        for form in 0..<2 {
+            spelled.clear()
+            if form == 1 { spelled.append(95); spelled.append(95) }
+            for byte in core.string_bytes(name) { spelled.append(byte) }
+            if form == 1 { spelled.append(95); spelled.append(95) }
+            let symbol = symbols.intern(spelled.span())?
+            while harmless.count() <= Int(symbol.index) { harmless.append(0) }
+            harmless[Int(symbol.index)] = 1
+        }
+    }
+    let layout: [StaticString; 10] = ["aligned", "__aligned__", "packed", "__packed__", "gnu_inline", "__gnu_inline__", "mode", "__mode__", "vector_size", "__vector_size__"]
+    var which = 0
+    for name in layout {
+        let symbol = symbols.intern(core.string_bytes(name))?
+        while harmless.count() <= Int(symbol.index) { harmless.append(0) }
+        harmless[Int(symbol.index)] = u8(2 + which / 2)
+        which += 1
+    }
+    let known = builtins(&symbols)?
+    return .ok(Keywords(by_symbol: consume by_symbol, harmless_attributes: consume harmless, builtins: consume known, entries: entries))
+}

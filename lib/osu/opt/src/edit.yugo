@@ -1,0 +1,392 @@
+import core
+import hlcc_core
+
+const made_constant: u32 = 0x8000_0000
+struct Edit {
+    let count: u32
+    var replace: core.Buffer<u32>
+    var dropped: core.Buffer<Bool>
+    var dead: core.Buffer<Bool>
+    var extra_block: core.Buffer<u32>
+    var extra_type: core.Buffer<u32>
+    var constants: core.Buffer<hlcc_core.Instruction>
+    var handed_from: core.Buffer<u32>
+    var handed_value: core.Buffer<u32>
+    // Multiway and assembly edges cannot carry block arguments. Route them through a jump
+    // that supplies the values.
+    var hop_word: core.Buffer<u32>
+    var hop_first: core.Buffer<u32>
+    var hop_count: core.Buffer<u32>
+    var hop_values: core.Buffer<u32>
+    var straight: core.Buffer<u32>
+    var joined: core.Buffer<u32>
+    // A way out of a jump or branch that goes somewhere else with other
+    // values: for the way's key (the instruction times two, plus which way),
+    // zero or one plus a number; that number's block (from one) and values.
+    // Empty when no way is sent elsewhere.
+    var toward_at: core.Buffer<u32>
+    var toward_block: core.Buffer<u32>
+    var toward_first: core.Buffer<u32>
+    var toward_count: core.Buffer<u32>
+    var toward_values: core.Buffer<u32>
+    var fork: core.Buffer<u32>
+    var inverted: core.Buffer<u32>
+    var changed: Bool = false
+
+    func resolve(_ value: u32) -> u32 {
+        var current = value
+        var steps = 0
+        while current != 0 && current <= self.count && self.replace[Int(current)] != 0 && steps < 1_000_000 {
+            current = self.replace[Int(current)]
+            steps += 1
+        }
+        return current
+    }
+
+    mutating func shorten() {
+        let count = Int(self.count)
+        for value in 1..<count + 1 {
+            if self.replace[value] == 0 { continue }
+            var last = self.replace[value]
+            var steps = 0
+            while last != 0 && Int(last) <= count && self.replace[Int(last)] != 0 && steps <= count {
+                last = self.replace[Int(last)]
+                steps += 1
+            }
+            var current = value
+            while self.replace[current] != last {
+                let next = Int(self.replace[current])
+                self.replace[current] = last
+                if next == 0 || next > count { break }
+                current = next
+            }
+        }
+    }
+
+    mutating func constant(_ ty: hlcc_core.TypeId, _ bits: u64) -> u32 {
+        self.constants.append(hlcc_core.Instruction(opcode: .constant, ty: ty, a: u32(truncating: bits), b: u32(truncating: bits >> 32)))
+        return made_constant + u32(self.constants.count() - 1)
+    }
+
+    mutating func parameter(_ block: u32, _ ty: hlcc_core.TypeId) -> u32 {
+        self.extra_block.append(block)
+        self.extra_type.append(ty.index)
+        return self.count + u32(self.extra_block.count())
+    }
+}
+func edit_for(_ f: borrowing hlcc_core.MirFunction) -> Edit {
+    let count = f.instructions.count()
+    return Edit(count: u32(count), replace: core.buffer_repeating<u32>(0, count: count + 1), dropped: core.buffer_repeating<Bool>(false, count: count),
+        dead: core.buffer_repeating<Bool>(false, count: f.blocks.count()), extra_block: core.buffer<u32>(capacity: 0), extra_type: core.buffer<u32>(capacity: 0),
+        constants: core.buffer<hlcc_core.Instruction>(capacity: 0), handed_from: core.buffer<u32>(capacity: 0), handed_value: core.buffer<u32>(capacity: 0),
+        hop_word: core.buffer<u32>(capacity: 0), hop_first: core.buffer<u32>(capacity: 0), hop_count: core.buffer<u32>(capacity: 0),
+        hop_values: core.buffer<u32>(capacity: 0), straight: core.buffer_repeating<u32>(0, count: count),
+        joined: core.buffer_repeating<u32>(0, count: f.blocks.count()),
+        toward_at: core.buffer<u32>(capacity: 0), toward_block: core.buffer<u32>(capacity: 0), toward_first: core.buffer<u32>(capacity: 0),
+        toward_count: core.buffer<u32>(capacity: 0), toward_values: core.buffer<u32>(capacity: 0), fork: core.buffer_repeating<u32>(0, count: count),
+        inverted: core.buffer_repeating<u32>(0, count: count))
+}
+
+func with_operands(_ made: hlcc_core.Instruction, _ a: u32, _ b: u32) -> hlcc_core.Instruction {
+    return hlcc_core.Instruction(opcode: made.opcode, overflow: made.overflow, predicate: made.predicate, signed: made.signed, volatile: made.volatile,
+        atomic: made.atomic, ty: made.ty, a: a, b: b, span: made.span)
+}
+
+struct Writer {
+    var out: hlcc_core.MirFunction
+    var value: core.Buffer<u32>
+    var extra: core.Buffer<u32>
+    var constant: core.Buffer<u32>
+    var block: core.Buffer<u32>
+    var hop_at: core.Buffer<u32>
+    var hop_block: core.Buffer<u32>
+    var extra_start: core.Buffer<u32>
+    var extra_list: core.Buffer<u32>
+    var handed_start: core.Buffer<u32>
+    var handed_list: core.Buffer<u32>
+    func name(_ edit: borrowing Edit, _ old: u32) -> u32 {
+        let value = edit.resolve(old)
+        if value == 0 { return 0 }
+        if value >= made_constant { return self.constant[Int(value - made_constant)] }
+        if value > edit.count { return self.extra[Int(value - edit.count) - 1] }
+        return self.value[Int(value)]
+    }
+    mutating func put(_ f: borrowing hlcc_core.MirFunction, _ made: hlcc_core.Instruction, _ from: Int) {
+        self.out.instructions.append(made)
+        if f.traced {
+            if from >= 0 && from < f.places.count() { self.out.places.append(f.places[from]) } else { self.out.places.append(f.origin) }
+        }
+    }
+
+    mutating func hand_over(_ f: borrowing hlcc_core.MirFunction, _ edit: borrowing Edit, _ way: Way, _ from: u32, _ which: u32) {
+        let sent = self.sent(edit, from, which)
+        if sent != 0 {
+            self.out.pool.append(edit.toward_count[sent - 1])
+            for index in 0..<Int(edit.toward_count[sent - 1]) { self.out.pool.append(self.name(edit, edit.toward_values[Int(edit.toward_first[sent - 1]) + index])) }
+            return
+        }
+        let target = f.blocks[Int(way.target) - 1]
+        let at = self.out.pool.count()
+        self.out.pool.append(0)
+        var count: u32 = 0
+        for position in 0..<way.count {
+            if edit.dropped[Int(target.first) + position] { continue }
+            self.out.pool.append(self.name(edit, f.pool[way.first + position]))
+            count += 1
+        }
+        let key = Int(from * 2 + which)
+        if key + 1 < self.handed_start.count() {
+            for at in Int(self.handed_start[key])..<Int(self.handed_start[key + 1]) {
+                self.out.pool.append(self.name(edit, edit.handed_value[Int(self.handed_list[at])]))
+                count += 1
+            }
+        }
+        self.out.pool[at] = count
+    }
+
+    func sent(_ edit: borrowing Edit, _ from: u32, _ which: u32) -> Int {
+        let key = Int(from * 2 + which)
+        if key >= edit.toward_at.count() { return 0 }
+        return Int(edit.toward_at[key])
+    }
+
+    func leads_to(_ edit: borrowing Edit, _ way: Way, _ from: u32, _ which: u32) -> u32 {
+        let sent = self.sent(edit, from, which)
+        if sent != 0 { return self.block[Int(edit.toward_block[sent - 1]) - 1] }
+        return self.block[Int(way.target) - 1]
+    }
+
+    func block_at(_ f: borrowing hlcc_core.MirFunction, _ word: Int) -> u32 {
+        if self.hop_at.count() != 0 && self.hop_at[word] != 0 { return self.hop_block[Int(self.hop_at[word]) - 1] }
+        return self.block[Int(f.pool[word]) - 1]
+    }
+
+    mutating func instruction(_ f: borrowing hlcc_core.MirFunction, _ edit: borrowing Edit, _ index: Int, _ scratch: inout core.Buffer<Way>) {
+        let made = f.instructions[index]
+        var a = made.a
+        var b = made.b
+        switch made.opcode {
+        case .parameter, .constant, .slot, .global_address, .function_address, .stack_save, .frame_address, .return_address,
+             .variable_arguments, .barrier, .unreachable, .register_read:
+            a = made.a
+        case .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .compare,
+             .float_add, .float_subtract, .float_multiply, .float_divide, .float_compare, .offset, .table_lookup, .polynomial_multiply, .join:
+            a = self.name(edit, made.a)
+            b = self.name(edit, made.b)
+        case .extend, .truncate, .pointer_to_integer, .integer_to_pointer, .float_negate, .float_convert, .integer_to_float,
+             .float_to_integer, .float_saturate, .splat, .reinterpret, .is_constant, .stack_restore, .argument_record, .load, .stack_allocate, .piece, .byte_swap, .leading_zeros, .trailing_zeros, .extract, .reduce_add, .part:
+            a = self.name(edit, made.a)
+        case .store, .atomic_update:
+            a = self.name(edit, made.a)
+            self.out.pool[Int(made.b)] = self.name(edit, f.pool[Int(made.b)])
+        case .copy, .fill, .atomic_replace, .select, .float_fused:
+            a = self.name(edit, made.a)
+            self.out.pool[Int(made.b)] = self.name(edit, f.pool[Int(made.b)])
+            self.out.pool[Int(made.b) + 1] = self.name(edit, f.pool[Int(made.b) + 1])
+        case .call:
+            if case .some(let list) = f.list(Int(made.b)) { for position in 0..<list.count { self.out.pool[list.first + position] = self.name(edit, f.pool[list.first + position]) } }
+        case .call_indirect:
+            a = self.name(edit, made.a)
+            if case .some(let list) = f.list(Int(made.b) + 1) { for position in 0..<list.count { self.out.pool[list.first + position] = self.name(edit, f.pool[list.first + position]) } }
+        case .ret:
+            a = self.name(edit, made.a)
+            if made.b != 0 {
+                if case .some(let rest) = f.list(Int(made.b) - 1) { for position in 0..<rest.count { self.out.pool[rest.first + position] = self.name(edit, f.pool[rest.first + position]) } }
+            }
+        case .assembly, .assembly_branch:
+            let at = Int(made.a)
+            for position in 0..<Int(f.pool[at + 4]) {
+                let entry = at + 5 + position * 6
+                self.out.pool[entry + 2] = self.name(edit, f.pool[entry + 2])
+            }
+            if made.opcode == .assembly_branch {
+                ways(f, index, &scratch)
+                for way in scratch.span() { self.out.pool[Int(way.word)] = self.block_at(f, Int(way.word)) }
+            }
+        case .multiway, .dispatch:
+            ways(f, index, &scratch)
+            if edit.straight[index] != 0 {
+                let way = scratch[Int(edit.straight[index]) - 1]
+                let at = u32(self.out.pool.count())
+                let target = self.block_at(f, Int(way.word))
+                self.out.pool.append(0)
+                self.put(f, hlcc_core.Instruction(opcode: .jump, a: target, b: at, span: made.span), index)
+                return
+            }
+            a = self.name(edit, made.a)
+            for way in scratch.span() { self.out.pool[Int(way.word)] = self.block_at(f, Int(way.word)) }
+        case .jump:
+            ways(f, index, &scratch)
+            if edit.fork[index] != 0 {
+                let condition = self.name(edit, edit.fork[index])
+                let at = u32(self.out.pool.count())
+                self.out.pool.append(self.leads_to(edit, scratch[0], u32(index), 0))
+                self.hand_over(f, edit, scratch[0], u32(index), 0)
+                self.out.pool.append(self.leads_to(edit, scratch[0], u32(index), 1))
+                self.hand_over(f, edit, scratch[0], u32(index), 1)
+                self.put(f, hlcc_core.Instruction(opcode: .branch, a: condition, b: at, span: made.span), index)
+                return
+            }
+            b = u32(self.out.pool.count())
+            a = self.leads_to(edit, scratch[0], u32(index), 0)
+            self.hand_over(f, edit, scratch[0], u32(index), 0)
+        case .branch:
+            ways(f, index, &scratch)
+            if edit.straight[index] != 0 {
+                let which = edit.straight[index] - 1
+                let at = u32(self.out.pool.count())
+                self.hand_over(f, edit, scratch[Int(which)], u32(index), which)
+                self.put(f, hlcc_core.Instruction(opcode: .jump, a: self.leads_to(edit, scratch[Int(which)], u32(index), which), b: at, span: made.span), index)
+                return
+            }
+            a = self.name(edit, made.a)
+            var taken: u32 = 0
+            if edit.inverted[index] != 0 {
+                a = self.name(edit, edit.inverted[index])
+                taken = 1
+            }
+            b = u32(self.out.pool.count())
+            self.out.pool.append(self.leads_to(edit, scratch[Int(taken)], u32(index), taken))
+            self.hand_over(f, edit, scratch[Int(taken)], u32(index), taken)
+            self.out.pool.append(self.leads_to(edit, scratch[Int(1 - taken)], u32(index), 1 - taken))
+            self.hand_over(f, edit, scratch[Int(1 - taken)], u32(index), 1 - taken)
+        }
+        self.put(f, with_operands(made, a, b), index)
+    }
+}
+
+func grouped_starts(_ keys: borrowing core.Buffer<u32>, _ limit: Int) -> core.Buffer<u32> {
+    var starts = core.buffer_repeating<u32>(0, count: limit + 1)
+    for index in 0..<keys.count() { if Int(keys[index]) < limit { starts[Int(keys[index]) + 1] += 1 } }
+    for key in 0..<limit { starts[key + 1] += starts[key] }
+    return consume starts
+}
+func grouped(_ keys: borrowing core.Buffer<u32>, _ limit: Int) -> core.Buffer<u32> {
+    var next = grouped_starts(keys, limit)
+    var list = core.buffer_repeating<u32>(0, count: keys.count())
+    for index in 0..<keys.count() {
+        let key = Int(keys[index])
+        if key >= limit { continue }
+        list[Int(next[key])] = u32(index)
+        next[key] += 1
+    }
+    return consume list
+}
+
+func apply(_ f: borrowing hlcc_core.MirFunction, _ edit: borrowing Edit) -> hlcc_core.MirFunction {
+    let blocks = f.blocks.count()
+    var writer = Writer(out: hlcc_core.shell_of(f), value: core.buffer_repeating<u32>(0, count: Int(edit.count) + 1),
+        extra: core.buffer_repeating<u32>(0, count: edit.extra_block.count()), constant: core.buffer_repeating<u32>(0, count: edit.constants.count()),
+        block: core.buffer_repeating<u32>(0, count: blocks), hop_at: core.buffer<u32>(capacity: 0), hop_block: core.buffer<u32>(capacity: edit.hop_word.count()),
+        extra_start: grouped_starts(edit.extra_block, blocks + 1), extra_list: grouped(edit.extra_block, blocks + 1),
+        handed_start: grouped_starts(edit.handed_from, Int(edit.count) * 2 + 2), handed_list: grouped(edit.handed_from, Int(edit.count) * 2 + 2))
+    for word in f.pool.span() { writer.out.pool.append(word) }
+    // Preserve block IDs but emit definitions before uses. A use can have a lower block
+    // number than its definition.
+    var sequence = core.buffer<u32>(capacity: blocks)
+    var placed = core.buffer_repeating<Bool>(false, count: blocks)
+    let shape = shape_taking(f, edit.straight)
+    for position in 0..<shape.order.count() {
+        let block = Int(shape.order[position])
+        if !edit.dead[block] { sequence.append(u32(block)); placed[block] = true }
+    }
+    let none: u32 = 0xffff_ffff
+    var standing = core.buffer_repeating<u32>(none, count: Int(edit.count) + 1)
+    for block in 0..<blocks { if !edit.dead[block] && !placed[block] && f.blocks[block].count != 0 { standing[Int(f.blocks[block].first)] = u32(block) } }
+    for at in 0..<standing.count() { if standing[at] != none { sequence.append(standing[at]) } }
+    for block in 0..<blocks { if !edit.dead[block] && !placed[block] && f.blocks[block].count == 0 { sequence.append(u32(block)) } }
+    var next_block: u32 = 0
+    var next_value: u32 = 0
+    for block in 0..<blocks {
+        if edit.dead[block] { continue }
+        next_block += 1
+        writer.block[block] = next_block
+    }
+    for position in 0..<sequence.count() {
+        let block = Int(sequence[position])
+        let old = f.blocks[block]
+        let leading = f.parameter_count(old)
+        for index in Int(old.first)..<Int(old.first) + leading {
+            if !edit.dropped[index] { next_value += 1; writer.value[index + 1] = next_value }
+        }
+        for at in Int(writer.extra_start[block + 1])..<Int(writer.extra_start[block + 2]) {
+            next_value += 1
+            writer.extra[Int(writer.extra_list[at])] = next_value
+        }
+        if block == 0 { for made in 0..<edit.constants.count() { next_value += 1; writer.constant[made] = next_value } }
+        for index in Int(old.first) + leading..<Int(old.first) + Int(old.count) {
+            if !edit.dropped[index] { next_value += 1; writer.value[index + 1] = next_value }
+        }
+        var tail = edit.joined[block]
+        while tail != 0 {
+            let more = f.blocks[Int(tail) - 1]
+            for index in Int(more.first) + f.parameter_count(more)..<Int(more.first) + Int(more.count) {
+                if !edit.dropped[index] { next_value += 1; writer.value[index + 1] = next_value }
+            }
+            tail = edit.joined[Int(tail) - 1]
+        }
+    }
+    if edit.hop_word.count() != 0 {
+        writer.hop_at = core.buffer_repeating<u32>(0, count: f.pool.count())
+        for hop in 0..<edit.hop_word.count() {
+            writer.hop_at[Int(edit.hop_word[hop])] = u32(hop) + 1
+            next_block += 1
+            writer.hop_block.append(next_block)
+        }
+    }
+    var types = core.buffer<hlcc_core.TypeId>(capacity: 8)
+    for block in 0..<blocks {
+        if edit.dead[block] { continue }
+        types.clear()
+        let old = f.blocks[block]
+        let leading = f.parameter_count(old)
+        for index in Int(old.first)..<Int(old.first) + leading { if !edit.dropped[index] { types.append(f.instructions[index].ty) } }
+        for at in Int(writer.extra_start[block + 1])..<Int(writer.extra_start[block + 2]) { types.append(hlcc_core.TypeId(index: edit.extra_type[Int(writer.extra_list[at])])) }
+        _ = writer.out.block_taking(types.span())
+    }
+    for _ in 0..<edit.hop_word.count() { _ = writer.out.block() }
+    var scratch = core.buffer<Way>(capacity: 8)
+    for position in 0..<sequence.count() {
+        let block = Int(sequence[position])
+        let slot = Int(writer.block[block]) - 1
+        let old = f.blocks[block]
+        let leading = f.parameter_count(old)
+        let first = writer.out.instructions.count()
+        writer.out.blocks[slot].first = u32(first)
+        writer.out.blocks[slot].begun = true
+        for index in Int(old.first)..<Int(old.first) + leading { if !edit.dropped[index] { writer.put(f, f.instructions[index], index) } }
+        for at in Int(writer.extra_start[block + 1])..<Int(writer.extra_start[block + 2]) {
+            let extra = Int(writer.extra_list[at])
+            writer.put(f, hlcc_core.Instruction(opcode: .parameter, ty: hlcc_core.TypeId(index: edit.extra_type[extra])), -1)
+        }
+        if block == 0 { for made in 0..<edit.constants.count() { writer.put(f, edit.constants[made], -1) } }
+        for index in Int(old.first) + leading..<Int(old.first) + Int(old.count) {
+            if !edit.dropped[index] { writer.instruction(f, edit, index, &scratch) }
+        }
+        var tail = edit.joined[block]
+        while tail != 0 {
+            let more = f.blocks[Int(tail) - 1]
+            for index in Int(more.first) + f.parameter_count(more)..<Int(more.first) + Int(more.count) {
+                if !edit.dropped[index] { writer.instruction(f, edit, index, &scratch) }
+            }
+            tail = edit.joined[Int(tail) - 1]
+        }
+        writer.out.blocks[slot].count = u32(writer.out.instructions.count() - first)
+    }
+    for hop in 0..<edit.hop_word.count() {
+        let slot = Int(writer.hop_block[hop]) - 1
+        writer.out.blocks[slot].first = u32(writer.out.instructions.count())
+        writer.out.blocks[slot].begun = true
+        writer.out.blocks[slot].count = 1
+        let at = u32(writer.out.pool.count())
+        writer.out.pool.append(edit.hop_count[hop])
+        for index in 0..<Int(edit.hop_count[hop]) { writer.out.pool.append(writer.name(edit, edit.hop_values[Int(edit.hop_first[hop]) + index])) }
+        writer.put(f, hlcc_core.Instruction(opcode: .jump, a: writer.block[Int(f.pool[Int(edit.hop_word[hop])]) - 1], b: at), -1)
+    }
+    for index in 0..<writer.out.variables.count() {
+        let variable = writer.out.variables[index]
+        writer.out.variables[index] = hlcc_core.DebugVariable(name: variable.name, ty: variable.ty, place: variable.place,
+            storage: hlcc_core.ValueId(index: writer.name(edit, variable.storage.index)), argument: variable.argument, scope: variable.scope)
+    }
+    return core.replace(&writer.out, hlcc_core.declaration(f.name, f.signature))
+}

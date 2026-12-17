@@ -1,0 +1,469 @@
+import core
+
+public struct OutputSection {
+    let name: u32
+    let name_length: u32
+    public var kind: u32
+    public var flags: u64
+    var rank: u8
+    public var alignment: u64 = 1
+    public var size: u64 = 0
+    public var address: u64 = 0
+    public var offset: u64 = 0
+    var link: u32 = 0
+    var info: u32 = 0
+    var entry_size: u64 = 0
+    var outer: Bool = false
+    var description: u32 = 0
+    var parent: u32 = 0
+    var grouped: Bool = false
+    var bare: Bool = false
+    var load: u64 = 0
+}
+
+struct Placement {
+    let section: u32 = 0
+    let offset: u64 = 0
+    let pool: u32 = 0
+    let frames: Bool = false
+    let folded: Bool = false
+}
+
+struct Prioritized {
+    let section: u32
+    let priority: u32
+    let file: u32
+    let number: u32
+}
+
+func name_priority(_ name: ReadSpan<u8>) -> u32 {
+    var at = name.count
+    while at > 0 && name[at - 1] >= 48 && name[at - 1] <= 57 { at -= 1 }
+    if at == name.count || at == 0 || name[at - 1] != 46 || name.count - at > 5 { return 65535 }
+    var value: u32 = 0
+    for i in at..<name.count { value = value * 10 + u32(name[i] - 48) }
+    return value
+}
+
+struct Segment {
+    let kind: u32
+    let flags: u32
+    var offset: u64 = 0
+    var address: u64 = 0
+    var file_size: u64 = 0
+    var memory_size: u64 = 0
+    var alignment: u64 = 1
+    var load_delta: u64 = 0
+}
+let image_base: u64 = 0x20_0000
+
+@inline(.always) func align_up(_ value: u64, _ alignment: u64) -> u64 {
+    if alignment <= 1 { return value }
+    return (value + alignment - 1) & ~(alignment - 1)
+}
+func starts_with(_ name: ReadSpan<u8>, _ prefix: StaticString) -> Bool {
+    let wanted = core.string_bytes(prefix)
+    return name.count >= wanted.count && core.bytes_equal(name[0..<wanted.count], wanted)
+}
+
+func output_name(_ name: ReadSpan<u8>) -> ReadSpan<u8> from name {
+    let families: [StaticString; 12] = [".text", ".data.rel.ro", ".data", ".rodata", ".bss.rel.ro", ".bss",
+        ".init_array", ".fini_array", ".preinit_array", ".tbss", ".tdata", ".gcc_except_table"]
+    for family in families {
+        let stem = core.string_bytes(family)
+        // A section named exactly like a family is that family: ".data.rel.ro"
+        // must not fall to the shorter ".data" that comes later in the list.
+        if core.bytes_equal(name, stem) { return name }
+        if name.count > stem.count && name[stem.count] == 46 && core.bytes_equal(name[0..<stem.count], stem) {
+            return name[0..<stem.count]
+        }
+    }
+    return name
+}
+
+func section_rank(_ kind: u32, _ flags: u64) -> Int {
+    if flags & flag_alloc == 0 { return 9 }
+    if flags & flag_exec != 0 { return 3 }
+    if flags & flag_write == 0 { if kind == section_note { return 1 } else { return 2 } }
+    if flags & flag_tls != 0 { if kind == section_nobits { return 5 } else { return 4 } }
+    if kind == section_preinit_array || kind == section_init_array || kind == section_fini_array { return 6 }
+    if kind == section_nobits { return 8 }
+    return 7
+}
+
+func special_name(_ name: ReadSpan<u8>, _ prefix: StaticString, dotted: Bool) -> Bool {
+    let wanted = core.string_bytes(prefix)
+    if core.bytes_equal(name, wanted) { return true }
+    return dotted && name.count > wanted.count && name[wanted.count] == 46 && core.bytes_equal(name[0..<wanted.count], wanted)
+}
+
+func special_section_flags(_ name: ReadSpan<u8>) -> u64 {
+    let written = flag_alloc | flag_write
+    let code = flag_alloc | flag_exec
+    if special_name(name, ".text", dotted: true) || special_name(name, ".init", dotted: false) ||
+        special_name(name, ".fini", dotted: false) || special_name(name, ".plt", dotted: false) { return code }
+    if special_name(name, ".rodata", dotted: true) || special_name(name, ".rodata1", dotted: false) { return flag_alloc }
+    if special_name(name, ".tdata", dotted: true) || special_name(name, ".tbss", dotted: true) { return written | flag_tls }
+    if special_name(name, ".data", dotted: true) || special_name(name, ".data1", dotted: false) || special_name(name, ".bss", dotted: true) ||
+        special_name(name, ".got", dotted: false) || special_name(name, ".init_array", dotted: true) ||
+        special_name(name, ".fini_array", dotted: true) || special_name(name, ".preinit_array", dotted: true) ||
+        special_name(name, ".noinit", dotted: true) || special_name(name, ".persistent", dotted: true) ||
+        special_name(name, ".persistent.bss", dotted: false) || special_name(name, ".gnu.linkonce.b", dotted: true) ||
+        special_name(name, ".gnu.linkonce.n", dotted: true) || special_name(name, ".gnu.linkonce.p", dotted: true) { return written }
+    return 0
+}
+
+func special_section_kind(_ name: ReadSpan<u8>) -> u32 {
+    if special_section_flags(name) == 0 { return 0 }
+    if special_name(name, ".bss", dotted: true) || special_name(name, ".tbss", dotted: true) || special_name(name, ".noinit", dotted: true) ||
+        special_name(name, ".persistent.bss", dotted: false) || special_name(name, ".gnu.linkonce.b", dotted: true) ||
+        special_name(name, ".gnu.linkonce.n", dotted: true) { return section_nobits }
+    if special_name(name, ".init_array", dotted: true) { return section_init_array }
+    if special_name(name, ".fini_array", dotted: true) { return section_fini_array }
+    if special_name(name, ".preinit_array", dotted: true) { return section_preinit_array }
+    return section_progbits
+}
+
+let output_index_from: Int = 64
+
+extension Link {
+    func package_note_size() -> u64 { return u64(16 + (self.package_metadata.count() + 1 + 3) / 4 * 4) }
+
+    func stack_segment() -> Segment {
+        var access: u32 = 6
+        if self.exec_stack { access = 7 }
+        return Segment(kind: segment_gnu_stack, flags: access, memory_size: self.stack_size, alignment: 16)
+    }
+    func output_section_name(_ number: Int) -> ReadSpan<u8> from self {
+        let row = self.outputs[number]
+        let all = self.names.span()
+        return all[Int(row.name)..<Int(row.name) + Int(row.name_length)]
+    }
+
+    mutating func description_output(_ description: u32, kind: u32, flags: u64) -> u32 {
+        for i in 0..<self.outputs.count() {
+            if self.outputs[i].description == description && self.outputs[i].kind == kind && (self.outputs[i].flags == flags || self.relocatable) {
+                return u32(i + 1)
+            }
+        }
+        let output = self.script.items[Int(self.script_matcher.descriptions[Int(description) - 1].output)]
+        let at = u32(self.names.count())
+        let name = self.script.span(output.name_at, output.name_length)
+        for byte in name { self.names.append(byte) }
+        var made = OutputSection(name: at, name_length: output.name_length, kind: kind, flags: flags, rank: u8(section_rank(kind, flags)))
+        made.description = description
+        self.outputs.append(made)
+        return u32(self.outputs.count())
+    }
+
+    mutating func output_alone(_ name: ReadSpan<u8>, kind: u32) -> u32 {
+        let at = u32(self.names.count())
+        for byte in name { self.names.append(byte) }
+        var made = OutputSection(name: at, name_length: u32(name.count), kind: kind, flags: 0, rank: u8(section_rank(kind, 0)))
+        made.grouped = true
+        self.outputs.append(made)
+        return u32(self.outputs.count())
+    }
+
+    mutating func output_by_name(_ name: ReadSpan<u8>, kind: u32) -> u32 {
+        if self.outputs.count() < output_index_from {
+            for i in 0..<self.outputs.count() { if self.is_output_by_name(i, name, kind: kind) { return u32(i + 1) } }
+        } else {
+            let found = self.outputs_named(name)
+            for k in 0..<found.count() { if self.is_output_by_name(Int(found[k]), name, kind: kind) { return found[k] + 1 } }
+        }
+        return self.output_for(name, kind: kind, flags: 0)
+    }
+    func is_output_by_name(_ i: Int, _ name: ReadSpan<u8>, kind: u32) -> Bool {
+        if self.outputs[i].grouped || self.outputs[i].description != 0 || self.outputs[i].outer { return false }
+        return self.outputs[i].kind == kind && core.bytes_equal(self.output_section_name(i), name)
+    }
+    func is_output_for(_ i: Int, _ name: ReadSpan<u8>, kind: u32, flags: u64) -> Bool {
+        return self.outputs[i].kind == kind && self.outputs[i].flags == flags && self.outputs[i].description == 0 && !self.outputs[i].outer &&
+            core.bytes_equal(self.output_section_name(i), name)
+    }
+
+    mutating func outputs_named(_ name: ReadSpan<u8>) -> core.Buffer<u32> {
+        if self.named_outputs.count() < self.outputs.count() * 2 + 2 || self.named_count > self.outputs.count() {
+            var room = 256
+            while room < self.outputs.count() * 4 { room = room * 2 }
+            self.named_outputs = core.buffer_zeroed<u32>(count: room)
+            self.named_count = 0
+        }
+        let mask = u64(self.named_outputs.count() - 1)
+        while self.named_count < self.outputs.count() {
+            var slot = Int(name_hash(self.output_section_name(self.named_count)) & mask)
+            while self.named_outputs[slot] != 0 { slot = (slot + 1) & Int(mask) }
+            self.named_outputs[slot] = u32(self.named_count + 1)
+            self.named_count += 1
+        }
+        var found = core.buffer<u32>(capacity: 2)
+        var slot = Int(name_hash(name) & mask)
+        while self.named_outputs[slot] != 0 {
+            let i = self.named_outputs[slot] - 1
+            if core.bytes_equal(self.output_section_name(Int(i)), name) {
+                found.append(i)
+                var k = found.count() - 1
+                while k > 0 && found[k - 1] > found[k] {
+                    let moved = found[k]
+                    found[k] = found[k - 1]
+                    found[k - 1] = moved
+                    k -= 1
+                }
+            }
+            slot = (slot + 1) & Int(mask)
+        }
+        return consume found
+    }
+
+    mutating func output_for(_ name: ReadSpan<u8>, kind: u32, flags: u64) -> u32 {
+        if self.script.has_sections {
+            let description = self.script_description(name)
+            if description != 0 && self.script_matcher.descriptions[Int(description) - 1].output != discard_output {
+                return self.description_output(description, kind: kind, flags: flags)
+            }
+            if description != 0 { self.script_discards_own(name) }
+        }
+        if self.outputs.count() < output_index_from {
+            for i in 0..<self.outputs.count() { if self.is_output_for(i, name, kind: kind, flags: flags) { return u32(i + 1) } }
+        } else {
+            let found = self.outputs_named(name)
+            for k in 0..<found.count() { if self.is_output_for(Int(found[k]), name, kind: kind, flags: flags) { return found[k] + 1 } }
+        }
+        let at = u32(self.names.count())
+        for byte in name { self.names.append(byte) }
+        var rank = section_rank(kind, flags)
+        if rank == 7 && (core.bytes_equal(name, core.string_bytes(".data.rel.ro")) || core.bytes_equal(name, core.string_bytes(".got"))) { rank = 6 }
+        if rank == 7 && kind == section_dynamic { rank = 6 }
+        if rank == 7 && self.dynamic && self.bind_now && core.bytes_equal(name, core.string_bytes(".got.plt")) { rank = 6 }
+        self.outputs.append(OutputSection(name: at, name_length: u32(name.count), kind: kind, flags: flags, rank: u8(rank)))
+        return u32(self.outputs.count())
+    }
+
+    mutating func lay_out() {
+        var order = core.buffer<u32>(capacity: self.outputs.count())
+        var notes = core.buffer<u32>(capacity: 0)
+        var has_code = false
+        var has_data = false
+        var has_tls = false
+        for rank in 1..<10 {
+            for turn in 0..<2 {
+                for i in 0..<self.outputs.count() {
+                    if Int(self.outputs[i].rank) != rank { continue }
+                    let far = section_is_far(self.machine, self.outputs[i].flags)
+                    if (rank < 3) == (turn == 0) { if !far { continue } } else if far { continue }
+                    order.append(u32(i))
+                    if self.outputs[i].kind == section_note && self.outputs[i].flags & flag_alloc != 0 && self.outputs[i].size != 0 {
+                        notes.append(u32(i))
+                    }
+                    if rank == 3 { has_code = true }
+                    if rank >= 4 && rank <= 8 { has_data = true }
+                    if rank == 4 || rank == 5 { has_tls = true }
+                }
+            }
+        }
+        var protects = false
+        for i in 0..<self.outputs.count() { if self.relro && self.outputs[i].rank >= 4 && self.outputs[i].rank <= 6 { protects = true } }
+        var headers = 2
+        if has_code { headers += 1 }
+        if has_data { headers += 1 }
+        if has_tls { headers += 1 }
+        if protects { headers += 1 }
+        headers += notes.count()
+        for i in 0..<self.outputs.count() {
+            let (placed, _) = self.section_start(i)
+            if placed && self.outputs[i].rank != 9 && self.outputs[i].rank != 4 && self.outputs[i].rank != 5 { headers += 1 }
+        }
+        if self.property_section != 0 { headers += 1 }
+        let headed = self.dyn.interp.section != 0
+        if self.dynamic { headers += 1 }
+        if headed { headers += 2 }
+        if self.frame_header.section != 0 { headers += 1 }
+        self.header_bytes = u64(elf_header_size + headers * elf_program_size)
+        if headed {
+            let size = u64(headers * elf_program_size)
+            self.segments.append(Segment(kind: segment_phdr, flags: 4, offset: u64(elf_header_size), address: self.base + u64(elf_header_size),
+                file_size: size, memory_size: size, alignment: 8))
+            self.segments.append(Segment(kind: segment_interp, flags: 4))
+        }
+
+        var offset = self.header_bytes
+        var address = self.base + offset
+        var backed = offset
+        var group = 1
+        var load = Segment(kind: segment_load, flags: 4, offset: 0, address: self.base, alignment: self.page_size)
+        var tls = Segment(kind: segment_tls, flags: 4)
+        var tls_open = false
+        var protected = false
+        var placed_later = core.buffer<u32>(capacity: 0)
+        for i in 0..<order.count() {
+            let out = Int(order[i])
+            let rank = Int(self.outputs[out].rank)
+            let size = self.outputs[out].size
+            let alignment = self.outputs[out].alignment
+            if self.section_starts.count() != 0 && rank != 9 {
+                let (placed, _) = self.section_start(out)
+                if placed && (rank == 4 || rank == 5) {
+                    if !self.section_start_refused {
+                        self.problems.append(Problem(code: .unsupported_input, message: "--section-start for a thread-local section", number: i64(out)))
+                    }
+                    self.section_start_refused = true
+                } else if placed {
+                    placed_later.append(u32(out))
+                    continue
+                }
+            }
+            if rank == 9 {
+                offset = align_up(offset, alignment)
+                self.outputs[out].offset = offset
+                offset += size
+                continue
+            }
+            if load_group(rank) != group {
+                load.file_size = backed - load.offset
+                load.memory_size = address - load.address
+                self.segments.append(load)
+                let before = group
+                group = load_group(rank)
+                // Keep virtual and file offsets congruent modulo the page size. Segments can
+                // share a file page unless separation was requested.
+                if self.separate_segments == 2 || (self.separate_segments == 1 && (before == 2 || group == 2)) {
+                    offset = align_up(offset, self.page_size)
+                }
+                address = align_up(address, self.page_size) + offset % self.page_size
+                var access: u32 = 5
+                if group == 3 { access = 6 }
+                if group == 2 && self.execute_only { access = 1 }
+                load = Segment(kind: segment_load, flags: access, offset: offset, address: address, alignment: self.page_size)
+                backed = offset
+            }
+            if protects && !protected && rank >= 7 {
+                // What startup code alone writes ends on a page boundary, so that all
+                // of it, and nothing else, can be made read-only afterwards.
+                let padded = align_up(address, self.page_size)
+                offset += padded - address
+                address = padded
+                backed = offset
+                self.segments.append(Segment(kind: segment_gnu_relro, flags: 4, offset: load.offset, address: load.address,
+                    file_size: address - load.address, memory_size: address - load.address))
+                protected = true
+            }
+            if alignment > tls.alignment && (rank == 4 || rank == 5) { tls.alignment = alignment }
+            if rank == 5 {
+                if !tls_open {
+                    tls.address = align_up(address, alignment)
+                    tls.offset = offset
+                    tls_open = true
+                }
+                let begin = align_up(tls.address + tls.memory_size, alignment)
+                self.outputs[out].address = begin
+                self.outputs[out].offset = offset
+                tls.memory_size = begin + size - tls.address
+                continue
+            }
+            let aligned = align_up(address, alignment)
+            if rank != 8 { offset += aligned - address }
+            address = aligned
+            self.outputs[out].address = address
+            self.outputs[out].offset = offset
+            if rank == 4 {
+                if !tls_open {
+                    tls.address = address
+                    tls.offset = offset
+                    tls_open = true
+                }
+                tls.file_size = address + size - tls.address
+                tls.memory_size = tls.file_size
+            }
+            if rank != 8 {
+                offset += size
+                backed = offset
+            }
+            address += size
+        }
+        if protects && !protected {
+            let padded = align_up(address, self.page_size)
+            offset += padded - address
+            address = padded
+            backed = offset
+            self.segments.append(Segment(kind: segment_gnu_relro, flags: 4, offset: load.offset, address: load.address,
+                file_size: address - load.address, memory_size: address - load.address))
+        }
+        load.file_size = backed - load.offset
+        load.memory_size = address - load.address
+        self.segments.append(load)
+        var remaining = placed_later.count()
+        while remaining != 0 {
+            var lowest = -1
+            var lowest_at: u64 = 0
+            for k in 0..<placed_later.count() {
+                if placed_later[k] == 0xffff_ffff { continue }
+                let (_, wanted) = self.section_start(Int(placed_later[k]))
+                if lowest < 0 || wanted < lowest_at { lowest = k; lowest_at = wanted }
+            }
+            let out = Int(placed_later[lowest])
+            placed_later[lowest] = 0xffff_ffff
+            remaining -= 1
+            if lowest_at < align_up(address, self.page_size) || lowest_at % self.outputs[out].alignment != 0 {
+                if !self.section_start_refused {
+                    self.problems.append(Problem(code: .unsupported_input,
+                        message: "--section-start address below what is laid out before it, or not aligned as the section is", number: i64(out)))
+                }
+                self.section_start_refused = true
+                lowest_at = align_up(align_up(address, self.page_size), self.outputs[out].alignment)
+            }
+            let rank = Int(self.outputs[out].rank)
+            let size = self.outputs[out].size
+            offset += ((lowest_at % self.page_size) + self.page_size - (offset % self.page_size)) % self.page_size
+            var access: u32 = 4
+            if load_group(rank) == 2 { access = 5 }
+            if load_group(rank) == 3 { access = 6 }
+            if load_group(rank) == 2 && self.execute_only { access = 1 }
+            self.outputs[out].address = lowest_at
+            self.outputs[out].offset = offset
+            var in_file = size
+            if rank == 8 { in_file = 0 }
+            self.segments.append(Segment(kind: segment_load, flags: access, offset: offset, address: lowest_at,
+                file_size: in_file, memory_size: size, alignment: self.page_size))
+            offset += in_file
+            address = lowest_at + size
+        }
+        if has_tls { self.segments.append(tls) }
+        if headed {
+            let interp = self.outputs[Int(self.dyn.interp.section) - 1]
+            self.segments[1] = Segment(kind: segment_interp, flags: 4, offset: interp.offset, address: interp.address,
+                file_size: interp.size, memory_size: interp.size, alignment: 1)
+        }
+        if self.dynamic {
+            let dynamic = self.outputs[Int(self.dyn.dynamic.section) - 1]
+            self.segments.append(Segment(kind: segment_dynamic, flags: 6, offset: dynamic.offset, address: dynamic.address,
+                file_size: dynamic.size, memory_size: dynamic.size, alignment: 8))
+        }
+        if self.frame_header.section != 0 {
+            let header = self.outputs[Int(self.frame_header.section) - 1]
+            self.segments.append(Segment(kind: segment_gnu_eh_frame, flags: 4, offset: header.offset + self.frame_header.base,
+                address: header.address + self.frame_header.base, file_size: header.size - self.frame_header.base,
+                memory_size: header.size - self.frame_header.base, alignment: 4))
+        }
+        for index in notes.span() {
+            let note = self.outputs[Int(index)]
+            self.segments.append(Segment(kind: segment_note, flags: 4, offset: note.offset, address: note.address,
+                file_size: note.size, memory_size: note.size, alignment: note.alignment))
+        }
+        if self.property_section != 0 {
+            let note = self.outputs[Int(self.property_section) - 1]
+            let size = 16 + u64(self.properties.count()) * 16
+            self.segments.append(Segment(kind: segment_gnu_property, flags: 4, offset: note.offset + self.property_base,
+                address: note.address + self.property_base, file_size: size, memory_size: size, alignment: 8))
+        }
+        self.segments.append(self.stack_segment())
+        self.section_end = offset
+        self.order = consume order
+    }
+}
+// Which load segment a rank belongs to: 1 read-only, 2 code, 3 writable.
+func load_group(_ rank: Int) -> Int {
+    if rank <= 2 { return 1 }
+    if rank == 3 { return 2 }
+    return 3
+}

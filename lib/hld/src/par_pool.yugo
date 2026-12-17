@@ -1,0 +1,141 @@
+import core
+import raw
+import sync
+
+struct Job {
+    let call: unsafe (*Void, Int, Int, Int) -> Void
+    let context: *Void
+    let next: sync.Atomic<Int>
+    let count: Int
+    let grain: Int
+}
+struct PoolState {
+    let generation: sync.Atomic<u32>
+    let working: sync.Atomic<u32>
+    let stopping: sync.Atomic<u32>
+    let current: sync.Atomic<*mut Job>
+    let seats: sync.Atomic<Int>
+}
+// Reuse workers across passes because the standard parallel loop starts fresh threads on
+// each call (HL-YUGO-013).
+public struct Pool {
+    let state: AtomicShared<PoolState>
+    var threads: core.Buffer<Thread<()>>
+
+    public func width() -> Int { return self.threads.count() + 1 }
+    deinit {
+        self.state.pointee.stopping.store(1, ordering: .sequentially_consistent)
+        _ = self.state.pointee.generation.fetch_add(1, ordering: .sequentially_consistent)
+        sync.wake_all(self.state.pointee.generation)
+        var joining = true
+        while joining {
+            switch self.threads.pop() {
+            case .some(let thread): core.join(consume thread)
+            case .none: joining = false
+            }
+        }
+    }
+}
+unsafe func run_grains(_ job: *mut Job, _ worker: Int) {
+    // The job's fixed fields share a cache line with the counter every thread
+    // bumps: read them once.
+    let call = (*job).call
+    let context = (*job).context
+    let count = (*job).count
+    let grain = (*job).grain
+    while true {
+        let begin = (*job).next.fetch_add(grain, ordering: .relaxed)
+        if begin >= count { return }
+        var end = begin + grain
+        if end > count { end = count }
+        call(context, begin, end, worker)
+    }
+}
+func serve(_ state: AtomicShared<PoolState>) -> () {
+    serve_state(state.pointee)
+    return ()
+}
+func serve_state(_ s: borrowing PoolState) {
+    let worker = s.seats.fetch_add(1, ordering: .relaxed)
+    var seen: u32 = 0
+    while true {
+        var spins = 0
+        while s.generation.load(ordering: .acquiring) == seen {
+            if spins < 2000 { spins += 1; sync.spin_loop_hint() }
+            else { _ = sync.wait(s.generation, expected: seen, timeout_nanoseconds: -1) }
+        }
+        seen = s.generation.load(ordering: .acquiring)
+        if s.stopping.load(ordering: .sequentially_consistent) != 0 { return }
+        _ = s.working.fetch_add(1, ordering: .sequentially_consistent)
+        let job = s.current.load(ordering: .sequentially_consistent)
+        if job != nil { unsafe { run_grains(job, worker) } }
+        if s.working.fetch_subtract(1, ordering: .sequentially_consistent) == 1 { sync.wake_all(s.working) }
+    }
+}
+
+public func pool(threads: Int) -> Pool {
+    var count = threads
+    if count < 1 { count = 1 }
+    let state = sync.shared(PoolState(generation: sync.atomic<u32>(0), working: sync.atomic<u32>(0),
+        stopping: sync.atomic<u32>(0), current: sync.atomic<*mut Job>(nil), seats: sync.atomic(1)))
+    var workers = core.buffer<Thread<()>>(capacity: count)
+    for _ in 1..<count {
+        workers.append(core.spawn<AtomicShared<PoolState>, ()>(serve, state))
+    }
+    return Pool(state: state, threads: consume workers)
+}
+unsafe func call_body<F: ?Owned & Call<(Int, Int, Int) -> ()> & Sync>(
+    _ context: *Void, _ begin: Int, _ end: Int, _ worker: Int) {
+    // The borrowed closure cannot be stored as a payload. Pass a pointer to the caller's
+    // closure pointer until the workers join.
+    let body: **F = raw.cast_const<Void, *F>(context)
+    (**body)(begin, end, worker)
+}
+// Ranges run in arbitrary order, but a worker ID is exclusive to one call at a time. The
+// caller can reclaim the context when each returns.
+public func each<F: ?Owned & Call<(Int, Int, Int) -> ()> & Sync>(
+    _ pool: borrowing Pool, count: Int, grain: Int, _ body: borrowing F) {
+    if count <= 0 { return }
+    each_state(pool.state.pointee, pool.threads.count(), count, grain, body)
+}
+func each_state<F: ?Owned & Call<(Int, Int, Int) -> ()> & Sync>(
+    _ s: borrowing PoolState, _ others: Int, _ count: Int, _ grain: Int, _ body: borrowing F) {
+    unsafe {
+        var erased: *F = &body
+        let holder: *mut *F = &erased
+        var job = Job(call: call_body<F>, context: raw.as_const(raw.erase(holder)),
+            next: sync.atomic(0), count: count, grain: grain)
+        let published: *mut Job = &job
+        if count > grain && others > 0 {
+            s.current.store(published, ordering: .sequentially_consistent)
+            _ = s.generation.fetch_add(1, ordering: .sequentially_consistent)
+            sync.wake_all(s.generation)
+            run_grains(published, 0)
+            s.current.store(nil, ordering: .sequentially_consistent)
+            var busy = s.working.load(ordering: .sequentially_consistent)
+            while busy != 0 {
+                _ = sync.wait(s.working, expected: busy, timeout_nanoseconds: -1)
+                busy = s.working.load(ordering: .sequentially_consistent)
+            }
+        } else {
+            run_grains(published, 0)
+        }
+    }
+}
+
+// Parallel writes are safe only while each worker owns distinct indices.
+struct Slots<T> {
+    let base: *mut T
+    let count: Int
+    func put(_ at: Int, _ value: T) {
+        if at < 0 || at >= self.count { core.panic("result slot out of range") }
+        unsafe { raw.replace(raw.offset(self.base, by: at), with: consume value) }
+    }
+}
+unsafe extension Slots: Send where T: Send {}
+unsafe extension Slots: Sync where T: Send {}
+// Slots for each index of `buffer`, which must not grow or move while they are used.
+func slots_of<T>(_ buffer: inout core.Buffer<T>) -> Slots<T> {
+    if buffer.count() == 0 { return Slots<T>(base: nil, count: 0) }
+    unsafe { return Slots<T>(base: &buffer[0], count: buffer.count()) }
+}

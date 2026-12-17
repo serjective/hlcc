@@ -1,0 +1,566 @@
+import core
+import hlcc_core
+
+func removable(_ made: hlcc_core.Instruction) -> Bool {
+    switch made.opcode {
+    case .constant, .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .compare,
+         .extend, .truncate, .slot, .offset, .global_address, .function_address, .pointer_to_integer, .integer_to_pointer,
+         .float_add, .float_subtract, .float_multiply, .float_divide, .float_negate, .float_compare, .float_convert, .integer_to_float,
+         .float_to_integer, .float_saturate, .splat, .reinterpret, .table_lookup, .polynomial_multiply, .byte_swap, .leading_zeros, .trailing_zeros, .extract, .reduce_add, .part, .join, .select, .float_fused:
+        return true
+    case .load: return !made.volatile && made.atomic == .none
+    default: return false
+    }
+}
+
+func constant_of(_ f: borrowing hlcc_core.MirFunction, _ edit: borrowing Edit, _ value: u32) -> Optional<u64> {
+    let found = edit.resolve(value)
+    if found >= made_constant { return .some(u64(truncating: edit.constants[Int(found - made_constant)].immediate())) }
+    if found == 0 || found > edit.count || f.instructions[Int(found) - 1].opcode != .constant { return .none }
+    return .some(u64(truncating: f.instructions[Int(found) - 1].immediate()))
+}
+func masked(_ value: u64, _ bits: u32) -> u64 {
+    if bits >= 64 { return value }
+    return value & ((u64(1) << u64(bits)) - 1)
+}
+
+func truth_under(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: borrowing Edit, _ value: u32) -> u32 {
+    var current = edit.resolve(value)
+    var steps = 0
+    while current != 0 && current <= edit.count && f.instructions[Int(current) - 1].opcode == .extend && steps < 8 {
+        current = edit.resolve(f.instructions[Int(current) - 1].a)
+        steps += 1
+    }
+    if current == 0 || current > edit.count { return 0 }
+    let ty = f.instructions[Int(current) - 1].ty
+    if !module.types.is_integer(ty) || module.types.bits(ty, module.target) != 1 { return 0 }
+    return current
+}
+const tests_followed: Int = 48
+
+func tested_not_negative(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: borrowing Edit, _ value: u32,
+    _ before: borrowing Before, _ block: Int) -> Bool {
+    var at = block
+    var steps = 0
+    while steps < tests_followed && at >= 0 && at < before.above.count() && before.above[at] != no_block {
+        steps += 1
+        if before.from[at] != no_block {
+            let end = f.instructions[Int(before.from[at])]
+            if end.opcode == .branch && edit.straight[Int(before.from[at])] == 0 {
+                let asked = edit.resolve(end.a)
+                if asked != 0 && asked <= edit.count && f.instructions[Int(asked) - 1].opcode == .compare {
+                    let test = f.instructions[Int(asked) - 1]
+                    let holds = before.which[at] == 0
+                    if edit.resolve(test.a) == value {
+                        if case .some(let number) = constant_of(f, edit, test.b) {
+                            let bits = module.types.bits(f.instructions[Int(value) - 1].ty, module.target)
+                            if bits != 0 && bits <= 64 && module.types.is_integer(f.instructions[Int(value) - 1].ty) {
+                                let half = u64(1) << u64(bits - 1)
+                                let raw = masked(number, bits)
+                                let positive = raw < half
+                                let minus_one = raw == masked(0xffff_ffff_ffff_ffff, bits)
+                                var known = false
+                                if test.signed {
+                                    if holds {
+                                        known = (test.predicate == .greater_equal && positive) || (test.predicate == .greater && (positive || minus_one)) ||
+                                            (test.predicate == .equal && positive)
+                                    } else {
+                                        known = (test.predicate == .less && positive) || (test.predicate == .less_equal && (positive || minus_one))
+                                    }
+                                } else {
+                                    if holds {
+                                        known = (test.predicate == .less && raw <= half) || (test.predicate == .less_equal && raw < half) || (test.predicate == .equal && positive)
+                                    } else {
+                                        known = (test.predicate == .greater && raw < half) || (test.predicate == .greater_equal && raw <= half)
+                                    }
+                                }
+                                if known { return true }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if at == 0 { break }
+        at = Int(before.above[at])
+    }
+    return false
+}
+
+func never_negative(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: borrowing Edit, _ value: u32, _ depth: Int,
+    _ before: borrowing Before, _ block: Int) -> Bool {
+    let found = edit.resolve(value)
+    if found != 0 && found <= edit.count && tested_not_negative(f, module, edit, found, before, block) { return true }
+    if found >= made_constant || found == 0 || found > edit.count {
+        guard case .some(let number) = constant_of(f, edit, value) else { return false }
+        if found >= made_constant {
+            let bits = module.types.bits(edit.constants[Int(found - made_constant)].ty, module.target)
+            return bits != 0 && bits <= 64 && (masked(number, bits) >> u64(bits - 1)) == 0
+        }
+        return false
+    }
+    let made = f.instructions[Int(found) - 1]
+    if !module.types.is_integer(made.ty) { return false }
+    let bits = module.types.bits(made.ty, module.target)
+    if bits == 0 || bits > 64 { return false }
+    switch made.opcode {
+    case .constant: return (masked(u64(truncating: made.immediate()), bits) >> u64(bits - 1)) == 0
+    case .extend:
+        if !made.signed {
+            let from = edit.resolve(made.a)
+            if from == 0 || from > edit.count { return false }
+            return module.types.bits(f.instructions[Int(from) - 1].ty, module.target) < bits
+        }
+        return depth > 0 && never_negative(f, module, edit, made.a, depth - 1, before, block)
+    case .bit_and:
+        return depth > 0 && (never_negative(f, module, edit, made.a, depth - 1, before, block) || never_negative(f, module, edit, made.b, depth - 1, before, block))
+    case .shift_right:
+        if made.signed { return depth > 0 && never_negative(f, module, edit, made.a, depth - 1, before, block) }
+        guard case .some(let by) = constant_of(f, edit, made.b) else { return false }
+        return by >= 1 && by < u64(bits)
+    case .remainder, .divide:
+        return depth > 0 && made.signed && never_negative(f, module, edit, made.a, depth - 1, before, block) && never_negative(f, module, edit, made.b, depth - 1, before, block)
+    default: return false
+    }
+}
+
+struct Identity {
+    var kind: u8 = 0
+    var value: u32 = 0
+}
+func identity(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: borrowing Edit, _ made: hlcc_core.Instruction,
+    _ before: borrowing Before, _ block: Int) -> Identity {
+    let a = edit.resolve(made.a)
+    let b = edit.resolve(made.b)
+    if a == 0 || b == 0 { return Identity() }
+    let bits = module.types.bits(made.ty, module.target)
+    var left: Optional<u64> = constant_of(f, edit, made.a)
+    var right: Optional<u64> = constant_of(f, edit, made.b)
+    if case .some(let value) = left { left = .some(masked(value, bits)) }
+    if case .some(let value) = right { right = .some(masked(value, bits)) }
+    var right_zero = false
+    var right_one = false
+    var right_ones = false
+    var left_zero = false
+    var left_one = false
+    var left_ones = false
+    if case .some(let value) = right { right_zero = value == 0; right_one = value == 1; right_ones = value == masked(0xffff_ffff_ffff_ffff, bits) }
+    if case .some(let value) = left { left_zero = value == 0; left_one = value == 1; left_ones = value == masked(0xffff_ffff_ffff_ffff, bits) }
+    switch made.opcode {
+    case .add, .bit_or, .bit_xor:
+        if right_zero { return Identity(kind: 1, value: a) }
+        if left_zero { return Identity(kind: 1, value: b) }
+        if a == b && made.opcode == .bit_or { return Identity(kind: 1, value: a) }
+        if a == b && made.opcode == .bit_xor { return Identity(kind: 2, value: 0) }
+    case .subtract:
+        if right_zero { return Identity(kind: 1, value: a) }
+        if a == b { return Identity(kind: 2, value: 0) }
+    case .shift_left, .shift_right:
+        if right_zero { return Identity(kind: 1, value: a) }
+        if left_zero { return Identity(kind: 2, value: 0) }
+        if left_ones && made.opcode == .shift_right && made.signed { return Identity(kind: 1, value: a) }
+    case .multiply:
+        if right_one { return Identity(kind: 1, value: a) }
+        if left_one { return Identity(kind: 1, value: b) }
+        if right_zero || left_zero { return Identity(kind: 2, value: 0) }
+    case .divide:
+        if right_one { return Identity(kind: 1, value: a) }
+    case .bit_and:
+        if right_zero || left_zero { return Identity(kind: 2, value: 0) }
+        if right_ones || a == b { return Identity(kind: 1, value: a) }
+        if left_ones { return Identity(kind: 1, value: b) }
+    case .compare:
+        if made.predicate == .not_equal && a <= edit.count && bits == 1 && module.types.is_integer(made.ty) {
+            var zero = false
+            if case .some(let value) = constant_of(f, edit, made.b) { zero = masked(value, module.types.bits(f.instructions[Int(a) - 1].ty, module.target)) == 0 }
+            let truth = truth_under(f, module, edit, a)
+            if zero && truth != 0 && f.instructions[Int(truth) - 1].ty == made.ty { return Identity(kind: 1, value: truth) }
+        }
+        if module.types.is_integer(made.ty) && a <= edit.count && module.types.is_integer(f.instructions[Int(a) - 1].ty) {
+            let width = module.types.bits(f.instructions[Int(a) - 1].ty, module.target)
+            var zero_right = false
+            var zero_left = false
+            if case .some(let value) = constant_of(f, edit, made.b) { zero_right = masked(value, width) == 0 }
+            if case .some(let value) = constant_of(f, edit, made.a) { zero_left = masked(value, width) == 0 }
+            if zero_right && (!made.signed || never_negative(f, module, edit, made.a, 6, before, block)) {
+                if made.predicate == .greater_equal { return Identity(kind: 2, value: 1) }
+                if made.predicate == .less { return Identity(kind: 2, value: 0) }
+            }
+            if zero_left && (!made.signed || never_negative(f, module, edit, made.b, 6, before, block)) {
+                if made.predicate == .less_equal { return Identity(kind: 2, value: 1) }
+                if made.predicate == .greater { return Identity(kind: 2, value: 0) }
+            }
+        }
+        if a != b || !module.types.is_integer(made.ty) { return Identity() }
+        if made.predicate == .equal || made.predicate == .less_equal || made.predicate == .greater_equal { return Identity(kind: 2, value: 1) }
+        return Identity(kind: 2, value: 0)
+    default: return Identity()
+    }
+    return Identity()
+}
+const few_limit: Int = 4
+
+func few_of(_ f: borrowing hlcc_core.MirFunction, _ edit: borrowing Edit, _ value: u32, _ few_count: borrowing core.Buffer<u8>, _ few: borrowing core.Buffer<u64>,
+    _ into: inout [u64; 4]) -> Int {
+    if case .some(let one) = constant_of(f, edit, value) { into[0] = one; return 1 }
+    let found = edit.resolve(value)
+    if found == 0 || found > edit.count { return 0 }
+    for at in 0..<Int(few_count[Int(found)]) { into[at] = few[Int(found) * few_limit + at] }
+    return Int(few_count[Int(found)])
+}
+
+func few_results(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: inout Edit, _ index: Int,
+    _ few_count: inout core.Buffer<u8>, _ few: inout core.Buffer<u64>) {
+    let made = f.instructions[index]
+    let source_type = f.instructions[Int(made.a) - 1].ty
+    if !module.types.is_integer(source_type) || !module.types.is_integer(made.ty) { return }
+    let source = module.types.bits(source_type, module.target)
+    let bits = module.types.bits(made.ty, module.target)
+    var lefts: [u64; 4] = [0; 4]
+    var rights: [u64; 4] = [0; 4]
+    let left_count = few_of(f, edit, made.a, few_count, few, &lefts)
+    let right_count = few_of(f, edit, made.b, few_count, few, &rights)
+    if left_count == 0 || right_count == 0 { return }
+    var answers: [u64; 4] = [0; 4]
+    var count = 0
+    for left in 0..<left_count {
+        for right in 0..<right_count {
+            guard case .some(let value) = hlcc_core.fold(made, masked(lefts[left], source), masked(rights[right], source), bits, source) else { return }
+            var known = false
+            for at in 0..<count { if answers[at] == value { known = true } }
+            if known { continue }
+            if count == few_limit { return }
+            answers[count] = value
+            count += 1
+        }
+    }
+    if count == 1 {
+        edit.replace[index + 1] = edit.constant(made.ty, answers[0])
+        edit.changed = true
+        return
+    }
+    for at in 0..<count { few[(index + 1) * few_limit + at] = answers[at] }
+    few_count[index + 1] = u8(count)
+}
+
+struct Based {
+    var base: u32 = 0
+    var distance: u64 = 0
+    var known: Bool = false
+}
+func based(_ f: borrowing hlcc_core.MirFunction, _ edit: borrowing Edit, _ value: u32) -> Based {
+    var address = edit.resolve(value)
+    var distance: u64 = 0
+    var steps = 0
+    while steps < 8 && address != 0 && address <= edit.count && f.instructions[Int(address) - 1].opcode == .offset {
+        steps += 1
+        guard case .some(let bytes) = constant_of(f, edit, f.instructions[Int(address) - 1].b) else { return Based() }
+        distance = distance &+ bytes
+        address = edit.resolve(f.instructions[Int(address) - 1].a)
+    }
+    if address == 0 || address > edit.count { return Based() }
+    return Based(base: address, distance: distance, known: true)
+}
+
+func constant_bytes(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ base: u32, _ distance: u64, _ size: u64) -> Optional<u64> {
+    if f.instructions[Int(base) - 1].opcode != .global_address { return .none }
+    let number = Int(f.instructions[Int(base) - 1].a)
+    let global = module.globals[number - 1]
+    if !global.constant || !global.defined || global.weak || global.thread_local || distance > global.size || size > global.size - distance { return .none }
+    for relocation in module.relocations.span() { if Int(relocation.global.index) == number { return .none } }
+    var value: u64 = 0
+    for byte in 0..<Int(size) {
+        let at = Int(distance) + byte
+        if at < Int(global.data_count) { value = value | (u64(module.data[Int(global.data_first) + at]) << u64(byte * 8)) }
+    }
+    return .some(value)
+}
+
+func simplify(_ f: borrowing hlcc_core.MirFunction, _ module: borrowing hlcc_core.Module, _ edit: inout Edit, last: Bool = false) {
+    let blocks = f.blocks.count()
+    if blocks == 0 { return }
+    let first_shape = shape_of(f)
+    let before = before_of(f, first_shape)
+    var out = core.buffer<Way>(capacity: 8)
+    var few_count = core.buffer_repeating<u8>(0, count: Int(edit.count) + 1)
+    var few = core.buffer_repeating<u64>(0, count: (Int(edit.count) + 1) * few_limit)
+    var varies = core.buffer_repeating<Bool>(false, count: Int(edit.count) + 1)
+    for block in 0..<blocks {
+        if !first_shape.reached[block] || f.blocks[block].count == 0 { continue }
+        ways(f, last_of(f.blocks[block]), &out)
+        for which in 0..<out.count() {
+            let target = f.blocks[Int(out[which].target) - 1]
+            for place in 0..<out[which].count {
+                let parameter = Int(target.first) + place + 1
+                if varies[parameter] { continue }
+                guard case .some(let handed) = constant_of(f, edit, f.pool[out[which].first + place]) else { varies[parameter] = true; continue }
+                let number = masked(handed, module.types.bits(f.instructions[parameter - 1].ty, module.target))
+                var known = false
+                for at in 0..<Int(few_count[parameter]) { if few[parameter * few_limit + at] == number { known = true } }
+                if known { continue }
+                if Int(few_count[parameter]) == few_limit { varies[parameter] = true; continue }
+                few[parameter * few_limit + Int(few_count[parameter])] = number
+                few_count[parameter] += 1
+            }
+        }
+    }
+    for value in 0..<varies.count() { if varies[value] { few_count[value] = 0 } }
+    for position in 0..<first_shape.order.count() {
+        let block = f.blocks[Int(first_shape.order[position])]
+        for index in Int(block.first)..<Int(block.first) + Int(block.count) {
+            let made = f.instructions[index]
+            if !module.types.is_integer(made.ty) && made.opcode != .branch && made.opcode != .multiway && made.opcode != .dispatch && made.opcode != .is_constant &&
+                made.opcode != .integer_to_pointer && made.opcode != .offset { continue }
+            let bits = module.types.bits(made.ty, module.target)
+            switch made.opcode {
+            case .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right, .compare:
+                guard case .some(let left) = constant_of(f, edit, made.a), case .some(let right) = constant_of(f, edit, made.b) else {
+                    let same = identity(f, module, edit, made, before, Int(first_shape.order[position]))
+                    if same.kind == 1 { edit.replace[index + 1] = same.value; edit.changed = true }
+                    if same.kind == 2 { edit.replace[index + 1] = edit.constant(made.ty, u64(same.value)); edit.changed = true }
+                    if same.kind == 0 { few_results(f, module, &edit, index, &few_count, &few) }
+                    continue
+                }
+                let source_type = f.instructions[Int(made.a) - 1].ty
+                let addresses = made.opcode == .compare && module.types.kind(source_type) == .pointer
+                if !module.types.is_integer(source_type) && !addresses { continue }
+                var source = module.types.bits(source_type, module.target)
+                if addresses { source = 64 }
+                guard case .some(let value) = hlcc_core.fold(made, masked(left, source), masked(right, source), bits, source) else { continue }
+                edit.replace[index + 1] = edit.constant(made.ty, value)
+                edit.changed = true
+            case .extend, .truncate:
+                guard case .some(let left) = constant_of(f, edit, made.a) else {
+                    let from = edit.resolve(made.a)
+                    if from == 0 || from > edit.count || few_count[Int(from)] == 0 { continue }
+                    let from_type = f.instructions[Int(from) - 1].ty
+                    if !module.types.is_integer(from_type) { continue }
+                    let from_bits = module.types.bits(from_type, module.target)
+                    var all = true
+                    for at in 0..<Int(few_count[Int(from)]) {
+                        if case .some(let value) = hlcc_core.fold(made, masked(few[Int(from) * few_limit + at], from_bits), 0, bits, from_bits) { few[(index + 1) * few_limit + at] = value }
+                        else { all = false }
+                    }
+                    if all { few_count[index + 1] = few_count[Int(from)] }
+                    continue
+                }
+                let source_type = f.instructions[Int(made.a) - 1].ty
+                if !module.types.is_integer(source_type) { continue }
+                let source = module.types.bits(source_type, module.target)
+                guard case .some(let value) = hlcc_core.fold(made, masked(left, source), 0, bits, source) else { continue }
+                edit.replace[index + 1] = edit.constant(made.ty, value)
+                edit.changed = true
+            case .byte_swap, .leading_zeros, .trailing_zeros:
+                guard case .some(let left) = constant_of(f, edit, made.a) else { continue }
+                guard case .some(let value) = hlcc_core.fold(made, masked(left, bits), 0, bits, bits) else { continue }
+                edit.replace[index + 1] = edit.constant(made.ty, value)
+                edit.changed = true
+            case .offset:
+                guard case .some(let bytes) = constant_of(f, edit, made.b) else { continue }
+                if bytes != 0 || edit.resolve(made.a) == 0 { continue }
+                edit.replace[index + 1] = edit.resolve(made.a)
+                edit.changed = true
+            case .integer_to_pointer, .pointer_to_integer:
+                let through = edit.resolve(made.a)
+                if through != 0 && Int(through) <= f.instructions.count() {
+                    let inner = f.instructions[Int(through) - 1]
+                    if (inner.opcode == .integer_to_pointer || inner.opcode == .pointer_to_integer) && inner.opcode != made.opcode {
+                        let origin = edit.resolve(inner.a)
+                        if origin != 0 && Int(origin) <= f.instructions.count() && f.instructions[Int(origin) - 1].ty == made.ty {
+                            edit.replace[index + 1] = origin
+                            edit.changed = true
+                            continue
+                        }
+                    }
+                }
+                guard case .some(let number) = constant_of(f, edit, made.a) else { continue }
+                if made.opcode == .integer_to_pointer && number != 0 { continue }
+                edit.replace[index + 1] = edit.constant(made.ty, number)
+                edit.changed = true
+            case .load:
+                if made.volatile || made.atomic != .none || bits == 0 || bits > 64 { continue }
+                let from = based(f, edit, made.a)
+                if !from.known { continue }
+                guard case .some(let value) = constant_bytes(f, module, from.base, from.distance, u64((bits + 7) / 8)) else { continue }
+                edit.replace[index + 1] = edit.constant(made.ty, masked(value, bits))
+                edit.changed = true
+            case .is_constant:
+                // Defer a negative answer until after inlining, when a caller may have
+                // supplied a constant.
+                if case .some(_) = constant_of(f, edit, made.a) { edit.replace[index + 1] = edit.constant(made.ty, 1); edit.changed = true }
+                else if last { edit.replace[index + 1] = edit.constant(made.ty, 0); edit.changed = true }
+            case .select:
+                guard case .some(let condition) = constant_of(f, edit, made.a),
+                      case .some(let values) = f.pair(Int(made.b)) else { continue }
+                var chosen = values.second
+                if masked(condition, 1) != 0 { chosen = values.first }
+                edit.replace[index + 1] = edit.resolve(chosen)
+                edit.changed = true
+            case .branch:
+                guard case .some(let condition) = constant_of(f, edit, made.a) else {
+                    let asked = edit.resolve(made.a)
+                    if asked == 0 || asked > edit.count { continue }
+                    let test = f.instructions[Int(asked) - 1]
+                    if test.opcode != .compare || test.predicate != .equal { continue }
+                    let truth = truth_under(f, module, edit, test.a)
+                    if truth == 0 { continue }
+                    guard case .some(let zero) = constant_of(f, edit, test.b) else { continue }
+                    if masked(zero, module.types.bits(f.instructions[Int(edit.resolve(test.a)) - 1].ty, module.target)) != 0 { continue }
+                    edit.inverted[index] = truth
+                    edit.changed = true
+                    continue
+                }
+                let width = module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target)
+                if masked(condition, width) != 0 { edit.straight[index] = 1 } else { edit.straight[index] = 2 }
+                edit.changed = true
+            case .multiway, .dispatch:
+                guard case .some(let selector) = constant_of(f, edit, made.a), case .some(let arms) = f.arm_count(Int(made.b)) else { continue }
+                let width = module.types.bits(f.instructions[Int(made.a) - 1].ty, module.target)
+                var taken: u32 = 1
+                for arm in 0..<arms {
+                    if masked(u64(truncating: f.arm(Int(made.b), arm).value), width) == masked(selector, width) && taken == 1 { taken = u32(arm) + 2 }
+                }
+                edit.straight[index] = taken
+                edit.changed = true
+            default: continue
+            }
+        }
+    }
+    var reached = core.buffer_repeating<Bool>(false, count: blocks)
+    var stack = core.buffer<u32>(capacity: 64)
+    stack.append(0)
+    reached[0] = true
+    while stack.count() != 0 {
+        let block = Int(stack[stack.count() - 1])
+        _ = stack.pop()
+        let last = last_of(f.blocks[block])
+        ways(f, last, &out)
+        for which in 0..<out.count() {
+            if edit.straight[last] != 0 && Int(edit.straight[last]) - 1 != which { continue }
+            let target = Int(out[which].target) - 1
+            if !reached[target] { reached[target] = true; stack.append(u32(target)) }
+        }
+    }
+    for block in 0..<blocks { if !reached[block] { edit.dead[block] = true; edit.changed = true } }
+    let several: u32 = 0xffff_ffff
+    var handed = core.buffer_repeating<u32>(0, count: Int(edit.count) + 1)
+    var settled = false
+    var rounds = 0
+    while !settled && rounds < 8 {
+        settled = true
+        rounds += 1
+        for value in 0..<handed.count() { handed[value] = 0 }
+        for block in 0..<blocks {
+            if !reached[block] { continue }
+            let last = last_of(f.blocks[block])
+            ways(f, last, &out)
+            for which in 0..<out.count() {
+                if edit.straight[last] != 0 && Int(edit.straight[last]) - 1 != which { continue }
+                let target = f.blocks[Int(out[which].target) - 1]
+                for position in 0..<out[which].count {
+                    let parameter = Int(target.first) + position + 1
+                    let value = edit.resolve(f.pool[out[which].first + position])
+                    if Int(value) == parameter { continue }
+                    if handed[parameter] == 0 { handed[parameter] = value } else if handed[parameter] != value { handed[parameter] = several }
+                }
+            }
+        }
+        for block in 1..<blocks {
+            if !reached[block] { continue }
+            let old = f.blocks[block]
+            for index in Int(old.first)..<Int(old.first) + f.parameter_count(old) {
+                if edit.dropped[index] || handed[index + 1] == 0 || handed[index + 1] == several { continue }
+                edit.replace[index + 1] = handed[index + 1]
+                edit.dropped[index] = true
+                edit.changed = true
+                settled = false
+            }
+        }
+        edit.shorten()
+    }
+    var incoming = core.buffer_repeating<u32>(0, count: blocks)
+    for block in 0..<blocks {
+        if !reached[block] { continue }
+        let last = last_of(f.blocks[block])
+        ways(f, last, &out)
+        for which in 0..<out.count() {
+            if edit.straight[last] != 0 && Int(edit.straight[last]) - 1 != which { continue }
+            incoming[Int(out[which].target) - 1] += 1
+        }
+    }
+    for block in 0..<blocks {
+        if !reached[block] { continue }
+        let last = last_of(f.blocks[block])
+        if f.instructions[last].opcode != .jump { continue }
+        let target = Int(f.instructions[last].a) - 1
+        if target == 0 || target == block || incoming[target] != 1 { continue }
+        let next = f.blocks[target]
+        var bare = true
+        for index in Int(next.first)..<Int(next.first) + f.parameter_count(next) { if !edit.dropped[index] { bare = false } }
+        if !bare { continue }
+        edit.joined[block] = u32(target) + 1
+        edit.dead[target] = true
+        edit.dropped[last] = true
+        edit.changed = true
+    }
+    var needed = core.buffer_repeating<Bool>(false, count: Int(edit.count) + 1)
+    var work = core.buffer<u32>(capacity: 256)
+    var read = core.buffer<u32>(capacity: 8)
+    for variable in f.variables.span() {
+        let kept = edit.resolve(variable.storage.index)
+        if kept != 0 && kept <= edit.count && !needed[Int(kept)] { needed[Int(kept)] = true; work.append(kept) }
+    }
+    for block in 0..<blocks {
+        if !reached[block] { continue }
+        let old = f.blocks[block]
+        for index in Int(old.first)..<Int(old.first) + Int(old.count) {
+            let made = f.instructions[index]
+            if edit.dropped[index] || made.opcode == .parameter || removable(made) || edit.replace[index + 1] != 0 { continue }
+            if !needed[index + 1] { needed[index + 1] = true; work.append(u32(index) + 1) }
+        }
+    }
+    while work.count() != 0 {
+        let value = Int(work[work.count() - 1])
+        _ = work.pop()
+        let made = f.instructions[value - 1]
+        if hlcc_core.is_terminator(made.opcode) && made.opcode != .ret && made.opcode != .unreachable {
+            if made.opcode != .jump && edit.straight[value - 1] == 0 || made.opcode == .assembly_branch {
+                operands(f, value - 1, &read)
+                if made.opcode == .branch || made.opcode == .multiway || made.opcode == .dispatch {
+                    let condition = edit.resolve(read[0])
+                    if condition != 0 && condition <= edit.count && !needed[Int(condition)] { needed[Int(condition)] = true; work.append(condition) }
+                } else {
+                    for position in 0..<read.count() {
+                        let kept = edit.resolve(read[position])
+                        if kept != 0 && kept <= edit.count && !needed[Int(kept)] { needed[Int(kept)] = true; work.append(kept) }
+                    }
+                }
+            }
+            ways(f, value - 1, &out)
+            for which in 0..<out.count() {
+                if edit.straight[value - 1] != 0 && Int(edit.straight[value - 1]) - 1 != which { continue }
+                let target = f.blocks[Int(out[which].target) - 1]
+                for position in 0..<out[which].count {
+                    if edit.dropped[Int(target.first) + position] { continue }
+                    let kept = edit.resolve(f.pool[out[which].first + position])
+                    if kept != 0 && kept <= edit.count && !needed[Int(kept)] { needed[Int(kept)] = true; work.append(kept) }
+                }
+            }
+            continue
+        }
+        operands(f, value - 1, &read)
+        for position in 0..<read.count() {
+            let kept = edit.resolve(read[position])
+            if kept != 0 && kept <= edit.count && !needed[Int(kept)] { needed[Int(kept)] = true; work.append(kept) }
+        }
+    }
+    for block in 0..<blocks {
+        if !reached[block] { continue }
+        let old = f.blocks[block]
+        for index in Int(old.first)..<Int(old.first) + Int(old.count) {
+            let made = f.instructions[index]
+            if edit.dropped[index] || made.opcode == .parameter || needed[index + 1] { continue }
+            if removable(made) || edit.replace[index + 1] != 0 { edit.dropped[index] = true; edit.changed = true }
+        }
+    }
+}

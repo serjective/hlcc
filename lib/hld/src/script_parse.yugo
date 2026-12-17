@@ -1,0 +1,1018 @@
+import core
+
+let no_expr: u32 = 0xffff_ffff
+
+let expr_number: u8 = 1
+let expr_symbol: u8 = 2
+let expr_dot: u8 = 3
+let expr_unary: u8 = 4
+let expr_binary: u8 = 5
+let expr_ternary: u8 = 6
+let expr_call: u8 = 7
+
+let op_multiply: u8 = 1
+let op_divide: u8 = 2
+let op_remainder: u8 = 3
+let op_add: u8 = 4
+let op_subtract: u8 = 5
+let op_shift_left: u8 = 6
+let op_shift_right: u8 = 7
+let op_less: u8 = 8
+let op_less_equal: u8 = 9
+let op_greater: u8 = 10
+let op_greater_equal: u8 = 11
+let op_equal: u8 = 12
+let op_not_equal: u8 = 13
+let op_and: u8 = 14
+let op_or: u8 = 15
+let op_logical_and: u8 = 16
+let op_logical_or: u8 = 17
+let op_negate: u8 = 20
+let op_complement: u8 = 21
+let op_not: u8 = 22
+let fn_absolute: u8 = 30
+let fn_addr: u8 = 31
+let fn_align: u8 = 32
+let fn_alignof: u8 = 33
+let fn_defined: u8 = 34
+let fn_loadaddr: u8 = 35
+let fn_sizeof: u8 = 36
+let fn_max: u8 = 37
+let fn_min: u8 = 38
+let fn_log2ceil: u8 = 39
+let fn_sizeof_headers: u8 = 40
+let fn_segment_start: u8 = 41
+
+public struct ScriptExpr {
+    let kind: u8
+    let op: u8 = 0
+    let a: u32 = 0
+    let b: u32 = 0
+    let c: u32 = 0
+    let value: u64 = 0
+}
+
+let item_assign: u8 = 1
+let item_assert: u8 = 2
+let item_output: u8 = 3
+let item_input: u8 = 4
+let item_data: u8 = 5
+let item_constructors: u8 = 6
+
+let assign_provide: u8 = 1
+let assign_hidden: u8 = 2
+let input_keep: u8 = 1
+let output_type_noload: u8 = 1
+let output_type_info: u8 = 2
+
+let sort_none: u8 = 0
+let sort_name: u8 = 1
+let sort_alignment: u8 = 2
+let sort_init_priority: u8 = 3
+let sort_name_alignment: u8 = 4
+let sort_alignment_name: u8 = 5
+
+public struct ScriptItem {
+    let kind: u8
+    let flags: u8 = 0
+    let op: u8 = 0
+    let name_at: u32 = 0
+    let name_length: u32 = 0
+    let dot: Bool = false
+    let expr: u32 = 0xffff_ffff
+    let align: u32 = 0xffff_ffff
+    let load: u32 = 0xffff_ffff
+    let subalign: u32 = 0xffff_ffff
+    var first: u32 = 0
+    var count: u32 = 0
+    var names_first: u32 = 0
+    var names_count: u32 = 0
+    var fill: u64 = 0
+    var fill_size: u8 = 0
+    let at: u32 = 0
+}
+public struct SectionPattern {
+    let at: u32
+    let length: u32
+    let sort: u8 = 0
+    let excluded_first: u32 = 0
+    let excluded_count: u32 = 0
+}
+public struct ProgramHeaderSpec {
+    let name_at: u32
+    let name_length: u32
+    let kind: u32
+    let file_header: Bool = false
+    let program_headers: Bool = false
+    let load: u32 = 0xffff_ffff
+    let flags: u32 = 0xffff_ffff
+}
+public struct LinkerScript {
+    public var text: core.Buffer<u8>
+    public var exprs: core.Buffer<ScriptExpr>
+    public var items: core.Buffer<ScriptItem>
+    public var patterns: core.Buffer<SectionPattern>
+    public var names: core.Buffer<NameSpan>
+    public var headers: core.Buffer<ProgramHeaderSpec>
+    public var input_commands: core.Buffer<NameSpan>
+    public var entry_at: u32 = 0
+    public var entry_length: u32 = 0
+    public var has_sections: Bool = false
+    public var sections_first: u32 = 0
+    public var sections_count: u32 = 0
+    public var command_line_at: u32 = 0xffff_ffff
+    public var version_at: u32 = 0
+    public var version_length: u32 = 0
+    public func span(_ at: u32, _ length: u32) -> ReadSpan<u8> from self {
+        let all = self.text.span()
+        return all[Int(at)..<Int(at) + Int(length)]
+    }
+
+    public func line_of(_ at: u32) -> Int {
+        var line = 1
+        for i in 0..<Int(at) { if i < self.text.count() && self.text[i] == 10 { line += 1 } }
+        return line
+    }
+}
+
+public struct ScriptProblem {
+    public let problem: Problem
+    public let at: u32
+    public let length: u32
+}
+
+func script_letter(_ c: u8) -> Bool { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+func script_digit(_ c: u8) -> Bool { return c >= 48 && c <= 57 }
+
+func expression_name_byte(_ c: u8) -> Bool { return script_letter(c) || script_digit(c) || c == 46 || c == 36 }
+
+func pattern_byte(_ c: u8) -> Bool {
+    return expression_name_byte(c) || c == 42 || c == 63 || c == 91 || c == 93 || c == 43 || c == 45 || c == 33 ||
+        c == 94 || c == 126 || c == 47 || c == 92 || c == 58
+}
+
+func head_byte(_ c: u8) -> Bool { return expression_name_byte(c) || c == 47 || c == 45 }
+
+struct ScriptParser {
+    var script: LinkerScript
+    var page_size: u64 = 0x1_0000
+    var at: Int = 0
+    var failed: Bool = false
+    var problem: Problem = Problem(code: .malformed_input, message: "")
+    var problem_at: Int = 0
+    var problem_length: Int = 0
+
+    func count() -> Int { return self.script.text.count() }
+    func byte(_ at: Int) -> u8 {
+        if at < 0 || at >= self.script.text.count() { return 0 }
+        return self.script.text[at]
+    }
+    mutating func fail(_ code: LinkCode, _ message: StaticString, at: Int, length: Int) {
+        if self.failed { return }
+        self.failed = true
+        self.problem = Problem(code: code, message: message)
+        self.problem_at = at
+        self.problem_length = length
+    }
+
+    mutating func expected(_ message: StaticString) {
+        if self.failed { return }
+        self.fail(.malformed_input, message, at: self.at, length: 1)
+        self.problem = Problem(code: .malformed_input, message: message, number: 1)
+    }
+
+    mutating func space() {
+        while self.at < self.count() {
+            let c = self.byte(self.at)
+            if c == 32 || c == 9 || c == 10 || c == 13 { self.at += 1; continue }
+            if c == 47 && self.byte(self.at + 1) == 42 {
+                let start = self.at
+                self.at += 2
+                while self.at < self.count() && !(self.byte(self.at) == 42 && self.byte(self.at + 1) == 47) { self.at += 1 }
+                if self.at >= self.count() {
+                    self.fail(.malformed_input, "comment is not closed", at: start, length: 2)
+                    return
+                }
+                self.at += 2
+                continue
+            }
+            return
+        }
+    }
+    func peek() -> u8 { return self.byte(self.at) }
+
+    mutating func take(_ c: u8) -> Bool {
+        self.space()
+        if self.peek() == c {
+            self.at += 1
+            return true
+        }
+        return false
+    }
+    mutating func need(_ c: u8, _ message: StaticString) {
+        if self.failed { return }
+        if !self.take(c) { self.expected(message) }
+    }
+
+    mutating func word(_ kind: Int) -> NameSpan {
+        self.space()
+        if self.peek() == 34 {
+            let start = self.at + 1
+            var end = start
+            while end < self.count() && self.byte(end) != 34 { end += 1 }
+            if end >= self.count() {
+                self.fail(.malformed_input, "quoted name is not closed", at: self.at, length: 1)
+                return NameSpan(at: u32(start), length: 0)
+            }
+            self.at = end + 1
+            return NameSpan(at: u32(start), length: u32(end - start))
+        }
+        let start = self.at
+        while self.at < self.count() {
+            let c = self.byte(self.at)
+            var fits = false
+            if kind == 0 { fits = head_byte(c) } else if kind == 1 { fits = pattern_byte(c) } else { fits = expression_name_byte(c) }
+            if !fits { break }
+            if c == 47 && self.byte(self.at + 1) == 42 { break }
+            self.at += 1
+        }
+        return NameSpan(at: u32(start), length: u32(self.at - start))
+    }
+    func is(_ name: NameSpan, _ text: StaticString) -> Bool {
+        let wanted = core.string_bytes(text)
+        if Int(name.length) != wanted.count { return false }
+        for i in 0..<wanted.count { if self.byte(Int(name.at) + i) != wanted[i] { return false } }
+        return true
+    }
+
+    mutating func next() -> u8 {
+        self.space()
+        return self.peek()
+    }
+    mutating func add_expr(_ node: ScriptExpr) -> u32 {
+        self.script.exprs.append(node)
+        return u32(self.script.exprs.count() - 1)
+    }
+
+    mutating func expression() -> u32 {
+        let condition = self.binary(1)
+        if self.failed { return 0 }
+        self.space()
+        if self.peek() != 63 { return condition }
+        self.at += 1
+        let yes = self.expression()
+        self.need(58, "':' of a conditional expression")
+        let no = self.expression()
+        return self.add_expr(ScriptExpr(kind: expr_ternary, a: condition, b: yes, c: no))
+    }
+
+    mutating func binary_operator() -> (u8, Int, Int) {
+        self.space()
+        let c = self.peek()
+        let d = self.byte(self.at + 1)
+        let e = self.byte(self.at + 2)
+        if d == 61 && (c == 43 || c == 45 || c == 42 || c == 47 || c == 38 || c == 124) { return (0, 0, 0) }
+        if (c == 60 && d == 60 && e == 61) || (c == 62 && d == 62 && e == 61) { return (0, 0, 0) }
+        if c == 42 { return (op_multiply, 10, 1) }
+        if c == 47 { return (op_divide, 10, 1) }
+        if c == 37 { return (op_remainder, 10, 1) }
+        if c == 43 { return (op_add, 9, 1) }
+        if c == 45 { return (op_subtract, 9, 1) }
+        if c == 60 && d == 60 { return (op_shift_left, 8, 2) }
+        if c == 62 && d == 62 { return (op_shift_right, 8, 2) }
+        if c == 60 && d == 61 { return (op_less_equal, 7, 2) }
+        if c == 62 && d == 61 { return (op_greater_equal, 7, 2) }
+        if c == 60 { return (op_less, 7, 1) }
+        if c == 62 { return (op_greater, 7, 1) }
+        if c == 61 && d == 61 { return (op_equal, 6, 2) }
+        if c == 33 && d == 61 { return (op_not_equal, 6, 2) }
+        if c == 38 && d == 38 { return (op_logical_and, 2, 2) }
+        if c == 124 && d == 124 { return (op_logical_or, 1, 2) }
+        if c == 38 { return (op_and, 5, 1) }
+        if c == 124 { return (op_or, 3, 1) }
+        return (0, 0, 0)
+    }
+    mutating func binary(_ least: Int) -> u32 {
+        var left = self.unary()
+        while !self.failed {
+            let (op, precedence, width) = self.binary_operator()
+            if op == 0 || precedence < least { break }
+            self.at += width
+            let right = self.binary(precedence + 1)
+            left = self.add_expr(ScriptExpr(kind: expr_binary, op: op, a: left, b: right))
+        }
+        return left
+    }
+    mutating func unary() -> u32 {
+        self.space()
+        let c = self.peek()
+        if c == 45 { self.at += 1; let operand = self.unary(); return self.add_expr(ScriptExpr(kind: expr_unary, op: op_negate, a: operand)) }
+        if c == 126 { self.at += 1; let operand = self.unary(); return self.add_expr(ScriptExpr(kind: expr_unary, op: op_complement, a: operand)) }
+        if c == 33 { self.at += 1; let operand = self.unary(); return self.add_expr(ScriptExpr(kind: expr_unary, op: op_not, a: operand)) }
+        if c == 43 { self.at += 1; return self.unary() }
+        return self.primary()
+    }
+
+    mutating func number() -> u32 {
+        let start = self.at
+        var value: u64 = 0
+        var base: u64 = 10
+        if self.peek() == 48 && (self.byte(self.at + 1) == 120 || self.byte(self.at + 1) == 88) {
+            base = 16
+            self.at += 2
+        } else if self.peek() == 48 {
+            base = 8
+        }
+        var digits = 0
+        while true {
+            let c = self.peek()
+            var digit: u64 = 99
+            if c >= 48 && c <= 57 { digit = u64(c - 48) }
+            else if c >= 97 && c <= 102 { digit = u64(c - 87) }
+            else if c >= 65 && c <= 70 { digit = u64(c - 55) }
+            if digit >= base { break }
+            value = value &* base &+ digit
+            digits += 1
+            self.at += 1
+        }
+        if digits == 0 {
+            self.fail(.malformed_input, "number without digits", at: start, length: self.at - start + 1)
+            return 0
+        }
+        let suffix = self.peek()
+        if suffix == 75 || suffix == 107 { value = value &* 1024; self.at += 1 }
+        else if suffix == 77 || suffix == 109 { value = value &* 1048576; self.at += 1 }
+        if expression_name_byte(self.peek()) {
+            self.fail(.malformed_input, "number runs into a name", at: start, length: self.at - start + 1)
+            return 0
+        }
+        return self.add_expr(ScriptExpr(kind: expr_number, value: value))
+    }
+
+    mutating func name_argument() -> NameSpan {
+        self.need(40, "'(' after a function's name")
+        let name = self.word(1)
+        if name.length == 0 { self.expected("a section or symbol name") }
+        self.need(41, "')' after a function's argument")
+        return name
+    }
+    mutating func primary() -> u32 {
+        self.space()
+        let c = self.peek()
+        if c == 40 {
+            self.at += 1
+            let inside = self.expression()
+            self.need(41, "')' closing an expression")
+            return inside
+        }
+        if script_digit(c) { return self.number() }
+        if c == 46 && !(script_letter(self.byte(self.at + 1)) || script_digit(self.byte(self.at + 1)) || self.byte(self.at + 1) == 46 || self.byte(self.at + 1) == 36) {
+            self.at += 1
+            return self.add_expr(ScriptExpr(kind: expr_dot))
+        }
+        let start = self.at
+        let name = self.word(2)
+        if name.length == 0 || self.failed {
+            self.fail(.malformed_input, "expected an expression", at: start, length: 1)
+            return 0
+        }
+        self.space()
+        if (self.is(name, "SIZEOF_HEADERS") || self.is(name, "sizeof_headers")) && self.peek() != 40 {
+            return self.add_expr(ScriptExpr(kind: expr_call, op: fn_sizeof_headers))
+        }
+        if self.peek() != 40 { return self.add_expr(ScriptExpr(kind: expr_symbol, a: name.at, b: name.length)) }
+        if self.is(name, "ADDR") || self.is(name, "ALIGNOF") || self.is(name, "LOADADDR") || self.is(name, "SIZEOF") || self.is(name, "DEFINED") {
+            var op = fn_addr
+            if self.is(name, "ALIGNOF") { op = fn_alignof }
+            if self.is(name, "LOADADDR") { op = fn_loadaddr }
+            if self.is(name, "SIZEOF") { op = fn_sizeof }
+            if self.is(name, "DEFINED") { op = fn_defined }
+            let argument = self.name_argument()
+            return self.add_expr(ScriptExpr(kind: expr_call, op: op, a: argument.at, b: argument.length))
+        }
+        if self.is(name, "CONSTANT") {
+            let argument = self.name_argument()
+            if self.is(argument, "MAXPAGESIZE") { return self.add_expr(ScriptExpr(kind: expr_number, value: self.page_size)) }
+            if self.is(argument, "COMMONPAGESIZE") { return self.add_expr(ScriptExpr(kind: expr_number, value: 4096)) }
+            self.fail(.unsupported_input, "CONSTANT of this name", at: Int(argument.at), length: Int(argument.length))
+            return 0
+        }
+        if self.is(name, "SEGMENT_START") {
+            self.need(40, "'(' after SEGMENT_START")
+            let segment = self.word(1)
+            self.need(44, "',' in SEGMENT_START")
+            let otherwise = self.expression()
+            self.need(41, "')' closing SEGMENT_START")
+            return self.add_expr(ScriptExpr(kind: expr_call, op: fn_segment_start, a: segment.at, b: segment.length, c: otherwise))
+        }
+        var op: u8 = 0
+        var arguments = 1
+        if self.is(name, "ABSOLUTE") { op = fn_absolute }
+        else if self.is(name, "ALIGN") || self.is(name, "BLOCK") { op = fn_align; arguments = 2 }
+        else if self.is(name, "MAX") { op = fn_max; arguments = 2 }
+        else if self.is(name, "MIN") { op = fn_min; arguments = 2 }
+        else if self.is(name, "LOG2CEIL") { op = fn_log2ceil }
+        else if self.is(name, "SIZEOF_HEADERS") { op = fn_sizeof_headers; arguments = 0 }
+        else {
+            self.fail(.unsupported_input, "linker script function", at: Int(name.at), length: Int(name.length))
+            return 0
+        }
+        self.need(40, "'(' after a function's name")
+        var first = no_expr
+        var second = no_expr
+        if arguments >= 1 && self.next() != 41 {
+            first = self.expression()
+            if arguments == 2 && self.take(44) { second = self.expression() }
+        }
+        self.need(41, "')' closing a function's arguments")
+        if op != fn_sizeof_headers && op != fn_align && first == no_expr {
+            self.fail(.malformed_input, "function without its argument", at: Int(name.at), length: Int(name.length))
+        }
+        if (op == fn_max || op == fn_min) && second == no_expr {
+            self.fail(.malformed_input, "MAX and MIN take two arguments", at: Int(name.at), length: Int(name.length))
+        }
+        if op == fn_align && first == no_expr {
+            self.fail(.malformed_input, "ALIGN without its argument", at: Int(name.at), length: Int(name.length))
+        }
+        return self.add_expr(ScriptExpr(kind: expr_call, op: op, a: first, b: second))
+    }
+
+    mutating func assignment(_ target: NameSpan, flags: u8, closing: Bool, start: Int) {
+        self.space()
+        var op: u8 = 61
+        let c = self.peek()
+        if c == 61 { self.at += 1 }
+        else if (c == 43 || c == 45 || c == 42 || c == 47 || c == 38 || c == 124) && self.byte(self.at + 1) == 61 { op = c; self.at += 2 }
+        else if (c == 60 || c == 62) && self.byte(self.at + 1) == c && self.byte(self.at + 2) == 61 { op = c; self.at += 3 }
+        else {
+            self.expected("an assignment")
+            return
+        }
+        let value = self.expression()
+        let dot = target.length == 1 && self.byte(Int(target.at)) == 46
+        if dot && flags != 0 { self.fail(.malformed_input, "PROVIDE or HIDDEN of the location counter", at: start, length: 1) }
+        self.script.items.append(ScriptItem(kind: item_assign, flags: flags, op: op, name_at: target.at, name_length: target.length,
+            dot: dot, expr: value, at: u32(start)))
+        if closing { self.need(41, "')' closing PROVIDE or HIDDEN") }
+        if !self.take(59) && self.next() != 125 && !closing { self.expected("';' after an assignment") }
+        if closing { _ = self.take(59) }
+    }
+
+    mutating func provide(_ flags: u8, start: Int) {
+        self.need(40, "'(' after PROVIDE or HIDDEN")
+        let target = self.word(2)
+        if target.length == 0 { self.expected("a symbol to define") }
+        if self.failed { return }
+        self.assignment(target, flags: flags, closing: true, start: start)
+    }
+
+    mutating func assertion(start: Int) {
+        self.need(40, "'(' after ASSERT")
+        let condition = self.expression()
+        self.need(44, "',' in ASSERT")
+        self.space()
+        let message = self.word(1)
+        self.need(41, "')' closing ASSERT")
+        _ = self.take(59)
+        self.script.items.append(ScriptItem(kind: item_assert, name_at: message.at, name_length: message.length, expr: condition, at: u32(start)))
+    }
+
+    mutating func excluded_files() -> (u32, u32) {
+        self.need(40, "'(' after EXCLUDE_FILE")
+        let first = u32(self.script.names.count())
+        while !self.failed && self.next() != 41 {
+            let file = self.word(1)
+            if file.length == 0 { self.expected("a file name in EXCLUDE_FILE"); break }
+            self.script.names.append(file)
+        }
+        self.need(41, "')' closing EXCLUDE_FILE")
+        return (first, u32(self.script.names.count()) - first)
+    }
+
+    mutating func section_patterns(_ sort: u8) {
+        while !self.failed {
+            let c = self.next()
+            if c == 41 || c == 0 { return }
+            let start = self.at
+            let word = self.word(1)
+            if word.length == 0 {
+                self.expected("a section name or pattern")
+                return
+            }
+            var inner = sort_none
+            if self.is(word, "SORT") || self.is(word, "SORT_BY_NAME") { inner = sort_name }
+            else if self.is(word, "SORT_BY_ALIGNMENT") { inner = sort_alignment }
+            else if self.is(word, "SORT_BY_INIT_PRIORITY") { inner = sort_init_priority }
+            else if self.is(word, "SORT_NONE") { inner = 255 }
+            else if self.is(word, "REVERSE") {
+                self.fail(.unsupported_input, "linker script keyword", at: start, length: Int(word.length))
+                return
+            }
+            if inner != sort_none && self.next() == 40 {
+                self.at += 1
+                var combined = inner
+                if inner == 255 { combined = sort_none }
+                if sort == sort_name && inner == sort_alignment { combined = sort_name_alignment }
+                if sort == sort_alignment && inner == sort_name { combined = sort_alignment_name }
+                self.section_patterns(combined)
+                self.need(41, "')' closing a SORT")
+                continue
+            }
+            var excluded_first: u32 = 0
+            var excluded_count: u32 = 0
+            var pattern = word
+            if self.is(word, "EXCLUDE_FILE") {
+                (excluded_first, excluded_count) = self.excluded_files()
+                pattern = self.word(1)
+                if pattern.length == 0 {
+                    self.expected("a section pattern after EXCLUDE_FILE")
+                    return
+                }
+            }
+            self.script.patterns.append(SectionPattern(at: pattern.at, length: pattern.length, sort: sort,
+                excluded_first: excluded_first, excluded_count: excluded_count))
+        }
+    }
+
+    mutating func input_description(_ file: NameSpan, flags: u8, excluded: (u32, u32), start: Int) {
+        let first = u32(self.script.patterns.count())
+        self.need(40, "'(' of an input section description")
+        self.section_patterns(sort_none)
+        self.need(41, "')' closing an input section description")
+        let (excluded_first, excluded_count) = excluded
+        self.script.items.append(ScriptItem(kind: item_input, flags: flags, name_at: file.at, name_length: file.length,
+            first: first, count: u32(self.script.patterns.count()) - first, names_first: excluded_first, names_count: excluded_count,
+            at: u32(start)))
+    }
+
+    mutating func body_item() {
+        let start = self.at
+        let word = self.word(1)
+        if word.length == 0 {
+            self.expected("an input section description or an assignment")
+            return
+        }
+        if self.is(word, "KEEP") {
+            self.need(40, "'(' after KEEP")
+            let file_start = self.at
+            var file = self.word(1)
+            var excluded: (u32, u32) = (0, 0)
+            if self.is(file, "EXCLUDE_FILE") {
+                excluded = self.excluded_files()
+                file = self.word(1)
+            }
+            if file.length == 0 { self.fail(.malformed_input, "a file pattern in KEEP", at: file_start, length: 1) }
+            self.input_description(file, flags: input_keep, excluded: excluded, start: start)
+            self.need(41, "')' closing KEEP")
+            return
+        }
+        if self.is(word, "ASSERT") { self.assertion(start: start); return }
+        if self.is(word, "PROVIDE") { self.provide(assign_provide, start: start); return }
+        if self.is(word, "PROVIDE_HIDDEN") { self.provide(assign_provide | assign_hidden, start: start); return }
+        if self.is(word, "HIDDEN") { self.provide(assign_hidden, start: start); return }
+        if self.is(word, "CONSTRUCTORS") {
+            self.script.items.append(ScriptItem(kind: item_constructors, at: u32(start)))
+            return
+        }
+        if self.is(word, "BYTE") || self.is(word, "SHORT") || self.is(word, "LONG") || self.is(word, "QUAD") || self.is(word, "SQUAD") {
+            var size: u8 = 8
+            if self.is(word, "BYTE") { size = 1 }
+            if self.is(word, "SHORT") { size = 2 }
+            if self.is(word, "LONG") { size = 4 }
+            self.need(40, "'(' after a data keyword")
+            let value = self.expression()
+            self.need(41, "')' closing a data keyword")
+            _ = self.take(59)
+            self.script.items.append(ScriptItem(kind: item_data, op: size, expr: value, at: u32(start)))
+            return
+        }
+        if self.is(word, "EXCLUDE_FILE") {
+            let excluded = self.excluded_files()
+            let file = self.word(1)
+            self.input_description(file, flags: 0, excluded: excluded, start: start)
+            return
+        }
+        if self.is(word, "FILL") || self.is(word, "INCLUDE") || self.is(word, "CREATE_OBJECT_SYMBOLS") || self.is(word, "SORT") ||
+            self.is(word, "SORT_BY_NAME") || self.is(word, "SORT_BY_ALIGNMENT") || self.is(word, "LINKER_VERSION") {
+            self.fail(.unsupported_input, "linker script keyword", at: start, length: Int(word.length))
+            return
+        }
+        let c = self.next()
+        if c == 40 {
+            self.input_description(word, flags: 0, excluded: (0, 0), start: start)
+            return
+        }
+        self.assignment(word, flags: 0, closing: false, start: start)
+    }
+
+    mutating func output_section(_ name: NameSpan, start: Int) {
+        var address = no_expr
+        var kind: u8 = 0
+        self.space()
+        if self.peek() != 58 {
+            var typed = false
+            if self.peek() == 40 {
+                let save = self.at
+                self.at += 1
+                let word = self.word(0)
+                if self.next() == 41 && word.length != 0 {
+                    if self.is(word, "NOLOAD") { kind = output_type_noload; typed = true }
+                    else if self.is(word, "INFO") || self.is(word, "COPY") { kind = output_type_info; typed = true }
+                    else if self.is(word, "DSECT") || self.is(word, "OVERLAY") || self.is(word, "READONLY") {
+                        self.fail(.unsupported_input, "output section type", at: Int(word.at), length: Int(word.length))
+                        return
+                    }
+                }
+                if typed { self.at += 1 } else { self.at = save }
+            }
+            if !typed {
+                address = self.expression()
+                if self.next() == 40 {
+                    self.at += 1
+                    let word = self.word(0)
+                    if self.is(word, "NOLOAD") { kind = output_type_noload }
+                    else if self.is(word, "INFO") || self.is(word, "COPY") { kind = output_type_info }
+                    else {
+                        self.fail(.unsupported_input, "output section type", at: Int(word.at), length: Int(word.length))
+                        return
+                    }
+                    self.need(41, "')' closing an output section type")
+                }
+            }
+        }
+        self.need(58, "':' after an output section's name")
+        var align = no_expr
+        var load = no_expr
+        var subalign = no_expr
+        while !self.failed && self.next() != 123 {
+            let word_start = self.at
+            let word = self.word(0)
+            if self.is(word, "AT") {
+                self.need(40, "'(' after AT")
+                load = self.expression()
+                self.need(41, "')' closing AT")
+            } else if self.is(word, "ALIGN") {
+                self.need(40, "'(' after ALIGN")
+                align = self.expression()
+                self.need(41, "')' closing ALIGN")
+            } else if self.is(word, "SUBALIGN") {
+                self.need(40, "'(' after SUBALIGN")
+                subalign = self.expression()
+                self.need(41, "')' closing SUBALIGN")
+            } else if word.length != 0 {
+                self.fail(.unsupported_input, "output section attribute", at: word_start, length: Int(word.length))
+                return
+            } else {
+                self.expected("'{' of an output section")
+                return
+            }
+        }
+        self.need(123, "'{' of an output section")
+        let index = self.script.items.count()
+        self.script.items.append(ScriptItem(kind: item_output, op: kind, name_at: name.at, name_length: name.length, expr: address,
+            align: align, load: load, subalign: subalign, at: u32(start)))
+        while !self.failed {
+            let c = self.next()
+            if c == 125 { break }
+            if c == 0 {
+                self.fail(.malformed_input, "output section is not closed", at: start, length: Int(name.length))
+                return
+            }
+            if c == 59 { self.at += 1; continue }
+            self.body_item()
+        }
+        self.need(125, "'}' closing an output section")
+        self.script.items[index].first = u32(index + 1)
+        self.script.items[index].count = u32(self.script.items.count() - index - 1)
+        let names_first = u32(self.script.names.count())
+        while !self.failed {
+            let c = self.next()
+            if c == 58 {
+                self.at += 1
+                let header = self.word(0)
+                if header.length == 0 { self.expected("a program header's name after ':'") }
+                self.script.names.append(header)
+                continue
+            }
+            if c == 61 {
+                self.at += 1
+                self.fill_pattern(index)
+                continue
+            }
+            if c == 62 || (c == 65 && self.byte(self.at + 1) == 84 && self.byte(self.at + 2) == 62) {
+                self.fail(.unsupported_input, "memory region after an output section", at: self.at, length: 1)
+                return
+            }
+            if c == 44 { self.at += 1 }
+            break
+        }
+        self.script.items[index].names_first = names_first
+        self.script.items[index].names_count = u32(self.script.names.count()) - names_first
+    }
+    // GNU ld preserves the digit width of a hex fill, including leading zeros. Other
+    // expressions fill four bytes, most significant byte first.
+    mutating func fill_pattern(_ index: Int) {
+        let start = self.next()
+        let at = self.at
+        var digits = 0
+        if start == 48 && (self.byte(at + 1) == 120 || self.byte(at + 1) == 88) {
+            var k = at + 2
+            while true {
+                let c = self.byte(k)
+                if (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70) { digits += 1; k += 1 } else { break }
+            }
+            if expression_name_byte(self.byte(k)) { digits = 0 }
+        }
+        let node = self.expression()
+        if self.failed { return }
+        var size: u8 = 4
+        if digits != 0 {
+            if digits > 8 {
+                self.fail(.unsupported_input, "fill pattern longer than four bytes", at: at, length: digits + 2)
+                return
+            }
+            size = u8((digits + 1) / 2)
+        }
+        guard case .some(let value) = self.script.constant(node) else {
+            self.fail(.unsupported_input, "fill that is not a constant", at: at, length: 1)
+            return
+        }
+        var pattern: u64 = 0
+        for b in 0..<Int(size) { pattern = pattern | (((value >> u64((Int(size) - 1 - b) * 8)) & 0xff) << u64(b * 8)) }
+        self.script.items[index].fill = pattern
+        self.script.items[index].fill_size = size
+    }
+
+    mutating func version_command(start: Int) {
+        self.need(123, "'{' after VERSION")
+        if self.failed { return }
+        let first = self.at
+        var depth = 1
+        while depth != 0 {
+            self.space()
+            if self.failed { return }
+            if self.at >= self.count() {
+                self.fail(.malformed_input, "VERSION is not closed", at: start, length: 7)
+                return
+            }
+            let c = self.peek()
+            if c == 123 { depth += 1 }
+            if c == 125 { depth -= 1 }
+            self.at += 1
+        }
+        if self.script.version_length != 0 {
+            self.fail(.unsupported_input, "a second VERSION command", at: start, length: 7)
+            return
+        }
+        self.script.version_at = u32(first)
+        self.script.version_length = u32(self.at - 1 - first)
+    }
+
+    mutating func sections() {
+        let first = u32(self.script.items.count())
+        while !self.failed {
+            let c = self.next()
+            if c == 125 { self.at += 1; break }
+            if c == 0 {
+                self.fail(.malformed_input, "SECTIONS is not closed", at: self.at, length: 1)
+                return
+            }
+            if c == 59 { self.at += 1; continue }
+            let start = self.at
+            let word = self.word(0)
+            if word.length == 0 {
+                self.expected("an output section, an assignment or a command")
+                return
+            }
+            if self.is(word, "ASSERT") { self.assertion(start: start); continue }
+            if self.is(word, "PROVIDE") { self.provide(assign_provide, start: start); continue }
+            if self.is(word, "PROVIDE_HIDDEN") { self.provide(assign_provide | assign_hidden, start: start); continue }
+            if self.is(word, "HIDDEN") { self.provide(assign_hidden, start: start); continue }
+            if self.is(word, "ENTRY") { self.entry(); continue }
+            if self.is(word, "OVERLAY") || self.is(word, "INCLUDE") || self.is(word, "CREATE_OBJECT_SYMBOLS") {
+                self.fail(.unsupported_input, "linker script command", at: start, length: Int(word.length))
+                return
+            }
+            let n = self.next()
+            let m = self.byte(self.at + 1)
+            let assigns = (n == 61 && m != 61) || ((n == 43 || n == 45 || n == 42 || n == 47 || n == 38 || n == 124) && m == 61) ||
+                ((n == 60 || n == 62) && m == n && self.byte(self.at + 2) == 61)
+            if assigns { self.assignment(word, flags: 0, closing: false, start: start) } else { self.output_section(word, start: start) }
+        }
+        if !self.script.has_sections { self.script.sections_first = first }
+        self.script.has_sections = true
+        self.script.sections_count = u32(self.script.items.count()) - self.script.sections_first
+    }
+
+    mutating func entry() {
+        self.need(40, "'(' after ENTRY")
+        let name = self.word(2)
+        if name.length == 0 { self.expected("the entry symbol") }
+        self.need(41, "')' closing ENTRY")
+        self.script.entry_at = name.at
+        self.script.entry_length = name.length
+    }
+
+    mutating func program_headers() {
+        self.need(123, "'{' after PHDRS")
+        while !self.failed && self.next() != 125 {
+            if self.peek() == 0 {
+                self.expected("'}' closing PHDRS")
+                return
+            }
+            let name = self.word(0)
+            let type_start = self.at
+            let kind_word = self.word(0)
+            var kind: u32 = 0xffff_ffff
+            let types: [StaticString; 11] = ["PT_NULL", "PT_LOAD", "PT_DYNAMIC", "PT_INTERP", "PT_NOTE", "PT_SHLIB", "PT_PHDR", "PT_TLS",
+                "PT_GNU_EH_FRAME", "PT_GNU_STACK", "PT_GNU_RELRO"]
+            for t in 0..<11 { if self.is(kind_word, types[t]) { kind = u32(t) } }
+            if self.is(kind_word, "PT_GNU_EH_FRAME") { kind = segment_gnu_eh_frame }
+            if self.is(kind_word, "PT_GNU_STACK") { kind = segment_gnu_stack }
+            if self.is(kind_word, "PT_GNU_RELRO") { kind = segment_gnu_relro }
+            if kind == 0xffff_ffff {
+                self.fail(.unsupported_input, "program header type", at: type_start, length: Int(kind_word.length))
+                return
+            }
+            var file_header = false
+            var headers = false
+            var load = no_expr
+            var flags = no_expr
+            while !self.failed && self.next() != 59 {
+                let word_start = self.at
+                let word = self.word(0)
+                if self.is(word, "FILEHDR") { file_header = true }
+                else if self.is(word, "PHDRS") { headers = true }
+                else if self.is(word, "AT") { self.need(40, "'(' after AT"); load = self.expression(); self.need(41, "')' closing AT") }
+                else if self.is(word, "FLAGS") { self.need(40, "'(' after FLAGS"); flags = self.expression(); self.need(41, "')' closing FLAGS") }
+                else {
+                    self.fail(.unsupported_input, "program header attribute", at: word_start, length: Int(word.length) + 1)
+                    return
+                }
+            }
+            self.need(59, "';' after a program header")
+            self.script.headers.append(ProgramHeaderSpec(name_at: name.at, name_length: name.length, kind: kind, file_header: file_header,
+                program_headers: headers, load: load, flags: flags))
+        }
+        self.need(125, "'}' closing PHDRS")
+    }
+
+    mutating func script_commands() {
+        while !self.failed {
+            let c = self.next()
+            if c == 0 && self.at >= self.count() { return }
+            if c == 59 { self.at += 1; continue }
+            let start = self.at
+            let word = self.word(0)
+            if word.length == 0 {
+                self.expected("a linker script command")
+                return
+            }
+            if self.is(word, "SECTIONS") {
+                if self.script.has_sections && Int(self.script.sections_first + self.script.sections_count) != self.script.items.count() {
+                    self.fail(.unsupported_input, "a second SECTIONS command after other commands", at: start, length: Int(word.length))
+                    return
+                }
+                self.need(123, "'{' after SECTIONS")
+                self.sections()
+            } else if self.is(word, "ENTRY") {
+                self.entry()
+            } else if self.is(word, "OUTPUT_ARCH") {
+                self.need(40, "'(' after OUTPUT_ARCH")
+                let arch = self.word(1)
+                if !self.is(arch, "aarch64") { self.fail(.unsupported_input, "output architecture", at: Int(arch.at), length: Int(arch.length)) }
+                self.need(41, "')' closing OUTPUT_ARCH")
+            } else if self.is(word, "OUTPUT_FORMAT") {
+                self.need(40, "'(' after OUTPUT_FORMAT")
+                var first = true
+                while !self.failed && self.next() != 41 {
+                    let format = self.word(1)
+                    if format.length == 0 { self.expected("an output format"); return }
+                    if first && !self.is(format, "elf64-littleaarch64") {
+                        self.fail(.unsupported_input, "output format", at: Int(format.at), length: Int(format.length))
+                    }
+                    first = false
+                    _ = self.take(44)
+                }
+                self.need(41, "')' closing OUTPUT_FORMAT")
+            } else if self.is(word, "PHDRS") {
+                self.program_headers()
+            } else if self.is(word, "ASSERT") {
+                self.assertion(start: start)
+            } else if self.is(word, "VERSION") {
+                self.version_command(start: start)
+            } else if self.is(word, "PROVIDE") {
+                self.provide(assign_provide, start: start)
+            } else if self.is(word, "PROVIDE_HIDDEN") {
+                self.provide(assign_provide | assign_hidden, start: start)
+            } else if self.is(word, "HIDDEN") {
+                self.provide(assign_hidden, start: start)
+            } else if self.is(word, "INPUT") || self.is(word, "GROUP") {
+                self.need(40, "'(' after INPUT or GROUP")
+                var depth = 1
+                while !self.failed && depth != 0 {
+                    let byte = self.byte(self.at)
+                    if self.at >= self.count() { self.fail(.malformed_input, "INPUT or GROUP is not closed", at: start, length: Int(word.length)); return }
+                    if byte == 40 { depth += 1 }
+                    if byte == 41 { depth -= 1 }
+                    self.at += 1
+                }
+                self.script.input_commands.append(NameSpan(at: u32(start), length: u32(self.at - start)))
+            } else {
+                let n = self.next()
+                let m = self.byte(self.at + 1)
+                if (n == 61 && m != 61) || ((n == 43 || n == 45 || n == 42 || n == 47 || n == 38 || n == 124) && m == 61) {
+                    self.assignment(word, flags: 0, closing: false, start: start)
+                } else {
+                    self.fail(.unsupported_input, "linker script command", at: start, length: Int(word.length))
+                    return
+                }
+            }
+        }
+    }
+}
+
+public func empty_linker_script() -> LinkerScript {
+    return LinkerScript(text: core.buffer<u8>(capacity: 0), exprs: core.buffer<ScriptExpr>(capacity: 0),
+        items: core.buffer<ScriptItem>(capacity: 0), patterns: core.buffer<SectionPattern>(capacity: 0),
+        names: core.buffer<NameSpan>(capacity: 0), headers: core.buffer<ProgramHeaderSpec>(capacity: 0),
+        input_commands: core.buffer<NameSpan>(capacity: 0))
+}
+
+public func read_linker_script(_ bytes: ReadSpan<u8>, page_size: u64 = 0x1_0000) -> Result<LinkerScript, ScriptProblem> {
+    var text = core.buffer<u8>(capacity: bytes.count)
+    for byte in bytes { text.append(byte) }
+    var parser = ScriptParser(script: LinkerScript(text: consume text, exprs: core.buffer<ScriptExpr>(capacity: 256),
+        items: core.buffer<ScriptItem>(capacity: 256), patterns: core.buffer<SectionPattern>(capacity: 256),
+        names: core.buffer<NameSpan>(capacity: 16), headers: core.buffer<ProgramHeaderSpec>(capacity: 0),
+        input_commands: core.buffer<NameSpan>(capacity: 0)))
+    parser.page_size = page_size
+    parser.script_commands()
+    if parser.failed {
+        return .err(ScriptProblem(problem: parser.problem, at: u32(parser.problem_at), length: u32(parser.problem_length)))
+    }
+    return .ok(core.replace(&parser.script, empty_linker_script()))
+}
+
+func apply_binary(_ op: u8, _ a: u64, _ b: u64) -> Optional<u64> {
+    if op == op_multiply { return .some(a &* b) }
+    if op == op_divide { if b == 0 { return .none } else { return .some(a / b) } }
+    if op == op_remainder { if b == 0 { return .none } else { return .some(a % b) } }
+    if op == op_add { return .some(a &+ b) }
+    if op == op_subtract { return .some(a &- b) }
+    if op == op_shift_left { if b >= 64 { return .some(0) } else { return .some(a << b) } }
+    if op == op_shift_right { if b >= 64 { return .some(0) } else { return .some(a >> b) } }
+    var truth = false
+    if op == op_less { truth = a < b }
+    else if op == op_less_equal { truth = a <= b }
+    else if op == op_greater { truth = a > b }
+    else if op == op_greater_equal { truth = a >= b }
+    else if op == op_equal { truth = a == b }
+    else if op == op_not_equal { truth = a != b }
+    else if op == op_and { return .some(a & b) }
+    else if op == op_or { return .some(a | b) }
+    else if op == op_logical_and { truth = a != 0 && b != 0 }
+    else if op == op_logical_or { truth = a != 0 || b != 0 }
+    else { return .none }
+    if truth { return .some(1) }
+    return .some(0)
+}
+func apply_unary(_ op: u8, _ a: u64) -> u64 {
+    if op == op_negate { return 0 &- a }
+    if op == op_complement { return ~a }
+    if a == 0 { return 1 }
+    return 0
+}
+
+func align_value(_ value: u64, _ alignment: u64) -> u64 {
+    if alignment <= 1 { return value }
+    return (value &+ alignment &- 1) / alignment &* alignment
+}
+extension LinkerScript {
+    public func constant(_ node: u32) -> Optional<u64> {
+        let e = self.exprs[Int(node)]
+        if e.kind == expr_number { return .some(e.value) }
+        if e.kind == expr_unary {
+            guard case .some(let a) = self.constant(e.a) else { return .none }
+            return .some(apply_unary(e.op, a))
+        }
+        if e.kind == expr_binary {
+            guard case .some(let a) = self.constant(e.a) else { return .none }
+            guard case .some(let b) = self.constant(e.b) else { return .none }
+            return apply_binary(e.op, a, b)
+        }
+        if e.kind == expr_ternary {
+            guard case .some(let condition) = self.constant(e.a) else { return .none }
+            if condition != 0 { return self.constant(e.b) }
+            return self.constant(e.c)
+        }
+        if e.kind == expr_call && (e.op == fn_max || e.op == fn_min || e.op == fn_absolute) {
+            guard case .some(let a) = self.constant(e.a) else { return .none }
+            if e.op == fn_absolute { return .some(a) }
+            guard case .some(let b) = self.constant(e.b) else { return .none }
+            if (e.op == fn_max) == (a > b) { return .some(a) }
+            return .some(b)
+        }
+        return .none
+    }
+}

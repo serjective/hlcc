@@ -1,0 +1,58 @@
+import core
+import test
+
+func map_line(_ text: ReadSpan<u8>, _ wanted: StaticString) -> Int {
+    let needle = core.string_bytes(wanted)
+    var line = 0
+    var start = 0
+    for k in 0..<text.count + 1 {
+        if k == text.count || text[k] == 10 {
+            var found = false
+            var at = start
+            while at + needle.count <= k && !found {
+                if core.bytes_equal(text[at..<at + needle.count], needle) { found = true }
+                at += 1
+            }
+            if found { return line }
+            line += 1
+            start = k + 1
+        }
+    }
+    return -1
+}
+
+@test func sunyani_the_map_names_sections_files_and_symbols_in_order() {
+    let first = property_object("main", calls: "kofi", features(3), noted: false, indirect: false)
+    let second = property_object("kofi", calls: "", features(3), noted: false, indirect: false)
+    var linked = link()
+    _ = test.expect_ok(linked.add_object(handle(first), origin: 1))
+    _ = test.expect_ok(linked.add_object(handle(second), origin: 2))
+    _ = test.expect_some(linked.link_executable(entry: named("main"), pool(threads: 2)))
+    var paths = core.buffer<core.Buffer<u8>>(capacity: 2)
+    for name in ["kumasi.o", "bono.o"] {
+        var path = core.buffer<u8>(capacity: 16)
+        for byte in core.string_bytes(name) { path.append(byte) }
+        paths.append(consume path)
+    }
+    let map = linked.link_map(paths)
+    let text = map.span()
+    assert(map_line(text, "VMA              LMA     Size Align Out     In      Symbol") == 0)
+    let section = map_line(text, " .text")
+    let main_file = map_line(text, "kumasi.o:(.text)")
+    let main = map_line(text, " main")
+    let kofi_file = map_line(text, "bono.o:(.text)")
+    let kofi = map_line(text, " kofi")
+    assert(section > 0 && section < main_file && main_file < main && main < kofi_file && kofi_file < kofi)
+    var wanted = core.buffer<u8>(capacity: 16)
+    map_hex(&wanted, test.expect_some(linked.address_of(named("main"))), 16)
+    var line_start = 0
+    var line = 0
+    for k in 0..<text.count {
+        if line == main { break }
+        if text[k] == 10 {
+            line += 1
+            line_start = k + 1
+        }
+    }
+    assert(core.bytes_equal(text[line_start..<line_start + 16], wanted.span()))
+}

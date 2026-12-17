@@ -1,0 +1,52 @@
+import core
+import test
+
+func record_test_start(_ cursor: inout RecordCursor, _ member: MemberShape, _ rules: RecordRules) -> u64 {
+    guard case .some(let place) = cursor.place(member, rules) else { return 0xffff_ffff_ffff_ffff }
+    return place.start
+}
+@test func tamale_ordinary_members_follow_one_another_aligned() {
+    var cursor = RecordCursor()
+    let rules = RecordRules()
+    assert(record_test_start(&cursor, MemberShape(size: 1, natural: 1, aligned: 1), rules) == 0)
+    assert(record_test_start(&cursor, MemberShape(size: 4, natural: 4, aligned: 4), rules) == 32)
+    assert(record_test_start(&cursor, MemberShape(size: 1, natural: 1, aligned: 1), rules) == 64)
+    assert(record_test_start(&cursor, MemberShape(size: 8, natural: 8, aligned: 8), rules) == 128)
+    assert(cursor.bits == 192 && cursor.needed == 8 && record_size(cursor.bits, cursor.needed) == .some(24))
+    assert(record_size(67, 4) == .some(12) && record_size(0, 1) == .some(0) && record_size(64, 3) == .none)
+}
+@test func mostar_bit_fields_share_a_unit_until_one_would_straddle_it() {
+    var cursor = RecordCursor()
+    let rules = RecordRules(aapcs: true)
+    let wide = MemberShape(size: 4, natural: 4, aligned: 4, width: 20)
+    guard case .some(let first) = cursor.place(wide, rules) else { assert(false); return }
+    assert(first.start == 0 && first.offset == 0 && first.shift == 0 && first.stored && !first.ends_run)
+    guard case .some(let second) = cursor.place(wide, rules) else { assert(false); return }
+    assert(second.start == 32 && second.offset == 4 && second.shift == 0)
+    guard case .some(let third) = cursor.place(MemberShape(size: 4, natural: 4, aligned: 4, width: 7), rules) else { assert(false); return }
+    assert(third.start == 52 && third.offset == 4 && third.shift == 20 && cursor.bits == 59)
+    guard case .some(let stop) = cursor.place(MemberShape(size: 4, natural: 4, aligned: 4, width: 0, named: false), rules) else { assert(false); return }
+    assert(!stop.stored && stop.ends_run && cursor.bits == 64)
+    var tight = RecordCursor(bits: 20)
+    guard case .some(let crossing) = tight.place(MemberShape(size: 4, natural: 4, aligned: 1, width: 20, packed: true), rules) else { assert(false); return }
+    assert(crossing.start == 20 && crossing.offset == 2 && crossing.shift == 4)
+}
+@test func cape_coast_unions_and_refusals() {
+    var cursor = RecordCursor()
+    let rules = RecordRules(is_union: true)
+    assert(record_test_start(&cursor, MemberShape(size: 8, natural: 8, aligned: 8), rules) == 0)
+    assert(record_test_start(&cursor, MemberShape(size: 4, natural: 4, aligned: 4, width: 9), rules) == 0)
+    assert(cursor.widest == 64 && cursor.needed == 8)
+    var other = RecordCursor(bits: 67)
+    assert(other.place(MemberShape(size: 1, natural: 1, aligned: 1, width: 9), RecordRules()) == .none)
+    assert(other.place(MemberShape(size: 4, natural: 4, aligned: 0), RecordRules()) == .none)
+    assert(other.place(MemberShape(size: 0x8000_0000_0000, natural: 1, aligned: 1), RecordRules()) == .none)
+    assert(other.bits == 67 && other.needed == 1)
+}
+@test func ohrid_bit_field_words_keep_their_parts() {
+    let word = member_word(20, 7) | (3 << 24)
+    assert(member_word_shift(word) == 20 && member_word_width(word) == 7)
+    let exact = member_word_exact(word)
+    assert(member_word_shift(exact) == 4 && member_word_width(exact) == 7 && exact & ctype_exact_bits != 0 && (exact >> 24) & 0x7f == 3)
+    assert(exact_byte(4, 20) == 6 && exact_byte(67, 7) == 67)
+}

@@ -1,0 +1,13 @@
+create table city(name text primary key, region text, people integer, area real);
+insert into city values ('Accra','Greater Accra',2514000,225.67),('Kumasi','Ashanti',3630000,254.0),('Tamale','Northern',950000,646.9),('Takoradi','Western',946000,49.78),('Cape Coast','Central',189925,122.0),('Ho','Volta',180420,2361.0);
+create index by_people on city(people);
+select name, people, round(people / area, 2) as density from city where people > 500000 order by density desc;
+select region, sum(people), count(*), avg(area) from city group by region having sum(people) > 200000 order by 2;
+with recursive fib(n, a, b) as (select 1, 0, 1 union all select n + 1, b, a + b from fib where n < 67) select n, a from fib where n in (10, 40, 67);
+select printf('%08.3f|%-10s|%x|%e', 3.14159, 'akwaaba', 255, 67000.5), upper(substr('kofi annan', 1, 4)), length(zeroblob(67)), typeof(1.5), 7 / 2, 7 % 3, 7.0 / 2, abs(-67), hex('Ghana');
+select json_extract('{"a":[1,2,{"b":67}]}', '$.a[2].b'), json_group_array(name) from (select name from city order by name limit 3);
+select name, rank() over (order by people desc) from city;
+select count(*), sum(x), total(x*x) from (with recursive c(x) as (select 1 union all select x + 1 from c where x < 20000) select x from c);
+select date('2026-12-02', '+67 days'), strftime('%Y week %W', '2026-03-06'), julianday('2000-01-01');
+pragma integrity_check;
+select sqlite_version(), like('%ale', 'Tamale'), glob('K*i', 'Kumasi'), instr('Takoradi', 'ora'), replace('banku', 'u', 'a'), cast('67abc' as integer), 0.1 + 0.2, 1e308 * 10, -1 / 0.0;

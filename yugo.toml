@@ -1,0 +1,44 @@
+[package]
+name = "hlcc"
+version = "0.1.0"
+kind = "executable"
+yugo = "0.1"
+description = "Humanity's Last Compiler Collection"
+
+[build]
+script = "build.yugo"
+script-modules = ["harness=tests/build"]
+link-libc = true
+
+# Live builds use the invoking yugoc. scripts/bootstrap.py --select writes the
+# snapshot path, digest and toolchain-mode to the ignored yugo.local.toml.
+[toolchain.hlcc]
+optional = true
+
+[preset.debug]
+profile = "debug"
+
+[preset.release]
+profile = "release"
+
+[profile.debug]
+optimization = 0
+overflow-checks = true
+
+[profile.release]
+optimization = 2
+overflow-checks = true
+
+[test]
+timeout = 60
+jobs = 2
+leaks = "fail"
+
+[dependencies]
+hlcc_core = { path = "lib/hlcc_core" }
+cantonments_c = { path = "lib/cantonments/c" }
+hlcc_llvm = { path = "lib/hlcc_llvm" }
+osu_core = { path = "lib/osu/core" }
+osu_arm64 = { path = "lib/osu/arm64" }
+osu = { path = "lib/osu/backend" }
+hld = { path = "lib/hld" }

@@ -1,0 +1,193 @@
+import core
+
+let map_internal: u32 = 0
+let map_merged: u32 = 0xffff_ffff
+let map_no_slot: u64 = 0xffff_ffff_ffff_ffff
+
+struct MapEntry {
+    let position: u32
+    let address: u64
+    let load: u64
+    let size: u64
+    let alignment: u64
+    let file: u32
+    let section: u32
+    let slot: u64
+}
+struct MapSymbol {
+    let slot: u64
+    let address: u64
+    let file: u32
+    let number: u32
+}
+
+func map_hex(_ out: inout core.Buffer<u8>, _ value: u64, _ width: Int) {
+    var digits = core.buffer<u8>(capacity: 16)
+    var rest = value
+    while true {
+        let digit = u8(truncating: rest & 0x0f)
+        if digit < 10 { digits.append(48 + digit) } else { digits.append(87 + digit) }
+        rest = rest >> 4
+        if rest == 0 { break }
+    }
+    for _ in digits.count()..<width { out.append(32) }
+    var k = digits.count()
+    while k > 0 {
+        k -= 1
+        out.append(digits[k])
+    }
+}
+func map_decimal(_ out: inout core.Buffer<u8>, _ value: u64, _ width: Int) {
+    var digits = core.buffer<u8>(capacity: 20)
+    var rest = value
+    while true {
+        digits.append(48 + u8(truncating: rest % 10))
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    for _ in digits.count()..<width { out.append(32) }
+    var k = digits.count()
+    while k > 0 {
+        k -= 1
+        out.append(digits[k])
+    }
+}
+func map_text(_ out: inout core.Buffer<u8>, _ text: ReadSpan<u8>) { for byte in text { out.append(byte) } }
+
+extension Link {
+    func map_columns(_ out: inout core.Buffer<u8>, _ address: u64, _ load: u64, _ size: u64, _ alignment: u64) {
+        map_hex(&out, address, 16); out.append(32)
+        map_hex(&out, load, 16); out.append(32)
+        map_hex(&out, size, 8); out.append(32)
+        map_decimal(&out, alignment, 5); out.append(32)
+    }
+
+    func map_load(_ section: u32, _ address: u64) -> u64 {
+        if !self.script.has_sections { return address }
+        let outer = self.outputs[self.header_owner(section)]
+        return address &+ (outer.load &- outer.address)
+    }
+
+    public func link_map(_ paths: borrowing core.Buffer<core.Buffer<u8>>) -> core.Buffer<u8> {
+        var position_of = core.buffer_zeroed<u32>(count: self.outputs.count() + 1)
+        for p in 0..<self.order.count() { position_of[Int(self.order[p])] = u32(p + 1) }
+        var entries = core.buffer<MapEntry>(capacity: 1024)
+        var fed = core.buffer_zeroed<u8>(count: self.outputs.count())
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            for s in 0..<self.files[f].places.count() {
+                let place = self.files[f].places[s]
+                if place.section == 0 || place.folded || place.frames || place.pool != 0 { continue }
+                let n = Int(place.section) - 1
+                let position = position_of[self.header_owner(place.section)]
+                if position == 0 { continue }
+                fed[n] = 1
+                let row = self.files[f].object.sections[s]
+                let address = self.outputs[n].address + place.offset
+                entries.append(MapEntry(position: position, address: address, load: self.map_load(place.section, address), size: row.size,
+                    alignment: row.alignment, file: u32(f + 1), section: u32(s), slot: u64(self.files[f].sections_at + s)))
+            }
+        }
+        for p in 0..<self.pools.count() {
+            let pool = self.pools[p]
+            let n = Int(pool.section) - 1
+            let position = position_of[self.header_owner(pool.section)]
+            if position == 0 || pool.size == 0 { continue }
+            fed[n] = 1
+            let address = self.outputs[n].address + pool.base
+            entries.append(MapEntry(position: position, address: address, load: self.map_load(pool.section, address), size: pool.size,
+                alignment: pool.alignment, file: map_merged, section: pool.section, slot: map_no_slot))
+        }
+        for n in 0..<self.outputs.count() {
+            let section = self.outputs[n]
+            if fed[n] != 0 || section.size == 0 || (section.outer && self.script.has_sections) { continue }
+            let position = position_of[self.header_owner(u32(n + 1))]
+            if position == 0 { continue }
+            entries.append(MapEntry(position: position, address: section.address, load: self.map_load(u32(n + 1), section.address), size: section.size,
+                alignment: section.alignment, file: map_internal, section: u32(n + 1), slot: map_no_slot))
+        }
+        var by_place = { [] (a: borrowing MapEntry, b: borrowing MapEntry) -> Bool in
+            if a.position != b.position { return a.position < b.position }
+            if a.address != b.address { return a.address < b.address }
+            return a.slot < b.slot
+        }
+        core.sort(entries.mutable_span(), &by_place)
+        var symbols = core.buffer<MapSymbol>(capacity: 1024)
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let input = self.files[f].bytes
+            let bytes = input.span()
+            for s in 1..<self.files[f].object.symbol_count {
+                let entry = Int(self.files[f].object.symbols) + s * elf_symbol_size
+                let kind = bytes[entry + 4] & 0x0f
+                if kind == 3 || kind == 4 { continue }
+                let section = self.files[f].object.symbol_section(bytes, s)
+                if section == section_index_undefined || section >= section_index_reserved || Int(section) >= self.files[f].places.count() { continue }
+                let place = self.files[f].places[Int(section)]
+                if place.section == 0 || place.frames { continue }
+                if s >= self.files[f].object.first_global {
+                    let id = self.global_id(f, s)
+                    if id.index == 0 || Int(claim_file(self.symbols.claim_of(id))) != f || self.defines(f, s) == 0 { continue }
+                }
+                guard case .ok(let name) = self.files[f].object.symbol_name(bytes, s) else { continue }
+                if name.count == 0 || name[0] == 36 || (name.count > 1 && name[0] == 46 && name[1] == 76) { continue }
+                symbols.append(MapSymbol(slot: u64(self.files[f].sections_at) + u64(section), address: self.defined_address(f, s), file: u32(f), number: u32(s)))
+            }
+        }
+        var by_slot = { [] (a: borrowing MapSymbol, b: borrowing MapSymbol) -> Bool in
+            if a.slot != b.slot { return a.slot < b.slot }
+            if a.address != b.address { return a.address < b.address }
+            return a.number < b.number
+        }
+        core.sort(symbols.mutable_span(), &by_slot)
+        var out = core.buffer<u8>(capacity: 65536)
+        map_text(&out, core.string_bytes("             VMA              LMA     Size Align Out     In      Symbol\n"))
+        var e = 0
+        for p in 0..<self.order.count() {
+            let o = Int(self.order[p])
+            let section = self.outputs[o]
+            var load = section.address
+            if self.script.has_sections && section.flags & flag_alloc != 0 { load = section.load }
+            self.map_columns(&out, section.address, load, section.size, section.alignment)
+            map_text(&out, self.output_section_name(o)); out.append(10)
+            while e < entries.count() && Int(entries[e].position) == p + 1 {
+                let entry = entries[e]
+                self.map_columns(&out, entry.address, entry.load, entry.size, entry.alignment)
+                map_text(&out, core.string_bytes("        "))
+                if entry.file == map_internal || entry.file == map_merged {
+                    if entry.file == map_internal { map_text(&out, core.string_bytes("<internal>:(")) } else { map_text(&out, core.string_bytes("<merged>:(")) }
+                    map_text(&out, self.output_section_name(Int(entry.section) - 1))
+                } else {
+                    let f = Int(entry.file) - 1
+                    let origin = Int(self.files[f].origin)
+                    if origin >= 1 && origin <= paths.count() { map_text(&out, paths[origin - 1].span()) }
+                    let member = self.files[f].member.span()
+                    if member.count != 0 { out.append(40); map_text(&out, member); out.append(41) }
+                    map_text(&out, core.string_bytes(":("))
+                    let input = self.files[f].bytes
+                    map_text(&out, self.files[f].object.section_name(input.span(), Int(entry.section)))
+                }
+                out.append(41); out.append(10)
+                if entry.slot != map_no_slot {
+                    var low = 0
+                    var high = symbols.count()
+                    while low < high {
+                        let middle = (low + high) / 2
+                        if symbols[middle].slot < entry.slot { low = middle + 1 } else { high = middle }
+                    }
+                    while low < symbols.count() && symbols[low].slot == entry.slot {
+                        let symbol = symbols[low]
+                        self.map_columns(&out, symbol.address, self.map_load(u32(o + 1), symbol.address), 0, 1)
+                        map_text(&out, core.string_bytes("                "))
+                        let input = self.files[Int(symbol.file)].bytes
+                        if case .ok(let name) = self.files[Int(symbol.file)].object.symbol_name(input.span(), Int(symbol.number)) { map_text(&out, name) }
+                        out.append(10)
+                        low += 1
+                    }
+                }
+                e += 1
+            }
+        }
+        return consume out
+    }
+}

@@ -1,0 +1,534 @@
+import core
+import hlcc_core
+
+struct Number {
+    let bits: u64 = 0
+    let unsigned: Bool = false
+}
+func truth(_ value: Bool) -> Number {
+    if value { return Number(bits: 1) }
+    return Number()
+}
+
+func binary_strength(_ kind: TokenKind) -> Int {
+    switch kind {
+    case .pipe_pipe: return 1
+    case .amp_amp: return 2
+    case .pipe: return 3
+    case .caret: return 4
+    case .amp: return 5
+    case .equal_equal, .exclaim_equal: return 6
+    case .less, .less_equal, .greater, .greater_equal: return 7
+    case .less_less, .greater_greater: return 8
+    case .plus, .minus: return 9
+    case .star, .slash, .percent: return 10
+    default: return 0
+    }
+}
+extension Preprocessor {
+    mutating func protect_header(_ start: Int) {
+        if start >= self.line.count() || self.line[start].kind != .less { return }
+        var at = start + 1
+        while at < self.line.count() && self.line[at].kind != .greater {
+            if self.line[at].kind == .identifier { self.line[at].flags = self.line[at].flags | flag_no_expand }
+            at += 1
+        }
+    }
+    // Save the expanded line across file probes so resuming a directive never increments
+    // __COUNTER__ twice.
+    mutating func start_probes(_ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        if self.dialect.plain_keywords() {
+            if !self.replace_feature_tests(0, symbols, &diagnostics) || !self.replace_defined(0, symbols, &diagnostics) {
+                self.line.clear()
+                let zero = self.scratch_token(.number, core.string_bytes("0"), 0)
+                self.line.append(zero)
+                return false
+            }
+            for index in 0..<self.line.count() {
+                if index + 2 >= self.line.count() || self.line[index + 1].kind != .l_paren { continue }
+                let name = self.line[index]
+                if self.word_is(name, "__has_include", symbols) || self.word_is(name, "__has_embed", symbols) {
+                    self.protect_header(index + 2)
+                }
+            }
+            self.expanding_condition = true
+            self.expand_line(0, sources, &symbols, &diagnostics)
+            self.expanding_condition = false
+            self.line.clear()
+            for token in self.work.span() { self.line.append(token) }
+        }
+        return self.probe_needed(0, sources, &symbols, &diagnostics)
+    }
+
+    mutating func condition(_ name: Token, _ from: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        if self.line.count() <= from {
+            diagnostics.report(self.problem("#{} needs an expression", name, subject: hlcc_core.SymbolId(index: name.payload)))
+            return false
+        }
+        if self.dialect.plain_keywords() {
+            if !self.replace_has_include(from, sources, &symbols, &diagnostics) { return false }
+            self.work.clear()
+            for index in from..<self.line.count() { self.work.append(self.line[index]) }
+        } else {
+            if !self.replace_feature_tests(from, symbols, &diagnostics) { return false }
+            if !self.replace_has_include(from, sources, &symbols, &diagnostics) { return false }
+            if !self.replace_defined(from, symbols, &diagnostics) { return false }
+            self.expand_line(from, sources, &symbols, &diagnostics)
+        }
+        if !self.replace_expanded_feature_tests(symbols, &diagnostics) { return false }
+        self.replace_expanded_defined(symbols)
+        self.work_at = 0
+        self.work_failed = false
+        let value = self.ternary(true, name, sources, symbols, &diagnostics)
+        if !self.work_failed && self.work_at < self.work.count() {
+            self.fail("unexpected token in a preprocessor expression", self.work[self.work_at], &diagnostics)
+        }
+        return !self.work_failed && value.bits != 0
+    }
+
+    func feature_test(_ token: Token) -> u32 {
+        if token.kind != .identifier || self.macro_of(token.payload) != 0 { return 0 }
+        if token.payload == self.words.has_feature { return 1 }
+        if token.payload == self.words.has_extension { return 2 }
+        if token.payload == self.words.has_attribute { return 3 }
+        if token.payload == self.words.has_c_attribute { return 4 }
+        if token.payload == self.words.has_builtin { return 5 }
+        return 0
+    }
+
+    mutating func replace_feature_tests(_ from: Int, _ symbols: borrowing hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        var kept = from
+        var index = from
+        while index < self.line.count() {
+            let token = self.line[index]
+            var which = self.feature_test(token)
+            if which == 4 && self.dialect.attributes() { which = 0 }
+            if index > from && self.word_is(self.line[index - 1], "defined", symbols) { which = 0 }
+            if index > from + 1 && self.line[index - 1].kind == .l_paren && self.word_is(self.line[index - 2], "defined", symbols) { which = 0 }
+            if which == 0 {
+                self.line[kept] = token
+                kept += 1
+                index += 1
+                continue
+            }
+            var at = index + 1
+            var depth = 0
+            var named = token
+            var found = false
+            while at < self.line.count() {
+                let kind = self.line[at].kind
+                if kind == .l_paren { depth += 1 }
+                else if kind == .r_paren { depth -= 1 }
+                else if kind == .identifier && !found {
+                    named = self.line[at]
+                    found = true
+                }
+                at += 1
+                if depth == 0 { break }
+            }
+            if !found || depth != 0 || at == index + 1 {
+                diagnostics.report(self.problem("this operator needs a name in parentheses", token))
+                return false
+            }
+            var answer = false
+            let spelled = symbols.bytes(hlcc_core.SymbolId(index: named.payload))
+            if which == 3 { answer = attribute_known(spelled) }
+            if which == 5 { answer = builtin_known(spelled) }
+            var value: StaticString = "0"
+            if answer { value = "1" }
+            self.line[kept] = self.scratch_token(.number, core.string_bytes(value), token.flags & flag_leading_space)
+            kept += 1
+            index = at
+        }
+        self.line.truncate(count: kept)
+        return true
+    }
+
+    mutating func replace_expanded_feature_tests(_ symbols: borrowing hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        var kept = 0
+        var index = 0
+        while index < self.work.count() {
+            let token = self.work[index]
+            let which = self.feature_test(token)
+            if which == 0 {
+                self.work[kept] = token
+                kept += 1
+                index += 1
+                continue
+            }
+            var at = index + 1
+            var depth = 0
+            var named = token
+            var found = false
+            while at < self.work.count() {
+                let kind = self.work[at].kind
+                if kind == .l_paren { depth += 1 }
+                else if kind == .r_paren { depth -= 1 }
+                else if kind == .identifier && !found {
+                    named = self.work[at]
+                    found = true
+                }
+                at += 1
+                if depth == 0 { break }
+            }
+            if !found || depth != 0 || at == index + 1 {
+                diagnostics.report(self.problem("this operator needs a name in parentheses", token))
+                return false
+            }
+            var answer = false
+            let spelled = symbols.bytes(hlcc_core.SymbolId(index: named.payload))
+            if which == 3 { answer = attribute_known(spelled) }
+            if which == 5 { answer = builtin_known(spelled) }
+            var value: StaticString = "0"
+            if answer { value = "1" }
+            if which == 4 && self.dialect.attributes() {
+                if at == index + 4 && self.work[index + 2].kind == .identifier {
+                    value = attribute_version(spelled)
+                } else if at != index + 6 || self.work[index + 2].kind != .identifier ||
+                        self.work[index + 3].kind != .colon_colon || self.work[index + 4].kind != .identifier {
+                    diagnostics.report(self.problem("expected an attribute name in __has_c_attribute", token))
+                    return false
+                }
+            }
+            self.work[kept] = self.scratch_token(.number, core.string_bytes(value), token.flags & flag_leading_space)
+            kept += 1
+            index = at
+        }
+        self.work.truncate(count: kept)
+        return true
+    }
+
+    func probe_operand(_ start: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: borrowing hlcc_core.Interner,
+        _ text: inout core.Buffer<u8>) -> Int {
+        var at = start
+        text.clear()
+        if at < self.line.count() && self.line[at].kind == .l_paren {
+            at += 1
+            if at < self.line.count() && self.line[at].kind == .string {
+                self.append_text(self.line[at], sources, symbols, &text)
+                at += 1
+            } else if at < self.line.count() && self.line[at].kind == .less {
+                text.append(60)
+                at += 1
+                while at < self.line.count() && self.line[at].kind != .greater {
+                    self.append_text(self.line[at], sources, symbols, &text)
+                    at += 1
+                }
+                if at < self.line.count() {
+                    text.append(62)
+                    at += 1
+                }
+            }
+        }
+        if text.count() < 3 || at >= self.line.count() || self.line[at].kind != .r_paren { return -1 }
+        return at + 1
+    }
+
+    func is_probe(_ index: Int, _ from: Int, _ symbols: borrowing hlcc_core.Interner) -> Bool {
+        if !self.word_is(self.line[index], "__has_include", symbols) { return false }
+        if index > from && self.word_is(self.line[index - 1], "defined", symbols) { return false }
+        if index > from + 1 && self.line[index - 1].kind == .l_paren && self.word_is(self.line[index - 2], "defined", symbols) { return false }
+        return true
+    }
+    func probe_answer(_ name: u32) -> Optional<Bool> {
+        var pair = 0
+        while pair + 1 < self.probe_answers.count() {
+            if self.probe_answers[pair] == name { return .some(self.probe_answers[pair + 1] != 0) }
+            pair += 2
+        }
+        return .none
+    }
+
+    mutating func probe_needed(_ from: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>, _ symbols: inout hlcc_core.Interner,
+        _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        if self.dialect.plain_keywords() && self.embed_probe(from, sources, &symbols, &diagnostics) { return true }
+        var text = core.buffer<u8>(capacity: 64)
+        var index = from
+        while index < self.line.count() {
+            if !self.is_probe(index, from, symbols) {
+                index += 1
+                continue
+            }
+            let end = self.probe_operand(index + 1, sources, symbols, &text)
+            if end < 0 { return false }
+            if case .ok(let name) = symbols.intern(text.span()) {
+                if case .none = self.probe_answer(name.index) {
+                    self.probe_symbol = name.index
+                    self.include_text.clear()
+                    for position in 1..<(text.count() - 1) { self.include_text.append(text[position]) }
+                    self.include_angled = text[0] == 60
+                    self.include_site = self.line[index]
+                    self.include_from = self.files[self.files.count() - 1].file
+                    return true
+                }
+            }
+            index = end
+        }
+        return false
+    }
+
+    mutating func replace_has_include(_ from: Int, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: inout hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        var text = core.buffer<u8>(capacity: 64)
+        var kept = from
+        var index = from
+        while index < self.line.count() {
+            let token = self.line[index]
+            if !self.is_probe(index, from, symbols) {
+                self.line[kept] = token
+                kept += 1
+                index += 1
+                continue
+            }
+            let end = self.probe_operand(index + 1, sources, symbols, &text)
+            if end < 0 {
+                diagnostics.report(self.problem("__has_include needs \"file\" or <file> in parentheses", token))
+                return false
+            }
+            var found = false
+            if case .ok(let name) = symbols.intern(text.span()) {
+                if case .some(let answer) = self.probe_answer(name.index) { found = answer }
+            }
+            var value: StaticString = "0"
+            if found { value = "1" }
+            self.line[kept] = self.scratch_token(.number, core.string_bytes(value), token.flags & flag_leading_space)
+            kept += 1
+            index = end
+        }
+        self.line.truncate(count: kept)
+        return true
+    }
+
+    mutating func replace_defined(_ from: Int, _ symbols: borrowing hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Bool {
+        var kept = from
+        var index = from
+        while index < self.line.count() {
+            let token = self.line[index]
+            if !self.word_is(token, "defined", symbols) {
+                self.line[kept] = token
+                kept += 1
+                index += 1
+                continue
+            }
+            var operand = index + 1
+            let parenthesized = operand < self.line.count() && self.line[operand].kind == .l_paren
+            if parenthesized { operand += 1 }
+            var end = operand + 1
+            if parenthesized { end += 1 }
+            if operand >= self.line.count() || self.line[operand].kind != .identifier ||
+                (parenthesized && (end > self.line.count() || self.line[end - 1].kind != .r_paren)) {
+                diagnostics.report(self.problem("'defined' needs a macro name", token))
+                return false
+            }
+            var text: StaticString = "0"
+            if self.macro_of(self.line[operand].payload) != 0 || self.feature_test(self.line[operand]) != 0 { text = "1" }
+            self.line[kept] = self.scratch_token(.number, core.string_bytes(text), token.flags & flag_leading_space)
+            kept += 1
+            index = end
+        }
+        self.line.truncate(count: kept)
+        return true
+    }
+
+    mutating func replace_expanded_defined(_ symbols: borrowing hlcc_core.Interner) {
+        var kept = 0
+        var index = 0
+        while index < self.work.count() {
+            let token = self.work[index]
+            if !self.word_is(token, "defined", symbols) {
+                self.work[kept] = token
+                kept += 1
+                index += 1
+                continue
+            }
+            var is_defined = true
+            var end = index + 1
+            if end < self.work.count() && self.work[end].kind == .l_paren {
+                var depth = 0
+                var inside = 0
+                var only = token
+                while end < self.work.count() {
+                    let kind = self.work[end].kind
+                    if kind == .l_paren { depth += 1 }
+                    else if kind == .r_paren { depth -= 1 }
+                    else {
+                        inside += 1
+                        only = self.work[end]
+                    }
+                    end += 1
+                    if depth == 0 { break }
+                }
+                if inside == 1 && only.kind == .identifier { is_defined = self.macro_of(only.payload) != 0 }
+            } else if end < self.work.count() && self.work[end].kind == .identifier {
+                is_defined = self.macro_of(self.work[end].payload) != 0
+                end += 1
+            } else if end < self.work.count() && self.work[end].kind == .number { end += 1 }
+            var text: StaticString = "0"
+            if is_defined { text = "1" }
+            self.work[kept] = self.scratch_token(.number, core.string_bytes(text), token.flags & flag_leading_space)
+            kept += 1
+            index = end
+        }
+        self.work.truncate(count: kept)
+    }
+    mutating func fail(_ message: StaticString, _ token: Token, _ diagnostics: inout hlcc_core.Diagnostics) {
+        if !self.work_failed { diagnostics.report(self.problem(message, token)) }
+        self.work_failed = true
+    }
+    func current_kind() -> TokenKind {
+        if self.work_at >= self.work.count() { return .end_of_file }
+        return self.work[self.work_at].kind
+    }
+    // A skipped operand still needs parsing, but division by zero there is harmless.
+    mutating func ternary(_ live: Bool, _ name: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: borrowing hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Number {
+        let test = self.binary(1, live, name, sources, symbols, &diagnostics)
+        if self.current_kind() != .question { return test }
+        self.work_at += 1
+        let first = self.ternary(live && test.bits != 0, name, sources, symbols, &diagnostics)
+        if self.current_kind() != .colon {
+            self.fail("':' is missing in a preprocessor expression", name, &diagnostics)
+            return Number()
+        }
+        self.work_at += 1
+        let second = self.ternary(live && test.bits == 0, name, sources, symbols, &diagnostics)
+        var chosen = second
+        if test.bits != 0 { chosen = first }
+        return Number(bits: chosen.bits, unsigned: first.unsigned || second.unsigned)
+    }
+    mutating func binary(_ minimum: Int, _ live: Bool, _ name: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: borrowing hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Number {
+        var left = self.unary(live, name, sources, symbols, &diagnostics)
+        while true {
+            let kind = self.current_kind()
+            let strength = binary_strength(kind)
+            if strength == 0 || strength < minimum { return left }
+            let operator = self.work[self.work_at]
+            self.work_at += 1
+            var right_live = live
+            if kind == .amp_amp { right_live = live && left.bits != 0 }
+            if kind == .pipe_pipe { right_live = live && left.bits == 0 }
+            let right = self.binary(strength + 1, right_live, name, sources, symbols, &diagnostics)
+            left = self.apply(operator, left, right, live, &diagnostics)
+        }
+    }
+    mutating func unary(_ live: Bool, _ name: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: borrowing hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Number {
+        if self.work_at >= self.work.count() {
+            self.fail("a preprocessor expression ends too early", name, &diagnostics)
+            return Number()
+        }
+        let token = self.work[self.work_at]
+        self.work_at += 1
+        switch token.kind {
+        case .plus: return self.unary(live, name, sources, symbols, &diagnostics)
+        case .minus:
+            let value = self.unary(live, name, sources, symbols, &diagnostics)
+            return Number(bits: 0 &- value.bits, unsigned: value.unsigned)
+        case .tilde:
+            let value = self.unary(live, name, sources, symbols, &diagnostics)
+            return Number(bits: ~value.bits, unsigned: value.unsigned)
+        case .exclaim: return truth(self.unary(live, name, sources, symbols, &diagnostics).bits == 0)
+        case .l_paren:
+            var value = self.ternary(live, name, sources, symbols, &diagnostics)
+            while self.current_kind() == .comma {
+                self.work_at += 1
+                value = self.ternary(live, name, sources, symbols, &diagnostics)
+            }
+            if self.current_kind() != .r_paren {
+                self.fail("')' is missing in a preprocessor expression", token, &diagnostics)
+                return Number()
+            }
+            self.work_at += 1
+            return value
+        case .identifier:
+            if !self.in_system_file() && !(self.dialect.plain_keywords() && (self.word_is(token, "true", symbols) || self.word_is(token, "false", symbols))) {
+                diagnostics.report(hlcc_core.Diagnostic(code: .invalid_token, message: "'{}' is not defined and counts as 0", span: self.span_of(token),
+                    severity: .warning, subject: hlcc_core.SymbolId(index: token.payload), warning: hlcc_core.warning_undef))
+            }
+            return truth(self.dialect.plain_keywords() && self.word_is(token, "true", symbols))
+        case .number, .character: return self.constant(token, sources, symbols, &diagnostics)
+        default:
+            self.fail("unexpected token in a preprocessor expression", token, &diagnostics)
+            return Number()
+        }
+    }
+    mutating func constant(_ token: Token, _ sources: borrowing core.Buffer<hlcc_core.SourceFile>,
+        _ symbols: borrowing hlcc_core.Interner, _ diagnostics: inout hlcc_core.Diagnostics) -> Number {
+        var text = core.buffer<u8>(capacity: 24)
+        self.append_text(token, sources, symbols, &text)
+        if token.kind == .character {
+            var start = 0
+            while start < text.count() && text[start] != 39 { start += 1 }
+            let spelled = text.span()
+            let parsed = parse_character(spelled[start..<spelled.count])
+            if !parsed.valid { self.fail("this character constant is not supported in a preprocessor expression", token, &diagnostics) }
+            return Number(bits: u64(truncating: parsed.value))
+        }
+        let parsed = parse_integer(text.span(), self.dialect)
+        if parsed.floating {
+            self.fail("a floating constant cannot appear in a preprocessor expression", token, &diagnostics)
+            return Number()
+        }
+        if !parsed.valid || parsed.overflow || parsed.high != 0 {
+            self.fail("invalid integer constant in a preprocessor expression", token, &diagnostics)
+            return Number()
+        }
+        return Number(bits: parsed.value, unsigned: parsed.unsigned_suffix || parsed.value > 9223372036854775807)
+    }
+    mutating func apply(_ operator: Token, _ left: Number, _ right: Number, _ live: Bool,
+        _ diagnostics: inout hlcc_core.Diagnostics) -> Number {
+        let unsigned = left.unsigned || right.unsigned
+        let a = i64(truncating: left.bits)
+        let b = i64(truncating: right.bits)
+        switch operator.kind {
+        case .pipe_pipe: return truth(left.bits != 0 || right.bits != 0)
+        case .amp_amp: return truth(left.bits != 0 && right.bits != 0)
+        case .pipe: return Number(bits: left.bits | right.bits, unsigned: unsigned)
+        case .caret: return Number(bits: left.bits ^ right.bits, unsigned: unsigned)
+        case .amp: return Number(bits: left.bits & right.bits, unsigned: unsigned)
+        case .equal_equal: return truth(left.bits == right.bits)
+        case .exclaim_equal: return truth(left.bits != right.bits)
+        case .less: if unsigned { return truth(left.bits < right.bits) } else { return truth(a < b) }
+        case .less_equal: if unsigned { return truth(left.bits <= right.bits) } else { return truth(a <= b) }
+        case .greater: if unsigned { return truth(left.bits > right.bits) } else { return truth(a > b) }
+        case .greater_equal: if unsigned { return truth(left.bits >= right.bits) } else { return truth(a >= b) }
+        case .plus: return Number(bits: left.bits &+ right.bits, unsigned: unsigned)
+        case .minus: return Number(bits: left.bits &- right.bits, unsigned: unsigned)
+        case .star: return Number(bits: left.bits &* right.bits, unsigned: unsigned)
+        case .less_less, .greater_greater: return self.shift(operator, left, right, live, &diagnostics)
+        default: return self.divide(operator, left, right, unsigned, live, &diagnostics)
+        }
+    }
+    mutating func shift(_ operator: Token, _ left: Number, _ right: Number, _ live: Bool,
+        _ diagnostics: inout hlcc_core.Diagnostics) -> Number {
+        if right.bits >= 64 {
+            if live { self.fail("shift count is out of range in a preprocessor expression", operator, &diagnostics) }
+            return Number(unsigned: left.unsigned)
+        }
+        if operator.kind == .less_less { return Number(bits: left.bits << right.bits, unsigned: left.unsigned) }
+        if left.unsigned { return Number(bits: left.bits >> right.bits, unsigned: true) }
+        return Number(bits: u64(truncating: i64(truncating: left.bits) >> i64(right.bits)))
+    }
+    mutating func divide(_ operator: Token, _ left: Number, _ right: Number, _ unsigned: Bool, _ live: Bool,
+        _ diagnostics: inout hlcc_core.Diagnostics) -> Number {
+        if right.bits == 0 {
+            if live { self.fail("division by zero in a preprocessor expression", operator, &diagnostics) }
+            return Number(unsigned: unsigned)
+        }
+        if unsigned {
+            if operator.kind == .slash { return Number(bits: left.bits / right.bits, unsigned: true) }
+            return Number(bits: left.bits % right.bits, unsigned: true)
+        }
+        let a = i64(truncating: left.bits)
+        let b = i64(truncating: right.bits)
+        if b == -1 {
+            if operator.kind == .slash { return Number(bits: 0 &- left.bits) }
+            return Number()
+        }
+        if operator.kind == .slash { return Number(bits: u64(truncating: a / b)) }
+        return Number(bits: u64(truncating: a % b))
+    }
+}

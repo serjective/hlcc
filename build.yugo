@@ -1,0 +1,100 @@
+import build
+import harness
+import target
+import text
+
+// The planner is a host program, even when a caller passes --target.
+func host_triple() -> StaticString {
+    const if target.is_macos && target.is_arm64 { return "arm64-apple-macosx" }
+    const if target.is_macos && target.is_x86_64 { return "x86_64-apple-macosx" }
+    const if target.is_linux && target.is_arm64 { return "aarch64-unknown-linux-gnu" }
+    const if target.is_linux && target.is_x86_64 { return "x86_64-unknown-linux-gnu" }
+    return "unsupported-host"
+}
+
+func plan(_ b: inout build.Builder) {
+    let host = b.target_triple()
+    if !text.equal(host.view(), text.literal(host_triple())) {
+        b.error("hlcc builds host tools. Use mir_smoke for cross-target MIR emission")
+    }
+    let default_llvm = if target.is_macos { "/opt/homebrew/opt/llvm@22/lib/libLLVM.dylib" }
+                       else { "/usr/lib/llvm-22/lib/libLLVM.so" }
+    let llvm = b.string_option("llvm-library", default_value: default_llvm)
+    let mode = b.choice_option("toolchain-mode", default_value: "live", choices: ["live", "snapshot"])
+    var frontend = b.string_option("frontend-compiler", default_value: "")
+    var compiler = build.text_of("{yugoc}")
+    var programs = build.program_defaults().flags(["--overflow-checks=on", "--borrow-check=on"])
+    if mode.equals(build.text_of("snapshot")) {
+        let snapshot = b.toolchain("hlcc")
+        if !snapshot.available {
+            b.error("snapshot mode needs [toolchain.hlcc] in yugo.local.toml. Run python3 scripts/bootstrap.py --select or pass --option toolchain-mode=live")
+        }
+        compiler = build.text_of("\(snapshot)/native/yugoc")
+        let base = b.parameter("toolchain:hlcc")
+        frontend = if b.exists("\(base)/frontend-identity.json") {
+            build.text_of("\(snapshot)/frontend/yugoc")
+        } else { build.text_of("") }
+        programs = programs.compiler(compiler)
+    }
+    // In live mode leave the compiler property unset so Yugo tracks the
+    // invoking toolchain's runtime and standard library as build inputs.
+    b.pool("compiler", capacity: 2)
+    b.defaults(programs)
+    b.defaults(build.test_defaults().timeout(seconds: 60))
+    let cli = b.add(build.program("hlcc", "src/main.yugo")
+        .module_root("hlcc_llvm=lib/hlcc_llvm/src").link_file(llvm).target(host)
+        .publish().description("Build the Cantonments driver"))
+    let linker = b.add(build.program("hld", "tools/hld/src/main.yugo").target(host)
+        .publish().description("Build the linker"))
+    let _ = b.add(build.command("darwin_linker", "/bin/cp").arg(linker)
+        .output_arg("ld64.hld").publish_as("ld64.hld").description("Darwin-mode hld"))
+    _ = b.add(build.program("lex_bench", "examples/lex_bench/src/main.yugo")
+        .publish().manual().description("Build the C lexer benchmark"))
+
+    _ = b.add(build.program("c_bench", "examples/c_bench/src/main.yugo")
+        .publish().manual().description("Build the C frontend benchmark"))
+
+    _ = b.add(build.program("pp_bench", "examples/pp_bench/src/main.yugo")
+        .publish().manual().description("Build the C preprocessor benchmark"))
+
+    let mir_text = b.add(build.program("mir_text", "examples/mir_text/src/main.yugo")
+        .publish().manual().description("Build the MIR text reader example"))
+    let emitter = b.add(build.program("mir_smoke", "examples/mir_smoke/src/main.yugo")
+        .module_root("hlcc_llvm=lib/hlcc_llvm/src").link_file(llvm).target(host)
+        .publish().manual().description("Build the hand-written MIR to LLVM example"))
+    let c_smoke = b.add(build.program("c_smoke", "examples/c_smoke/src/main.yugo")
+        .module_root("hlcc_llvm=lib/hlcc_llvm/src").link_file(llvm).target(host)
+        .publish().manual().description("Build the C to object example"))
+
+    harness.register(&b, compiler, frontend, llvm, cli, linker, mir_text, emitter, c_smoke)
+    proofs(&b, compiler)
+}
+
+// Ask the selected compiler to verify each package directly. The verifier
+// owns its proof cache. Recheck the inputs every time a target is requested.
+func proofs(_ b: inout build.Builder, _ compiler: borrowing text.String) {
+    let hol4 = b.optional_option("hol4")
+    let emit = b.bool_option("emit-proof", default_value: false)
+    let only = b.optional_option("verify-only")
+    var all = build.group("verify").manual()
+    let names = ["c", "osu", "hld"]
+    let packages = ["cantonments/c", "osu/arm64", "hld"]
+    for i in 0..<3 {
+        var proof = build.command("verify_\(names[i])", compiler)
+            .args(["verify", "--manifest-path"]).arg("{root}/lib/\(packages[i])/yugo.toml")
+            .args(["--borrow-check=on", "--overflow-checks=on", "--verify-proof-backend", "hol4",
+                   "--verify-proof-cache", "{root}/build/hol4-cache", "--verify-proof-timeout-ms", "600000"])
+            .manual().uncached().console().timeout(seconds: 14400)
+        if let tool = hol4 { proof = proof.arg_pair("--verify-hol4", tool) }
+        if let function = only { proof = proof.arg_pair("--verify-only", function) }
+        if emit { proof = proof.arg_pair("--verify-emit-proof", "{root}/build/proofs/\(names[i])") }
+        all = all.depends_on(b.add(proof))
+    }
+    _ = b.add(all)
+    var mutations = build.command("verify_mutations", "python3")
+        .args(["-B", "{root}/scripts/verify_mutations.py"]).arg_pair("--compiler", compiler)
+        .manual().uncached().console().timeout(seconds: 14400)
+    if let tool = hol4 { mutations = mutations.arg_pair("--hol4", tool) }
+    if let filter = b.optional_option("mutation") { mutations = mutations.arg_pair("--only", filter) }
+    _ = b.add(mutations)
+}

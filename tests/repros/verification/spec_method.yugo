@@ -1,0 +1,7 @@
+// HL-YUGO-014: a spec function cannot be a method, so a type's invariant over its
+// private fields has to be a module-level function. yugoc --verify: E0400
+// "logical functions must be module-level declarations".
+struct Kente {
+    var threads: u32 = 67
+    spec func woven() -> Bool { return self.threads > 0 }
+}

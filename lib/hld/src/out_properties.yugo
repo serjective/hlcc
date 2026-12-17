@@ -1,0 +1,169 @@
+import core
+
+let property_note_type: u32 = 5
+let property_and_low: u32 = 0xb000_0000
+let property_and_high: u32 = 0xb000_7fff
+let property_or_low: u32 = 0xb000_8000
+let property_or_high: u32 = 0xb000_ffff
+let segment_gnu_property: u32 = 0x6474_e553
+
+public struct PropertyValue {
+    public let kind: u32
+    public var value: u32
+}
+// How property `kind` merges for `machine`: 1 AND, 2 OR, 3 OR where every input
+// has the property (else it is left out), 0 not known.
+func property_merge(_ machine: u16, _ kind: u32) -> u8 {
+    let own = machine_property_merge(machine, kind)
+    if own != 0 { return own }
+    if kind >= property_and_low && kind <= property_and_high { return 1 }
+    if kind >= property_or_low && kind <= property_or_high { return 2 }
+    return 0
+}
+
+extension Link {
+    func file_properties(_ f: Int) -> Result<core.Buffer<PropertyValue>, Problem> {
+        var found = core.buffer<PropertyValue>(capacity: 2)
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        for s in 0..<self.files[f].object.sections.count() {
+            let row = self.files[f].object.sections[s]
+            if row.kind != section_note || !core.bytes_equal(self.files[f].object.section_name(bytes, s), core.string_bytes(".note.gnu.property")) { continue }
+            let end = Int(row.offset + row.size)
+            var at = Int(row.offset)
+            while at < end {
+                if at + 16 > end {
+                    return .err(Problem(code: .malformed_input, message: "GNU property note is cut short", input: u32(f + 1)))
+                }
+                let name_size = Int(le32(bytes, at))
+                let size = Int(le32(bytes, at + 4))
+                let kind = le32(bytes, at + 8)
+                let desc = at + 12 + ((name_size + 3) & ~3)
+                if kind != property_note_type || name_size != 4 || !core.bytes_equal(bytes[at + 12..<at + 16], core.static_bytes(b"GNU\0")) {
+                    return .err(Problem(code: .unsupported_input, message: "note in .note.gnu.property that is not a GNU property note", input: u32(f + 1)))
+                }
+                if desc + size > end {
+                    return .err(Problem(code: .malformed_input, message: "GNU property note is cut short", input: u32(f + 1)))
+                }
+                var p = desc
+                while p + 8 <= desc + size {
+                    let property = le32(bytes, p)
+                    let data = Int(le32(bytes, p + 4))
+                    if p + 8 + data > desc + size {
+                        return .err(Problem(code: .malformed_input, message: "GNU property is cut short", input: u32(f + 1)))
+                    }
+                    if property_merge(self.machine, property) == 0 {
+                        return .err(Problem(code: .unsupported_input, message: "GNU property hld does not merge", number: i64(property), input: u32(f + 1)))
+                    }
+                    if data != 4 {
+                        return .err(Problem(code: .malformed_input, message: "GNU property of 32 bits with another size", number: i64(property), input: u32(f + 1)))
+                    }
+                    let value = le32(bytes, p + 8)
+                    var known = false
+                    for k in 0..<found.count() {
+                        if found[k].kind != property { continue }
+                        known = true
+                        if property_merge(self.machine, property) == 1 { found[k].value = found[k].value & value } else { found[k].value = found[k].value | value }
+                    }
+                    if !known { found.append(PropertyValue(kind: property, value: value)) }
+                    p += (8 + data + 7) & ~7
+                }
+                at = (desc + size + 7) & ~7
+            }
+        }
+        return .ok(consume found)
+    }
+
+    mutating func merge_properties() {
+        var merged = core.buffer<PropertyValue>(capacity: 2)
+        var gone = core.buffer<u32>(capacity: 0)
+        var first = true
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            var mine = core.buffer<PropertyValue>(capacity: 0)
+            switch self.file_properties(f) {
+            case .ok(let found): mine = consume found
+            case .err(let problem):
+                self.problems.append(problem)
+                continue
+            }
+            if first {
+                for k in 0..<mine.count() { merged.append(mine[k]) }
+                first = false
+                continue
+            }
+            for k in 0..<merged.count() {
+                let how = property_merge(self.machine, merged[k].kind)
+                if how != 1 && how != 3 { continue }
+                var value: u32 = 0
+                var has = false
+                for m in 0..<mine.count() { if mine[m].kind == merged[k].kind { value = mine[m].value; has = true } }
+                if how == 1 {
+                    merged[k].value = merged[k].value & value
+                } else if !has {
+                    if merged[k].value != 0 { gone.append(merged[k].kind) }
+                    merged[k].value = 0
+                } else {
+                    var left = false
+                    for g in 0..<gone.count() { if gone[g] == merged[k].kind { left = true } }
+                    if !left { merged[k].value = merged[k].value | value }
+                }
+            }
+            for m in 0..<mine.count() {
+                if property_merge(self.machine, mine[m].kind) != 2 { continue }
+                var known = false
+                for k in 0..<merged.count() {
+                    if merged[k].kind == mine[m].kind {
+                        merged[k].value = merged[k].value | mine[m].value
+                        known = true
+                    }
+                }
+                if !known { merged.append(mine[m]) }
+            }
+        }
+        let forced = [PropertyValue(kind: machine_feature_property(self.machine), value: self.forced_features),
+            PropertyValue(kind: machine_level_property(self.machine), value: self.needed_levels)]
+        for a in 0..<2 {
+            if forced[a].value == 0 || forced[a].kind == 0 { continue }
+            var known = false
+            for k in 0..<merged.count() {
+                if merged[k].kind == forced[a].kind {
+                    merged[k].value = merged[k].value | forced[a].value
+                    known = true
+                }
+            }
+            if !known { merged.append(forced[a]) }
+        }
+        self.properties.clear()
+        for k in 0..<merged.count() { if merged[k].value != 0 { self.properties.append(merged[k]) } }
+        var by_kind = { [] (a: borrowing PropertyValue, b: borrowing PropertyValue) -> Bool in return a.kind < b.kind }
+        core.sort(self.properties.mutable_span(), &by_kind)
+        if self.properties.count() == 0 { return }
+        if self.script.has_sections && self.script_discards(core.string_bytes(".note.gnu.property")) {
+            self.properties.clear()
+            return
+        }
+        (self.property_section, self.property_base) = self.reserve(".note.gnu.property", kind: section_note, flags: flag_alloc,
+            size: 16 + u64(self.properties.count()) * 16, alignment: 8)
+    }
+
+    func branch_targets() -> Bool {
+        for k in 0..<self.properties.count() {
+            if self.properties[k].kind == machine_feature_property(self.machine) && self.properties[k].value & machine_guard_feature(self.machine) != 0 { return true }
+        }
+        return false
+    }
+
+    func stub_size() -> Int { return plt_entry_size(self.machine, guarded: self.branch_targets()) }
+
+    func write_property_note(_ image: ImageBytes) {
+        if self.property_section == 0 { return }
+        let at = Int(self.outputs[Int(self.property_section) - 1].offset + self.property_base)
+        image.field32(at, 4); image.field32(at + 4, u64(self.properties.count() * 16)); image.field32(at + 8, u64(property_note_type))
+        image.put(at + 12, 71); image.put(at + 13, 78); image.put(at + 14, 85)
+        for k in 0..<self.properties.count() {
+            let p = at + 16 + k * 16
+            image.field32(p, u64(self.properties[k].kind)); image.field32(p + 4, 4); image.field32(p + 8, u64(self.properties[k].value))
+        }
+    }
+}

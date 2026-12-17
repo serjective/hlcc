@@ -1,0 +1,20 @@
+import core
+
+// Zero is an invalid/synthetic identity; live IDs are one-based.
+public struct FileId: core.Equatable, core.Format { public let index: u32 = 0 }
+public struct ValueId: core.Equatable, core.Format { public let index: u32 = 0 }
+public struct FunctionId: core.Equatable, core.Format { public let index: u32 = 0 }
+public struct GlobalId: core.Equatable, core.Format { public let index: u32 = 0 }
+public struct Span: core.Equatable, core.Format {
+    public let file: FileId = FileId()
+    public let begin: u32 = 0
+    public let end: u32 = 0
+}
+public struct Limits {
+    public let source_bytes: Int = 1073741824
+    public let instructions: Int = 1000000
+    public let steps: Int = 1000000
+    public let call_depth: Int = 512
+    public let memory_bytes: Int = 67108864
+    public let diagnostics: Int = 20
+}

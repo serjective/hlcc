@@ -1,0 +1,451 @@
+import core
+import raw
+
+struct OutputKey {
+    let name_at: u32
+    let name_length: u32
+    let kind: u32
+    let flags: u64
+    let description: u32 = 0
+    let alone: u32 = 0
+    var size: u64 = 0
+    var alignment: u64 = 1
+    var used: Bool = false
+    var section: u32 = 0
+    var start: u64 = 0
+    var access: u64 = 0
+    var entry_size: u64 = 0
+}
+let placed_merged: u8 = 1
+let placed_frames: u8 = 2
+let placed_ordered: u8 = 3
+struct LaterSection {
+    let number: u32
+    let key: u32
+    let how: u8
+    let priority: u32 = 0
+}
+
+struct FilePlacing {
+    var keys: core.Buffer<OutputKey>
+    var places: core.Buffer<Placement>
+    var later: core.Buffer<LaterSection>
+    var problems: core.Buffer<Problem>
+    var warnings: core.Buffer<LinkWarning>
+    var frame_section: u32 = 0
+    var slots: core.Buffer<u32>
+
+    func key_hash(_ name: ReadSpan<u8>, kind: u32, flags: u64, description: u32, alone: u32) -> u64 {
+        var hash = (u64(kind) << 32 | u64(description)) &* 0x9e37_79b9_7f4a_7c15 ^ flags &* 0xc2b2_ae3d_27d4_eb4f ^ u64(alone)
+        if description == 0 { hash = hash ^ name_hash(name) }
+        return hash ^ (hash >> 29)
+    }
+    func key_matches(_ k: Int, _ bytes: ReadSpan<u8>, at: u32, length: Int, kind: u32, flags: u64, description: u32, alone: u32) -> Bool {
+        let key = self.keys[k]
+        if key.kind != kind || key.flags != flags || key.description != description || key.alone != alone { return false }
+        if description != 0 { return true }
+        if Int(key.name_length) != length { return false }
+        return key.name_at == at || core.bytes_equal(bytes[Int(key.name_at)..<Int(key.name_at) + length], bytes[Int(at)..<Int(at) + length])
+    }
+
+    mutating func index_key(_ k: Int, _ bytes: ReadSpan<u8>) {
+        let key = self.keys[k]
+        let mask = self.slots.count() - 1
+        var slot = Int(self.key_hash(bytes[Int(key.name_at)..<Int(key.name_at) + Int(key.name_length)], kind: key.kind, flags: key.flags,
+            description: key.description, alone: key.alone) & u64(mask))
+        while self.slots[slot] != 0 { slot = (slot + 1) & mask }
+        self.slots[slot] = u32(k + 1)
+    }
+
+    mutating func key_for(_ bytes: ReadSpan<u8>, at: u32, length: Int, kind: u32, flags: u64, description: u32, alone: u32 = 0) -> u32 {
+        if self.keys.count() < 32 {
+            for k in 0..<self.keys.count() {
+                if self.key_matches(k, bytes, at: at, length: length, kind: kind, flags: flags, description: description, alone: alone) { return u32(k + 1) }
+            }
+        } else {
+            if self.slots.count() < self.keys.count() * 2 + 2 {
+                var room = 128
+                while room < self.keys.count() * 4 { room = room * 2 }
+                self.slots = core.buffer_zeroed<u32>(count: room)
+                for k in 0..<self.keys.count() { self.index_key(k, bytes) }
+            }
+            let mask = self.slots.count() - 1
+            var slot = Int(self.key_hash(bytes[Int(at)..<Int(at) + length], kind: kind, flags: flags, description: description, alone: alone) & u64(mask))
+            while self.slots[slot] != 0 {
+                let k = Int(self.slots[slot]) - 1
+                if self.key_matches(k, bytes, at: at, length: length, kind: kind, flags: flags, description: description, alone: alone) { return u32(k + 1) }
+                slot = (slot + 1) & mask
+            }
+        }
+        self.keys.append(OutputKey(name_at: at, name_length: u32(length), kind: kind, flags: flags, description: description, alone: alone))
+        if self.slots.count() != 0 { self.index_key(self.keys.count() - 1, bytes) }
+        return u32(self.keys.count())
+    }
+}
+func file_placing(_ sections: Int) -> FilePlacing {
+    return FilePlacing(keys: core.buffer<OutputKey>(capacity: 8), places: core.buffer<Placement>(capacity: sections),
+        later: core.buffer<LaterSection>(capacity: 0), problems: core.buffer<Problem>(capacity: 0),
+        warnings: core.buffer<LinkWarning>(capacity: 0), slots: core.buffer<u32>(capacity: 0))
+}
+// During both parallel passes, each worker has exclusive access to its assigned files.
+struct PlacingSlots {
+    let base: *mut FilePlacing
+    let count: Int
+    func put(_ at: Int, _ placing: FilePlacing) {
+        if at < 0 || at >= self.count { core.panic("placement slot out of range") }
+        unsafe { raw.replace(raw.offset(self.base, by: at), with: consume placing) }
+    }
+
+    func finish(_ at: Int) {
+        if at < 0 || at >= self.count { core.panic("placement slot out of range") }
+        unsafe {
+            let slot = raw.offset(self.base, by: at)
+            for s in 0..<(*slot).places.count() {
+                let place = (*slot).places[s]
+                if place.section == 0 { continue }
+                let key = (*slot).keys[Int(place.section) - 1]
+                (*slot).places[s] = Placement(section: key.section, offset: key.start + place.offset)
+            }
+        }
+    }
+}
+unsafe extension PlacingSlots: Send {}
+unsafe extension PlacingSlots: Sync {}
+
+struct JoinedName {
+    let at: u32
+    let length: u32
+    let kind: u32
+    var flags: u64
+}
+
+func joined_name(_ joined: borrowing core.Buffer<JoinedName>, _ names: ReadSpan<u8>, _ name: ReadSpan<u8>, kind: u32, flags: u64) -> Int {
+    for j in 0..<joined.count() {
+        let row = joined[j]
+        if row.kind != kind || Int(row.length) != name.count || (row.flags ^ flags) & (flag_alloc | flag_tls) != 0 { continue }
+        if core.bytes_equal(names[Int(row.at)..<Int(row.at) + Int(row.length)], name) { return j }
+    }
+    return -1
+}
+extension Link {
+    func choose_places(_ f: Int) -> FilePlacing {
+        let count = self.files[f].object.sections.count()
+        if !self.files[f].live || self.files[f].shared { return file_placing(0) }
+        var placing = file_placing(count)
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        var compressed_refused = false
+        for s in 0..<count {
+            let row = self.files[f].object.sections[s]
+            let name = self.files[f].object.section_name(bytes, s)
+            var kept = row.kind == section_progbits || row.kind == section_nobits || row.kind == section_note ||
+                row.kind == section_init_array || row.kind == section_fini_array || row.kind == section_preinit_array
+            // An empty section is placed too: symbols may mark where it would be.
+            if row.flags & flag_exclude != 0 { kept = false }
+            if self.discarded.count() != 0 && self.discarded[self.files[f].sections_at + s] != 0 { kept = false }
+            if self.is_folded(f, s) { kept = false }
+            if self.strip_debug && row.flags & flag_alloc == 0 && (starts_with(name, ".debug") || starts_with(name, ".zdebug") ||
+                starts_with(name, ".stab") || core.bytes_equal(name, core.string_bytes(".line"))) { kept = false }
+            if kept && (row.flags & flag_compressed != 0 || starts_with(name, ".zdebug")) {
+                if !compressed_refused {
+                    placing.problems.append(Problem(code: .unsupported_input,
+                        message: "compressed section (-gz): hld does not decompress sections yet; link with --strip-debug or compile without -gz", input: u32(f + 1)))
+                }
+                compressed_refused = true
+                kept = false
+            }
+            if core.bytes_equal(name, core.string_bytes(".note.GNU-stack")) && !self.relocatable { kept = false }
+            if core.bytes_equal(name, core.string_bytes(".note.gnu.property")) { kept = false }
+            let structural = row.kind == section_null || row.kind == section_symtab || row.kind == section_strtab || row.kind == section_rela ||
+                row.kind == section_group || row.kind == section_symtab_shndx
+            let left_out = row.kind == section_llvm_addrsig || row.kind == section_aarch64_attributes || row.kind == section_gnu_sframe
+            if !kept && !structural && !left_out && row.size != 0 && row.flags & flag_exclude == 0 &&
+                !(row.kind == section_progbits || row.kind == section_nobits || row.kind == section_note ||
+                  row.kind == section_init_array || row.kind == section_fini_array || row.kind == section_preinit_array) {
+                placing.problems.append(Problem(code: .unsupported_input, message: "section type", number: i64(row.kind), input: u32(f + 1)))
+            }
+            if !kept {
+                placing.places.append(Placement())
+                continue
+            }
+            if starts_with(name, ".gnu.warning.") {
+                let id = self.symbols.find(name[13..<name.count], self.files)
+                if id.index != 0 && self.referenced.count() != 0 && self.referenced[Int(id.index)] != 0 {
+                    placing.warnings.append(LinkWarning(input: u32(f + 1), section: u32(s)))
+                }
+                placing.places.append(Placement())
+                continue
+            }
+            if starts_with(name, ".gnu.lto_") {
+                placing.problems.append(Problem(code: .unsupported_input, message: "objects compiled for link-time optimization", input: u32(f + 1)))
+                placing.places.append(Placement())
+                continue
+            }
+            if starts_with(name, ".ctors.") || starts_with(name, ".dtors.") {
+                placing.problems.append(Problem(code: .unsupported_input, message: "prioritized .ctors and .dtors sections", number: i64(s), input: u32(f + 1)))
+            }
+            let access = row.flags & (flag_alloc | flag_write | flag_exec | flag_tls | section_far_flags(self.machine))
+            var family = output_name(name).count
+            let description = self.description_of(f, s)
+            if self.script.has_sections || self.relocatable { family = name.count }
+            var keyed = access
+            var kept_flags = access
+            var alone: u32 = 0
+            if self.relocatable {
+                keyed = 0
+                kept_flags = access | (row.flags & (flag_merge | flag_strings | flag_group))
+                if row.flags & flag_group != 0 { alone = u32(s + 1) }
+            }
+            let key = placing.key_for(bytes, at: row.name, length: family, kind: row.kind, flags: keyed, description: description, alone: alone)
+            placing.keys[Int(key) - 1].access = placing.keys[Int(key) - 1].access | kept_flags
+            if row.flags & flag_merge != 0 { placing.keys[Int(key) - 1].entry_size = row.entry_size }
+            if core.bytes_equal(name, core.string_bytes(".eh_frame")) && row.kind == section_progbits && !self.relocatable {
+                if placing.frame_section != 0 {
+                    placing.problems.append(Problem(code: .unsupported_input, message: "more than one .eh_frame section in an object", number: i64(s), input: u32(f + 1)))
+                }
+                placing.frame_section = u32(s)
+                placing.later.append(LaterSection(number: u32(s), key: key, how: placed_frames))
+                placing.places.append(Placement())
+                continue
+            }
+            if row.flags & flag_merge != 0 && row.entry_size != 0 && row.relocations == 0 && row.kind == section_progbits && !self.relocatable {
+                placing.later.append(LaterSection(number: u32(s), key: key, how: placed_merged))
+                placing.places.append(Placement())
+                continue
+            }
+            if (row.kind == section_init_array || row.kind == section_fini_array) && description == 0 && !self.relocatable {
+                placing.later.append(LaterSection(number: u32(s), key: key, how: placed_ordered, priority: name_priority(name)))
+                placing.places.append(Placement())
+                continue
+            }
+            var alignment = row.alignment
+            if alignment == 0 { alignment = 1 }
+            let k = Int(key) - 1
+            let offset = align_up(placing.keys[k].size, alignment)
+            placing.keys[k].size = offset + row.size
+            placing.keys[k].used = true
+            if alignment > placing.keys[k].alignment { placing.keys[k].alignment = alignment }
+            placing.places.append(Placement(section: key, offset: offset))
+        }
+        return consume placing
+    }
+
+    mutating func place_sections(_ workers: borrowing Pool) {
+        let files = self.files.count()
+        var placings = core.buffer<FilePlacing>(capacity: files)
+        for _ in 0..<files { placings.append(file_placing(0)) }
+        var slots = PlacingSlots(base: nil, count: 0)
+        if files != 0 { unsafe { slots = PlacingSlots(base: &placings[0], count: files) } }
+        self.mark("prepare places")
+        let choose = { [link = borrow self, to = slots] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { to.put(f, link.pointee.choose_places(f)) }
+            return ()
+        }
+        each(workers, count: files, grain: 8, choose)
+        self.mark("choose places")
+        var joined_names = core.buffer<u8>(capacity: 256)
+        var joined = core.buffer<JoinedName>(capacity: 32)
+        var guesses = core.buffer<u32>(capacity: 64)
+        if !self.relocatable {
+            for f in 0..<files {
+                let input = self.files[f].bytes
+                let bytes = input.span()
+                for k in 0..<placings[f].keys.count() {
+                    let key = placings[f].keys[k]
+                    if key.description != 0 { continue }
+                    let name = bytes[Int(key.name_at)..<Int(key.name_at) + Int(key.name_length)]
+                    var found = -1
+                    if k < guesses.count() {
+                        let guess = Int(guesses[k])
+                        let row = joined[guess]
+                        let known = joined_names.span()
+                        if row.kind == key.kind && Int(row.length) == name.count && (row.flags ^ key.flags) & (flag_alloc | flag_tls) == 0 &&
+                            core.bytes_equal(known[Int(row.at)..<Int(row.at) + Int(row.length)], name) { found = guess }
+                    } else { guesses.append(0) }
+                    if found < 0 { found = joined_name(joined, joined_names.span(), name, kind: key.kind, flags: key.flags) }
+                    if found >= 0 {
+                        guesses[k] = u32(found)
+                        if joined[found].flags != key.flags { joined[found].flags = joined[found].flags | key.flags }
+                        placings[f].keys[k].section = u32(found + 1)
+                        continue
+                    }
+                    joined.append(JoinedName(at: u32(joined_names.count()), length: u32(name.count), kind: key.kind, flags: key.flags))
+                    for byte in name { joined_names.append(byte) }
+                    placings[f].keys[k].section = u32(joined.count())
+                    guesses[k] = u32(joined.count() - 1)
+                }
+            }
+        }
+        for f in 0..<files {
+            for k in 0..<placings[f].keys.count() {
+                let key = placings[f].keys[k]
+                let input = self.files[f].bytes
+                let bytes = input.span()
+                var section: u32 = 0
+                if key.description != 0 { section = self.description_output(key.description, kind: key.kind, flags: key.flags) }
+                else if self.relocatable && key.alone != 0 {
+                    section = self.output_alone(bytes[Int(key.name_at)..<Int(key.name_at) + Int(key.name_length)], kind: key.kind)
+                }
+                else if self.relocatable { section = self.output_by_name(bytes[Int(key.name_at)..<Int(key.name_at) + Int(key.name_length)], kind: key.kind) }
+                else {
+                    let name = bytes[Int(key.name_at)..<Int(key.name_at) + Int(key.name_length)]
+                    var flags = key.flags
+                    if key.section != 0 { flags = joined[Int(key.section) - 1].flags }
+                    section = self.output_for(name, kind: key.kind, flags: flags)
+                }
+                placings[f].keys[k].section = section
+                if self.relocatable {
+                    self.outputs[Int(section) - 1].flags = self.outputs[Int(section) - 1].flags | key.access
+                    if key.entry_size != 0 { self.outputs[Int(section) - 1].entry_size = key.entry_size }
+                }
+                if !key.used { continue }
+                let out = Int(section) - 1
+                let start = align_up(self.outputs[out].size, key.alignment)
+                self.outputs[out].size = start + key.size
+                if key.alignment > self.outputs[out].alignment { self.outputs[out].alignment = key.alignment }
+                placings[f].keys[k].start = start
+            }
+        }
+        let finish = { [to = slots] (begin: Int, end: Int, worker: Int) -> () in
+            for f in begin..<end { to.finish(f) }
+            return ()
+        }
+        self.mark("name output sections")
+        each(workers, count: files, grain: 8, finish)
+        self.mark("finish places")
+        var waiting = core.buffer<Prioritized>(capacity: 16)
+        for f in 0..<files {
+            for p in 0..<placings[f].problems.count() { self.problems.append(placings[f].problems[p]) }
+            for w in 0..<placings[f].warnings.count() { self.warnings.append(placings[f].warnings[w]) }
+            self.files[f].frame_section = placings[f].frame_section
+            for l in 0..<placings[f].later.count() {
+                let later = placings[f].later[l]
+                let section = placings[f].keys[Int(later.key) - 1].section
+                let number = Int(later.number)
+                if later.how == placed_frames {
+                    self.frame_output = section
+                    placings[f].places[number] = Placement(section: section, frames: true)
+                } else if later.how == placed_merged {
+                    let pool = self.merge_pool(section, self.files[f].object.sections[number])
+                    placings[f].places[number] = Placement(section: section, pool: pool)
+                } else {
+                    waiting.append(Prioritized(section: section, priority: later.priority, file: u32(f), number: later.number))
+                    placings[f].places[number] = Placement(section: section, offset: 0)
+                }
+            }
+            self.files[f].places = core.replace(&placings[f].places, core.buffer<Placement>(capacity: 0))
+        }
+        for i in 0..<self.commons.count() {
+            if self.relocatable { break }
+            var alignment = self.commons[i].alignment
+            if alignment == 0 || alignment & (alignment - 1) != 0 { alignment = 1 }
+            var section: u32 = 0
+            var offset: u64 = 0
+            if self.script.has_sections && self.script_matcher.common != 0 {
+                let into = self.description_output(self.script_matcher.common, kind: section_nobits, flags: flag_alloc | flag_write)
+                (section, offset) = self.reserve_in(into, size: self.commons[i].size, alignment: alignment)
+            } else {
+                (section, offset) = self.reserve(".bss", kind: section_nobits, flags: flag_alloc | flag_write, size: self.commons[i].size, alignment: alignment)
+            }
+            self.common_section = section
+            self.commons[i].offset = offset
+        }
+        for i in 1..<waiting.count() {
+            var at = i
+            while at > 0 && waiting[at - 1].priority > waiting[at].priority {
+                let moved = waiting[at]
+                waiting[at] = waiting[at - 1]
+                waiting[at - 1] = moved
+                at -= 1
+            }
+        }
+        for i in 0..<waiting.count() {
+            let entry = waiting[i]
+            let out = Int(entry.section) - 1
+            let row = self.files[Int(entry.file)].object.sections[Int(entry.number)]
+            var alignment = row.alignment
+            if alignment == 0 { alignment = 1 }
+            let offset = align_up(self.outputs[out].size, alignment)
+            self.outputs[out].size = offset + row.size
+            if alignment > self.outputs[out].alignment { self.outputs[out].alignment = alignment }
+            self.files[Int(entry.file)].places[Int(entry.number)] = Placement(section: entry.section, offset: offset)
+        }
+        if self.script.has_sections { self.sort_for_script() }
+    }
+
+    func sorts_before(_ sort: u8, _ af: Int, _ a: Int, _ bf: Int, _ b: Int) -> Bool {
+        let first = self.files[af].bytes
+        let second = self.files[bf].bytes
+        let name_a = self.files[af].object.section_name(first.span(), a)
+        let name_b = self.files[bf].object.section_name(second.span(), b)
+        let align_a = self.files[af].object.sections[a].alignment
+        let align_b = self.files[bf].object.sections[b].alignment
+        var by_name = 0
+        let shorter = name_a.count < name_b.count
+        var common = name_b.count
+        if shorter { common = name_a.count }
+        for i in 0..<common {
+            if name_a[i] != name_b[i] {
+                if name_a[i] < name_b[i] { by_name = -1 } else { by_name = 1 }
+                break
+            }
+        }
+        if by_name == 0 && name_a.count != name_b.count { if shorter { by_name = -1 } else { by_name = 1 } }
+        var by_alignment = 0
+        if align_a > align_b { by_alignment = -1 } else if align_a < align_b { by_alignment = 1 }
+        if sort == sort_init_priority {
+            let pa = name_priority(name_a)
+            let pb = name_priority(name_b)
+            return pa < pb
+        }
+        if sort == sort_alignment { return by_alignment < 0 }
+        if sort == sort_name_alignment { return by_name < 0 || (by_name == 0 && by_alignment < 0) }
+        if sort == sort_alignment_name { return by_alignment < 0 || (by_alignment == 0 && by_name < 0) }
+        return by_name < 0
+    }
+
+    mutating func sort_for_script() {
+        var any = false
+        for d in 0..<self.script_matcher.descriptions.count() { if self.script_matcher.descriptions[d].sort != sort_none { any = true } }
+        if !any { return }
+        var entries = core.buffer<SortEntry>(capacity: 64)
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            for s in 0..<self.files[f].places.count() {
+                let place = self.files[f].places[s]
+                if place.section == 0 || place.frames || place.pool != 0 { continue }
+                let description = self.outputs[Int(place.section) - 1].description
+                if description == 0 || self.script_matcher.descriptions[Int(description) - 1].sort == sort_none { continue }
+                entries.append(SortEntry(section: place.section, file: u32(f), number: u32(s)))
+            }
+        }
+        var ordered = { [link = borrow self] (a: borrowing SortEntry, b: borrowing SortEntry) -> Bool in
+            if a.section != b.section { return a.section < b.section }
+            let sort = link.pointee.script_matcher.descriptions[Int(link.pointee.outputs[Int(a.section) - 1].description) - 1].sort
+            if link.pointee.sorts_before(sort, Int(a.file), Int(a.number), Int(b.file), Int(b.number)) { return true }
+            if link.pointee.sorts_before(sort, Int(b.file), Int(b.number), Int(a.file), Int(a.number)) { return false }
+            return a.file < b.file || (a.file == b.file && a.number < b.number)
+        }
+        core.sort(entries.mutable_span(), &ordered)
+        var at: u64 = 0
+        for i in 0..<entries.count() {
+            let entry = entries[i]
+            if i == 0 || entries[i - 1].section != entry.section { at = 0 }
+            let row = self.files[Int(entry.file)].object.sections[Int(entry.number)]
+            var alignment = row.alignment
+            if alignment == 0 { alignment = 1 }
+            at = align_up(at, alignment)
+            self.files[Int(entry.file)].places[Int(entry.number)] = Placement(section: entry.section, offset: at)
+            at += row.size
+            if i + 1 == entries.count() || entries[i + 1].section != entry.section {
+                if at > self.outputs[Int(entry.section) - 1].size { self.outputs[Int(entry.section) - 1].size = at }
+            }
+        }
+    }
+}
+
+struct SortEntry {
+    let section: u32
+    let file: u32
+    let number: u32
+}

@@ -1,0 +1,297 @@
+import core
+import raw
+import sync
+
+struct CopyPart {
+    let file: Int
+    let first: Int
+    let end: Int
+    let relocation_first: Int = 0
+    let relocation_end: Int = 0
+}
+const copy_relocations: Int = 16_384
+
+// The last entry ends at or before the section size. Every other entry
+// must fit before the next offset, including the next worker's first row.
+spec func debug_offset(_ rows: Seq<u8>, _ size: u64, _ i: MathInt) -> MathInt {
+    if i * 24 == rows.count { return MathInt(size) }
+    return little64(rows, i * 24)
+}
+spec func debug_field(_ rows: Seq<u8>, _ machine: u16, _ size: u64, _ i: MathInt) -> Bool {
+    let width = debug_width(machine, little32(rows, i * 24 + 8))
+    return width > 0 && 0 <= debug_offset(rows, size, i) &&
+        debug_offset(rows, size, i) + width <= debug_offset(rows, size, i + 1)
+}
+
+spec func valid_fields(_ rows: Seq<u8>, _ machine: u16, _ size: u64,
+                       _ begin: MathInt, _ end: MathInt) -> Bool {
+    return forall (i: MathInt) { begin <= i && i < end ==> debug_field(rows, machine, size, i) }
+}
+
+proof func field_in_range(_ rows: Seq<u8>, _ machine: u16, _ size: u64,
+                          _ begin: MathInt, _ end: MathInt, _ i: MathInt)
+    requires begin <= i && i < end
+    ensures valid_fields(rows, machine, size, begin, end) ==> debug_field(rows, machine, size, i)
+{}
+
+@verify
+@inline(.always) func independent_field(_ machine: u16, _ kind: u32, _ offset: u64, _ next: u64) -> Bool
+    ensures result == (debug_width(machine, MathInt(kind)) > 0 &&
+        MathInt(offset) + debug_width(machine, MathInt(kind)) <= MathInt(next))
+{
+    let width = plain_width(machine, kind)
+    return width != 0 && offset <= next && u64(width) <= next - offset
+}
+
+@verify
+func independent_range(_ rows: ReadSpan<u8>, _ machine: u16, _ size: u64,
+                       _ count: Int, _ begin: Int, _ end: Int) -> Bool
+    requires 0 <= begin && begin <= end && end <= count
+    requires MathInt(count) * 24 == MathInt(rows.count)
+    ensures result == valid_fields(snapshot(rows), machine, size, MathInt(begin), MathInt(end))
+{
+    if begin == end { return true }
+    var offset = le64(rows, begin * elf_rela_size)
+    for r in begin..<end
+        invariant MathInt(offset) == debug_offset(snapshot(rows), size, MathInt(r))
+        invariant valid_fields(snapshot(rows), machine, size, MathInt(begin), MathInt(r))
+    {
+        let at = r * elf_rela_size
+        let kind = le32(rows, at + 8)
+        let next = debug_boundary(rows, size, count, r + 1)
+        if !independent_field(machine, kind, offset, next) {
+            proof {
+                field_in_range(snapshot(rows), machine, size, MathInt(begin), MathInt(end), MathInt(r))
+            }
+            return false
+        }
+        offset = next
+    }
+    return true
+}
+
+proof func join_scans(_ rows: Seq<u8>, _ machine: u16, _ size: u64,
+                      _ begin: MathInt, _ split: MathInt, _ end: MathInt)
+    requires begin <= split && split <= end
+    ensures valid_fields(rows, machine, size, begin, end) ==
+        (valid_fields(rows, machine, size, begin, split) &&
+         valid_fields(rows, machine, size, split, end))
+{}
+
+spec func debug_cut(_ rows: Seq<u8>, _ size: u64, _ i: MathInt) -> MathInt {
+    return if i == 0 { 0 } else { debug_offset(rows, size, i) }
+}
+
+proof func ordered_offsets(_ rows: Seq<u8>, _ machine: u16, _ size: u64,
+                           _ count: MathInt, _ left: MathInt, _ right: MathInt)
+    requires 0 <= left && left <= right && right <= count
+    ensures valid_fields(rows, machine, size, 0, count) ==>
+        debug_offset(rows, size, left) + 4 * (right - left) <= debug_offset(rows, size, right)
+    ensures valid_fields(rows, machine, size, 0, count) ==>
+        debug_cut(rows, size, left) <= debug_cut(rows, size, right)
+    decreases right - left
+{
+    if left < right {
+        field_in_range(rows, machine, size, 0, count, left)
+        ordered_offsets(rows, machine, size, count, left + 1, right)
+    }
+}
+
+proof func debug_partition(_ rows: Seq<u8>, _ machine: u16, _ size: u64, _ count: MathInt,
+                           _ first: MathInt, _ i: MathInt, _ limit: MathInt)
+    requires rows.count == count * 24
+    requires 0 <= first && first <= i && i < limit && limit <= count
+    ensures valid_fields(rows, machine, size, 0, count) ==> 0 <= debug_cut(rows, size, first)
+    ensures valid_fields(rows, machine, size, 0, count) ==>
+        debug_cut(rows, size, first) <= debug_offset(rows, size, i)
+    ensures valid_fields(rows, machine, size, 0, count) ==>
+        debug_offset(rows, size, i) + debug_width(machine, little32(rows, i * 24 + 8)) <=
+            debug_cut(rows, size, limit)
+    ensures valid_fields(rows, machine, size, 0, count) ==>
+        debug_cut(rows, size, limit) <= MathInt(size)
+{
+    field_in_range(rows, machine, size, 0, count, i)
+    field_in_range(rows, machine, size, 0, count, first)
+    ordered_offsets(rows, machine, size, count, first, i)
+    ordered_offsets(rows, machine, size, count, i + 1, limit)
+    ordered_offsets(rows, machine, size, count, limit, count)
+}
+
+proof func debug_destination(_ rows: Seq<u8>, _ machine: u16, _ size: u64, _ count: MathInt,
+                             _ first: MathInt, _ i: MathInt, _ limit: MathInt,
+                             _ site: RelocationSite, _ width: Int)
+    requires rows.count == count * 24
+    requires 0 <= first && first <= i && i < limit && limit <= count
+    ensures valid_fields(rows, machine, size, 0, count) &&
+        MathInt(site.offset) == debug_offset(rows, size, i) &&
+        MathInt(width) == debug_width(machine, little32(rows, i * 24 + 8)) ==>
+        (MathInt(site.output) + MathInt(site.placement) + debug_cut(rows, size, first) <=
+            file_position(site) &&
+         file_position(site) + MathInt(width) <=
+            MathInt(site.output) + MathInt(site.placement) + debug_cut(rows, size, limit) &&
+         file_position(site) + MathInt(width) <=
+            MathInt(site.output) + MathInt(site.placement) + MathInt(size))
+{
+    debug_partition(rows, machine, size, count, first, i, limit)
+}
+
+@verify
+@inline(.always) func debug_boundary(_ rows: ReadSpan<u8>, _ size: u64, _ count: Int, _ index: Int) -> u64
+    requires 0 <= index && index <= count
+    requires MathInt(count) * 24 == MathInt(rows.count)
+    ensures MathInt(result) == debug_cut(snapshot(rows), size, MathInt(index))
+{
+    if index == 0 { return 0 }
+    if index == count { return size }
+    return le64(rows, index * elf_rela_size)
+}
+
+// Even the narrowest field takes four bytes. The quick rejection before
+// the parallel scan cannot discard a table which would pass that scan.
+proof func debug_capacity(_ rows: Seq<u8>, _ machine: u16, _ size: u64, _ count: MathInt)
+    requires 0 < count && rows.count == count * 24
+    ensures valid_fields(rows, machine, size, 0, count) ==> count <= MathInt(size) / 4
+{
+    field_in_range(rows, machine, size, 0, count, 0)
+    ordered_offsets(rows, machine, size, count, 0, count)
+}
+
+@verify
+@inline(.always) func debug_rows(_ bytes: ReadSpan<u8>, _ start: Int, _ count: Int)
+    -> ReadSpan<u8> from bytes
+    requires 0 <= start && 0 <= count
+    requires MathInt(start) + MathInt(count) * 24 <= MathInt(bytes.count)
+    ensures MathInt(result.count) == MathInt(count) * 24
+    ensures forall (i: MathInt) { 0 <= i && i < MathInt(result.count) ==>
+        result[i] == bytes[MathInt(start) + i] }
+{
+    return bytes[start..<start + count * elf_rela_size]
+}
+
+@verify
+@inline(.always) func debug_limit(_ first: Int, _ count: Int) -> Int
+    requires 0 <= first && first < count
+    ensures first < result && result <= count
+    ensures result - first <= copy_relocations
+    ensures result == count || result - first == copy_relocations
+{
+    if count - first <= copy_relocations { return count }
+    return first + copy_relocations
+}
+
+func independent_fields(_ input: InputBytes, _ machine: u16, _ table: InputSection, _ size: u64, _ workers: borrowing Pool) -> Bool {
+    let count = Int(table.size) / elf_rela_size
+    if u64(count) > size / 4 { return false }
+    let failed = sync.atomic(0)
+    let check = { [source = input, arch = machine, start = Int(table.offset), total = count, length = size,
+                   bad = borrow failed] (begin: Int, end: Int, worker: Int) -> () in
+        let bytes = source.span()
+        let rows = debug_rows(bytes, start, total)
+        if !independent_range(rows, arch, length, total, begin, end) {
+            bad.pointee.store(1, ordering: .relaxed)
+        }
+        return ()
+    }
+    each(workers, count: count, grain: copy_relocations, check)
+    return failed.load(ordering: .relaxed) == 0
+}
+
+@verify
+@inline(.always) func copy_debug_bytes(_ image: ImageBytes, _ input: InputBytes,
+    _ position: Int, _ source: Int, _ start: Int, _ end: Int)
+    requires 0 <= start && start <= end
+    requires 0 <= position && 0 <= image.count && position <= image.count - end
+    requires 0 <= source && 0 <= input.count && source <= input.count - end
+    requires raw_readable(input.base, 0, input.count)
+    requires raw_writable(image.base, 0, image.count)
+    requires raw_initialized(image.base, position + start, end - start)
+    requires raw_disjoint(input.base, input.count, image.base, image.count)
+    modifies raw_bytes(image.base, position + start, end - start)
+    ensures forall (i: MathInt) { 0 <= i && i < MathInt(end - start) ==>
+        raw_bytes(image.base, position + start, end - start)[i] ==
+            old(raw_bytes(input.base, source + start, end - start)[i]) }
+    ensures raw_bytes(input.base, 0, input.count) == old(raw_bytes(input.base, 0, input.count))
+{
+    let part = input.part(source + start, end - start)
+    image.put_bytes(position + start, part.span())
+    if end > start {
+        unsafe {
+            let _dest = raw.offset(image.base, by: position + start)
+            proof { assert(raw_disjoint(image.base, position + start, _dest, end - start)) }
+        }
+    }
+}
+
+extension Link {
+    func copy_part(_ parts: borrowing core.Buffer<CopyPart>, _ index: Int) -> CopyPart {
+        if parts.count() != 0 { return parts[index] }
+        return CopyPart(file: index, first: 0, end: self.files[index].places.count())
+    }
+
+    func copy_parts(_ workers: borrowing Pool) -> core.Buffer<CopyPart> {
+        var parts = core.buffer<CopyPart>(capacity: 0)
+        if workers.width() == 1 || self.script.has_sections { return consume parts }
+        var total = 0
+        var largest = 0
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let size = self.files[f].bytes.count
+            total += size
+            if size > largest { largest = size }
+        }
+        var threshold = total / (2 * workers.width())
+        if threshold < 4 * 1024 * 1024 { threshold = 4 * 1024 * 1024 }
+        if largest < threshold { return consume parts }
+        for f in 0..<self.files.count() {
+            if !self.files[f].live || self.files[f].shared { continue }
+            let sections = self.files[f].places.count()
+            var first = 0
+            if self.files[f].bytes.count >= threshold {
+                for s in 0..<sections {
+                    if s - first >= 1024 {
+                        parts.append(CopyPart(file: f, first: first, end: s))
+                        first = s
+                    }
+                    let place = self.files[f].places[s]
+                    if place.section == 0 || place.folded || place.frames || place.pool != 0 { continue }
+                    let row = self.files[f].object.sections[s]
+                    if row.relocations == 0 || row.kind == section_nobits || row.flags & flag_alloc != 0 { continue }
+                    if self.outputs[Int(place.section) - 1].flags & flag_alloc != 0 { continue }
+                    let table = self.files[f].object.sections[Int(row.relocations)]
+                    let count = Int(table.size) / elf_rela_size
+                    if count <= copy_relocations || !independent_fields(self.files[f].bytes, self.machine, table, row.size, workers) { continue }
+                    if first < s { parts.append(CopyPart(file: f, first: first, end: s)) }
+                    var r = 0
+                    while r < count {
+                        let end = debug_limit(r, count)
+                        parts.append(CopyPart(file: f, first: s, end: s + 1, relocation_first: r, relocation_end: end))
+                        r = end
+                    }
+                    first = s + 1
+                }
+            }
+            if first < sections { parts.append(CopyPart(file: f, first: first, end: sections)) }
+        }
+        return consume parts
+    }
+
+    func write_debug_part(_ image: ImageBytes, _ part: CopyPart, _ sink: inout core.Buffer<Problem>) {
+        let f = part.file
+        let s = part.first
+        let input = self.files[f].bytes
+        let bytes = input.span()
+        let place = self.files[f].places[s]
+        let row = self.files[f].object.sections[s]
+        let table = self.files[f].object.sections[Int(row.relocations)]
+        let count = Int(table.size) / elf_rela_size
+        let rows = debug_rows(bytes, Int(table.offset), count)
+        let start = Int(debug_boundary(rows, row.size, count, part.relocation_first))
+        let end = Int(debug_boundary(rows, row.size, count, part.relocation_end))
+        let site = RelocationSite(output: self.outputs[Int(place.section) - 1].offset,
+                                  placement: place.offset, offset: 0)
+        let position = site.position()
+        copy_debug_bytes(image, input, position, Int(row.offset), start, end)
+        self.relocate_section(image, f, s, &sink, write: true, first: part.relocation_first, limit: part.relocation_end)
+        if self.emit_relocs && part.relocation_first == 0 { self.emit_section_relocations(image, f, s) }
+    }
+}

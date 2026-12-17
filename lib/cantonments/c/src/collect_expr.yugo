@@ -1,0 +1,927 @@
+import core
+import hlcc_core
+
+extension Collect {
+    @inline(.always)
+    func type_of(_ expression: ExprId) -> QualType {
+        if expression.index == 0 { return QualType() }
+        return self.ast.exprs[Int(expression.index) - 1].ty
+    }
+    func is_lvalue(_ expression: ExprId) -> Bool {
+        return expression.index != 0 && self.ast.exprs[Int(expression.index) - 1].flags & expr_lvalue != 0
+    }
+    mutating func node(_ kind: ExprKind, _ ty: QualType, _ loc: u32, _ a: u32 = 0, _ b: u32 = 0, lvalue: Bool = false, inactive: Bool = false) -> ExprId {
+        var flags: u8 = 0
+        if lvalue { flags = expr_lvalue }
+        if inactive { flags = flags | expr_inactive }
+        return self.ast.expr(ExprRow(kind: kind, flags: flags, ty: ty, loc: loc, a: a, b: b))
+    }
+    mutating func conversion(_ how: Conversion, _ operand: ExprId, _ ty: QualType, _ loc: u32) -> ExprId {
+        return self.ast.expr(ExprRow(kind: .convert, conversion: how, ty: ty, loc: loc, a: operand.index))
+    }
+    public mutating func integer(_ value: u64, _ ty: QualType, _ loc: u32) -> ExprId {
+        return self.node(.integer, ty, loc, u32(truncating: value), u32(truncating: value >> 32))
+    }
+    public mutating func floating_literal(_ constant: FloatingConstant, _ loc: u32) -> ExprId {
+        var ty = self.types.double()
+        if constant.suffix == 1 { ty = self.types.float() }
+        if constant.suffix == 2 { ty = self.types.long_double() }
+        let bits = core.bit_pattern(constant.value)
+        return self.node(.floating, ty, loc, u32(truncating: bits), u32(truncating: bits >> 32))
+    }
+
+    public mutating func integer_literal(_ constant: IntegerConstant, _ loc: u32) -> ExprId {
+        let value = constant.value
+        if constant.bit_precise {
+            var width: u32 = 1
+            var high = value >> 1
+            if constant.high != 0 {
+                width = 65
+                high = constant.high >> 1
+            }
+            while high != 0 { high = high >> 1; width += 1 }
+            if !constant.unsigned_suffix { width += 1 }
+            switch self.types.bit_integer(width, unsigned: constant.unsigned_suffix) {
+            case .ok(let ty):
+                if width > 64 { return self.wide_literal(WideInteger(low: value, high: constant.high), ty, loc) }
+                return self.integer(value, ty, loc)
+            case .err(let problem): self.fail_with(problem, loc); return ExprId()
+            }
+        }
+        var kind = integer_constant_kind(value, constant.radix == 10, constant.unsigned_suffix, constant.long_suffix)
+        if kind == .invalid {
+            self.fail("integer constant is too large for a signed type", loc)
+            kind = .unsigned_long_long
+        }
+        return self.integer(value, self.types.builtin(kind), loc)
+    }
+
+    public mutating func keep_string(_ bytes: ReadSpan<u8>) -> u32 {
+        let number = u32(self.ast.string_starts.count())
+        self.ast.string_starts.append(u32(self.ast.string_bytes.count()))
+        for byte in bytes { self.ast.string_bytes.append(byte) }
+        self.ast.string_bytes.append(0)
+        return number
+    }
+
+    public mutating func kept_string(_ number: u32, _ length: Int, _ loc: u32) -> ExprId {
+        switch self.types.array(self.types.char(), u64(length) + 1) {
+        case .ok(let ty): return self.node(.string, ty, loc, number, lvalue: true)
+        case .err(let problem): self.fail_with(problem, loc); return ExprId()
+        }
+    }
+    public mutating func string(_ bytes: ReadSpan<u8>, _ loc: u32) -> ExprId {
+        let number = self.keep_string(bytes)
+        switch self.types.array(self.types.char(), u64(bytes.count) + 1) {
+        case .ok(let ty): return self.node(.string, ty, loc, number, lvalue: true)
+        case .err(let problem): self.fail_with(problem, loc); return ExprId()
+        }
+    }
+
+    public mutating func wide_string(_ bytes: ReadSpan<u8>, _ element: QualType, _ count: Int, _ loc: u32) -> ExprId {
+        let number = self.keep_string(bytes)
+        switch self.types.array(element, u64(count) + 1) {
+        case .ok(let ty): return self.node(.string, ty, loc, number, lvalue: true)
+        case .err(let problem): self.fail_with(problem, loc); return ExprId()
+        }
+    }
+
+    public mutating func name(_ symbol: hlcc_core.SymbolId, _ loc: u32) -> ExprId {
+        let found = self.scopes.lookup(.ordinary, symbol)
+        if found.index == 0 {
+            self.fail("'{}' is not declared", loc, subject: symbol)
+            return ExprId()
+        }
+        let binding = self.scopes.binding(found)
+        if binding.kind == .variable || binding.kind == .function {
+            self.check_deprecated(self.ast.decls[Int(binding.payload) - 1].attributes.deprecated, symbol, loc)
+            self.ast.decls[Int(binding.payload) - 1].marks = self.ast.decls[Int(binding.payload) - 1].marks | decl_mark_referenced
+        }
+        switch binding.kind {
+        case .enumerator:
+            self.check_deprecated(self.scopes.rows[Int(found.index) - 1].deprecated, symbol, loc)
+            return self.integer(self.enumerators[Int(binding.payload)], binding.ty, loc)
+        case .variable: return self.node(.declaration, self.ast.decls[Int(binding.payload) - 1].ty, loc, binding.payload, lvalue: true)
+        case .function: return self.node(.declaration, self.ast.decls[Int(binding.payload) - 1].ty, loc, binding.payload)
+        default:
+            self.fail("'{}' names a type, not a value", loc, subject: symbol)
+            return ExprId()
+        }
+    }
+
+    public func is_plain_assignment(_ expression: ExprId) -> Bool {
+        if expression.index == 0 { return false }
+        var row = self.ast.exprs[Int(expression.index) - 1]
+        while row.kind == .convert && row.a != 0 { row = self.ast.exprs[Int(row.a) - 1] }
+        return row.kind == .assign
+    }
+
+    public func computes_only(_ expression: ExprId) -> Bool {
+        if expression.index == 0 { return false }
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        if self.types.kind(row.ty) == .void { return false }
+        switch row.kind {
+        case .add, .subtract, .multiply, .divide, .remainder, .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right,
+            .less, .less_equal, .greater, .greater_equal, .equal, .not_equal:
+            return true
+        default: return false
+        }
+    }
+
+    public mutating func value(_ expression: ExprId) -> ExprId {
+        if expression.index == 0 { return expression }
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        let kind = self.types.kind(row.ty)
+        if kind == .array || kind == .unsized_array || kind == .variable_array {
+            switch self.types.pointer(self.types.element(row.ty).with(row.ty.qualifiers())) {
+            case .ok(let pointer): return self.conversion(.array_to_pointer, expression, pointer, row.loc)
+            case .err(let problem): self.fail_with(problem, row.loc); return ExprId()
+            }
+        }
+        if kind == .function {
+            switch self.types.pointer(row.ty) {
+            case .ok(let pointer): return self.conversion(.function_to_pointer, expression, pointer, row.loc)
+            case .err(let problem): self.fail_with(problem, row.loc); return ExprId()
+            }
+        }
+        if row.flags & expr_lvalue == 0 { return expression }
+        if !self.types.is_complete(row.ty) {
+            self.fail("the value of an incomplete type cannot be used", row.loc)
+            return ExprId()
+        }
+        if row.kind == .declaration && self.unevaluated == 0 { self.ast.decls[Int(row.a) - 1].marks = self.ast.decls[Int(row.a) - 1].marks | decl_mark_read }
+        return self.conversion(.load, expression, self.types.natural(row.ty).unqualified(), row.loc)
+    }
+
+    func is_null_constant(_ expression: ExprId) -> Bool {
+        if expression.index == 0 { return false }
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        if self.types.kind(row.ty) == .nullptr { return true }
+        if row.kind == .integer { return row.a == 0 && row.b == 0 && self.types.is_integer(row.ty) }
+        if self.types.is_integer(row.ty) {
+            if case .some(let value) = self.constant_value(expression) { return value == 0 }
+            return false
+        }
+        if row.kind == .convert && row.conversion == .integer_to_pointer && self.types.kind(self.types.pointee(row.ty)) == .void {
+            return self.is_null_constant(ExprId(index: row.a))
+        }
+        return false
+    }
+
+    public mutating func convert(_ expression: ExprId, _ ty: QualType, _ loc: u32, explicit: Bool = false) -> ExprId {
+        if expression.index == 0 { return expression }
+        let from = self.type_of(expression)
+        let target = ty.unqualified()
+        if from.unqualified() == target { return expression }
+        let from_kind = self.types.kind(from)
+        let to_kind = self.types.kind(target)
+        if self.types.is_vector(from) && self.types.is_vector(target) {
+            var lanes_alike = self.types.lanes(from) == self.types.lanes(target)
+            if case .ok(let have) = self.types.layout(from) {
+                if case .ok(let want) = self.types.layout(target) { lanes_alike = lanes_alike && have.size == want.size }
+            }
+            if lanes_alike { return self.conversion(.reinterpret, expression, target, loc) }
+        }
+        if to_kind == .void {
+            if explicit { return self.conversion(.to_void, expression, target, loc) }
+        } else if to_kind == .boolean && self.types.is_scalar(from) {
+            return self.conversion(.to_boolean, expression, target, loc)
+        } else if self.types.is_integer(from) && self.types.is_integer(target) {
+            return self.conversion(.integer, expression, target, loc)
+        } else if self.types.is_arithmetic(from) && self.types.is_arithmetic(target) {
+            if self.types.is_floating(from) && self.types.is_floating(target) { return self.conversion(.floating, expression, target, loc) }
+            if self.types.is_floating(target) { return self.conversion(.integer_to_floating, expression, target, loc) }
+            return self.conversion(.floating_to_integer, expression, target, loc)
+        } else if to_kind == .nullptr && self.is_null_constant(expression) {
+            if self.types.is_integer(from) { return self.conversion(.integer_to_pointer, expression, target, loc) }
+            return self.conversion(.pointer, expression, target, loc)
+        } else if to_kind == .pointer && from_kind == .nullptr {
+            return self.conversion(.pointer, expression, target, loc)
+        } else if to_kind == .pointer && from_kind == .pointer {
+            let a = self.types.pointee(from)
+            let b = self.types.pointee(target)
+            var related = self.types.kind(a) == .void || self.types.kind(b) == .void ||
+                self.types.compatible(a.unqualified(), b.unqualified())
+            var dropped = a.qualifiers() & ~b.qualifiers() != 0
+            if !related && self.types.element(a).is_valid() && self.types.element(b).is_valid() {
+                var x = a
+                var y = b
+                while self.types.element(x).is_valid() && self.types.element(y).is_valid() {
+                    if self.types.kind(x) == .array && self.types.kind(y) == .array && self.types.array_count(x) != self.types.array_count(y) { break }
+                    x = self.types.element(x)
+                    y = self.types.element(y)
+                }
+                if !self.types.element(x).is_valid() && !self.types.element(y).is_valid() && self.types.compatible(x.unqualified(), y.unqualified()) {
+                    related = true
+                    dropped = x.qualifiers() & ~y.qualifiers() != 0
+                }
+            }
+            if explicit || related {
+                if !explicit && dropped {
+                    self.warn("this conversion drops a qualifier of the type pointed to", loc, hlcc_core.warning_discarded_qualifiers)
+                }
+                return self.conversion(.pointer, expression, target, loc)
+            }
+            if self.types.kind(a) != .function && self.types.kind(b) != .function {
+                var sign_only = self.types.is_integer(a) && self.types.is_integer(b) && self.types.is_complete(a) && self.types.is_complete(b)
+                if sign_only {
+                    if case .ok(let first) = self.types.layout(a) {
+                        if case .ok(let second) = self.types.layout(b) { sign_only = first.size == second.size }
+                    }
+                    let character = self.types.kind(a.unqualified()) == .char || self.types.kind(b.unqualified()) == .char
+                    sign_only = sign_only && self.types.rank(a) == self.types.rank(b) && (self.types.is_signed(a) != self.types.is_signed(b) || character)
+                }
+                if sign_only { self.warn("this conversion is between pointers to integer types of different sign", loc, hlcc_core.warning_pointer_sign) }
+                else { self.warn("this conversion is between pointers to incompatible types", loc, hlcc_core.warning_incompatible_pointer_types) }
+                return self.conversion(.pointer, expression, target, loc)
+            }
+        } else if to_kind == .pointer && self.types.is_integer(from) {
+            if explicit || self.is_null_constant(expression) { return self.conversion(.integer_to_pointer, expression, target, loc) }
+            self.warn("an integer is converted to a pointer without a cast", loc, hlcc_core.warning_int_conversion)
+            return self.conversion(.integer_to_pointer, self.convert(expression, self.types.unsigned_long(), loc), target, loc)
+        } else if from_kind == .pointer && self.types.is_integer(target) && self.types.kind(target) != .boolean {
+            if explicit { return self.conversion(.pointer_to_integer, expression, target, loc) }
+            self.warn("a pointer is converted to an integer without a cast", loc, hlcc_core.warning_int_conversion)
+            let whole = self.conversion(.pointer_to_integer, expression, self.types.unsigned_long(), loc)
+            return self.convert(whole, target, loc)
+        } else if (to_kind == .record || to_kind == .enumeration) && self.types.compatible(from.unqualified(), target) {
+            return expression
+        }
+        self.fail("this value cannot be converted to the required type", loc)
+        return ExprId()
+    }
+
+    func field_promotes_to_int(_ target: ExprId) -> Bool {
+        let field = self.ast.exprs[Int(target.index) - 1]
+        return field.kind == .bit_field && self.types.is_integer(field.ty) &&
+            self.types.bit_precision(field.ty) == 0 && self.ast.pool[Int(field.b) + 2] < 32
+    }
+    mutating func bit_field_promoted(_ expression: ExprId) -> ExprId {
+        if expression.index == 0 { return expression }
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        if row.kind != .convert || row.conversion != .load { return expression }
+        if !self.field_promotes_to_int(ExprId(index: row.a)) { return expression }
+        return self.convert(expression, self.types.int(), row.loc)
+    }
+    mutating func promoted(_ plain: ExprId) -> ExprId {
+        let expression = self.bit_field_promoted(plain)
+        let ty = self.type_of(expression)
+        if !self.types.is_integer(ty) { return expression }
+        return self.convert(expression, self.types.promote(ty), self.ast.exprs[Int(expression.index) - 1].loc)
+    }
+
+    public mutating func cast(_ ty: QualType, _ operand: ExprId, _ loc: u32) -> ExprId {
+        var named: u32 = 0
+        var marks: u8 = 0
+        if operand.index != 0 && self.ast.exprs[Int(operand.index) - 1].kind == .declaration && self.types.kind(ty) == .void {
+            named = self.ast.exprs[Int(operand.index) - 1].a
+            marks = self.ast.decls[Int(named) - 1].marks
+        }
+        let source = self.value(operand)
+        if named != 0 { self.ast.decls[Int(named) - 1].marks = marks | decl_mark_referenced }
+        if source.index == 0 { return source }
+        let kind = self.types.kind(ty)
+        if kind == .record && self.types.compatible(ty.unqualified(), self.type_of(source).unqualified()) { return source }
+        if self.types.is_vector(ty) { return self.vector_cast(source, ty, loc) }
+        if kind == .record && self.types.is_union(ty) && self.types.is_complete(ty) { return self.into_union(source, ty.unqualified(), loc, exact: true) }
+        if kind != .void && !self.types.is_scalar(ty) {
+            self.fail("a cast needs a scalar type or void", loc)
+            return ExprId()
+        }
+        if kind == .pointer && self.types.kind(self.type_of(source)) == .pointer &&
+            self.types.pointee(self.type_of(source)).qualifiers() & ~self.types.pointee(ty).qualifiers() & 3 != 0 {
+            self.warn("this cast drops a qualifier of the type pointed to", loc, hlcc_core.warning_cast_qual)
+        }
+        if ty.unqualified() == self.type_of(source).unqualified() {
+            // Even a cast to its own type strips bit-field status and can change subsequent
+            // integer promotion.
+            let row = self.ast.exprs[Int(source.index) - 1]
+            if row.kind == .convert && row.conversion == .load && self.ast.exprs[Int(row.a) - 1].kind == .bit_field && self.types.is_integer(ty) {
+                return self.conversion(.integer, source, ty.unqualified(), loc)
+            }
+            return source
+        }
+        return self.convert(source, ty, loc, explicit: true)
+    }
+
+    public mutating func unary(_ kind: ExprKind, _ operand: ExprId, _ loc: u32) -> ExprId {
+        let source = self.value(operand)
+        if source.index == 0 { return source }
+        let ty = self.type_of(source)
+        if self.types.is_vector(ty) { return self.vector_unary(kind, source, loc) }
+        if kind == .logical_not {
+            if !self.types.is_scalar(ty) { self.fail("'!' needs a number or a pointer", loc); return ExprId() }
+            return self.node(.logical_not, self.types.int(), loc, source.index)
+        }
+        if (kind == .bit_not && !self.types.is_integer(ty)) || !self.types.is_arithmetic(ty) {
+            self.fail("this operator needs a number", loc)
+            return ExprId()
+        }
+        let widened = self.promoted(source)
+        return self.node(kind, self.type_of(widened), loc, widened.index)
+    }
+    public mutating func address_of(_ operand: ExprId, _ loc: u32) -> ExprId {
+        if operand.index == 0 { return operand }
+        let row = self.ast.exprs[Int(operand.index) - 1]
+        if row.flags & expr_lvalue == 0 && self.types.kind(row.ty) != .function {
+            self.fail("'&' needs an object or a function", loc)
+            return ExprId()
+        }
+        if row.kind == .compound_literal && self.ast.decls[Int(row.a) - 1].storage == .register {
+            self.fail("a register compound literal has no address", loc)
+            return ExprId()
+        }
+        if row.kind == .bit_field {
+            self.fail("a bit-field has no address", loc)
+            return ExprId()
+        }
+        self.mark_written(operand)
+        if row.kind == .dereference { return ExprId(index: row.a) }
+        switch self.types.pointer(row.ty) {
+        case .ok(let pointer): return self.node(.address_of, pointer, loc, operand.index)
+        case .err(let problem): self.fail_with(problem, loc); return ExprId()
+        }
+    }
+    public mutating func dereference(_ operand: ExprId, _ loc: u32) -> ExprId {
+        let source = self.value(operand)
+        if source.index == 0 { return source }
+        let ty = self.type_of(source)
+        if self.types.kind(ty) != .pointer {
+            self.fail("'*' needs a pointer", loc)
+            return ExprId()
+        }
+        let pointee = self.types.pointee(ty)
+        return self.node(.dereference, pointee, loc, source.index, lvalue: self.types.kind(pointee) != .function)
+    }
+
+    mutating func mark_written(_ expression: ExprId) {
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        if row.kind == .declaration { self.ast.decls[Int(row.a) - 1].marks = self.ast.decls[Int(row.a) - 1].marks | decl_mark_written }
+    }
+    mutating func modifiable(_ expression: ExprId, _ loc: u32) -> Bool {
+        if expression.index == 0 { return false }
+        let ty = self.type_of(expression)
+        let kind = self.types.kind(ty)
+        if !self.is_lvalue(expression) || kind == .array || kind == .unsized_array || kind == .variable_array || !self.types.is_complete(ty) {
+            self.fail("this expression cannot be assigned to", loc)
+            return false
+        }
+        if ty.is_const() {
+            self.fail("a const object cannot be assigned to", loc)
+            return false
+        }
+        self.mark_written(expression)
+        return true
+    }
+
+    public mutating func step(_ kind: ExprKind, _ operand: ExprId, _ loc: u32) -> ExprId {
+        if !self.modifiable(operand, loc) { return ExprId() }
+        let ty = self.type_of(operand)
+        if !self.types.is_scalar(ty) || self.types.kind(ty) == .nullptr || (self.types.kind(ty) == .pointer && !self.types.is_complete(self.types.pointee(ty)) && !self.counts_as_byte(self.types.pointee(ty))) {
+            self.fail("this operator needs a number or a pointer to a complete type", loc)
+            return ExprId()
+        }
+        return self.node(kind, ty.unqualified(), loc, operand.index)
+    }
+    public mutating func assign(_ target: ExprId, _ source: ExprId, _ loc: u32) -> ExprId {
+        if !self.modifiable(target, loc) { return ExprId() }
+        let ty = self.type_of(target)
+        let converted = self.convert(self.value(source), ty, loc)
+        if converted.index == 0 { return converted }
+        return self.node(.assign, ty.unqualified(), loc, target.index, converted.index)
+    }
+
+    public mutating func compound(_ kind: ExprKind, _ plain: ExprKind, _ target: ExprId, _ source: ExprId, _ loc: u32) -> ExprId {
+        if !self.modifiable(target, loc) { return ExprId() }
+        let ty = self.type_of(target)
+        var right = self.value(source)
+        if right.index == 0 { return right }
+        if self.types.is_vector(ty) {
+            if !self.repeatable(target) {
+                self.unsupported("a compound assignment to a vector that is not simply named is not supported", loc)
+                return ExprId()
+            }
+            return self.assign(target, self.binary(plain, target, right, loc), loc)
+        }
+        let pointer = self.types.kind(ty) == .pointer
+        if pointer {
+            if (kind != .compound_add && kind != .compound_subtract) || !self.types.is_integer(self.type_of(right)) ||
+                (!self.types.is_complete(self.types.pointee(ty)) && !self.counts_as_byte(self.types.pointee(ty))) {
+                self.fail("this assignment needs a number", loc)
+                return ExprId()
+            }
+            right = self.convert(right, self.types.long(), loc)
+        } else {
+            let left = self.conversion(.load, target, self.types.natural(ty).unqualified(), loc)
+            let computed = self.binary(plain, left, right, loc)
+            if computed.index == 0 { return computed }
+            right = ExprId(index: self.ast.exprs[Int(computed.index) - 1].b)
+        }
+        return self.node(kind, ty.unqualified(), loc, target.index, right.index)
+    }
+
+    public mutating func binary(_ kind: ExprKind, _ first: ExprId, _ second: ExprId, _ loc: u32) -> ExprId {
+        let left = self.bit_field_promoted(self.value(first))
+        let right = self.bit_field_promoted(self.value(second))
+        if left.index == 0 || right.index == 0 { return ExprId() }
+        if kind != .comma && (self.types.is_vector(self.type_of(left)) || self.types.is_vector(self.type_of(right))) {
+            return self.vector_binary(kind, left, right, loc)
+        }
+        switch kind {
+        case .comma: return self.node(.comma, self.type_of(right), loc, left.index, right.index)
+        case .logical_and, .logical_or:
+            if !self.types.is_scalar(self.type_of(left)) || !self.types.is_scalar(self.type_of(right)) {
+                self.fail("this operator needs numbers or pointers", loc)
+                return ExprId()
+            }
+            return self.node(kind, self.types.int(), loc, left.index, right.index)
+        case .shift_left, .shift_right:
+            if !self.types.is_integer(self.type_of(left)) || !self.types.is_integer(self.type_of(right)) {
+                self.fail("a shift needs integers", loc)
+                return ExprId()
+            }
+            let value = self.promoted(left)
+            let amount = self.promoted(right)
+            return self.node(kind, self.type_of(value), loc, value.index, amount.index)
+        case .add, .subtract:
+            if self.types.kind(self.type_of(left)) == .pointer || self.types.kind(self.type_of(right)) == .pointer {
+                return self.pointer_arithmetic(kind, left, right, loc)
+            }
+            return self.arithmetic(kind, left, right, loc)
+        case .less, .less_equal, .greater, .greater_equal, .equal, .not_equal:
+            return self.comparison(kind, left, right, loc)
+        default: return self.arithmetic(kind, left, right, loc)
+        }
+    }
+
+    mutating func arithmetic(_ kind: ExprKind, _ left: ExprId, _ right: ExprId, _ loc: u32) -> ExprId {
+        let a = self.type_of(left)
+        let b = self.type_of(right)
+        let integers_only = kind == .remainder || kind == .bit_and || kind == .bit_xor || kind == .bit_or
+        if !self.types.is_arithmetic(a) || !self.types.is_arithmetic(b) ||
+            (integers_only && (!self.types.is_integer(a) || !self.types.is_integer(b))) {
+            self.fail("this operator needs numbers", loc)
+            return ExprId()
+        }
+        switch self.types.usual_arithmetic(a, b) {
+        case .err(let problem): self.fail_with(problem, loc); return ExprId()
+        case .ok(let common):
+            let x = self.convert(left, common, loc)
+            let y = self.convert(right, common, loc)
+            return self.node(kind, common, loc, x.index, y.index)
+        }
+    }
+
+    mutating func pointer_arithmetic(_ kind: ExprKind, _ left: ExprId, _ right: ExprId, _ loc: u32) -> ExprId {
+        var pointer = left
+        var other = right
+        if self.types.kind(self.type_of(left)) != .pointer {
+            if kind == .subtract {
+                self.fail("a pointer cannot be subtracted from a number", loc)
+                return ExprId()
+            }
+            pointer = right
+            other = left
+        }
+        let ty = self.type_of(pointer)
+        let pointee = self.types.pointee(ty)
+        if !self.types.is_complete(pointee) && !self.counts_as_byte(pointee) {
+            self.fail("arithmetic needs a pointer to a complete object type", loc)
+            return ExprId()
+        }
+        if self.types.kind(self.type_of(other)) == .pointer {
+            if kind != .subtract || !self.types.compatible(pointee.unqualified(), self.types.pointee(self.type_of(other)).unqualified()) {
+                self.fail("these pointers cannot be combined", loc)
+                return ExprId()
+            }
+            return self.node(.pointer_difference, self.types.long(), loc, pointer.index, other.index)
+        }
+        if !self.types.is_integer(self.type_of(other)) {
+            self.fail("a pointer can only be moved by an integer", loc)
+            return ExprId()
+        }
+        let offset = self.convert(other, self.types.long(), loc)
+        var made = ExprKind.pointer_add
+        if kind == .subtract { made = .pointer_subtract }
+        return self.node(made, ty.unqualified(), loc, pointer.index, offset.index)
+    }
+    mutating func comparison(_ kind: ExprKind, _ left: ExprId, _ right: ExprId, _ loc: u32) -> ExprId {
+        let a = self.type_of(left)
+        let b = self.type_of(right)
+        if self.types.is_arithmetic(a) && self.types.is_arithmetic(b) {
+            let compared = self.arithmetic(kind, left, right, loc)
+            if compared.index == 0 { return compared }
+            let row = self.ast.exprs[Int(compared.index) - 1]
+            let common = self.type_of(ExprId(index: row.a))
+            if self.types.is_floating(common) && (kind == .equal || kind == .not_equal) {
+                self.warn("floating-point values are compared for equality", loc, hlcc_core.warning_float_equal)
+            }
+            if self.types.is_integer(common) && !self.types.is_signed(common) {
+                var changed = false
+                if self.types.is_integer(a) && self.types.is_signed(self.types.promote(a)) {
+                    if case .some(let value) = self.constant_value(left) { changed = i64(truncating: value) < 0 } else { changed = true }
+                }
+                if !changed && self.types.is_integer(b) && self.types.is_signed(self.types.promote(b)) {
+                    if case .some(let value) = self.constant_value(right) { changed = i64(truncating: value) < 0 } else { changed = true }
+                }
+                if changed { self.warn("a signed and an unsigned integer are compared; the signed one is converted", loc, hlcc_core.warning_sign_compare) }
+            }
+            return self.node(kind, self.types.int(), loc, row.a, row.b)
+        }
+        let equality = kind == .equal || kind == .not_equal
+        var x = left
+        var y = right
+        if self.types.kind(a) == .pointer && self.types.kind(b) == .pointer {
+            let p = self.types.pointee(a)
+            let q = self.types.pointee(b)
+            let void = self.types.kind(p) == .void || self.types.kind(q) == .void
+            if !(self.types.compatible(p.unqualified(), q.unqualified()) || (equality && void)) {
+                self.fail("these pointers cannot be compared", loc)
+                return ExprId()
+            }
+            if void { y = self.conversion(.pointer, right, a.unqualified(), loc) }
+        } else if equality && self.types.kind(a) == .nullptr && self.is_null_constant(right) {
+            y = self.convert(right, a, loc)
+        } else if equality && self.types.kind(b) == .nullptr && self.is_null_constant(left) {
+            x = self.convert(left, b, loc)
+        } else if equality && self.types.kind(a) == .pointer && self.is_null_constant(right) {
+            y = self.convert(right, a, loc)
+        } else if equality && self.types.kind(b) == .pointer && self.is_null_constant(left) {
+            x = self.convert(left, b, loc)
+        } else {
+            self.fail("these operands cannot be compared", loc)
+            return ExprId()
+        }
+        return self.node(kind, self.types.int(), loc, x.index, y.index)
+    }
+
+    public mutating func conditional_held(_ condition: ExprId, _ second: ExprId, _ loc: u32) -> ExprId {
+        let test = self.value(condition)
+        if test.index == 0 { return ExprId() }
+        return self.conditional(test, self.node(.held, self.type_of(test), loc, test.index, 0), second, loc)
+    }
+    public mutating func conditional(_ condition: ExprId, _ first: ExprId, _ second: ExprId, _ loc: u32) -> ExprId {
+        let test = self.value(condition)
+        var a = self.value(first)
+        var b = self.value(second)
+        if test.index == 0 || a.index == 0 || b.index == 0 { return ExprId() }
+        if !self.types.is_scalar(self.type_of(test)) {
+            self.fail("a condition needs a number or a pointer", loc)
+            return ExprId()
+        }
+        var x = self.type_of(a)
+        var y = self.type_of(b)
+        if self.types.is_arithmetic(x) && self.types.is_arithmetic(y) {
+            a = self.bit_field_promoted(a)
+            b = self.bit_field_promoted(b)
+            x = self.type_of(a)
+            y = self.type_of(b)
+        }
+        var ty = x.unqualified()
+        if self.types.is_arithmetic(x) && self.types.is_arithmetic(y) {
+            switch self.types.usual_arithmetic(x, y) {
+            case .err(let problem): self.fail_with(problem, loc); return ExprId()
+            case .ok(let common): ty = common
+            }
+            a = self.convert(a, ty, loc)
+            b = self.convert(b, ty, loc)
+        } else if self.types.kind(x) == .pointer && self.is_null_constant(b) { b = self.convert(b, x, loc) }
+        else if self.types.kind(y) == .pointer && self.is_null_constant(a) { a = self.convert(a, y, loc); ty = y.unqualified() }
+        else if self.types.kind(x) == .pointer && self.types.kind(y) == .pointer {
+            if self.types.kind(self.types.pointee(y)) == .void { a = self.convert(a, y, loc, explicit: true); ty = y.unqualified() }
+            else if self.types.kind(self.types.pointee(x)) == .void { b = self.convert(b, x, loc, explicit: true) }
+            else if !self.types.compatible(self.types.pointee(x).unqualified(), self.types.pointee(y).unqualified()) {
+                self.fail("the two results of '?:' have incompatible pointer types", loc)
+                return ExprId()
+            }
+        } else if self.types.kind(x) == .void || self.types.kind(y) == .void {
+            ty = self.types.void()
+            if self.types.kind(x) != .void { a = self.convert(a, ty, loc, explicit: true) }
+            if self.types.kind(y) != .void { b = self.convert(b, ty, loc, explicit: true) }
+        } else if !(x.unqualified() == y.unqualified()) {
+            self.fail("the two results of '?:' have incompatible types", loc)
+            return ExprId()
+        }
+        return self.node(.conditional, ty, loc, test.index, self.ast.pair(a.index, b.index))
+    }
+
+    public mutating func member(_ base: ExprId, _ name: hlcc_core.SymbolId, _ loc: u32, arrow: Bool) -> ExprId {
+        var record = base
+        if arrow { record = self.dereference(base, loc) }
+        if record.index == 0 { return record }
+        let ty = self.type_of(record)
+        if self.types.kind(ty) != .record || !self.types.is_complete(ty) {
+            self.fail("member access needs a complete struct or union", loc)
+            return ExprId()
+        }
+        guard case .some(let found) = self.types.find_field(ty, name) else {
+            self.fail("no member named '{}'", loc, subject: name)
+            return ExprId()
+        }
+        self.check_deprecated(found.deprecated, name, loc)
+        var inactive = false
+        if ty.is_const() && self.dialect.plain_keywords() {
+            if case .some(let part) = self.constant_part(record) {
+                inactive = !self.active_member(ty, name, part, 0)
+            }
+        }
+        if found.bit_width != 0 {
+            let at = u32(self.ast.pool.count())
+            self.ast.pool.append(u32(truncating: found.offset))
+            self.ast.pool.append(found.bit_offset)
+            self.ast.pool.append(found.bit_width)
+            if found.exact { self.ast.pool.append(1) } else { self.ast.pool.append(0) }
+            return self.node(.bit_field, found.ty.with(ty.qualifiers()), loc, record.index, at, lvalue: self.is_lvalue(record), inactive: inactive)
+        }
+        return self.node(.member, found.ty.with(ty.qualifiers()), loc, record.index, u32(truncating: found.offset),
+            lvalue: self.is_lvalue(record), inactive: inactive)
+    }
+    public mutating func note_format(_ function: DeclId, _ format: u32, _ first: u32) {
+        for index in 0..<(self.formats.count() / 3) {
+            if self.formats[index * 3] == function.index { return }
+        }
+        self.formats.append(function.index)
+        self.formats.append(format)
+        self.formats.append(first)
+    }
+
+    func bare(_ expression: u32) -> ExprRow {
+        var row = self.ast.exprs[Int(expression) - 1]
+        while row.kind == .convert && row.a != 0 { row = self.ast.exprs[Int(row.a) - 1] }
+        return row
+    }
+
+    mutating func check_format(_ callee: ExprId, _ arguments: ReadSpan<u32>) {
+        let named = self.bare(callee.index)
+        if named.kind != .declaration { return }
+        var format = 0
+        var next = 0
+        for index in 0..<(self.formats.count() / 3) {
+            if self.formats[index * 3] == named.a { format = Int(self.formats[index * 3 + 1]); next = Int(self.formats[index * 3 + 2]) }
+        }
+        if format == 0 || next == 0 || format > arguments.count { return }
+        let literal = self.bare(arguments[format - 1])
+        if literal.kind != .string || Int(literal.a) >= self.ast.string_starts.count() { return }
+        let start = Int(self.ast.string_starts[Int(literal.a)])
+        var end = self.ast.string_bytes.count()
+        if Int(literal.a) + 1 < self.ast.string_starts.count() { end = Int(self.ast.string_starts[Int(literal.a) + 1]) }
+        let all = self.ast.string_bytes.span()
+        let text = all[start..<end]
+        var at = next - 1
+        var index = 0
+        while index < text.count && text[index] != 0 {
+            if text[index] != 37 { index += 1; continue }
+            index += 1
+            if index < text.count && text[index] == 37 { index += 1; continue }
+            var long = false
+            while index < text.count {
+                let byte = text[index]
+                if byte == 36 { return }
+                if byte == 42 {
+                    if at >= arguments.count { self.warn("this format has more conversions than the call has arguments", literal.loc, hlcc_core.warning_format); return }
+                    self.format_argument(arguments[at], 1)
+                    at += 1
+                } else if byte == 108 || byte == 122 || byte == 106 || byte == 116 || byte == 113 || byte == 76 { long = true }
+                else if !(byte == 45 || byte == 43 || byte == 32 || byte == 35 || byte == 39 || byte == 46 || byte == 104 || (byte >= 48 && byte <= 57)) { break }
+                index += 1
+            }
+            if index >= text.count || text[index] == 0 { self.warn("a conversion in this format is not finished", literal.loc, hlcc_core.warning_format); return }
+            let conversion = text[index]
+            index += 1
+            // 1 an int, 2 a long, 3 a double, 4 a pointer.
+            var wanted: u8 = 0
+            switch conversion {
+            case 100, 105, 117, 111, 120, 88:
+                wanted = 1
+                if long { wanted = 2 }
+            case 99: wanted = 1
+            case 102, 70, 101, 69, 103, 71, 97, 65: wanted = 3
+            case 115, 112, 110: wanted = 4
+            default:
+                self.warn("this format has a conversion that printf does not know", literal.loc, hlcc_core.warning_format)
+                return
+            }
+            if at >= arguments.count { self.warn("this format has more conversions than the call has arguments", literal.loc, hlcc_core.warning_format); return }
+            self.format_argument(arguments[at], wanted)
+            at += 1
+        }
+        if at < arguments.count {
+            self.warn("this call has more arguments than its format uses", self.ast.exprs[Int(arguments[at]) - 1].loc, hlcc_core.warning_format)
+        }
+    }
+
+    mutating func format_argument(_ argument: u32, _ wanted: u8) {
+        let ty = self.type_of(ExprId(index: argument))
+        let loc = self.ast.exprs[Int(argument) - 1].loc
+        var size: u64 = 0
+        if case .ok(let layout) = self.types.layout(ty) { size = layout.size }
+        let integer = self.types.is_integer(ty)
+        if wanted == 1 && !(integer && size == 4) { self.warn("the format takes an int here, and this argument is of another type", loc, hlcc_core.warning_format) }
+        else if wanted == 2 && !(integer && size == 8) { self.warn("the format takes a long here, and this argument is of another type", loc, hlcc_core.warning_format) }
+        else if wanted == 3 && !self.types.is_floating(ty) { self.warn("the format takes a double here, and this argument is of another type", loc, hlcc_core.warning_format) }
+        else if wanted == 4 && self.types.kind(ty) != .pointer { self.warn("the format takes a pointer here, and this argument is of another type", loc, hlcc_core.warning_format) }
+    }
+
+    public mutating func call(_ function: ExprId, _ arguments: ReadSpan<u32>, _ loc: u32) -> ExprId {
+        let callee = self.value(function)
+        if callee.index == 0 { return callee }
+        let pointer = self.type_of(callee)
+        let ty = self.types.pointee(pointer)
+        if self.types.kind(pointer) != .pointer || self.types.kind(ty) != .function {
+            self.fail("this expression is not a function", loc)
+            return ExprId()
+        }
+        let fixed = self.types.parameter_count(ty)
+        let checked = self.types.has_prototype(ty)
+        if checked && (arguments.count < fixed || (arguments.count > fixed && !self.types.is_variadic(ty))) {
+            self.fail("wrong number of arguments in a call", loc)
+            return ExprId()
+        }
+        var passed = core.buffer<u32>(capacity: arguments.count)
+        var position = 0
+        for argument in arguments {
+            var given = self.value(ExprId(index: argument))
+            if given.index == 0 { return ExprId() }
+            if checked && position < fixed && self.types.is_transparent(self.types.parameter(ty, position)) &&
+                !self.types.compatible(self.type_of(given).unqualified(), self.types.parameter(ty, position).unqualified()) {
+                given = self.into_union(given, self.types.parameter(ty, position).unqualified(), self.ast.exprs[Int(given.index) - 1].loc)
+                if given.index == 0 { return ExprId() }
+            } else if checked && position < fixed {
+                given = self.convert(given, self.types.parameter(ty, position), self.ast.exprs[Int(given.index) - 1].loc)
+            } else {
+                given = self.promoted(given)
+                if self.types.kind(self.type_of(given)) == .float { given = self.convert(given, self.types.double(), loc) }
+            }
+            if given.index == 0 { return ExprId() }
+            if self.types.kind(self.type_of(given)) == .record { self.temporaries += 1 }
+            passed.append(given.index)
+            position += 1
+        }
+        self.check_format(callee, passed.span())
+        if self.types.kind(self.types.result(ty)) == .record { self.temporaries += 1 }
+        return self.node(.call, self.types.result(ty).unqualified(), loc, callee.index, self.ast.list(passed.span()))
+    }
+
+    mutating func into_union(_ given: ExprId, _ union: QualType, _ loc: u32, exact: Bool = false) -> ExprId {
+        let have = self.type_of(given)
+        for index in 0..<self.types.field_count(union) {
+            let member = self.types.field(union, index)
+            var fits = self.types.compatible(have.unqualified(), member.ty.unqualified())
+            if self.types.kind(member.ty) == .pointer && !exact {
+                if self.types.kind(have) == .pointer {
+                    let from = self.types.pointee(have)
+                    let to = self.types.pointee(member.ty)
+                    fits = self.types.kind(from) == .void || self.types.kind(to) == .void || self.types.compatible(from.unqualified(), to.unqualified())
+                } else if case .some(let zero) = self.constant_value(given) { fits = zero == 0 && self.types.is_integer(have) }
+            }
+            if !fits { continue }
+            let value = self.convert(given, member.ty.unqualified(), loc, explicit: true)
+            var size: u64 = 0
+            if case .ok(let layout) = self.types.layout(member.ty) { size = layout.size }
+            let object = self.literal_object(union, loc, lasting: false)
+            if object.index == 0 || value.index == 0 { return ExprId() }
+            let entries: [u32; 3] = [0, value.index, u32(size)]
+            self.ast.decls[Int(object.index) - 1].a = self.ast.list(entries[0..<3])
+            self.ast.decls[Int(object.index) - 1].flags = self.ast.decls[Int(object.index) - 1].flags | decl_defined | decl_aggregate
+            return self.value(self.literal(object, loc))
+        }
+        self.fail("this value is of none of the union's member types", loc)
+        return ExprId()
+    }
+
+    func object_alignment(_ expression: ExprId) -> u32 {
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        if row.kind == .declaration { return self.ast.decls[Int(row.a) - 1].aligned }
+        return self.member_alignment(expression)
+    }
+
+    public func member_alignment(_ expression: ExprId) -> u32 {
+        let row = self.ast.exprs[Int(expression.index) - 1]
+        if row.kind != .member { return 0 }
+        let record = self.type_of(ExprId(index: row.a))
+        for index in 0..<self.types.field_count(record) {
+            let member = self.types.field(record, index)
+            if member.offset == u64(row.b) && member.bit_width == 0 && member.ty.unqualified() == row.ty.unqualified() { return member.alignment }
+        }
+        return 0
+    }
+
+    func counts_as_byte(_ ty: QualType) -> Bool {
+        let kind = self.types.kind(ty)
+        return self.dialect.gnu && (kind == .void || kind == .function)
+    }
+
+    public mutating func size_of(_ ty: QualType, _ loc: u32) -> ExprId {
+        switch self.types.layout(ty) {
+        case .ok(let layout): return self.integer(layout.size, self.types.unsigned_long(), loc)
+        case .err(_):
+            if self.types.is_variably_sized(ty) { return self.variable_size(ty, loc) }
+            if self.counts_as_byte(ty) { return self.integer(1, self.types.unsigned_long(), loc) }
+            self.fail("sizeof needs a complete object type", loc)
+            return ExprId()
+        }
+    }
+
+    mutating func variable_size(_ ty: QualType, _ loc: u32) -> ExprId {
+        var count = ExprId()
+        if self.types.kind(ty) == .variable_array {
+            let hidden = self.types.length_declaration(ty)
+            count = self.value(self.node(.declaration, self.types.unsigned_long(), loc, hidden, lvalue: true))
+        } else { count = self.integer(self.types.array_count(ty), self.types.unsigned_long(), loc) }
+        let each = self.size_of(self.types.element(ty), loc)
+        if count.index == 0 || each.index == 0 { return ExprId() }
+        return self.node(.multiply, self.types.unsigned_long(), loc, count.index, each.index)
+    }
+    // macOS headers expect void * here. Arm64 Linux uses the AAPCS64 record { stack, gr_top,
+    // vr_top, gr_offs, vr_offs }.
+    public mutating func va_list_type() -> QualType {
+        guard case .ok(let pointer) = self.types.pointer(self.types.void()) else { return QualType() }
+        if self.types.target.platform == .macos_arm64 { return pointer }
+        if self.list_record.is_valid() { return self.list_record }
+        guard case .ok(let record) = self.types.record(hlcc_core.SymbolId()) else { return QualType() }
+        guard case .ok(let words) = self.types.array(self.types.long(), 4) else { return QualType() }
+        let members: [CField; 1] = [CField(name: hlcc_core.SymbolId(index: 1), ty: words)]
+        if case .ok(_) = self.types.complete_record(record, members[0..<1]) { self.list_record = record }
+        return self.list_record
+    }
+
+    mutating func is_va_list(_ list: ExprId, _ loc: u32) -> Bool {
+        if list.index == 0 { return false }
+        if !self.is_lvalue(list) || self.type_of(list).unqualified() != self.va_list_type() {
+            self.fail("this builtin needs a va_list object", loc)
+            return false
+        }
+        return true
+    }
+    public mutating func va_start(_ list: ExprId, _ loc: u32) -> ExprId {
+        if !self.is_va_list(list, loc) { return ExprId() }
+        return self.node(.va_start, self.types.void(), loc, list.index)
+    }
+    public mutating func va_end(_ list: ExprId, _ loc: u32) -> ExprId {
+        if !self.is_va_list(list, loc) { return ExprId() }
+        return self.conversion(.to_void, self.value(list), self.types.void(), loc)
+    }
+    public mutating func va_copy(_ to: ExprId, _ from: ExprId, _ loc: u32) -> ExprId {
+        if !self.is_va_list(to, loc) { return ExprId() }
+        let source = self.convert(self.value(from), self.va_list_type(), loc)
+        if source.index == 0 { return source }
+        return self.node(.va_copy, self.types.void(), loc, to.index, source.index)
+    }
+
+    public mutating func va_arg(_ list: ExprId, _ ty: QualType, _ loc: u32) -> ExprId {
+        if !self.is_va_list(list, loc) { return ExprId() }
+        if !self.types.is_complete(ty) || self.types.kind(ty) == .array {
+            self.fail("va_arg needs a complete type that is not an array", loc)
+            return ExprId()
+        }
+        if self.types.kind(ty) == .record { self.temporaries += 1 }
+        return self.node(.va_arg, ty.unqualified(), loc, list.index)
+    }
+
+    public mutating func align_of(_ ty: QualType, _ loc: u32, minimum: u32 = 0) -> ExprId {
+        switch self.types.layout(ty) {
+        case .ok(let layout): return self.integer(u64(core.max(layout.alignment, minimum)), self.types.unsigned_long(), loc)
+        case .err(_):
+            if self.types.is_variably_sized(ty) { return self.integer(u64(core.max(self.types.element_alignment(ty), minimum)), self.types.unsigned_long(), loc) }
+            if self.counts_as_byte(ty) { return self.integer(1, self.types.unsigned_long(), loc) }
+            if self.types.kind(ty) == .unsized_array { return self.align_of(self.types.element(ty), loc, minimum: minimum) }
+            self.fail("alignof needs a complete object type", loc)
+            return ExprId()
+        }
+    }
+
+    public mutating func statement_expression(_ block: StmtId, _ loc: u32) -> ExprId {
+        if block.index == 0 { return ExprId() }
+        let row = self.ast.stmts[Int(block.index) - 1]
+        let count = Int(self.ast.pool[Int(row.a)])
+        var result = ExprId()
+        var ty = self.types.void()
+        if count != 0 {
+            var last = self.ast.stmts[Int(self.ast.pool[Int(row.a) + count]) - 1]
+            while last.kind == .label && last.b != 0 { last = self.ast.stmts[Int(last.b) - 1] }
+            if last.kind == .expression && last.a != 0 {
+                result = self.value(ExprId(index: last.a))
+                if result.index != 0 { ty = self.type_of(result) }
+            }
+        }
+        self.temporaries += 1
+        return self.node(.statement, ty, loc, block.index, result.index)
+    }
+
+    public mutating func literal_object(_ ty: QualType, _ loc: u32, lasting: Bool) -> DeclId {
+        if self.types.is_variably_sized(ty) { self.fail("a compound literal cannot have variable length array type", loc) }
+        var storage = StorageClass.automatic
+        if lasting { storage = .local }
+        return self.ast.decl(DeclRow(kind: .variable, storage: storage, name: hlcc_core.SymbolId(), ty: ty, loc: loc))
+    }
+    public mutating func literal(_ object: DeclId, _ loc: u32) -> ExprId {
+        if object.index == 0 { return ExprId() }
+        self.temporaries += 1
+        return self.node(.compound_literal, self.ast.decls[Int(object.index) - 1].ty, loc, object.index, lvalue: true)
+    }
+
+    public mutating func label_address(_ number: u32, _ loc: u32) -> ExprId {
+        if case .ok(let pointer) = self.types.pointer(self.types.void()) { return self.node(.label_address, pointer, loc, number) }
+        return ExprId()
+    }
+}
