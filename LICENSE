@@ -1,0 +1,9 @@
+HLCC is available under either of the following licenses, at your option.
+
+- MIT License (see LICENSE-MIT)
+- Apache License, Version 2.0 (see LICENSE-APACHE)
+
+SPDX-License-Identifier: MIT OR Apache-2.0
+
+The bundled Unicode data in lib/cantonments/c/src/unicode/xid.bin is
+covered by the Unicode License v3 in lib/cantonments/c/src/unicode/NOTICE.txt.

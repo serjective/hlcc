@@ -178,6 +178,12 @@ See the [documentation index](docs_public/README.md) for all guides, including
 [HLD](docs_public/hld.md) and
 [how HLCC works](docs_public/how-it-works.md) (architecture and formal verification). The documentation is AI generated but human-reviewed: I tried to make it readable and consise.
 
+## License
+
+You can use HLCC under either the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.
+The bundled Unicode data has its own [license](lib/cantonments/c/src/unicode/NOTICE.txt).
+
 [hlcc-o0]: docs_public/images/hlcc-compile-times-o0.png
 [hlcc-o2]: docs_public/images/hlcc-compile-times-o2.png
 [hld-mach-o]: docs_public/images/hld-mach-o-link-times.png
